@@ -88,6 +88,27 @@ Notable results:
   `io_uring`, keyring calls, and module/reboot/swap calls were all `EPERM`.
 - External network and host loopback were unreachable.
 
+A second agent focused on network and kernel surfaces. It confirmed that the
+network namespace is air-gapped: adding an interface, address, and route still
+produced `Network is unreachable`; raw/AF_PACKET/netlink sockets existed but
+could only see `lo`; host loopback and abstract sockets were refused. It found
+two low-severity gaps that were then fixed:
+
+- `sethostname`/`setdomainname` were allowed after setup. They only affect the
+  private UTS namespace, but they are now denied by seccomp.
+- `pidfd_getfd` and `process_madvise` could operate on same-namespace
+  processes. They are now denied.
+
+The remaining findings are architectural:
+
+- Landlock does not mediate `chmod`, `chown`, or timestamp changes. Metadata
+  changes to the disposable root are inert, but would matter if a host path
+  were ever bind-mounted read-write.
+- `open("/proc/<pid>/mem")` is still possible for processes in the same PID
+  namespace. The only such processes are the sandbox's own.
+- Seccomp is a denylist. It blocks all known kernel LPE surfaces, but an
+  allowlist would be materially stronger.
+
 ## Red-team role
 
 `kongchi host config` emits a `kongchi-redteam` agent. The scheduler routes a

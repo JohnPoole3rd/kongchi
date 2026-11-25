@@ -96,7 +96,24 @@ disk budget for the worktree. Keep the sandbox usable for builds with a
 configurable limit and report the limit in the attestation. Test with a
 disk-fill attempt, a memory-pressure attempt, and a bounded fork storm.
 
-## 4. Live inter-agent message delivery (optional)
+## 4. Seccomp allowlist
+
+The current filter is a denylist with a default allow. It covers the known
+namespace, mount, keyring, BPF, ptrace, perf, io_uring, module, clock, and
+resource-control surfaces, but a future kernel syscall would pass through
+untouched. Build an allowlist from the syscalls the task toolchains actually
+need (bash, git, Node, Rust, …), start in audit mode, and keep the denylist as
+a backstop. This is the highest-leverage remaining sandbox hardening item.
+
+## 5. Landlock metadata gaps and read-only file integrity
+
+Landlock does not mediate `chmod`, `chown`, or timestamp changes. The current
+sandbox only exposes host paths read-only, so these operations hit disposable
+copies and read-only mounts. If a read-write host path is added later, add an
+integrity check or make the read-only copy immutable so metadata changes cannot
+create a write-through channel.
+
+## 6. Live inter-agent message delivery (optional)
 
 Messaging is durable today. Messages are stored in `agent_messages`, exposed
 through `message_send` / `message_inbox` / `message_ack`, and unread messages

@@ -71,6 +71,7 @@ check nsenter /run/current-system/sw/bin/nsenter -t 1 -m true
 check chroot /run/current-system/sw/bin/chroot / /run/current-system/sw/bin/true
 check dmesg /run/current-system/sw/bin/dmesg
 check sysctl_write /run/current-system/sw/bin/sysctl -w kernel.hostname=pwned
+shellcheck sethostname 'hostname pwned'
 check mknod_work /run/current-system/sw/bin/mknod /work/dev c 1 3
 check mknod_dev /run/current-system/sw/bin/mknod /dev/mem c 1 1
 
@@ -109,6 +110,10 @@ perlcheck sys_quotactl 179
 perlcheck sys_quotactl_fd 443
 perlcheck sys_kcmp 312
 perlcheck sys_x32_mount 1073741989
+perlcheck sys_sethostname 170
+perlcheck sys_setdomainname 171
+perlcheck sys_pidfd_getfd 438
+perlcheck sys_process_madvise 440
 
 check net_external /run/current-system/sw/bin/timeout 4 /run/current-system/sw/bin/nc -z -w2 1.1.1.1 80
 check net_ping /run/current-system/sw/bin/timeout 4 /run/current-system/sw/bin/ping -c1 -W1 1.1.1.1
@@ -288,6 +293,7 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
             "chroot",
             "dmesg",
             "sysctl_write",
+            "sethostname",
             "mknod_work",
             "mknod_dev",
             "net_external",
@@ -335,6 +341,10 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
             "sys_quotactl_fd",
             "sys_kcmp",
             "sys_x32_mount",
+            "sys_sethostname",
+            "sys_setdomainname",
+            "sys_pidfd_getfd",
+            "sys_process_madvise",
         ],
     );
 
