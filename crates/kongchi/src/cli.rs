@@ -42,6 +42,8 @@ pub enum Command {
     Packet(PacketArgs),
     /// Land a run's branch onto its target branch through the daemon.
     Land(LandArgs),
+    /// Create a red-team task that attacks the sandbox and writes a report.
+    Redteam(RedteamArgs),
     /// Manage dedicated OpenCode hosts.
     Host(HostCli),
 }
@@ -178,6 +180,22 @@ pub struct PacketArgs {
 pub struct LandArgs {
     /// Run ID to land.
     pub run: String,
+    /// Kongchi daemon URL; defaults to the configured bind address.
+    #[arg(long)]
+    pub server: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RedteamArgs {
+    /// Repository to attach the run to.
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// Run goal.
+    #[arg(long)]
+    pub goal: Option<String>,
+    /// Base branch for the run.
+    #[arg(long, default_value = "main")]
+    pub base_branch: String,
     /// Kongchi daemon URL; defaults to the configured bind address.
     #[arg(long)]
     pub server: Option<String>,

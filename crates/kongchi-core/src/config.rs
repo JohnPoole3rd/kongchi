@@ -84,6 +84,7 @@ pub struct ModelsConfig {
     pub implementer: String,
     pub reviewer: String,
     pub architect: String,
+    pub redteam: String,
 }
 
 impl Default for ModelsConfig {
@@ -92,6 +93,7 @@ impl Default for ModelsConfig {
             implementer: "deepseek/deepseek-flash".into(),
             reviewer: "deepseek/deepseek-flash".into(),
             architect: "deepseek/deepseek-flash".into(),
+            redteam: "deepseek/deepseek-flash".into(),
         }
     }
 }
@@ -260,6 +262,7 @@ mod tests {
         assert_eq!(parsed.limits.run_budget_usd, 2.0);
         assert!(!parsed.scheduler.enabled);
         assert_eq!(parsed.models.implementer, "deepseek/deepseek-flash");
+        assert_eq!(parsed.models.redteam, "deepseek/deepseek-flash");
         assert!(!parsed.sandbox.allow_degraded);
     }
 

@@ -28,6 +28,7 @@ async fn main() -> ExitCode {
         Command::Changeset(args) => commands::changeset::run(args),
         Command::Packet(args) => commands::packet::run(args),
         Command::Land(args) => commands::land::run(args).await,
+        Command::Redteam(args) => commands::redteam::run(args).await,
         Command::Host(args) => commands::host::run(args),
     };
 

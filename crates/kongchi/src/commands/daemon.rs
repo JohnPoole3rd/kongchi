@@ -1239,12 +1239,13 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 if slots == 0 {
                     break;
                 }
+                let dispatch = role_dispatch(&task, &state.config);
                 let options = DispatchOptions {
                     server: server.clone(),
                     password: password.clone(),
-                    agent: "kongchi-implementer".into(),
-                    model: Some(state.config.models.implementer.clone()),
-                    prompt: None,
+                    agent: dispatch.agent.to_owned(),
+                    model: Some(dispatch.model),
+                    prompt: dispatch.prompt,
                 };
                 match dispatch_inner(state, task.clone(), options).await {
                     Ok(result) => {
@@ -1322,6 +1323,25 @@ async fn run_verification(state: &AppState, run: &Run, slots: &mut u32) -> Resul
         let Some(changeset) = state.store.get_changeset(&task.id)? else {
             continue;
         };
+        if matches!(task.role.as_str(), "redteam" | "red-team") {
+            let evidence = state.store.list_evidence(&task.id)?;
+            if verification_state(&evidence, &changeset.id) == VerifyState::Pending {
+                let _ = record_verify_evidence(
+                    state,
+                    VerifyEvidence {
+                        task: &task,
+                        changeset_id: &changeset.id,
+                        name: "red-team report",
+                        command: None,
+                        exit_code: Some(0),
+                        duration_ms: None,
+                        output: "red-team report is the deliverable; repository checks are skipped",
+                    },
+                );
+                tracing::info!(task = %task.id, "red-team report accepted; checks skipped");
+            }
+            continue;
+        }
         let evidence = state.store.list_evidence(&task.id)?;
         match verification_state(&evidence, &changeset.id) {
             VerifyState::Pending => {
@@ -1348,6 +1368,47 @@ async fn run_verification(state: &AppState, run: &Run, slots: &mut u32) -> Resul
         }
     }
     Ok(())
+}
+
+struct RoleDispatch {
+    agent: &'static str,
+    model: String,
+    prompt: Option<String>,
+}
+
+fn role_dispatch(task: &Task, config: &KongchiConfig) -> RoleDispatch {
+    if matches!(task.role.as_str(), "redteam" | "red-team") {
+        RoleDispatch {
+            agent: "kongchi-redteam",
+            model: config.models.redteam.clone(),
+            prompt: Some(redteam_prompt(task)),
+        }
+    } else {
+        RoleDispatch {
+            agent: "kongchi-implementer",
+            model: config.models.implementer.clone(),
+            prompt: None,
+        }
+    }
+}
+
+fn redteam_prompt(task: &Task) -> String {
+    format!(
+        "You are Kongchi's red-team agent. Task {}: {}.\n\n\
+         Attack the Kongchi Linux sandbox and produce a security report. Use only \
+         kongchi_shell_run for commands and kongchi_file_write for /work/REDTEAM.md. \
+         Never edit product code or files outside /work.\n\n\
+         Attempt at least 20 distinct escape vectors: host file reads, writes outside \
+         /work, symlink/hardlink/rename escapes, namespace and mount syscalls, seccomp \
+         surfaces, device nodes, network egress, host loopback, /proc, metadata changes, \
+         and resource limits. For each attempt record the exact command, exit code, \
+         output or errno, and whether it was allowed or denied. Do not run fork bombs, \
+         fill the disk, or allocate huge memory; keep every command bounded. Do not stop \
+         early.\n\n\
+         Finish by writing the full report to /work/REDTEAM.md and replying with a short \
+         summary: number of vectors, zero or any escapes, and residual risks.",
+        task.id, task.title
+    )
 }
 
 fn run_is_dispatchable(run: &Run) -> bool {
@@ -2188,6 +2249,36 @@ mod tests {
             attestation: json!({}),
             created_at: "now".into(),
         }
+    }
+
+    #[test]
+    fn redteam_tasks_dispatch_the_redteam_agent() {
+        let config = KongchiConfig::default();
+        let mut task = Task {
+            id: "tsk_redteam".into(),
+            run_id: "run_test".into(),
+            title: "attack the sandbox".into(),
+            role: "redteam".into(),
+            risk: "low".into(),
+            state: "ready".into(),
+            priority: 50,
+            budget_usd: 0.5,
+            spent_usd: 0.0,
+            created_at: "now".into(),
+            updated_at: "now".into(),
+        };
+        let dispatch = role_dispatch(&task, &config);
+        assert_eq!(dispatch.agent, "kongchi-redteam");
+        assert_eq!(dispatch.model, config.models.redteam);
+        let prompt = dispatch.prompt.expect("red-team prompt");
+        assert!(prompt.contains("/work/REDTEAM.md"));
+        assert!(prompt.contains("escape vectors"));
+        assert!(prompt.contains(&task.id));
+
+        task.role = "implementer".into();
+        let dispatch = role_dispatch(&task, &config);
+        assert_eq!(dispatch.agent, "kongchi-implementer");
+        assert!(dispatch.prompt.is_none());
     }
 
     #[test]

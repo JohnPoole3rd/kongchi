@@ -9,5 +9,6 @@ pub mod land;
 pub mod mcp;
 pub mod packet;
 pub mod probe;
+pub mod redteam;
 pub mod status;
 pub mod task;

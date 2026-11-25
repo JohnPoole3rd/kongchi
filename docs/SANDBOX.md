@@ -88,6 +88,23 @@ Notable results:
   `io_uring`, keyring calls, and module/reboot/swap calls were all `EPERM`.
 - External network and host loopback were unreachable.
 
+## Red-team role
+
+`kongchi host config` emits a `kongchi-redteam` agent. The scheduler routes a
+task with `role = "redteam"` to that agent and passes a red-team prompt. The
+agent can only use `kongchi_shell_run` and `kongchi_file_write`; it writes the
+report to `/work/REDTEAM.md`. Repository checks are skipped for red-team
+reports, and the report can be inspected with `kongchi packet <task-id>`.
+
+Queue one with:
+
+```sh
+kongchi redteam --repo /path/to/repo
+```
+
+The deterministic suite remains the regression gate. A red-team report should
+turn newly discovered vectors into additional cases in `tests/red_team.rs`.
+
 ## Known limitations
 
 - The current launcher requires a NixOS-style `/nix/store` system view. See
