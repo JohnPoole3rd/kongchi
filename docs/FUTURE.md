@@ -83,7 +83,20 @@ Tests:
 - Broker outage produces a clear host startup error, not a partial launch.
 - Red-team tasks cannot reach the broker from inside the sandbox.
 
-## 3. Live inter-agent message delivery (optional)
+## 3. Per-run resource limits
+
+Rlimits cap file descriptors, core dumps, process count, and individual file
+size, but the task worktree is not size-limited. A red-team run showed that a
+cross-device `mv` from `/nix/store` degrades to a copy and can consume worktree
+disk space. A malicious task could also use CPU or memory aggressively within
+the process limit.
+
+Add cgroup v2 limits for CPU bandwidth, memory, pids, and I/O, and a per-run
+disk budget for the worktree. Keep the sandbox usable for builds with a
+configurable limit and report the limit in the attestation. Test with a
+disk-fill attempt, a memory-pressure attempt, and a bounded fork storm.
+
+## 4. Live inter-agent message delivery (optional)
 
 Messaging is durable today. Messages are stored in `agent_messages`, exposed
 through `message_send` / `message_inbox` / `message_ack`, and unread messages
