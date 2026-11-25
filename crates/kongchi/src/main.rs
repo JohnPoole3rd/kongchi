@@ -19,9 +19,12 @@ async fn main() -> ExitCode {
         Command::Info(args) => commands::info::run(args).await,
         Command::Config(args) => commands::config::run(args).await,
         Command::Probe(args) => commands::probe::run(args).await,
+        Command::Mcp(args) => commands::mcp::run(args).await,
         Command::Daemon(args) => commands::daemon::run(args).await,
         Command::Init(args) => commands::init::run(args),
         Command::Status(args) => commands::status::run(args),
+        Command::Tasks(args) => commands::task::list(args),
+        Command::Task(args) => commands::task::show(args),
     };
 
     match result {
@@ -39,5 +42,6 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .try_init();
 }

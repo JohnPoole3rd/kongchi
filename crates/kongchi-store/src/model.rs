@@ -52,6 +52,32 @@ impl NewRun {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewTask {
+    pub run_id: String,
+    pub title: String,
+    #[serde(default = "default_role")]
+    pub role: String,
+    #[serde(default = "default_risk")]
+    pub risk: String,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    #[serde(default = "default_task_budget")]
+    pub budget_usd: f64,
+}
+
+fn default_role() -> String {
+    "implementer".into()
+}
+
+fn default_priority() -> i64 {
+    50
+}
+
+fn default_task_budget() -> f64 {
+    10.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
     pub run_id: String,

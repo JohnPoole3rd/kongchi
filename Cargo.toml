@@ -6,6 +6,7 @@ members = [
     "crates/kongchi-opencode",
     "crates/kongchi-sandbox",
     "crates/kongchi-store",
+    "crates/kongchi-tools",
     "crates/kongchi-mcp",
 ]
 default-members = ["crates/kongchi"]
@@ -24,11 +25,15 @@ axum = "0.8"
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
+globset = "0.4"
 libc = "0.2"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rmcp = { version = "3.11", features = ["server", "macros", "schemars", "transport-io"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+schemars = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "time", "net", "io-util", "signal"] }
 toml = "0.8"
@@ -36,3 +41,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+walkdir = "2"

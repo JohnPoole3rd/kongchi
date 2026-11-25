@@ -14,6 +14,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 kongchi-core = { path = "../kongchi-core" }
+kongchi-mcp = { path = "../kongchi-mcp" }
 kongchi-opencode = { path = "../kongchi-opencode" }
 kongchi-sandbox = { path = "../kongchi-sandbox" }
 kongchi-store = { path = "../kongchi-store" }

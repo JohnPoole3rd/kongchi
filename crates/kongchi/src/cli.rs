@@ -24,12 +24,18 @@ pub enum Command {
     Config(ConfigArgs),
     /// Run a disposable OpenCode session through create → prompt → wait → cleanup.
     Probe(ProbeArgs),
+    /// Serve the task-scoped MCP tools over stdio.
+    Mcp(McpArgs),
     /// Run the Kongchi daemon in the foreground.
     Daemon(DaemonArgs),
     /// Create user config and a repository-local .kongchi/repo.toml.
     Init(InitArgs),
     /// Show local configuration and state locations.
     Status(StatusArgs),
+    /// List tasks for a run.
+    Tasks(TasksArgs),
+    /// Show one task.
+    Task(TaskArgs),
 }
 
 #[derive(Debug, Args)]
@@ -91,6 +97,13 @@ pub struct ProbeArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Task workspace root exposed by the file tools.
+    #[arg(long, default_value = ".")]
+    pub root: PathBuf,
+}
+
+#[derive(Debug, Args)]
 pub struct DaemonArgs {
     /// Override the configured bind address.
     #[arg(long)]
@@ -106,6 +119,24 @@ pub struct InitArgs {
 
 #[derive(Debug, Args)]
 pub struct StatusArgs {
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TasksArgs {
+    /// Run ID.
+    pub run: String,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskArgs {
+    /// Task ID.
+    pub task: String,
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,

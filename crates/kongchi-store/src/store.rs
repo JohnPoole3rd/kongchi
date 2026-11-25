@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
-use crate::model::{NewRun, Run, Task};
+use crate::model::{NewRun, NewTask, Run, Task};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -148,6 +148,61 @@ impl Store {
         Ok(count as usize)
     }
 
+    pub fn create_task(&self, input: NewTask) -> Result<Task> {
+        if self.get_run(&input.run_id)?.is_none() {
+            return Err(StoreError::NotFound(format!("run {}", input.run_id)));
+        }
+        let id = format!("tsk_{}", Uuid::new_v4().simple());
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO tasks
+             (id, run_id, title, role, risk, state, priority, budget_usd, spent_usd, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'draft', ?6, ?7, 0, ?8, ?8)",
+            params![
+                id,
+                input.run_id,
+                input.title,
+                input.role,
+                input.risk,
+                input.priority,
+                input.budget_usd,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.get_task(&id)?
+            .ok_or_else(|| StoreError::NotFound(id.clone()))
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, run_id, title, role, risk, state, priority,
+                    budget_usd, spent_usd, created_at, updated_at
+             FROM tasks WHERE id = ?1",
+            params![id],
+            map_task,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn update_task_state(&self, id: &str, state: &str) -> Result<Task> {
+        let now = now();
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE tasks SET state = ?1, updated_at = ?2 WHERE id = ?3",
+            params![state, now, id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("task {id}")));
+        }
+        self.get_task(id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {id}")))
+    }
+
     pub fn list_tasks(&self, run_id: &str) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
@@ -216,6 +271,23 @@ mod tests {
         assert_eq!(store.list_runs().unwrap().len(), 1);
         assert!(store.list_tasks(&run.id).unwrap().is_empty());
         assert!(store.get_run("missing").unwrap().is_none());
+
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "add limiter".into(),
+                role: "implementer".into(),
+                risk: "medium".into(),
+                priority: 50,
+                budget_usd: 8.0,
+            })
+            .unwrap();
+        assert!(task.id.starts_with("tsk_"));
+        assert_eq!(task.state, "draft");
+        assert_eq!(store.list_tasks(&run.id).unwrap().len(), 1);
+        let ready = store.update_task_state(&task.id, "ready").unwrap();
+        assert_eq!(ready.state, "ready");
+        assert!(store.get_task("missing").unwrap().is_none());
     }
 
     #[test]

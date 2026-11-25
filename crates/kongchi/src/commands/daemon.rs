@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, Paths};
-use kongchi_store::{NewRun, Run, Store, StoreError, Task};
+use kongchi_store::{NewRun, NewTask, Run, Store, StoreError, Task};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
@@ -68,7 +68,8 @@ fn app(state: AppState) -> Router {
         .route("/api/v1/info", get(info))
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{id}", get(get_run))
-        .route("/api/v1/runs/{id}/tasks", get(list_tasks))
+        .route("/api/v1/runs/{id}/tasks", get(list_tasks).post(create_task))
+        .route("/api/v1/tasks/{id}", get(get_task).patch(update_task_state))
         .with_state(state)
 }
 
@@ -138,6 +139,88 @@ async fn list_tasks(
     state
         .store
         .list_tasks(&id)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CreateTaskRequest {
+    title: String,
+    #[serde(default = "default_task_role")]
+    role: String,
+    #[serde(default = "default_task_risk")]
+    risk: String,
+    #[serde(default = "default_task_priority")]
+    priority: i64,
+    #[serde(default = "default_task_budget")]
+    budget_usd: f64,
+}
+
+fn default_task_role() -> String {
+    "implementer".into()
+}
+
+fn default_task_risk() -> String {
+    "medium".into()
+}
+
+fn default_task_priority() -> i64 {
+    50
+}
+
+fn default_task_budget() -> f64 {
+    10.0
+}
+
+async fn create_task(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(input): Json<CreateTaskRequest>,
+) -> Result<(StatusCode, Json<Task>), ApiError> {
+    if input.title.trim().is_empty() {
+        return Err(ApiError::bad_request("title must not be empty"));
+    }
+    let task = state.store.create_task(NewTask {
+        run_id,
+        title: input.title,
+        role: input.role,
+        risk: input.risk,
+        priority: input.priority,
+        budget_usd: input.budget_usd,
+    })?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+async fn get_task(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Task>, ApiError> {
+    state
+        .store
+        .get_task(&id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UpdateTaskStateRequest {
+    state: String,
+}
+
+async fn update_task_state(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<UpdateTaskStateRequest>,
+) -> Result<Json<Task>, ApiError> {
+    const ALLOWED: &[&str] = &["draft", "ready", "blocked", "cancelled"];
+    if !ALLOWED.contains(&input.state.as_str()) {
+        return Err(ApiError::bad_request(format!(
+            "state must be one of {ALLOWED:?}"
+        )));
+    }
+    state
+        .store
+        .update_task_state(&id, &input.state)
         .map(Json)
         .map_err(ApiError::from)
 }
@@ -286,6 +369,69 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let fetched = body_json(response).await;
         assert_eq!(fetched["goal"], "add rate limiting");
+    }
+
+    #[tokio::test]
+    async fn creates_lists_and_updates_tasks() {
+        let state = test_state();
+        let response = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/runs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"goal":"task test","repo":"/repo"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let run = body_json(response).await;
+        let run_id = run["id"].as_str().unwrap();
+
+        let response = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/runs/{run_id}/tasks"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"add limiter"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let task = body_json(response).await;
+        let task_id = task["id"].as_str().unwrap().to_string();
+        assert_eq!(task["state"], "draft");
+        assert_eq!(task["role"], "implementer");
+
+        let response = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/runs/{run_id}/tasks"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let tasks = body_json(response).await;
+        assert_eq!(tasks.as_array().unwrap().len(), 1);
+
+        let response = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/tasks/{task_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"state":"ready"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let updated = body_json(response).await;
+        assert_eq!(updated["state"], "ready");
     }
 
     #[tokio::test]

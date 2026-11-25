@@ -12,19 +12,31 @@ A working Rust workspace and the first operational slice:
 - `kongchi info` — reads `/api/info` from the running OpenCode service.
 - `kongchi config` — reads the ordered effective OpenCode config documents for a location, with secret redaction in JSON output.
 - `kongchi probe` — creates a disposable OpenCode session, prompts it, waits for completion, reads the reply, and deletes it.
-- `kongchi daemon` — runs the HTTP daemon skeleton (`/health`, `/api/v1/info`, `/api/v1/runs`).
+- `kongchi mcp --root <dir>` — serves task-scoped file tools over MCP stdio.
+- `kongchi daemon` — runs the HTTP daemon skeleton (`/health`, `/api/v1/info`, `/api/v1/runs`, tasks).
 - `kongchi init` — creates user config and a repository-local `.kongchi/repo.toml`.
 - `kongchi status` — reports local state, the run count, and configuration.
+- `kongchi tasks <run>` / `kongchi task <id>` — inspect task records.
 
-The SQLite store now holds runs and tasks (tasks are empty until the scheduler lands). The daemon can create and list runs:
+The SQLite store holds runs and tasks. The daemon can create and list runs and tasks:
 
 ```sh
 curl -s -X POST http://127.0.0.1:8787/api/v1/runs \
   -H 'content-type: application/json' \
   -d '{"goal":"add rate limiting","repo":"/path/to/repo"}'
+
+curl -s -X POST http://127.0.0.1:8787/api/v1/runs/<run-id>/tasks \
+  -H 'content-type: application/json' \
+  -d '{"title":"add task API"}'
 ```
 
-No scheduling, MCP tool execution, or sandbox execution is implemented yet.
+MCP file tools are available over stdio for testing:
+
+```sh
+cargo run -- mcp --root /path/to/task-worktree
+```
+
+The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection. Streamable HTTP MCP, the scheduler, and the sandbox launcher are next.
 
 ## Build
 
