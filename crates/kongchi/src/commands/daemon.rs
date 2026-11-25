@@ -512,6 +512,27 @@ async fn submit_task(
         .get_run(&task.run_id)?
         .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
 
+    let summary = if input.summary.trim().is_empty() {
+        task.title.clone()
+    } else {
+        input.summary.trim().to_owned()
+    };
+    let changeset = submit_work(&state, &task, &worktree, &run, &summary).await?;
+    state
+        .store
+        .finish_task_agents(&task.id, "completed")
+        .map_err(ApiError::from)?;
+
+    Ok((StatusCode::CREATED, Json(changeset)))
+}
+
+async fn submit_work(
+    state: &AppState,
+    task: &Task,
+    worktree: &Worktree,
+    run: &Run,
+    summary: &str,
+) -> Result<ChangeSet, ApiError> {
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
     let worktree_path = std::path::PathBuf::from(&worktree.path);
@@ -520,21 +541,22 @@ async fn submit_task(
         .clone()
         .or(run.base_sha.clone())
         .unwrap_or_else(|| run.base_branch.clone());
-    let summary = if input.summary.trim().is_empty() {
-        task.title.clone()
-    } else {
-        input.summary.trim().to_owned()
-    };
     let trailers = format!("Kongchi-Task: {}\nKongchi-Run: {}", task.id, run.id);
 
     let head = match repo.commit_all(&worktree_path, &task.title, &trailers) {
         Ok(head) => head,
         Err(kongchi_git::GitError::NothingToCommit) => {
             return Err(ApiError::conflict(format!(
-                "task {id} has no changes to submit"
+                "task {} has no changes to submit",
+                task.id
             )))
         }
-        Err(error) => return Err(ApiError::internal(format!("committing task {id}: {error}"))),
+        Err(error) => {
+            return Err(ApiError::internal(format!(
+                "committing task {}: {error}",
+                task.id
+            )))
+        }
     };
 
     let name_status = repo
@@ -550,16 +572,10 @@ async fn submit_task(
         .store
         .update_worktree_head(&task.id, &head)
         .map_err(ApiError::from)?;
-    let changeset = state
-        .store
-        .create_changeset(&task.id, &base, &head, &summary, &diff_sha256, &files)
-        .map_err(ApiError::from)?;
     state
         .store
-        .finish_task_agents(&task.id, "completed")
-        .map_err(ApiError::from)?;
-
-    Ok((StatusCode::CREATED, Json(changeset)))
+        .create_changeset(&task.id, &base, &head, summary, &diff_sha256, &files)
+        .map_err(ApiError::from)
 }
 
 async fn get_changeset(
@@ -968,6 +984,20 @@ async fn dispatch_inner(
         .store
         .create_agent_session(&task.id, &agent, &session_id, Some(&options.server))?;
     let task = state.store.update_task_state(&task.id, "running")?;
+
+    let monitor = ImplementerMonitor {
+        state: state.clone(),
+        client: client.clone(),
+        session_id: session_id.clone(),
+        task: task.clone(),
+        worktree: worktree.clone(),
+        run: run.clone(),
+        empty_dir: empty_dir.clone(),
+    };
+    tokio::spawn(async move {
+        monitor.run().await;
+    });
+
     Ok(DispatchResult {
         task,
         session_id,
@@ -975,6 +1005,97 @@ async fn dispatch_inner(
         agent,
         model,
     })
+}
+
+struct ImplementerMonitor {
+    state: AppState,
+    client: OpencodeClient,
+    session_id: String,
+    task: Task,
+    worktree: Worktree,
+    run: Run,
+    empty_dir: std::path::PathBuf,
+}
+
+impl ImplementerMonitor {
+    async fn run(self) {
+        let finished = self
+            .client
+            .wait_session(&self.session_id, Duration::from_secs(1800))
+            .await
+            .is_ok();
+        if !finished {
+            tracing::warn!(task = %self.task.id, "implementer session did not finish in time");
+            self.mark_if_running("blocked");
+            self.cleanup("failed").await;
+            return;
+        }
+
+        if !self.is_running() {
+            self.cleanup("completed").await;
+            return;
+        }
+
+        let summary = self
+            .client
+            .messages(&self.session_id)
+            .await
+            .ok()
+            .and_then(|value| last_assistant_text(&value))
+            .map(|text| truncate_text(text.trim(), 2000))
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| self.task.title.clone());
+
+        match submit_work(&self.state, &self.task, &self.worktree, &self.run, &summary).await {
+            Ok(changeset) => {
+                tracing::info!(
+                    task = %self.task.id,
+                    head = %changeset.head_sha,
+                    "implementer submitted task"
+                );
+                let _ = self
+                    .state
+                    .store
+                    .finish_task_agents(&self.task.id, "completed");
+            }
+            Err(error) => {
+                tracing::warn!(
+                    task = %self.task.id,
+                    error = %error.message,
+                    "implementer finished without a submittable change"
+                );
+                self.mark_if_running("changes_requested");
+            }
+        }
+        self.cleanup("completed").await;
+    }
+
+    fn is_running(&self) -> bool {
+        self.state
+            .store
+            .get_task(&self.task.id)
+            .ok()
+            .flatten()
+            .is_some_and(|task| task.state == "running")
+    }
+
+    fn mark_if_running(&self, state: &str) {
+        if self.is_running() {
+            let _ = self.state.store.update_task_state(&self.task.id, state);
+        }
+    }
+
+    async fn cleanup(self, agent_state: &str) {
+        let _ = self
+            .state
+            .store
+            .finish_agent_session(&self.session_id, agent_state);
+        if let Some(workspaces) = &self.state.mcp_workspaces {
+            workspaces.remove(&self.session_id).await;
+        }
+        let _ = self.client.delete_session(&self.session_id).await;
+        let _ = std::fs::remove_dir_all(&self.empty_dir);
+    }
 }
 
 fn extract_session_id(value: &Value) -> Option<String> {

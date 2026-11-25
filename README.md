@@ -93,7 +93,7 @@ curl -s -X POST http://127.0.0.1:8787/api/v1/tasks/<task-id>/dispatch \
   }'
 ```
 
-Kongchi creates the worktree if needed, creates the OpenCode session, registers the session's MCP workspace, and prompts the agent. Verified end-to-end: a DeepSeek implementer used `kongchi_file_write` through MCP, created the file in the task worktree, and the change was submitted as a change set.
+Kongchi creates the worktree if needed, creates the OpenCode session, registers the session's MCP workspace, and prompts the agent. When the implementer session goes idle, Kongchi commits the worktree and submits the change set automatically; the scheduler then verifies and reviews it. Verified end-to-end: a DeepSeek implementer used `kongchi_file_write` through MCP, the task auto-submitted, a repository check passed in the sandbox, the reviewer retried one malformed verdict and approved, and the run landed on `main`.
 
 ## Scheduler modes
 
