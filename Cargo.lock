@@ -927,6 +927,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower",
  "tracing",
@@ -994,6 +995,7 @@ dependencies = [
  "chrono",
  "rusqlite",
  "serde",
+ "serde_json",
  "thiserror",
  "uuid",
 ]

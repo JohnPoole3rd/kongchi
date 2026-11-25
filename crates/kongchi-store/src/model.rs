@@ -78,6 +78,18 @@ fn default_task_budget() -> f64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeSet {
+    pub id: String,
+    pub task_id: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub summary: String,
+    pub diff_sha256: String,
+    pub files: Vec<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Worktree {
     pub id: String,
     pub task_id: String,

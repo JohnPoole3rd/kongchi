@@ -1,3 +1,4 @@
+pub mod changeset;
 pub mod config;
 pub mod daemon;
 pub mod doctor;

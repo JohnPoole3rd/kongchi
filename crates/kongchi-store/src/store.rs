@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
-use crate::model::{NewRun, NewTask, Run, Task, Worktree};
+use crate::model::{ChangeSet, NewRun, NewTask, Run, Task, Worktree};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -54,6 +54,19 @@ CREATE TABLE IF NOT EXISTS worktrees (
 );
 
 CREATE INDEX IF NOT EXISTS worktrees_task_idx ON worktrees(task_id);
+
+CREATE TABLE IF NOT EXISTS changesets (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    base_sha TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    diff_sha256 TEXT NOT NULL,
+    files_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS changesets_task_idx ON changesets(task_id, created_at);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -239,6 +252,64 @@ impl Store {
         .map_err(StoreError::from)
     }
 
+    pub fn update_worktree_head(&self, task_id: &str, head_sha: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE worktrees SET head_sha = ?1 WHERE task_id = ?2 AND state = 'active'",
+            params![head_sha, task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn create_changeset(
+        &self,
+        task_id: &str,
+        base_sha: &str,
+        head_sha: &str,
+        summary: &str,
+        diff_sha256: &str,
+        files: &[String],
+    ) -> Result<ChangeSet> {
+        let id = format!("chg_{}", Uuid::new_v4().simple());
+        let now = now();
+        let files_json = serde_json::to_string(files).unwrap_or_else(|_| "[]".into());
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO changesets
+             (id, task_id, base_sha, head_sha, summary, diff_sha256, files_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                task_id,
+                base_sha,
+                head_sha,
+                summary,
+                diff_sha256,
+                files_json,
+                now
+            ],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET state = 'submitted', updated_at = ?1 WHERE id = ?2",
+            params![now, task_id],
+        )?;
+        drop(conn);
+        self.get_changeset(task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("changeset for task {task_id}")))
+    }
+
+    pub fn get_changeset(&self, task_id: &str) -> Result<Option<ChangeSet>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, task_id, base_sha, head_sha, summary, diff_sha256, files_json, created_at
+             FROM changesets WHERE task_id = ?1 ORDER BY created_at DESC LIMIT 1",
+            params![task_id],
+            map_changeset,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
     pub fn update_task_state(&self, id: &str, state: &str) -> Result<Task> {
         let now = now();
         let conn = self.lock()?;
@@ -284,6 +355,20 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         spent_usd: row.get(8)?,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
+    })
+}
+
+fn map_changeset(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeSet> {
+    let files_json: String = row.get(6)?;
+    Ok(ChangeSet {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        base_sha: row.get(2)?,
+        head_sha: row.get(3)?,
+        summary: row.get(4)?,
+        diff_sha256: row.get(5)?,
+        files: serde_json::from_str(&files_json).unwrap_or_default(),
+        created_at: row.get(7)?,
     })
 }
 
@@ -368,6 +453,24 @@ mod tests {
             "/tmp/worktree"
         );
         assert_eq!(store.get_task(&task.id).unwrap().unwrap().state, "assigned");
+
+        store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head",
+                "submitted work",
+                "deadbeef",
+                &["src/lib.rs".into()],
+            )
+            .unwrap();
+        let changeset = store.get_changeset(&task.id).unwrap().unwrap();
+        assert_eq!(changeset.head_sha, "head");
+        assert_eq!(changeset.files, vec!["src/lib.rs"]);
+        assert_eq!(
+            store.get_task(&task.id).unwrap().unwrap().state,
+            "submitted"
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ A working Rust workspace and the first operational slice:
 - `kongchi init` — creates user config and a repository-local `.kongchi/repo.toml`.
 - `kongchi status` — reports local state, the run count, and configuration.
 - `kongchi tasks <run>` / `kongchi task <id>` — inspect task records.
+- `kongchi changeset <task>` — inspect the latest submitted change set.
 
 The SQLite store holds runs and tasks. The daemon can create and list runs and tasks:
 
@@ -30,9 +31,14 @@ curl -s -X POST http://127.0.0.1:8787/api/v1/runs/<run-id>/tasks \
   -d '{"title":"add task API"}'
 
 curl -s -X POST http://127.0.0.1:8787/api/v1/tasks/<task-id>/worktree
+
+# After editing the worktree:
+curl -s -X POST http://127.0.0.1:8787/api/v1/tasks/<task-id>/submit \
+  -H 'content-type: application/json' \
+  -d '{"summary":"add rate limiter"}'
 ```
 
-Worktrees are real git branches under `~/.local/share/kongchi/worktrees/<run>/<task>`, created from the run's repo and base ref.
+Worktrees are real git branches under `~/.local/share/kongchi/worktrees/<run>/<task>`, created from the run's repo and base ref. Submit commits the worktree with `Kongchi-Task`/`Kongchi-Run` trailers, records a change set with the head SHA, diff hash, and changed files, and moves the task to `submitted`.
 
 MCP file tools are available over stdio and Streamable HTTP:
 

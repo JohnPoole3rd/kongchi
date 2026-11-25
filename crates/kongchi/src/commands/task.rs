@@ -51,7 +51,7 @@ pub fn show(args: TaskArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn open_store() -> anyhow::Result<Store> {
+pub(crate) fn open_store() -> anyhow::Result<Store> {
     let paths = Paths::discover();
     let database = paths.database_file();
     if !database.exists() {

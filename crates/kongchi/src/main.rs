@@ -25,6 +25,7 @@ async fn main() -> ExitCode {
         Command::Status(args) => commands::status::run(args),
         Command::Tasks(args) => commands::task::list(args),
         Command::Task(args) => commands::task::show(args),
+        Command::Changeset(args) => commands::changeset::run(args),
     };
 
     match result {

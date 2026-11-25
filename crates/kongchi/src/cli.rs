@@ -36,6 +36,8 @@ pub enum Command {
     Tasks(TasksArgs),
     /// Show one task.
     Task(TaskArgs),
+    /// Show the latest submitted change set for a task.
+    Changeset(ChangesetArgs),
 }
 
 #[derive(Debug, Args)]
@@ -141,6 +143,15 @@ pub struct TasksArgs {
 
 #[derive(Debug, Args)]
 pub struct TaskArgs {
+    /// Task ID.
+    pub task: String,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ChangesetArgs {
     /// Task ID.
     pub task: String,
     /// Emit machine-readable JSON.

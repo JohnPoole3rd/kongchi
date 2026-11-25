@@ -7,17 +7,18 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
 use kongchi_mcp::KongchiMcp;
-use kongchi_store::{NewRun, NewTask, Run, Store, StoreError, Task, Worktree};
+use kongchi_store::{ChangeSet, NewRun, NewTask, Run, Store, StoreError, Task, Worktree};
 use kongchi_tools::Workspace;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
 use crate::cli::DaemonArgs;
@@ -103,7 +104,9 @@ fn app(state: AppState, mcp: Option<(Workspace, String)>) -> Router {
         .route(
             "/api/v1/tasks/{id}/worktree",
             get(get_worktree).post(create_worktree),
-        );
+        )
+        .route("/api/v1/tasks/{id}/submit", post(submit_task))
+        .route("/api/v1/tasks/{id}/changeset", get(get_changeset));
 
     if let Some((workspace, token)) = mcp {
         let service = StreamableHttpService::new(
@@ -346,6 +349,110 @@ async fn create_worktree(
     };
 
     Ok((StatusCode::CREATED, Json(worktree)))
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+struct SubmitRequest {
+    #[serde(default)]
+    summary: String,
+}
+
+async fn submit_task(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<SubmitRequest>,
+) -> Result<(StatusCode, Json<ChangeSet>), ApiError> {
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    let worktree = state
+        .store
+        .get_worktree(&id)?
+        .ok_or_else(|| ApiError::conflict(format!("task {id} has no active worktree")))?;
+    let run = state
+        .store
+        .get_run(&task.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let worktree_path = std::path::PathBuf::from(&worktree.path);
+    let base = worktree
+        .base_sha
+        .clone()
+        .or(run.base_sha.clone())
+        .unwrap_or_else(|| run.base_branch.clone());
+    let summary = if input.summary.trim().is_empty() {
+        task.title.clone()
+    } else {
+        input.summary.trim().to_owned()
+    };
+    let trailers = format!("Kongchi-Task: {}\nKongchi-Run: {}", task.id, run.id);
+
+    let head = match repo.commit_all(&worktree_path, &task.title, &trailers) {
+        Ok(head) => head,
+        Err(kongchi_git::GitError::NothingToCommit) => {
+            return Err(ApiError::conflict(format!(
+                "task {id} has no changes to submit"
+            )))
+        }
+        Err(error) => return Err(ApiError::internal(format!("committing task {id}: {error}"))),
+    };
+
+    let name_status = repo
+        .diff_name_status(&worktree_path, &base)
+        .map_err(|error| ApiError::internal(format!("reading changed files: {error}")))?;
+    let diff = repo
+        .diff(&worktree_path, &base)
+        .map_err(|error| ApiError::internal(format!("reading diff: {error}")))?;
+    let files = parse_changed_files(&name_status);
+    let diff_sha256 = sha256_hex(diff.as_bytes());
+
+    state
+        .store
+        .update_worktree_head(&task.id, &head)
+        .map_err(ApiError::from)?;
+    let changeset = state
+        .store
+        .create_changeset(&task.id, &base, &head, &summary, &diff_sha256, &files)
+        .map_err(ApiError::from)?;
+
+    Ok((StatusCode::CREATED, Json(changeset)))
+}
+
+async fn get_changeset(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ChangeSet>, ApiError> {
+    state
+        .store
+        .get_changeset(&id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("changeset for task {id} not found")))
+}
+
+fn parse_changed_files(name_status: &str) -> Vec<String> {
+    name_status
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let status = parts.next()?;
+            let path = if status.starts_with('R') || status.starts_with('C') {
+                parts.next_back()
+            } else {
+                parts.next()
+            }?;
+            Some(path.to_owned())
+        })
+        .collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[derive(Debug)]

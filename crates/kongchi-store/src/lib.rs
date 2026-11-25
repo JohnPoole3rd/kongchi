@@ -5,5 +5,5 @@ pub mod model;
 pub mod store;
 
 pub use error::{Result, StoreError};
-pub use model::{NewRun, NewTask, Run, Task, Worktree};
+pub use model::{ChangeSet, NewRun, NewTask, Run, Task, Worktree};
 pub use store::Store;
