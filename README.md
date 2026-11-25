@@ -19,6 +19,7 @@ A working Rust workspace and the first operational slice:
 - `kongchi tasks <run>` / `kongchi task <id>` — inspect task records.
 - `kongchi changeset <task>` — inspect the latest submitted change set.
 - `kongchi packet <task>` — inspect the change set, evidence, and reviews together.
+- `kongchi host config` — generate a strict-mode OpenCode host config and role agents.
 
 The SQLite store holds runs and tasks. The daemon can create and list runs and tasks:
 
@@ -61,7 +62,16 @@ curl -s -X POST http://127.0.0.1:8787/api/v1/mcp/sessions \
   -d '{"session_id":"ses_...","root":"/path/to/task-worktree"}'
 ```
 
-The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection. The scheduler, agent dispatch, and sandbox launcher are next.
+The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection.
+
+Generate a dedicated host for strict-mode agents:
+
+```sh
+cargo run -- host config --dir /tmp/kongchi-host \
+  --mcp-url http://127.0.0.1:8787/mcp --mcp-token secret
+```
+
+That writes an isolated OpenCode config, role agents, an empty location, and a state directory, then prints the exact `opencode serve` command. The scheduler, dispatch loop, and sandbox launcher are next.
 
 ## Build
 

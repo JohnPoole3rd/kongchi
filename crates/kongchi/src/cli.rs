@@ -40,6 +40,8 @@ pub enum Command {
     Changeset(ChangesetArgs),
     /// Show a task's change set, evidence, and reviews.
     Packet(PacketArgs),
+    /// Manage dedicated OpenCode hosts.
+    Host(HostCli),
 }
 
 #[derive(Debug, Args)]
@@ -168,4 +170,32 @@ pub struct PacketArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HostCli {
+    #[command(subcommand)]
+    pub command: HostCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HostCommand {
+    /// Generate a strict-mode OpenCode host config.
+    Config(HostConfigArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HostConfigArgs {
+    /// Host directory to create (config, agents, empty location).
+    #[arg(long)]
+    pub dir: PathBuf,
+    /// Kongchi MCP URL, e.g. http://127.0.0.1:8787/mcp.
+    #[arg(long)]
+    pub mcp_url: String,
+    /// Bearer token for the Kongchi MCP endpoint.
+    #[arg(long, env = "KONGCHI_MCP_TOKEN")]
+    pub mcp_token: String,
+    /// Overwrite an existing config.
+    #[arg(long)]
+    pub force: bool,
 }

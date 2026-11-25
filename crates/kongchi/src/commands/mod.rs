@@ -2,6 +2,7 @@ pub mod changeset;
 pub mod config;
 pub mod daemon;
 pub mod doctor;
+pub mod host;
 pub mod info;
 pub mod init;
 pub mod mcp;
