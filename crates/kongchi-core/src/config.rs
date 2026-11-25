@@ -1,0 +1,233 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+
+/// Global Kongchi configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct KongchiConfig {
+    pub server: ServerConfig,
+    pub opencode: OpenCodeConfig,
+    pub workspace: WorkspaceConfig,
+    pub sandbox: SandboxConfig,
+    pub limits: LimitsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub socket: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:8787".into(),
+            socket: "control.sock".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenCodeConfig {
+    /// Production policy floor. Below this, policies may be ignored.
+    pub min_version: String,
+    /// Optional explicit OpenCode URL; otherwise discovery is used.
+    pub server: Option<String>,
+    /// Optional password file; otherwise the OpenCode service file is used.
+    pub password_file: Option<PathBuf>,
+}
+
+impl Default for OpenCodeConfig {
+    fn default() -> Self {
+        Self {
+            min_version: "2.2.6".into(),
+            server: None,
+            password_file: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceConfig {
+    pub repos: PathBuf,
+    pub worktrees: PathBuf,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            repos: PathBuf::from("repos"),
+            worktrees: PathBuf::from("worktrees"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxConfig {
+    pub allow_degraded: bool,
+    pub require_landlock: bool,
+    pub require_user_namespaces: bool,
+    pub require_cgroup_v2: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            allow_degraded: false,
+            require_landlock: true,
+            require_user_namespaces: true,
+            require_cgroup_v2: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    pub max_agents: u32,
+    pub max_sessions_per_host: u32,
+    pub run_budget_usd: f64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_agents: 40,
+            max_sessions_per_host: 20,
+            run_budget_usd: 200.0,
+        }
+    }
+}
+
+impl KongchiConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        toml::from_str(&text).map_err(Error::ConfigParse)
+    }
+
+    /// Load the config if it exists, otherwise return defaults.
+    ///
+    /// Returns `(config, existed)`.
+    pub fn load_or_default(path: &Path) -> Result<(Self, bool)> {
+        if path.exists() {
+            Ok((Self::load(path)?, true))
+        } else {
+            Ok((Self::default(), false))
+        }
+    }
+
+    pub fn write_if_missing(&self, path: &Path) -> Result<bool> {
+        if path.exists() {
+            return Ok(false);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self).map_err(Error::ConfigSerialize)?;
+        std::fs::write(path, text)?;
+        Ok(true)
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        toml::to_string_pretty(self).map_err(Error::ConfigSerialize)
+    }
+}
+
+/// Repository-local configuration. This is validated data, not executable code.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoConfig {
+    pub base_branch: String,
+    /// Trusted check commands the verifier may request.
+    pub checks: Vec<String>,
+    /// Default writable scopes for tasks, relative to the repo root.
+    pub paths: Vec<String>,
+    /// Paths that are always denied.
+    pub deny_paths: Vec<String>,
+}
+
+impl Default for RepoConfig {
+    fn default() -> Self {
+        Self {
+            base_branch: "main".into(),
+            checks: Vec::new(),
+            paths: vec!["**".into()],
+            deny_paths: vec![
+                ".git/**".into(),
+                ".kongchi/**".into(),
+                ".env".into(),
+                ".env.*".into(),
+            ],
+        }
+    }
+}
+
+impl RepoConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        toml::from_str(&text).map_err(Error::ConfigParse)
+    }
+
+    pub fn load_or_default(path: &Path) -> Result<(Self, bool)> {
+        if path.exists() {
+            Ok((Self::load(path)?, true))
+        } else {
+            Ok((Self::default(), false))
+        }
+    }
+
+    pub fn write_if_missing(&self, path: &Path) -> Result<bool> {
+        if path.exists() {
+            return Ok(false);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self).map_err(Error::ConfigSerialize)?;
+        std::fs::write(path, text)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_round_trips() {
+        let config = KongchiConfig::default();
+        let text = config.to_toml().unwrap();
+        let parsed: KongchiConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.opencode.min_version, "2.2.6");
+        assert_eq!(parsed.limits.max_agents, 40);
+        assert!(!parsed.sandbox.allow_degraded);
+    }
+
+    #[test]
+    fn partial_config_uses_defaults() {
+        let parsed: KongchiConfig = toml::from_str(
+            r#"
+            [limits]
+            max_agents = 8
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.limits.max_agents, 8);
+        assert_eq!(parsed.limits.max_sessions_per_host, 20);
+        assert_eq!(parsed.opencode.min_version, "2.2.6");
+    }
+
+    #[test]
+    fn repo_defaults_deny_git_and_config() {
+        let repo = RepoConfig::default();
+        assert!(repo.deny_paths.iter().any(|p| p == ".git/**"));
+        assert!(repo.deny_paths.iter().any(|p| p == ".kongchi/**"));
+    }
+}

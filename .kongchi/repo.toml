@@ -1,0 +1,9 @@
+base_branch = "main"
+checks = []
+paths = ["**"]
+deny_paths = [
+    ".git/**",
+    ".kongchi/**",
+    ".env",
+    ".env.*",
+]

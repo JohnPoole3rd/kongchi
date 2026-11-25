@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+.env
+.direnv/
+result
+.kongchi/worktrees/
