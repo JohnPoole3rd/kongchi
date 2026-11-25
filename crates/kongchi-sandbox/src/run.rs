@@ -157,6 +157,7 @@ mod linux {
 
     unsafe fn child_setup(command: &[String]) -> io::Result<()> {
         sethostname("kongchi").map_err(|error| with_step("sethostname", error))?;
+        bring_loopback_up().map_err(|error| with_step("bring loopback up", error))?;
 
         let nofile = libc::rlimit {
             rlim_cur: 4096,
@@ -389,6 +390,39 @@ mod linux {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// A fresh network namespace starts with loopback down. Bring it up so
+    /// localhost-only tests work while external networking stays unavailable.
+    fn bring_loopback_up() -> io::Result<()> {
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (index, byte) in b"lo\0".iter().enumerate() {
+            request.ifr_name[index] = *byte as libc::c_char;
+        }
+        let get = unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut request) };
+        if get != 0 {
+            let error = io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(error);
+        }
+        unsafe {
+            request.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        }
+        let set = unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &request) };
+        let error = (set != 0).then(io::Error::last_os_error);
+        unsafe {
+            libc::close(fd);
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn bind_ro(source: &Path, target: &Path) -> io::Result<()> {

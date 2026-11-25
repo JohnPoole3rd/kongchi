@@ -65,6 +65,15 @@ curl -s -X POST http://127.0.0.1:8787/api/v1/mcp/sessions \
 
 The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection, plus `shell_run`, which executes a command inside the task sandbox and returns exit code, stdout, stderr, timeout state, and sandbox attestation.
 
+Agents can also message each other across tasks in the same run with `agent_whoami`, `message_send`, `message_inbox`, and `message_ack`. Messages are stored in SQLite, bound to the sender's session and task, rejected across runs, and injected into the recipient's next implementer or reviewer prompt. Registering a session can bind it to a task for messaging:
+
+```sh
+curl -s -X POST http://127.0.0.1:8787/api/v1/mcp/sessions \
+  -H 'Authorization: Bearer secret' \
+  -H 'content-type: application/json' \
+  -d '{"session_id":"ses_...","root":"/path/to/worktree","task_id":"tsk_...","role":"implementer"}'
+```
+
 Demo target: `/home/john/kongchi-demo` contains **Orbit Dodge**, a small browser arcade game with Node logic tests, used for Kongchi dogfooding.
 
 Generate a dedicated host for strict-mode agents:
@@ -210,3 +219,10 @@ OpenCode discovery uses, in order:
 3. `opencode service status`
 
 The Basic-auth password comes from `OPENCODE_PASSWORD` or `~/.config/opencode/service.json`.
+
+## Future work
+
+Two deliberate follow-ups are documented in [`docs/FUTURE.md`](docs/FUTURE.md):
+
+- **Remove the NixOS requirement from the sandbox**: support a generic read-only Linux base tree without weakening the fail-closed guarantees.
+- **Central provider key / OAuth broker**: replace per-host credential copying with short-lived, host-scoped credentials and an audit trail.
