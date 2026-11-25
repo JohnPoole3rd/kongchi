@@ -2,7 +2,10 @@
 
 These are deliberate follow-ups, not current guarantees.
 
-## 1. Remove the NixOS requirement from the sandbox
+## 1. Remove the NixOS requirement from the sandbox (deferred)
+
+**Decision:** Kongchi is NixOS-only for now. This section records the design
+space if that changes; it is not active work.
 
 The current launcher builds the sandbox system view from `/nix/store` and
 `/run/current-system`, then copies the small NixOS symlinks (`/bin/sh`,
@@ -103,16 +106,16 @@ Still missing:
   pids, and CPU limits work without host-specific setup.
 - A bounded fork-storm and disk-fill test once the quota path exists.
 
-## 4. Seccomp allowlist
+## 4. Seccomp allowlist (deferred)
 
-An allowlist mode is implemented with `KONGCHI_SECCOMP_ALLOWLIST=1` and has
-been validated against bash, coreutils, perl, find, sed, and the red-team
-suite. The default remains the denylist.
+**Decision:** the denylist remains the chosen default. The allowlist is
+opt-in/experimental (`KONGCHI_SECCOMP_ALLOWLIST=1`) and is not on the path to
+becoming the default without a new decision.
 
-Remaining work: validate and extend the allowlist for Node, Rust/cargo, git,
-and common build systems; add an audit mode that logs denied syscalls; and
-make the allowlist the default once the toolchain matrix is green. Keep the
-denylist as a backstop during the transition.
+It has been validated against bash, coreutils, perl, find, sed, and the
+red-team suite. If it is ever promoted, the remaining work is to validate and
+extend it for Node, Rust/cargo, git, and common build systems, add an audit
+mode that logs denied syscalls, and keep the denylist as a backstop.
 
 ## 5. Landlock metadata gaps and read-only file integrity
 

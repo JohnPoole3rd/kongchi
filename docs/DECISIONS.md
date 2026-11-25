@@ -6,9 +6,11 @@ Status of the product and architecture decisions discussed for Kongchi.
 
 | # | Decision | Notes |
 | --- | --- | --- |
+| 1 | **NixOS-only sandbox** | The launcher keeps the `/nix/store` system view and rejects non-NixOS hosts. The generic-rootfs item is deferred, not abandoned; see `docs/FUTURE.md`. |
 | 2 | **Local credential broker inside Kongchi** | The broker is part of Kongchi, not a separate service. OpenCode instances ask Kongchi for credentials. The remaining design choice is token vending versus an API proxy; see below. |
 | 4 | **Budget is a hard block** | A task or run that exceeds its budget is stopped and marked blocked. No automatic override. |
 | 5 | **Red-team cadence** | Reviewing agents can request a red-team run when they see fit; additionally, run a red-team check per release. |
+| 6 | **Denylist is the seccomp default** | The denylist remains the chosen default. The allowlist stays opt-in/experimental and is not on the path to becoming the default without a new decision. |
 | 7 | **Resource limits** | Best-effort rlimits and cgroups are accepted for now. Disk quota and cgroup delegation are not blocking. |
 | 9 | **Concurrency** | Measure actual usage before raising the default above 4. Scale per host after measurement. |
 | 10 | **License** | GPL-3.0-or-later. Already set in `Cargo.toml` and `LICENSE`. |
@@ -16,36 +18,24 @@ Status of the product and architecture decisions discussed for Kongchi.
 
 ## Open
 
-### 1. Sandbox base: NixOS-only or generic Linux
-
-**Current:** the launcher builds the root from `/nix/store` and
-`/run/current-system`; it rejects non-NixOS hosts.
-
-**Options:**
-
-- **NixOS-only.** Keep the current immutable, read-only system view. Lowest
-  risk and least work. Limits Kongchi to NixOS hosts.
-- **Pinned rootfs image.** Ship a small read-only root filesystem containing
-  the toolchains. Reproducible and distribution-independent, but needs an image
-  build/update pipeline and a larger artifact.
-- **Host read-only binds.** Bind the host `/usr`, `/bin`, `/lib`, `/etc` and
-  force them read-only. Cheapest portability attempt, but host updates leak in,
-  `mount_setattr`/remount behavior varies, and the host tree is not hermetic.
-  Not recommended.
-
-**Important:** a generic base does **not** by itself fix real `/dev` device
-nodes or cgroup delegation. Device-node creation is still restricted by the
-unprivileged user namespace; cgroup limits still depend on host delegation.
-
-**Recommendation:** stay NixOS-only until the broker and orchestration are
-stable. If portability becomes a requirement, build a pinned rootfs image
-rather than binding the host tree.
-
 ### 3. Landing authority
 
+**What landing means:** Kongchi has three git levels:
+
+1. **Task branch** — one agent's worktree (`kongchi/run_<run>/<task>`).
+2. **Run branch** — the integration branch for the whole run
+   (`kongchi/run/<run>`). Approved task branches are merged here.
+3. **Target branch** — the project branch, usually `main`.
+
+Landing is the final promotion of the **run branch** onto the **target branch**.
+It is not the same as merging a task into the run branch; that happens earlier.
+It is closest to pressing the merge button on a pull request, except it is local
+and explicit. Kongchi performs a compare-and-swap update: if the target branch
+has moved since the run started, landing fails rather than overwriting newer
+commits, and writes a `0600` landing record with the previous and new heads.
+
 **Current:** approved tasks merge into the run branch; landing is an explicit
-`POST /runs/{id}/land` or `kongchi land`. Landing is a CAS update from the run
-branch to the target branch and writes a `0600` landing record.
+`POST /runs/{id}/land` or `kongchi land`.
 
 **Options:**
 
@@ -64,31 +54,13 @@ who/what approved the landing.
 **Recommendation:** manual land now; auto-merge/manual land next; auto-land only
 after the policy engine and rollback story exist.
 
-### 6. Seccomp default: denylist or allowlist
-
-**Denylist (current default):** default allow, explicit deny. Best
-compatibility; a future/unknown syscall passes through unless its number is
-added.
-
-**Allowlist (opt-in):** default deny with `ENOSYS` for unknown syscalls. Unknown
-surfaces are closed by default, but every syscall a toolchain uses must be
-listed. An allowlist is still not complete containment: `ioctl`, `prctl`,
-`socket`, `clone`, and similar multiplexed calls need argument filtering, and
-Landlock/namespaces still do most of the work.
-
-**Current state:** allowlist mode is `KONGCHI_SECCOMP_ALLOWLIST=1`; validated
-against bash, coreutils, perl, find, sed, and the red-team suite. Node, Rust,
-cargo, git, Python, and Go are not yet in the matrix.
-
-**Decision needed:** which toolchains must Kongchi support? If it is only
-shell/coreutils plus the demo's Node tests, the matrix is small. If agents
-build arbitrary Rust/Node/Python repositories, the allowlist needs a broader
-validation pass.
-
-**Recommendation:** keep the denylist default; add a toolchain matrix; switch
-the default to the allowlist once the matrix is green.
-
 ### 8. Verifier and integrator roles
+
+**What "controller" means:** the `kongchi` daemon process, not an agent. It owns
+the state machine, schedules tasks, runs checks through `kongchi-sandbox`,
+records evidence, dispatches OpenCode sessions, merges approved tasks, and
+exposes landing. Agents are OpenCode sessions with roles (implementer, reviewer,
+red-team, architect, verifier, integrator).
 
 **Current:** verification is deterministic and controller-run. The
 `kongchi-verifier` and `kongchi-integrator` agents exist in the host config but

@@ -250,7 +250,7 @@ The Basic-auth password comes from `OPENCODE_PASSWORD` or `~/.config/opencode/se
 
 Two deliberate follow-ups are documented in [`docs/FUTURE.md`](docs/FUTURE.md):
 
-- **Remove the NixOS requirement from the sandbox**: support a generic read-only Linux base tree without weakening the fail-closed guarantees.
+- **Deferred: remove the NixOS requirement from the sandbox**: Kongchi is NixOS-only for now; a generic read-only Linux base tree is documented for later.
 - **Central provider key / OAuth broker**: replace per-host credential copying with short-lived, host-scoped credentials and an audit trail.
 
 Confirmed decisions and the remaining open questions are tracked in [`docs/DECISIONS.md`](docs/DECISIONS.md).
