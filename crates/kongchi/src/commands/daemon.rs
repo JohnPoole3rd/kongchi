@@ -1162,6 +1162,8 @@ async fn wait_with_budget(
     let started = std::time::Instant::now();
     let mut last_cost = initial_cost;
     let mut next_size_check = Duration::ZERO;
+    let size_check_interval =
+        Duration::from_secs(state.config.scheduler.worktree_check_secs.max(1));
     let mut errors = 0u32;
     loop {
         if started.elapsed() >= timeout {
@@ -1180,7 +1182,7 @@ async fn wait_with_budget(
                     return WaitOutcome::DiskExceeded;
                 }
             }
-            next_size_check = started.elapsed() + Duration::from_secs(15);
+            next_size_check = started.elapsed() + size_check_interval;
         }
         match client.session(session_id).await {
             Ok(value) => {
@@ -1268,6 +1270,16 @@ impl ImplementerMonitor {
             return;
         }
 
+        if self.over_worktree_limit() {
+            tracing::warn!(
+                task = %self.task.id,
+                "worktree still exceeds the size limit at submission"
+            );
+            self.mark_if_running("blocked");
+            self.cleanup("failed").await;
+            return;
+        }
+
         let summary = self
             .client
             .messages(&self.session_id)
@@ -1309,6 +1321,11 @@ impl ImplementerMonitor {
             .ok()
             .flatten()
             .is_some_and(|task| task.state == "running")
+    }
+
+    fn over_worktree_limit(&self) -> bool {
+        let limit = self.state.config.scheduler.max_worktree_bytes;
+        limit > 0 && directory_size(std::path::Path::new(&self.worktree.path)) > limit
     }
 
     fn mark_if_running(&self, state: &str) {
@@ -3188,6 +3205,48 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir);
             let _ = std::fs::remove_file(outside);
         }
+    }
+
+    #[tokio::test]
+    async fn monitor_blocks_a_worktree_over_the_size_limit() {
+        let (_mock, host) = start_mock_host(None).await;
+        let mut state = test_state_with_host(&host);
+        let mut config = (*state.config).clone();
+        config.scheduler.max_worktree_bytes = 10;
+        state.config = Arc::new(config);
+        let (run, task) = setup_recovery_task(&state, "assigned");
+        let dir = std::env::temp_dir().join(format!("kongchi-wt-limit-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("worktree dir");
+        std::fs::write(dir.join("big"), vec![0u8; 100]).expect("big file");
+        let worktree = state
+            .store
+            .create_worktree_record(&task.id, &dir.to_string_lossy(), "branch", Some("base"))
+            .unwrap();
+        state.store.update_task_state(&task.id, "running").unwrap();
+        state
+            .store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_big", Some(&host))
+            .unwrap();
+        let client =
+            OpencodeClient::new(&Endpoint::new(Url::parse(&host).unwrap(), None)).expect("client");
+        let monitor = ImplementerMonitor {
+            state: state.clone(),
+            client,
+            session_id: "ses_big".into(),
+            task: task.clone(),
+            worktree,
+            run,
+            empty_dir: None,
+            initial_cost: 0.0,
+        };
+
+        monitor.run().await;
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "blocked");
+        let sessions = state.store.list_agents(&task.id).unwrap();
+        assert_eq!(sessions[0].state, "failed");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn state_for_load(host: &str, max_concurrent: u32) -> AppState {

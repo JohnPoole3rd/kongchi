@@ -71,6 +71,9 @@ pub struct SchedulerConfig {
     /// Block a task when its worktree grows beyond this many bytes.
     /// `0` disables the guard. This is a detection fallback, not a quota.
     pub max_worktree_bytes: u64,
+    /// How often to measure the worktree while an implementer runs. The
+    /// monitor polls every 2 seconds, so this is rounded up to that cadence.
+    pub worktree_check_secs: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -83,6 +86,7 @@ impl Default for SchedulerConfig {
             auto_merge: true,
             require_redteam_for_landing: true,
             max_worktree_bytes: 0,
+            worktree_check_secs: 5,
         }
     }
 }

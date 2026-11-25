@@ -114,10 +114,11 @@ development host it does not, so this falls back to rlimits.
 Still missing:
 
 - A real per-run disk quota. `scheduler.max_worktree_bytes` now blocks a task
-  when its worktree grows past the configured size (checked every 15 seconds
-  while the implementer runs), but that is detection, not an enforced quota:
-  the agent can overshoot between checks. A btrfs qgroup or a quota-aware
-  host-side guard is still the right fix.
+  when its worktree grows past the configured size. The monitor measures it
+  every `worktree_check_secs` (default 5 seconds, floor 2) and again before
+  submission, but this is detection, not an enforced quota: the agent can
+  overshoot between checks. A btrfs qgroup or a quota-aware host-side guard is
+  still the right fix for a hard limit; both require root at setup.
 - A portable way to request cgroup delegation (or a systemd scope) so memory,
   pids, and CPU limits work without host-specific setup.
 - A bounded fork-storm and disk-fill test once the quota path exists.

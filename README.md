@@ -249,6 +249,8 @@ interval_secs = 2
 max_concurrent = 8
 # Block a task whose worktree grows beyond this many bytes; 0 disables.
 max_worktree_bytes = 0
+# How often to measure it while the implementer runs (default 5; floor 2).
+worktree_check_secs = 5
 auto_review = true
 auto_merge = true
 require_redteam_for_landing = true
@@ -267,6 +269,8 @@ redteam = "deepseek/deepseek-flash"
 The scheduler only dispatches tasks in `ready` state, respects `max_concurrent`, and uses `KONGCHI_OPENCODE_PASSWORD` or `[opencode].password_file`. The default is 8 concurrent agents; a 40-task mock-host test confirms the scheduler starts exactly `max_concurrent` sessions and leaves the rest `ready`. Real-model concurrency and cost at 30–60 agents still need measurement before raising it further. Default test budgets are $0.25 per task and $2.00 per run.
 
 On startup the daemon reconciles agent sessions left `starting`/`running` by a previous process. It reattaches to live implementer and reviewer sessions (an already-idle implementer submits normally), stops orphaned sessions whose task moved on, and marks tasks `blocked` when the host session is gone. This keeps `max_concurrent` accounting correct across restarts.
+
+When `max_worktree_bytes` is set, the implementer monitor measures the worktree every `worktree_check_secs` (default 5, bounded below by the 2-second poll) and again before submission; an over-limit worktree blocks the task. This is detection, not an enforced quota.
 
 Submitted tasks are verified before review. Kongchi reads `checks` from the repository's `.kongchi/repo.toml` on the base checkout (never from the agent's worktree), runs each command in the task sandbox against a fresh commit, and records `verify` evidence bound to the change set. A failing check moves the task to `changes_requested`; a sandbox setup failure moves it to `blocked`. A task with no configured checks passes trivially.
 
