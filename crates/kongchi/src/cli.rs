@@ -292,6 +292,15 @@ pub struct HostConfigArgs {
     /// Use the legacy lease import instead of pointing providers at the proxy.
     #[arg(long)]
     pub broker_lease: bool,
+    /// Optional PEM CA certificate for a self-signed broker.
+    #[arg(long)]
+    pub broker_ca_cert: Option<PathBuf>,
+    /// Optional PEM client certificate for broker mutual TLS.
+    #[arg(long)]
+    pub broker_client_cert: Option<PathBuf>,
+    /// Optional PEM client private key for broker mutual TLS.
+    #[arg(long)]
+    pub broker_client_key: Option<PathBuf>,
     /// Model for the implementer agent.
     #[arg(long, default_value = "deepseek/deepseek-flash")]
     pub model_implementer: Option<String>,

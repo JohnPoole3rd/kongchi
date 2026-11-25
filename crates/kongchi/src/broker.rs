@@ -36,6 +36,8 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 const MAX_PROXY_BODY: usize = 32 * 1024 * 1024;
+const MAX_MODEL_LEN: usize = 200;
+const ALLOWED_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const ENC_MAGIC: &[u8] = b"KONGCHI-ENC1\n";
 type SecretKey = [u8; 32];
 
@@ -327,6 +329,8 @@ struct BrokerInner {
     hosts: Mutex<HostTable>,
     providers: HashMap<String, ProviderConfig>,
     oauth: Mutex<HashMap<String, TokenState>>,
+    oauth_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    oauth_persist: Mutex<()>,
     oauth_file: PathBuf,
     rate: Mutex<HashMap<String, RateWindow>>,
     rate_limit: u32,
@@ -478,6 +482,9 @@ fn build_tls(
                 .add(certificate)
                 .with_context(|| format!("adding client CA {}", ca.display()))?;
         }
+        if roots.is_empty() {
+            bail!("{} contains no client CA certificates", ca.display());
+        }
         let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
             .build()
             .context("building client certificate verifier")?;
@@ -583,6 +590,7 @@ impl BrokerState {
                 }
                 other => bail!("provider {name} has unknown auth style {other}"),
             }
+            validate_provider(name, provider)?;
         }
 
         let oauth_cache_path = config
@@ -617,6 +625,8 @@ impl BrokerState {
                 hosts: Mutex::new(hosts),
                 providers,
                 oauth: Mutex::new(oauth_tokens),
+                oauth_locks: Mutex::new(HashMap::new()),
+                oauth_persist: Mutex::new(()),
                 oauth_file: oauth_cache_path,
                 rate: Mutex::new(HashMap::new()),
                 rate_limit: config.rate_limit_per_minute,
@@ -633,6 +643,53 @@ impl BrokerState {
 
     fn inner(&self) -> &BrokerInner {
         &self.inner
+    }
+}
+
+fn validate_provider(name: &str, provider: &ProviderConfig) -> anyhow::Result<()> {
+    let upstream = url::Url::parse(&provider.upstream)
+        .with_context(|| format!("provider {name} has an invalid upstream URL"))?;
+    validate_remote_url(name, "upstream", &upstream)?;
+    if let Some(oauth) = &provider.oauth {
+        let token = url::Url::parse(&oauth.token_url)
+            .with_context(|| format!("provider {name} has an invalid oauth token_url"))?;
+        validate_remote_url(name, "oauth token_url", &token)?;
+    }
+    if let Some(originator) = &provider.originator {
+        HeaderValue::from_str(originator)
+            .with_context(|| format!("provider {name} originator has invalid header characters"))?;
+    }
+    if let Some(credential) = &provider.credential {
+        if credential.bytes().any(|byte| byte.is_ascii_control()) {
+            bail!("provider {name} credential contains control characters");
+        }
+    }
+    Ok(())
+}
+
+fn validate_remote_url(name: &str, field: &str, url: &url::Url) -> anyhow::Result<()> {
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("provider {name} {field} must not contain credentials");
+    }
+    if url.host_str().is_none() {
+        bail!("provider {name} {field} needs a host");
+    }
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(url) => Ok(()),
+        "http" => {
+            bail!("provider {name} {field} must use https unless it targets a loopback address")
+        }
+        other => bail!("provider {name} {field} has unsupported scheme {other}"),
+    }
+}
+
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
     }
 }
 
@@ -705,10 +762,13 @@ async fn health() -> Json<Value> {
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
 }
 
 fn request_token(headers: &HeaderMap) -> Option<&str> {
@@ -717,11 +777,15 @@ fn request_token(headers: &HeaderMap) -> Option<&str> {
             headers
                 .get("x-api-key")
                 .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
         })
         .or_else(|| {
             headers
                 .get("x-kongchi-host-token")
                 .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
         })
 }
 
@@ -756,15 +820,18 @@ fn rate_limit(state: &BrokerState, host: &str, provider: &str) -> Result<(), Bro
         .map_err(|_| BrokerError::internal("broker rate lock poisoned"))?;
     let now = Instant::now();
     if host_limit > 0 {
-        check_rate(&mut windows, host, host_limit, now)?;
+        check_rate(&mut windows, &format!("host:{host}"), host_limit, now)?;
     }
     if provider_limit > 0 {
         check_rate(
             &mut windows,
-            &format!("{host}|{provider}"),
+            &format!("host-provider:{host}|{provider}"),
             provider_limit,
             now,
         )?;
+    }
+    if windows.len() > 8192 {
+        windows.retain(|_, window| now.duration_since(window.start) < Duration::from_secs(120));
     }
     Ok(())
 }
@@ -835,6 +902,7 @@ async fn issue_lease(
         .lease_credentials
         .as_ref()
         .ok_or_else(|| BrokerError::forbidden("lease mode is not configured; use the proxy"))?;
+    let credentials = filter_lease_credentials(credentials, &host)?;
     let expires_at =
         (Utc::now() + chrono::Duration::seconds(state.inner().lease_secs as i64)).to_rfc3339();
     let lease = state
@@ -862,6 +930,34 @@ struct LeaseRequest {
     run_id: Option<String>,
     #[serde(default)]
     task_id: Option<String>,
+}
+
+/// Restrict legacy lease credentials to the providers this host may use. The
+/// lease format is an OpenCode auth export, so each entry carries the provider
+/// name in `integrationID`.
+fn filter_lease_credentials(credentials: &Value, host: &HostEntry) -> Result<Value, BrokerError> {
+    let Some(allowed) = &host.providers else {
+        return Ok(credentials.clone());
+    };
+    let entries = credentials
+        .as_array()
+        .ok_or_else(|| BrokerError::internal("broker credentials must be an array"))?;
+    let filtered: Vec<Value> = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .get("integrationID")
+                .and_then(Value::as_str)
+                .is_some_and(|id| allowed.iter().any(|name| name == id))
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        return Err(BrokerError::forbidden(
+            "host is not allowed to use any broker credential",
+        ));
+    }
+    Ok(Value::Array(filtered))
 }
 
 async fn list_leases(
@@ -920,10 +1016,24 @@ async fn host_config(
             continue;
         }
         let provider = &state.inner().providers[&name];
+        let models = match (&provider.models, &host.models) {
+            (Some(provider_models), Some(host_models)) => {
+                let allowed: Vec<String> = provider_models
+                    .iter()
+                    .filter(|model| host_models.contains(model))
+                    .cloned()
+                    .collect();
+                if allowed.is_empty() {
+                    continue;
+                }
+                Some(allowed)
+            }
+            (provider_models, _) => provider_models.clone(),
+        };
         providers.push(json!({
             "id": name,
             "base_url": format!("{}/proxy/{}", state.inner().public_url, name),
-            "models": provider.models,
+            "models": models,
         }));
     }
     Ok(Json(json!({
@@ -1004,15 +1114,27 @@ async fn set_host_providers(
     Json(body): Json<ProviderUpdate>,
 ) -> Result<Json<Value>, BrokerError> {
     admin(&state, &headers)?;
+    if let Some(unknown) = body
+        .providers
+        .iter()
+        .find(|provider| !state.inner().providers.contains_key(provider.as_str()))
+    {
+        return Err(BrokerError::bad_request(format!(
+            "unknown provider {unknown}"
+        )));
+    }
+    let mut providers = body.providers.clone();
+    providers.sort();
+    providers.dedup();
     let mut table = state
         .inner()
         .hosts
         .lock()
         .map_err(|_| BrokerError::internal("broker host lock poisoned"))?;
     table
-        .set_providers(&name, body.providers.clone())
+        .set_providers(&name, providers.clone())
         .map_err(|error| BrokerError::new(StatusCode::NOT_FOUND, error.to_string()))?;
-    Ok(Json(json!({ "host": name, "providers": body.providers })))
+    Ok(Json(json!({ "host": name, "providers": providers })))
 }
 
 async fn list_providers(
@@ -1060,15 +1182,39 @@ async fn proxy(
         .strip_prefix("/proxy/")
         .ok_or_else(|| BrokerError::new(StatusCode::NOT_FOUND, "not a proxy path"))?;
     let (provider_name, tail) = path.split_once('/').unwrap_or((path, ""));
-    let provider = state
-        .inner()
-        .providers
-        .get(provider_name)
-        .ok_or_else(|| BrokerError::new(StatusCode::NOT_FOUND, "unknown provider"))?;
 
+    // Authenticate before looking up the provider so an unauthenticated caller
+    // cannot enumerate configured provider names.
     let host = authenticate(&state, request.headers())?;
     let started = Instant::now();
-    rate_limit(&state, &host.name, provider_name)?;
+
+    if let Err(error) = rate_limit(&state, &host.name, provider_name) {
+        audit(
+            &state,
+            &host.name,
+            provider_name,
+            None,
+            error.status,
+            started,
+        );
+        return Err(error);
+    }
+
+    let provider = match state.inner().providers.get(provider_name) {
+        Some(provider) => provider,
+        None => {
+            audit(
+                &state,
+                &host.name,
+                provider_name,
+                None,
+                StatusCode::NOT_FOUND,
+                started,
+            );
+            return Err(BrokerError::new(StatusCode::NOT_FOUND, "unknown provider"));
+        }
+    };
+
     if let Some(allowed) = &host.providers {
         if !allowed.iter().any(|name| name == provider_name) {
             audit(
@@ -1085,45 +1231,19 @@ async fn proxy(
         }
     }
 
-    let (parts, body) = request.into_parts();
-    let body = axum::body::to_bytes(body, MAX_PROXY_BODY)
-        .await
-        .map_err(|error| BrokerError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
-    let model = request_model(&body);
-
-    if let Some(allowed) = &host.models {
-        if let Some(model) = &model {
-            if !allowed.iter().any(|name| name == model) {
-                audit(
-                    &state,
-                    &host.name,
-                    provider_name,
-                    Some(model),
-                    StatusCode::FORBIDDEN,
-                    started,
-                );
-                return Err(BrokerError::forbidden(format!(
-                    "host is not allowed to use model {model}"
-                )));
-            }
-        }
-    }
-    if let Some(allowed) = &provider.models {
-        if let Some(model) = &model {
-            if !allowed.iter().any(|name| name == model) {
-                audit(
-                    &state,
-                    &host.name,
-                    provider_name,
-                    Some(model),
-                    StatusCode::FORBIDDEN,
-                    started,
-                );
-                return Err(BrokerError::forbidden(format!(
-                    "provider does not allow model {model}"
-                )));
-            }
-        }
+    if !ALLOWED_METHODS.contains(&request.method().as_str()) {
+        audit(
+            &state,
+            &host.name,
+            provider_name,
+            None,
+            StatusCode::METHOD_NOT_ALLOWED,
+            started,
+        );
+        return Err(BrokerError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method is not allowed through the broker",
+        ));
     }
 
     if path_is_suspicious(tail) {
@@ -1131,12 +1251,60 @@ async fn proxy(
             &state,
             &host.name,
             provider_name,
-            model.as_deref(),
+            None,
             StatusCode::BAD_REQUEST,
             started,
         );
         return Err(BrokerError::bad_request("path traversal is not allowed"));
     }
+    if let Some(query) = uri.query() {
+        if encoded_control(query) {
+            audit(
+                &state,
+                &host.name,
+                provider_name,
+                None,
+                StatusCode::BAD_REQUEST,
+                started,
+            );
+            return Err(BrokerError::bad_request(
+                "encoded control characters are not allowed in the query",
+            ));
+        }
+    }
+
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, MAX_PROXY_BODY).await {
+        Ok(body) => body,
+        Err(error) => {
+            let status = if error.to_string().contains("length limit") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            audit(&state, &host.name, provider_name, None, status, started);
+            return Err(BrokerError::new(
+                status,
+                format!("reading request body: {error}"),
+            ));
+        }
+    };
+    let observed = body_model(&body);
+    let model = match check_model_policy(&host, provider, &observed) {
+        Ok(model) => model,
+        Err(error) => {
+            audit(
+                &state,
+                &host.name,
+                provider_name,
+                observed.model(),
+                error.status,
+                started,
+            );
+            return Err(error);
+        }
+    };
+
     let mut url = provider.upstream.trim_end_matches('/').to_owned();
     if !tail.is_empty() {
         url.push('/');
@@ -1147,15 +1315,18 @@ async fn proxy(
         url.push_str(query);
     }
 
+    let connection_tokens = connection_tokens(&parts.headers);
     let mut headers = HeaderMap::new();
     for (name, value) in parts.headers.iter() {
         if hop_by_hop(name)
+            || connection_tokens.contains(name)
             || name == AUTHORIZATION
             || name == HOST
             || name == CONTENT_LENGTH
             || name == ACCEPT_ENCODING
             || name.as_str() == "x-api-key"
             || name.as_str() == "x-kongchi-host-token"
+            || name.as_str().starts_with("x-kongchi-")
         {
             continue;
         }
@@ -1237,23 +1408,163 @@ async fn proxy(
     Ok(response)
 }
 
-fn path_is_suspicious(tail: &str) -> bool {
-    let lower = tail.to_ascii_lowercase();
-    tail.split('/').any(|segment| segment == "..")
-        || lower.contains("%2e")
-        || lower.contains("%2f")
-        || lower.contains("%5c")
+/// Headers named by the client's `Connection` header are hop-by-hop and must
+/// not be forwarded, even when their names are not on the static list.
+fn connection_tokens(headers: &HeaderMap) -> HashSet<HeaderName> {
+    let mut tokens = HashSet::new();
+    for header in [CONNECTION, HeaderName::from_static("proxy-connection")] {
+        for value in headers.get_all(header) {
+            let Ok(value) = value.to_str() else { continue };
+            for token in value.split(',') {
+                let token = token.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                if let Ok(name) = HeaderName::from_bytes(token.as_bytes()) {
+                    tokens.insert(name);
+                }
+            }
+        }
+    }
+    tokens
 }
 
-fn request_model(body: &[u8]) -> Option<String> {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+#[derive(Debug, PartialEq, Eq)]
+enum BodyModel {
+    /// No body at all, for example a `GET /models`.
+    Empty,
+    /// A JSON object without a `model` field.
+    Absent,
+    /// Exactly one non-empty string `model` field.
+    Model(String),
+    /// Not a JSON object, a non-string model, an empty/oversized model, or a
+    /// body with duplicate/trailing JSON.
+    Invalid,
+}
+
+impl BodyModel {
+    fn model(&self) -> Option<&str> {
+        match self {
+            BodyModel::Model(model) => Some(model),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BodyModel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ModelVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ModelVisitor {
+            type Value = BodyModel;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object with an optional string model field")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<BodyModel, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut seen = false;
+                let mut model = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "model" {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                        continue;
+                    }
+                    if seen {
+                        return Err(serde::de::Error::custom("duplicate model field"));
+                    }
+                    seen = true;
+                    match map.next_value::<Value>()? {
+                        Value::String(text) if !text.is_empty() && text.len() <= MAX_MODEL_LEN => {
+                            model = Some(text);
+                        }
+                        _ => {
+                            return Err(serde::de::Error::custom(
+                                "model must be a non-empty string",
+                            ))
+                        }
+                    }
+                }
+                Ok(match model {
+                    Some(model) => BodyModel::Model(model),
+                    None => BodyModel::Absent,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ModelVisitor)
+    }
+}
+
+fn body_model(body: &[u8]) -> BodyModel {
+    if body.is_empty() {
+        return BodyModel::Empty;
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    match BodyModel::deserialize(&mut deserializer) {
+        Ok(model) if deserializer.end().is_ok() => model,
+        _ => BodyModel::Invalid,
+    }
+}
+
+/// Enforce the host and provider model allowlists.
+///
+/// When any allowlist is configured, the request must carry an unambiguous
+/// JSON `model` string. Anything else is denied rather than forwarded, so a
+/// request cannot bypass the policy with a non-string, duplicate, or trailing
+/// model field that an upstream parser might interpret differently.
+fn check_model_policy(
+    host: &HostEntry,
+    provider: &ProviderConfig,
+    observed: &BodyModel,
+) -> Result<Option<String>, BrokerError> {
+    let policy = host.models.is_some() || provider.models.is_some();
+    let model = match observed {
+        BodyModel::Empty => None,
+        BodyModel::Model(model) => Some(model.clone()),
+        BodyModel::Absent | BodyModel::Invalid if policy => {
+            return Err(BrokerError::bad_request(
+                "a JSON model policy is configured, so the request body must be a JSON object with a single non-empty string model field",
+            ))
+        }
+        BodyModel::Absent | BodyModel::Invalid => None,
+    };
+    for (label, allowed) in [
+        ("host", host.models.as_ref()),
+        ("provider", provider.models.as_ref()),
+    ] {
+        if let (Some(model), Some(allowed)) = (&model, allowed) {
+            if !allowed.iter().any(|name| name == model) {
+                return Err(BrokerError::forbidden(format!(
+                    "{label} does not allow model {model}"
+                )));
+            }
+        }
+    }
+    Ok(model)
+}
+
+fn path_is_suspicious(tail: &str) -> bool {
+    tail.split('/').any(|segment| segment == "..")
+        || tail.contains('\\')
+        || encoded_control(tail)
+        || {
+            let lower = tail.to_ascii_lowercase();
+            lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")
+        }
+}
+
+fn encoded_control(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["%00", "%0a", "%0d", "%09"]
+        .iter()
+        .any(|pattern| lower.contains(pattern))
 }
 
 fn hop_by_hop(name: &HeaderName) -> bool {
@@ -1383,61 +1694,21 @@ async fn oauth_access_token(
         .as_ref()
         .ok_or_else(|| BrokerError::internal("provider has no oauth block"))?;
 
-    let cached = state
-        .inner()
-        .oauth
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(name).cloned());
-    if let Some(token) = &cached {
-        if token
-            .expires_at
-            .is_some_and(|expires| expires > Utc::now().timestamp() + 60)
-        {
-            let mut token = token.clone();
-            if token.account_id.is_none() {
-                token.account_id = token
-                    .access_token
-                    .as_deref()
-                    .and_then(openai_account_id)
-                    .or_else(|| token.id_token.as_deref().and_then(openai_account_id))
-                    .or_else(|| oauth.account_id.clone());
-            }
-            return Ok(token);
-        }
+    if let Some(token) = cached_oauth_token(state, name, oauth)? {
+        return Ok(token);
     }
 
-    let access = cached
-        .as_ref()
-        .and_then(|token| token.access_token.clone())
-        .or_else(|| oauth.access_token.clone());
-    let expires = cached
-        .as_ref()
-        .and_then(|token| token.expires_at)
-        .or(oauth.expires_at);
-    if let (Some(access), Some(expires)) = (&access, expires) {
-        if expires > Utc::now().timestamp() + 60 {
-            return Ok(TokenState {
-                access_token: Some(access.clone()),
-                refresh_token: cached
-                    .as_ref()
-                    .and_then(|token| token.refresh_token.clone())
-                    .or_else(|| {
-                        (!oauth.refresh_token.is_empty()).then(|| oauth.refresh_token.clone())
-                    }),
-                account_id: cached
-                    .as_ref()
-                    .and_then(|token| token.account_id.clone())
-                    .or_else(|| oauth.account_id.clone()),
-                ..TokenState::default()
-            });
-        }
+    // Serialize refreshes per provider. Without this, a burst of agents that
+    // all see an expired token refresh concurrently; with rotating refresh
+    // tokens all but one fail, and a late writer can persist a stale token.
+    let lock = refresh_lock(state, name)?;
+    let _guard = lock.lock().await;
+
+    if let Some(token) = cached_oauth_token(state, name, oauth)? {
+        return Ok(token);
     }
 
-    let refresh_token = cached
-        .as_ref()
-        .and_then(|token| token.refresh_token.clone())
-        .or_else(|| (!oauth.refresh_token.is_empty()).then(|| oauth.refresh_token.clone()))
+    let refresh_token = current_refresh_token(state, name, oauth)?
         .ok_or_else(|| BrokerError::unavailable("oauth refresh token is not available"))?;
 
     let value = if provider.auth == "openai-oauth" {
@@ -1466,10 +1737,13 @@ async fn oauth_access_token(
         .or_else(|| openai_account_id(&access))
         .or_else(|| id_token.as_deref().and_then(openai_account_id))
         .or_else(|| oauth.account_id.clone());
+    // Clamp a hostile or broken expiry so a token is never usable for more
+    // than a day and never refreshes on literally every request.
     let expires_in = value
         .get("expires_in")
         .and_then(Value::as_u64)
-        .unwrap_or(3600);
+        .unwrap_or(3600)
+        .clamp(120, 86_400);
     let token = TokenState {
         access_token: Some(access),
         refresh_token: new_refresh,
@@ -1482,6 +1756,97 @@ async fn oauth_access_token(
     }
     persist_oauth_cache(state)?;
     Ok(token)
+}
+
+/// Return a cached token when it is still valid for at least a minute.
+fn cached_oauth_token(
+    state: &BrokerState,
+    name: &str,
+    oauth: &OAuthConfig,
+) -> Result<Option<TokenState>, BrokerError> {
+    let cached = state
+        .inner()
+        .oauth
+        .lock()
+        .map_err(|_| BrokerError::internal("oauth cache lock poisoned"))?
+        .get(name)
+        .cloned();
+    let now = Utc::now().timestamp();
+
+    if let Some(token) = &cached {
+        if token.expires_at.is_some_and(|expires| expires > now + 60) {
+            let mut token = token.clone();
+            if token.account_id.is_none() {
+                token.account_id = token
+                    .access_token
+                    .as_deref()
+                    .and_then(openai_account_id)
+                    .or_else(|| token.id_token.as_deref().and_then(openai_account_id))
+                    .or_else(|| oauth.account_id.clone());
+            }
+            return Ok(Some(token));
+        }
+    }
+
+    let access = cached
+        .as_ref()
+        .and_then(|token| token.access_token.clone())
+        .or_else(|| oauth.access_token.clone());
+    let expires = cached
+        .as_ref()
+        .and_then(|token| token.expires_at)
+        .or(oauth.expires_at);
+    if let (Some(access), Some(expires)) = (access, expires) {
+        if expires > now + 60 {
+            return Ok(Some(TokenState {
+                access_token: Some(access),
+                refresh_token: cached
+                    .as_ref()
+                    .and_then(|token| token.refresh_token.clone())
+                    .or_else(|| {
+                        (!oauth.refresh_token.is_empty()).then(|| oauth.refresh_token.clone())
+                    }),
+                account_id: cached
+                    .as_ref()
+                    .and_then(|token| token.account_id.clone())
+                    .or_else(|| oauth.account_id.clone()),
+                ..TokenState::default()
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn current_refresh_token(
+    state: &BrokerState,
+    name: &str,
+    oauth: &OAuthConfig,
+) -> Result<Option<String>, BrokerError> {
+    let cached = state
+        .inner()
+        .oauth
+        .lock()
+        .map_err(|_| BrokerError::internal("oauth cache lock poisoned"))?
+        .get(name)
+        .cloned();
+    Ok(cached
+        .and_then(|token| token.refresh_token)
+        .or_else(|| (!oauth.refresh_token.is_empty()).then(|| oauth.refresh_token.clone())))
+}
+
+fn refresh_lock(
+    state: &BrokerState,
+    name: &str,
+) -> Result<Arc<tokio::sync::Mutex<()>>, BrokerError> {
+    let mut locks = state
+        .inner()
+        .oauth_locks
+        .lock()
+        .map_err(|_| BrokerError::internal("oauth lock table poisoned"))?;
+    Ok(locks
+        .entry(name.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone())
 }
 
 async fn refresh_openai(
@@ -1607,6 +1972,13 @@ fn openai_account_id(token: &str) -> Option<String> {
 }
 
 fn persist_oauth_cache(state: &BrokerState) -> Result<(), BrokerError> {
+    // Serialize the clone-then-write so a slower writer cannot persist an older
+    // snapshot after a newer token was cached.
+    let _persist = state
+        .inner()
+        .oauth_persist
+        .lock()
+        .map_err(|_| BrokerError::internal("oauth persist lock poisoned"))?;
     let tokens = state
         .inner()
         .oauth
@@ -1663,16 +2035,37 @@ fn read_secret_json(path: &Path, key: Option<&SecretKey>) -> anyhow::Result<Valu
 }
 
 fn write_secret_json(path: &Path, value: &Value, key: Option<&SecretKey>) -> anyhow::Result<()> {
+    use std::io::Write;
+
     let json = serde_json::to_vec_pretty(value)?;
     let bytes = match key {
         Some(key) => encrypt(&json, key)?,
         None => json,
     };
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, bytes).with_context(|| format!("writing {}", temp.display()))?;
-    set_private(&temp)?;
-    std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("broker-secret");
+    let temp = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let write_result = (|| -> anyhow::Result<()> {
+        let mut file = options
+            .open(&temp)
+            .with_context(|| format!("writing {}", temp.display()))?;
+        file.write_all(&bytes)
+            .with_context(|| format!("writing {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", temp.display()))?;
+        drop(file);
+        set_private(&temp)?;
+        std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_result
 }
 
 fn encrypt(data: &[u8], key: &SecretKey) -> anyhow::Result<Vec<u8>> {
@@ -2076,5 +2469,786 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod redteam {
+    use super::*;
+    use axum::extract::State as AxumState;
+    use axum::Json as AxumJson;
+    use kongchi_core::Paths;
+    use kongchi_store::Store;
+    use std::time::Duration;
+
+    #[derive(Clone, Default)]
+    struct Capture {
+        authorization: Arc<Mutex<String>>,
+        account_id: Arc<Mutex<String>>,
+        x_secret: Arc<Mutex<String>>,
+        x_kongchi: Arc<Mutex<String>>,
+        refreshes: Arc<Mutex<u32>>,
+    }
+
+    #[derive(Clone)]
+    struct Mock {
+        capture: Capture,
+        jwt: String,
+        expires_in: u64,
+        delay_ms: u64,
+    }
+
+    fn header(headers: &HeaderMap, name: &str) -> String {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    async fn capture_chat(AxumState(mock): AxumState<Mock>, headers: HeaderMap) -> AxumJson<Value> {
+        *mock.capture.authorization.lock().expect("lock") = header(&headers, "authorization");
+        *mock.capture.x_secret.lock().expect("lock") = header(&headers, "x-secret");
+        *mock.capture.x_kongchi.lock().expect("lock") = header(&headers, "x-kongchi-token");
+        AxumJson(json!({ "ok": true }))
+    }
+
+    async fn capture_responses(
+        AxumState(mock): AxumState<Mock>,
+        headers: HeaderMap,
+    ) -> AxumJson<Value> {
+        *mock.capture.authorization.lock().expect("lock") = header(&headers, "authorization");
+        *mock.capture.account_id.lock().expect("lock") = header(&headers, "chatgpt-account-id");
+        AxumJson(json!({ "ok": true }))
+    }
+
+    async fn mock_token(AxumState(mock): AxumState<Mock>) -> AxumJson<Value> {
+        if mock.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(mock.delay_ms)).await;
+        }
+        *mock.capture.refreshes.lock().expect("lock") += 1;
+        AxumJson(json!({
+            "access_token": mock.jwt,
+            "refresh_token": "rotated-refresh",
+            "id_token": mock.jwt,
+            "expires_in": mock.expires_in,
+        }))
+    }
+
+    fn jwt() -> String {
+        use base64::Engine;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "https://api.openai.com/auth": { "chatgpt_account_id": "acct-123" }
+            }))
+            .expect("claims"),
+        );
+        format!("{header}.{payload}.sig")
+    }
+
+    fn write_private(path: &Path, value: &Value) {
+        std::fs::write(path, serde_json::to_vec_pretty(value).expect("json")).expect("write");
+        set_private(path).expect("chmod");
+    }
+
+    async fn start_mock(expires_in: u64, delay_ms: u64) -> (SocketAddr, Capture) {
+        let mock = Mock {
+            capture: Capture::default(),
+            jwt: jwt(),
+            expires_in,
+            delay_ms,
+        };
+        let capture = mock.capture.clone();
+        let app = Router::new()
+            .route("/chat/completions", post(capture_chat))
+            .route("/responses", post(capture_responses))
+            .route("/oauth/token", post(mock_token))
+            .with_state(mock);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let address = listener.local_addr().expect("upstream address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (address, capture)
+    }
+
+    fn providers_for(upstream: SocketAddr) -> Value {
+        json!({
+            "providers": {
+                "deepseek": {
+                    "upstream": format!("http://{upstream}"),
+                    "auth": "bearer",
+                    "credential": "real-key",
+                    "models": ["deepseek-flash"]
+                },
+                "openai": {
+                    "upstream": format!("http://{upstream}"),
+                    "auth": "openai-oauth",
+                    "models": ["gpt-5-codex"],
+                    "oauth": {
+                        "token_url": format!("http://{upstream}/oauth/token"),
+                        "client_id": "test-client",
+                        "refresh_token": "initial-refresh"
+                    }
+                },
+                "anthropic": {
+                    "upstream": format!("http://{upstream}"),
+                    "auth": "x-api-key",
+                    "credential": "anthropic-key"
+                }
+            }
+        })
+    }
+
+    fn default_hosts() -> Value {
+        json!({
+            "hosts": [
+                {
+                    "name": "host-a",
+                    "token": "host-token",
+                    "enabled": true,
+                    "providers": ["deepseek", "openai"],
+                    "models": ["deepseek-flash", "gpt-5-codex"]
+                },
+                {
+                    "name": "host-b",
+                    "token": "host-b-token",
+                    "enabled": true,
+                    "providers": ["deepseek"]
+                },
+                { "name": "admin", "token": "admin-token", "admin": true }
+            ]
+        })
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        base: String,
+        capture: Capture,
+        oauth_cache: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn fixture_with(
+        hosts: Value,
+        credentials: Option<Value>,
+        mock: (u64, u64),
+        configure: impl FnOnce(&mut BrokerConfig),
+    ) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("kongchi-broker-rt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let (upstream, capture) = start_mock(mock.0, mock.1).await;
+        let hosts_path = dir.join("hosts.json");
+        let providers_path = dir.join("providers.json");
+        let oauth_cache = dir.join("oauth-cache.json");
+        let credentials_path = dir.join("credentials.json");
+        write_private(&hosts_path, &hosts);
+        write_private(&providers_path, &providers_for(upstream));
+        let credentials_file = credentials.map(|value| {
+            write_private(&credentials_path, &value);
+            credentials_path.clone()
+        });
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            runtime_dir: dir.join("run"),
+        };
+        let mut config = BrokerConfig {
+            enabled: true,
+            bind: "127.0.0.1:0".into(),
+            providers_file: Some(providers_path),
+            oauth_cache_file: Some(oauth_cache.clone()),
+            hosts_file: Some(hosts_path),
+            credentials_file,
+            admin_token: Some("admin-token".into()),
+            public_url: Some("http://127.0.0.1".into()),
+            lease_secs: 60,
+            ..BrokerConfig::default()
+        };
+        configure(&mut config);
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let address = spawn(&config, &paths, store).await.expect("spawn broker");
+        Fixture {
+            dir,
+            base: format!("http://{address}"),
+            capture,
+            oauth_cache,
+        }
+    }
+
+    async fn fixture(hosts: Value, mock: (u64, u64)) -> Fixture {
+        fixture_with(hosts, None, mock, |_| {}).await
+    }
+
+    fn chat_url(fixture: &Fixture) -> String {
+        format!("{}/proxy/deepseek/chat/completions", fixture.base)
+    }
+
+    fn responses_url(fixture: &Fixture) -> String {
+        format!("{}/proxy/openai/responses", fixture.base)
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_caller_cannot_enumerate_providers() {
+        let fixture = fixture(default_hosts(), (3600, 0)).await;
+        let client = reqwest::Client::new();
+
+        let no_auth = client
+            .post(format!("{}/proxy/nope/x", fixture.base))
+            .send()
+            .await
+            .expect("no auth");
+        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let known = client
+            .post(format!("{}/proxy/deepseek/x", fixture.base))
+            .send()
+            .await
+            .expect("known provider without auth");
+        assert_eq!(known.status(), StatusCode::UNAUTHORIZED);
+
+        let authenticated = client
+            .post(format!("{}/proxy/nope/x", fixture.base))
+            .bearer_auth("host-token")
+            .send()
+            .await
+            .expect("auth unknown provider");
+        assert_eq!(authenticated.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn model_policy_rejects_ambiguous_bodies() {
+        let fixture = fixture(default_hosts(), (3600, 0)).await;
+        let client = reqwest::Client::new();
+
+        for body in [
+            r#"{"model":123}"#,
+            r#"{"model":["deepseek-flash"]}"#,
+            r#"{"model":""}"#,
+            r#"{"model":"deepseek-flash","model":"other-model"}"#,
+            r#"{"model":"deepseek-flash"} {"model":"other-model"}"#,
+            r#"["deepseek-flash"]"#,
+            r#"{}"#,
+            r#"{"prompt":"no model here"}"#,
+        ] {
+            let response = client
+                .post(chat_url(&fixture))
+                .bearer_auth("host-token")
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .expect("ambiguous body");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "body should be rejected: {body}"
+            );
+        }
+
+        let oversized = format!(r#"{{"model":"{}"}}"#, "a".repeat(MAX_MODEL_LEN + 1));
+        let response = client
+            .post(chat_url(&fixture))
+            .bearer_auth("host-token")
+            .header("content-type", "application/json")
+            .body(oversized)
+            .send()
+            .await
+            .expect("oversized model");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A matching unambiguous body still works, and the upstream sees the
+        // injected credential rather than the host token.
+        let ok = client
+            .post(chat_url(&fixture))
+            .bearer_auth("host-token")
+            .json(&json!({ "model": "deepseek-flash" }))
+            .send()
+            .await
+            .expect("valid body");
+        assert!(ok.status().is_success());
+        assert_eq!(
+            *fixture.capture.authorization.lock().expect("capture lock"),
+            "Bearer real-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_named_and_internal_headers_are_stripped() {
+        let fixture = fixture(default_hosts(), (3600, 0)).await;
+        let client = reqwest::Client::new();
+        let response = client
+            .post(chat_url(&fixture))
+            .bearer_auth("host-token")
+            .header("connection", "x-secret")
+            .header("x-secret", "leak-me")
+            .header("x-kongchi-token", "leak-me-too")
+            .header("x-api-key", "must-not-reach-upstream")
+            .json(&json!({ "model": "deepseek-flash" }))
+            .send()
+            .await
+            .expect("header smuggling request");
+        assert!(response.status().is_success());
+        assert_eq!(*fixture.capture.x_secret.lock().expect("capture lock"), "");
+        assert_eq!(*fixture.capture.x_kongchi.lock().expect("capture lock"), "");
+        assert_eq!(
+            *fixture.capture.authorization.lock().expect("capture lock"),
+            "Bearer real-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_methods_and_encoded_paths() {
+        let fixture = fixture(default_hosts(), (3600, 0)).await;
+        let client = reqwest::Client::new();
+
+        let trace = client
+            .request(
+                reqwest::Method::from_bytes(b"TRACE").expect("trace"),
+                chat_url(&fixture),
+            )
+            .bearer_auth("host-token")
+            .send()
+            .await
+            .expect("trace request");
+        assert_eq!(trace.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        for path in [
+            "/proxy/deepseek/%2e%2e/hosts",
+            "/proxy/deepseek/a%2fb",
+            "/proxy/deepseek/a%5cb",
+        ] {
+            let response = client
+                .post(format!("{}{path}", fixture.base))
+                .bearer_auth("host-token")
+                .json(&json!({ "model": "deepseek-flash" }))
+                .send()
+                .await
+                .expect("encoded path");
+            assert!(
+                matches!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+                ),
+                "path {path} returned {}",
+                response.status()
+            );
+        }
+
+        // The URL layer may normalize `%2e` before the request reaches the
+        // broker, so also check the broker's raw-path guard directly.
+        assert!(path_is_suspicious("%2e%2e/admin"));
+        assert!(path_is_suspicious("a\\b"));
+        assert!(path_is_suspicious("a%00b"));
+        assert!(path_is_suspicious("a%0db"));
+        assert!(path_is_suspicious("a%0ab"));
+        assert!(!path_is_suspicious("v1/responses"));
+
+        let query = client
+            .post(format!("{}?x=%0d%0aInjected:1", chat_url(&fixture)))
+            .bearer_auth("host-token")
+            .json(&json!({ "model": "deepseek-flash" }))
+            .send()
+            .await
+            .expect("encoded query");
+        assert_eq!(query.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn bearer_scheme_is_case_insensitive() {
+        let fixture = fixture(default_hosts(), (3600, 0)).await;
+        let response = reqwest::Client::new()
+            .post(chat_url(&fixture))
+            .header("authorization", "bearer host-token")
+            .json(&json!({ "model": "deepseek-flash" }))
+            .send()
+            .await
+            .expect("lowercase bearer");
+        assert!(response.status().is_success());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_blocks_and_is_audited() {
+        let fixture = fixture_with(default_hosts(), None, (3600, 0), |config| {
+            config.rate_limit_per_minute = 1;
+        })
+        .await;
+        let client = reqwest::Client::new();
+
+        let first = client
+            .post(chat_url(&fixture))
+            .bearer_auth("host-token")
+            .json(&json!({ "model": "deepseek-flash" }))
+            .send()
+            .await
+            .expect("first request");
+        assert!(first.status().is_success());
+
+        let second = client
+            .post(chat_url(&fixture))
+            .bearer_auth("host-token")
+            .json(&json!({ "model": "deepseek-flash" }))
+            .send()
+            .await
+            .expect("second request");
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let audit: Value = client
+            .get(format!("{}/v1/requests", fixture.base))
+            .bearer_auth("admin-token")
+            .send()
+            .await
+            .expect("audit")
+            .json()
+            .await
+            .expect("audit json");
+        let statuses: Vec<i64> = audit["requests"]
+            .as_array()
+            .expect("requests")
+            .iter()
+            .filter_map(|request| request["status"].as_i64())
+            .collect();
+        assert!(statuses.contains(&429), "audit statuses: {statuses:?}");
+    }
+
+    #[tokio::test]
+    async fn lease_credentials_are_scoped_to_host() {
+        let mut hosts = default_hosts();
+        hosts["hosts"].as_array_mut().expect("hosts").push(json!({
+            "name": "host-d",
+            "token": "host-d-token",
+            "providers": ["anthropic"]
+        }));
+        let credentials = json!([
+            { "integrationID": "deepseek", "type": "api", "value": { "key": "ds" } },
+            { "integrationID": "openai", "type": "oauth", "value": { "refresh": "rt" } }
+        ]);
+        let fixture = fixture_with(hosts, Some(credentials), (3600, 0), |_| {}).await;
+        let client = reqwest::Client::new();
+
+        let scoped: Value = client
+            .post(format!("{}/v1/lease", fixture.base))
+            .bearer_auth("host-b-token")
+            .json(&json!({ "run_id": "run-1" }))
+            .send()
+            .await
+            .expect("lease")
+            .json()
+            .await
+            .expect("lease json");
+        let entries = scoped["credentials"].as_array().expect("credentials");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["integrationID"], "deepseek");
+
+        let denied = client
+            .post(format!("{}/v1/lease", fixture.base))
+            .bearer_auth("host-d-token")
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("denied lease");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_rejects_unknown_provider_assignment() {
+        let fixture = fixture(default_hosts(), (3600, 0)).await;
+        let response = reqwest::Client::new()
+            .post(format!("{}/v1/hosts/host-a/providers", fixture.base))
+            .bearer_auth("admin-token")
+            .json(&json!({ "providers": ["not-a-real-provider"] }))
+            .send()
+            .await
+            .expect("set providers");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn concurrent_oauth_refresh_is_single_flight() {
+        let fixture = fixture_with(default_hosts(), None, (3600, 150), |_| {}).await;
+        let client = reqwest::Client::new();
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let client = client.clone();
+            let url = responses_url(&fixture);
+            tasks.push(tokio::spawn(async move {
+                client
+                    .post(url)
+                    .bearer_auth("host-token")
+                    .json(&json!({ "model": "gpt-5-codex", "input": [] }))
+                    .send()
+                    .await
+                    .expect("concurrent request")
+                    .status()
+            }));
+        }
+        for task in tasks {
+            assert!(task.await.expect("join").is_success());
+        }
+        assert_eq!(
+            *fixture.capture.refreshes.lock().expect("refresh lock"),
+            1,
+            "a concurrent burst must produce one refresh"
+        );
+        let cache: Value =
+            serde_json::from_str(&std::fs::read_to_string(&fixture.oauth_cache).expect("cache"))
+                .expect("cache json");
+        assert_eq!(
+            cache["tokens"]["openai"]["refresh_token"],
+            "rotated-refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_expiry_is_clamped() {
+        let fixture = fixture_with(default_hosts(), None, (0, 0), |_| {}).await;
+        let client = reqwest::Client::new();
+        for _ in 0..2 {
+            let response = client
+                .post(responses_url(&fixture))
+                .bearer_auth("host-token")
+                .json(&json!({ "model": "gpt-5-codex", "input": [] }))
+                .send()
+                .await
+                .expect("openai request");
+            assert!(response.status().is_success());
+        }
+        assert_eq!(*fixture.capture.refreshes.lock().expect("refresh lock"), 1);
+    }
+
+    #[test]
+    fn body_model_is_strict() {
+        assert_eq!(body_model(b""), BodyModel::Empty);
+        assert_eq!(
+            body_model(br#"{"model":"allowed"}"#),
+            BodyModel::Model("allowed".into())
+        );
+        assert_eq!(body_model(br#"{"input":[]}"#), BodyModel::Absent);
+        assert_eq!(body_model(br#"{"model":1}"#), BodyModel::Invalid);
+        assert_eq!(body_model(br#"{"model":[]}"#), BodyModel::Invalid);
+        assert_eq!(body_model(br#"{"model":""}"#), BodyModel::Invalid);
+        assert_eq!(
+            body_model(br#"{"model":"a","model":"b"}"#),
+            BodyModel::Invalid
+        );
+        assert_eq!(
+            body_model(br#"{"model":"a"}{"model":"b"}"#),
+            BodyModel::Invalid
+        );
+        assert_eq!(
+            body_model(br#"{"model":"a"}"#),
+            BodyModel::Model("a".into())
+        );
+        assert_eq!(body_model(br#"[{"model":"a"}]"#), BodyModel::Invalid);
+        assert_eq!(body_model(b"not json"), BodyModel::Invalid);
+    }
+
+    #[test]
+    fn model_policy_is_fail_closed() {
+        let host = HostEntry {
+            name: "h".into(),
+            token: "t".into(),
+            enabled: true,
+            providers: None,
+            models: Some(vec!["allowed".into()]),
+            admin: false,
+        };
+        let provider = ProviderConfig {
+            upstream: "https://example.invalid".into(),
+            auth: "bearer".into(),
+            credential: Some("key".into()),
+            oauth: None,
+            models: None,
+            originator: None,
+        };
+        assert_eq!(
+            check_model_policy(&host, &provider, &BodyModel::Model("allowed".into()))
+                .expect("allowed model"),
+            Some("allowed".to_owned())
+        );
+        assert!(check_model_policy(&host, &provider, &BodyModel::Model("other".into())).is_err());
+        assert!(check_model_policy(&host, &provider, &BodyModel::Absent).is_err());
+        assert!(check_model_policy(&host, &provider, &BodyModel::Invalid).is_err());
+        assert_eq!(
+            check_model_policy(&host, &provider, &BodyModel::Empty).expect("empty body"),
+            None
+        );
+
+        let unrestricted = HostEntry {
+            models: None,
+            ..host
+        };
+        assert_eq!(
+            check_model_policy(&unrestricted, &provider, &BodyModel::Invalid)
+                .expect("unrestricted"),
+            None
+        );
+    }
+
+    #[test]
+    fn provider_urls_are_validated() {
+        let check = |raw: &str| {
+            validate_remote_url("p", "upstream", &url::Url::parse(raw).expect("url")).is_ok()
+        };
+        assert!(check("https://api.example.com"));
+        assert!(check("http://127.0.0.1:8080"));
+        assert!(check("http://[::1]:8080"));
+        assert!(check("http://localhost:8080"));
+        assert!(!check("http://api.example.com"));
+        assert!(!check("file:///etc/passwd"));
+        assert!(!check("ftp://api.example.com"));
+        assert!(!check("https://user:pass@api.example.com"));
+        assert!(!check("https://user@api.example.com"));
+    }
+
+    #[test]
+    fn connection_tokens_are_parsed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION, HeaderValue::from_static("x-a, x-b"));
+        headers.insert(
+            HeaderName::from_static("proxy-connection"),
+            HeaderValue::from_static("x-c"),
+        );
+        let tokens = connection_tokens(&headers);
+        assert!(tokens.contains(&HeaderName::from_static("x-a")));
+        assert!(tokens.contains(&HeaderName::from_static("x-b")));
+        assert!(tokens.contains(&HeaderName::from_static("x-c")));
+        assert!(!tokens.contains(&HeaderName::from_static("x-d")));
+    }
+
+    #[test]
+    fn secret_writes_ignore_legacy_temp_symlink() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = std::env::temp_dir().join(format!("kongchi-broker-tmp-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create dir");
+            let victim = dir.join("victim");
+            std::fs::write(&victim, b"keep").expect("victim");
+            let legacy = dir.join("hosts.json.tmp");
+            symlink(&victim, &legacy).expect("symlink");
+            let target = dir.join("hosts.json");
+            write_secret_json(&target, &json!({ "hosts": [] }), None).expect("write");
+            assert_eq!(std::fs::read(&victim).expect("victim read"), b"keep");
+            assert!(std::fs::symlink_metadata(&legacy)
+                .expect("legacy")
+                .file_type()
+                .is_symlink());
+            let mode = std::fs::metadata(&target)
+                .expect("target")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_and_policy_negative_matrix() {
+        let fixture = fixture(default_hosts(), (3600, 0)).await;
+        let client = reqwest::Client::new();
+        let good = || json!({ "model": "deepseek-flash" });
+
+        // A provider-scoped model outside that provider's list is denied even
+        // when the host is allowed to use the model elsewhere.
+        let cross_provider = client
+            .post(chat_url(&fixture))
+            .bearer_auth("host-token")
+            .json(&json!({ "model": "gpt-5-codex" }))
+            .send()
+            .await
+            .expect("cross provider model");
+        assert_eq!(cross_provider.status(), StatusCode::FORBIDDEN);
+
+        // Non-admin hosts cannot read the admin API.
+        for path in ["/v1/hosts", "/v1/providers", "/v1/requests"] {
+            let response = client
+                .get(format!("{}{path}", fixture.base))
+                .bearer_auth("host-token")
+                .send()
+                .await
+                .expect("non-admin read");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        let rotate_denied = client
+            .post(format!("{}/v1/hosts/host-a/rotate", fixture.base))
+            .bearer_auth("host-token")
+            .send()
+            .await
+            .expect("non-admin rotate");
+        assert_eq!(rotate_denied.status(), StatusCode::FORBIDDEN);
+
+        // Rotation invalidates the old token immediately.
+        let rotated: Value = client
+            .post(format!("{}/v1/hosts/host-a/rotate", fixture.base))
+            .bearer_auth("admin-token")
+            .send()
+            .await
+            .expect("rotate")
+            .json()
+            .await
+            .expect("rotate json");
+        let new_token = rotated["token"].as_str().expect("new token").to_owned();
+        let old = client
+            .post(chat_url(&fixture))
+            .bearer_auth("host-token")
+            .json(&good())
+            .send()
+            .await
+            .expect("old token");
+        assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+        let fresh = client
+            .post(chat_url(&fixture))
+            .bearer_auth(&new_token)
+            .json(&good())
+            .send()
+            .await
+            .expect("new token");
+        assert!(fresh.status().is_success());
+
+        // The host config only advertises providers the host may use.
+        let host_config: Value = client
+            .get(format!("{}/v1/host", fixture.base))
+            .bearer_auth("host-b-token")
+            .send()
+            .await
+            .expect("host config")
+            .json()
+            .await
+            .expect("host config json");
+        let ids: Vec<&str> = host_config["providers"]
+            .as_array()
+            .expect("providers")
+            .iter()
+            .filter_map(|provider| provider["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["deepseek"]);
+
+        // Audit records never contain credentials or host tokens.
+        let audit = client
+            .get(format!("{}/v1/requests", fixture.base))
+            .bearer_auth("admin-token")
+            .send()
+            .await
+            .expect("audit")
+            .text()
+            .await
+            .expect("audit text");
+        for secret in ["real-key", "anthropic-key", "host-token", "initial-refresh"] {
+            assert!(!audit.contains(secret), "audit leaked {secret}");
+        }
     }
 }

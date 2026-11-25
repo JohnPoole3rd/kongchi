@@ -151,7 +151,7 @@ Then point `providers_file` at the encrypted output. Broker writes (host policy 
 
 Both files must be mode `0600`. In proxy mode, `kongchi host config --broker-url ... --broker-token ...` writes `provider.<id>.options.baseURL` pointing at `/proxy/<provider>` and uses the host token as the OpenCode API key. The real provider key never enters the host profile.
 
-The proxy checks host enabled state, provider allowlist, and model allowlist on every request, injects the real credential (or a refreshed OAuth2 access token), and streams the response. Admin endpoints:
+The proxy checks host enabled state, provider allowlist, and model allowlist on every request, injects the real credential (or a refreshed OAuth2 access token), and streams the response. Model policy is fail-closed: when a host or provider model allowlist is configured, the body must be a JSON object with one unambiguous string `model`; duplicate keys, non-string models, missing models, and trailing JSON are rejected. The proxy also rejects methods outside `GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS`, strips `Connection`-named and `x-kongchi-*` headers, and rejects encoded control characters in the path or query. Provider upstreams must be `https` unless they target loopback, and must not embed credentials. Legacy lease mode filters the returned credentials to the host's provider allowlist. Admin endpoints:
 
 - `GET /v1/hosts`
 - `POST /v1/hosts/{name}/disable`
@@ -183,6 +183,11 @@ kongchi broker hosts \
   --ca-cert ca.crt \
   --client-cert admin.crt --client-key admin.key
 ```
+
+`kongchi host config --broker-url` accepts the same TLS options as
+`--broker-ca-cert`, `--broker-client-cert`, and `--broker-client-key` for the
+one-time config fetch. OpenCode still needs a trusted CA at runtime; the
+provider transport does not present client certificates.
 
 `rate_limit_per_minute` applies per host; `provider_rate_limits` applies per
 host/provider pair. `0` disables a limit. When `tls_client_ca_file` is set, the

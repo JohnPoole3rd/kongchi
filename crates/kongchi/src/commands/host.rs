@@ -89,11 +89,16 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
             .broker_token
             .as_deref()
             .context("--broker-url requires --broker-token or KONGCHI_BROKER_TOKEN")?;
+        let client = crate::commands::broker::tls_client(
+            args.broker_ca_cert.as_deref(),
+            args.broker_client_cert.as_deref(),
+            args.broker_client_key.as_deref(),
+        )?;
         if args.broker_lease {
-            let lease = import_broker_auth(&dir, url, token).await?;
+            let lease = import_broker_auth(&client, &dir, url, token).await?;
             println!("auth:        imported from broker lease {lease}");
         } else {
-            configure_broker_proxy(&mut config, url, token).await?;
+            configure_broker_proxy(&client, &mut config, url, token).await?;
             println!("auth:        provider proxy via {url}");
         }
     } else if args.auth_from_default {
@@ -153,9 +158,14 @@ fn import_default_auth(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn import_broker_auth(dir: &Path, url: &str, token: &str) -> anyhow::Result<String> {
+async fn import_broker_auth(
+    client: &reqwest::Client,
+    dir: &Path,
+    url: &str,
+    token: &str,
+) -> anyhow::Result<String> {
     let endpoint = format!("{}/v1/lease", url.trim_end_matches('/'));
-    let response = reqwest::Client::new()
+    let response = client
         .post(&endpoint)
         .bearer_auth(token)
         .json(&json!({ "run_id": null, "task_id": null }))
@@ -186,9 +196,14 @@ async fn import_broker_auth(dir: &Path, url: &str, token: &str) -> anyhow::Resul
         .to_owned())
 }
 
-async fn configure_broker_proxy(config: &mut Value, url: &str, token: &str) -> anyhow::Result<()> {
+async fn configure_broker_proxy(
+    client: &reqwest::Client,
+    config: &mut Value,
+    url: &str,
+    token: &str,
+) -> anyhow::Result<()> {
     let endpoint = format!("{}/v1/host", url.trim_end_matches('/'));
-    let response = reqwest::Client::new()
+    let response = client
         .get(&endpoint)
         .bearer_auth(token)
         .send()

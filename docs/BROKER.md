@@ -20,34 +20,63 @@ credentials. OpenCode hosts point their provider `baseURL` at
 - Constant-time comparison for the admin token; host tokens are looked up by
   map.
 - Disable and rotate take effect immediately; a disabled host gets `401`.
-- Provider and model allowlists are checked before forwarding.
+- Provider and model allowlists are checked before forwarding. When an
+  allowlist is configured, the body must be a JSON object with one
+  unambiguous string `model`; ambiguous bodies are rejected rather than
+  forwarded.
 - Request rate limits per host and per host/provider pair.
 - Fixed upstream per provider. There is no user-supplied upstream URL, so the
-  proxy is not a general SSRF primitive.
-- Path segments containing `..` or encoded traversal (`%2e`, `%2f`, `%5c`) are
+  proxy is not a general SSRF primitive. Provider and token URLs must use
+  `https` unless they target loopback, and must not embed credentials.
+- Path segments containing `..` or encoded traversal (`%2e`, `%2f`, `%5c`),
+  literal backslashes, and encoded control characters in the path or query are
   rejected.
-- Hop-by-hop and client auth headers are stripped; the broker injects the real
-  credential. Redirects are not followed.
+- Methods outside `GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS` are rejected.
+- Hop-by-hop headers, headers named by `Connection`/`Proxy-Connection`, client
+  auth headers, and `x-kongchi-*` headers are stripped; the broker injects the
+  real credential. Redirects are not followed.
 - Request bodies are capped at 32 MB; responses stream.
-- Provider/model/status/latency are written to `broker_requests`.
+- Provider/model/status/latency are written to `broker_requests`. Audit records
+  never contain credentials or host tokens.
 - OpenAI OAuth rotated refresh tokens are persisted in a `0600` OAuth cache.
+  Refreshes are single-flight per provider so a burst of agents cannot race a
+  rotating refresh token, and a slow writer cannot persist an older snapshot.
 - Optional AES-256-GCM encryption for providers, hosts, and the OAuth cache.
+  Secret files are written through a random `create_new` temp file, so a
+  predictable temp path or symlink cannot redirect the write.
+- Legacy lease credentials are filtered to the host's provider allowlist.
 - Optional TLS and client-certificate mTLS; Unix socket mode creates a `0600`
   socket.
 
 ## Tested adversary cases
 
-- Invalid host token -> `401`.
+- Invalid host token -> `401`; unauthenticated callers cannot enumerate
+  provider names (both unknown and known providers return `401` before auth).
 - Non-admin host calling an admin endpoint -> `403`.
 - Host not allowed to use a provider -> `403`.
 - Model outside the host/provider allowlist -> `403`.
+- Model policy bypass attempts (`model` as a number/array/empty string,
+  duplicate `model` keys, trailing concatenated JSON, non-object bodies,
+  oversized model strings) -> `400`.
 - Disabled host -> `401`.
 - Rotated host token invalidates the old token immediately.
 - OpenAI OAuth refresh request, account-id extraction, required headers, and
   rotated refresh-token persistence.
-- Encoded path traversal patterns are rejected by the path check.
-- Per-host/provider rate window enforcement.
-- Audit records are written and visible to admin.
+- Eight concurrent requests with an expired token produce exactly one refresh;
+  a zero `expires_in` is clamped so the second request reuses the token.
+- Encoded path traversal (`%2e%2e`, `%2f`, `%5c`), literal backslashes, and
+  encoded CR/LF/NUL in the path or query are rejected.
+- Headers named by `Connection` and `x-kongchi-*` headers do not reach the
+  upstream.
+- `TRACE` is rejected with `405`.
+- Legacy lease credentials are scoped to the host's provider allowlist; a host
+  with no allowed credentials gets `403`.
+- Admin cannot assign an unknown provider name -> `400`.
+- Secret-file writes ignore a predictable temp-path symlink and stay `0600`.
+- Provider URLs with `file:`/`ftp:`, embedded credentials, or plain `http` to a
+  non-loopback host are rejected at startup.
+- Audit records are written and visible to admin, and do not contain
+  credentials or host tokens.
 - mTLS rejects clients without a certificate and accepts clients signed by the
   configured CA.
 
@@ -56,12 +85,21 @@ credentials. OpenCode hosts point their provider `baseURL` at
 - OpenCode's provider transport does not present client certificates, so
   host-runtime mTLS currently needs a local TLS-terminating proxy. The broker
   and admin CLI support mTLS directly.
-- The proxy inspects the JSON `model` field but does not deeply validate the
-  request body. Providers still enforce their own schemas.
-- Header smuggling is mitigated by rebuilding the header map and stripping
-  hop-by-hop headers, but a dedicated adversarial pass should try duplicate and
-  unusual headers.
+- Model policy is fail-closed when configured: endpoints that legitimately send
+  no `model` (for example `GET /models`) still pass with an empty body, but a
+  non-empty body without a single string `model` is denied. This is deliberate,
+  but it means a future endpoint that carries the model elsewhere would need a
+  policy update.
+- The proxy inspects only the top-level JSON `model` field. It does not validate
+  the rest of the request body; providers still enforce their own schemas.
+- Header smuggling is covered for hop-by-hop, `Connection`-named, and
+  `x-kongchi-*` headers. A dedicated fuzzing pass over duplicate and unusual
+  header names is still worthwhile.
 - A compromised host token can use every provider/model allowed to that host
-  until the token is disabled or rotated.
+  until the token is disabled or rotated. There is no failed-auth lockout; the
+  default bind is loopback and the socket is `0600`.
+- Each proxied request buffers up to 32 MB in memory. With many concurrent
+  agents this is bounded per request but should be measured before raising the
+  cap.
 - The OpenAI ChatGPT backend is undocumented and can change; the implementation
   follows the Codex client wire format.

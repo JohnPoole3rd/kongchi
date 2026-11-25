@@ -74,6 +74,37 @@ pub async fn run(cli: BrokerCli) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn tls_client(
+    ca_cert: Option<&std::path::Path>,
+    client_cert: Option<&std::path::Path>,
+    client_key: Option<&std::path::Path>,
+) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(ca) = ca_cert {
+        let pem = std::fs::read(ca)
+            .with_context(|| format!("reading CA certificate {}", ca.display()))?;
+        builder = builder.add_root_certificate(
+            reqwest::Certificate::from_pem(&pem).context("building CA certificate")?,
+        );
+    }
+    match (client_cert, client_key) {
+        (Some(cert), Some(key)) => {
+            let mut pem = std::fs::read(cert)
+                .with_context(|| format!("reading client certificate {}", cert.display()))?;
+            pem.extend(
+                std::fs::read(key)
+                    .with_context(|| format!("reading client private key {}", key.display()))?,
+            );
+            builder = builder.identity(
+                reqwest::Identity::from_pem(&pem).context("building client TLS identity")?,
+            );
+        }
+        (None, None) => {}
+        _ => bail!("--client-cert and --client-key must be set together"),
+    }
+    builder.build().context("building broker client")
+}
+
 fn endpoint(http: BrokerHttpArgs) -> anyhow::Result<(String, String, reqwest::Client)> {
     let paths = Paths::discover();
     let config_path = paths.config_file();
@@ -89,29 +120,10 @@ fn endpoint(http: BrokerHttpArgs) -> anyhow::Result<(String, String, reqwest::Cl
     let token = http
         .token
         .context("broker admin token is required (--token or KONGCHI_BROKER_ADMIN_TOKEN)")?;
-    let mut builder = reqwest::Client::builder();
-    if let Some(ca) = &http.ca_cert {
-        let pem = std::fs::read(ca)
-            .with_context(|| format!("reading CA certificate {}", ca.display()))?;
-        builder = builder.add_root_certificate(
-            reqwest::Certificate::from_pem(&pem).context("building CA certificate")?,
-        );
-    }
-    match (&http.client_cert, &http.client_key) {
-        (Some(cert), Some(key)) => {
-            let mut pem = std::fs::read(cert)
-                .with_context(|| format!("reading client certificate {}", cert.display()))?;
-            pem.extend(
-                std::fs::read(key)
-                    .with_context(|| format!("reading client private key {}", key.display()))?,
-            );
-            builder = builder.identity(
-                reqwest::Identity::from_pem(&pem).context("building client TLS identity")?,
-            );
-        }
-        (None, None) => {}
-        _ => anyhow::bail!("--client-cert and --client-key must be set together"),
-    }
-    let client = builder.build().context("building broker admin client")?;
+    let client = tls_client(
+        http.ca_cert.as_deref(),
+        http.client_cert.as_deref(),
+        http.client_key.as_deref(),
+    )?;
     Ok((url.trim_end_matches('/').to_owned(), token, client))
 }

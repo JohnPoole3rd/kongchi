@@ -58,16 +58,17 @@ all OpenCode instances. See [`docs/DECISIONS.md`](DECISIONS.md).
 
 **Implemented:** provider API proxy at `/proxy/<provider>` with bearer,
 `x-api-key`, generic OAuth2, and OpenAI OAuth (Codex client, rotated refresh
-tokens, account ID, required headers); per-host provider/model policy;
-enable/disable/rotate host tokens; provider allowlist updates; admin CLI;
-per-request audit; per-host and per-provider rate limits; optional AES-256-GCM
-encryption; built-in TLS, optional client-certificate mTLS, and Unix-socket
-transport; streaming; host config writes `baseURL` overrides instead of
-importing provider keys; legacy lease endpoints remain.
+tokens, account ID, required headers); per-host provider/model policy with
+fail-closed model parsing; enable/disable/rotate host tokens; provider
+allowlist updates; admin CLI; per-request audit; per-host and per-provider rate
+limits; optional AES-256-GCM encryption; built-in TLS, optional client-
+certificate mTLS, and Unix-socket transport; single-flight OAuth refresh;
+header/method/path hardening; provider-scoped legacy leases; streaming; host
+config writes `baseURL` overrides instead of importing provider keys.
 
 **Still open:** OpenCode host runtime mTLS (the broker supports it; the
-provider transport needs a local TLS proxy), a live OpenAI OAuth test, and a
-dedicated broker red-team pass.
+provider transport needs a local TLS proxy), a live OpenAI OAuth test, and
+continuous broker fuzzing.
 
 **Out of scope by decision:** Copilot OAuth, OS-keyring storage, and
 provider-specific OAuth adapters other than OpenAI.

@@ -81,8 +81,16 @@ stay in the broker.
   disable/enable/rotate, provider allowlist, encrypt.
 - `GET /v1/requests` audit records with host/provider/model/status/latency.
 - Per-host and per-provider rate limits.
+- Fail-closed model policy: ambiguous, duplicate, non-string, or missing
+  `model` bodies are rejected when an allowlist is configured.
+- Header, method, and path hardening: `Connection`-named and `x-kongchi-*`
+  headers stripped, method allowlist, encoded traversal and control characters
+  rejected.
+- Single-flight OAuth refresh per provider with clamped expiry.
+- Legacy lease credentials scoped to the host's provider allowlist.
 - Optional AES-256-GCM encryption for broker JSON, with `kongchi broker
-  encrypt` and an `encryption_key_file`.
+  encrypt` and an `encryption_key_file`; secret writes use a random
+  `create_new` temp file.
 - Built-in TLS and optional client-certificate mTLS (`tls_client_ca_file`);
   the admin CLI supports client certs and a private CA.
 - Unix-socket transport via `bind = "unix:/path"` (mode 0600).
@@ -104,13 +112,13 @@ stay in the broker.
 
 1. **OpenCode host mTLS.** The broker verifies client certificates, but the
    OpenCode provider transport does not carry client certs. Host runtime mTLS
-   needs a local TLS proxy; the admin CLI works directly.
+   needs a local TLS proxy; the admin CLI and host config fetch work directly.
 2. **Real-credential OpenAI OAuth test.** The wire format is covered by a mock
    test; a live ChatGPT login test remains for later.
-3. **Dedicated broker red-team.** Basic coverage exists for invalid tokens,
-   non-admin access, policy denial, disabled hosts, path handling, and audit;
-   a broader adversarial pass (header smuggling, SSRF/path tricks, OAuth abuse)
-   remains.
+3. **Ongoing broker fuzzing.** The adversarial matrix in `docs/BROKER.md` now
+   covers policy bypass, header smuggling, method restrictions, encoded paths,
+   lease scoping, OAuth refresh races, and secret-file writes. A continuous
+   fuzz target for request headers and JSON bodies is still useful.
 
 **Decision:** proxy mode is the direction. Use the legacy lease mode only as a
 compatibility fallback.
