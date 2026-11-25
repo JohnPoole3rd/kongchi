@@ -198,6 +198,9 @@ pub struct HostConfigArgs {
     /// Copy credentials from the default OpenCode profile into this host.
     #[arg(long)]
     pub auth_from_default: bool,
+    /// Write a 0600 provider env file from DEEPSEEK_API_KEY.
+    #[arg(long)]
+    pub env_file: bool,
     /// Model for the implementer agent.
     #[arg(long, default_value = "deepseek/deepseek-flash")]
     pub model_implementer: Option<String>,

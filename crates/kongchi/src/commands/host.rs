@@ -1,5 +1,5 @@
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{bail, Context};
@@ -87,6 +87,11 @@ fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     if args.auth_from_default {
         import_default_auth(&dir)?;
     }
+    let env_file = if args.env_file {
+        Some(write_provider_env(&dir)?)
+    } else {
+        None
+    };
 
     println!("host config: {}", config_path.display());
     println!("agents:      {}", agents_dir.display());
@@ -98,9 +103,25 @@ fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     if let Some(model) = &models.reviewer {
         println!("reviewer:    {model}");
     }
+    if let Some(path) = &env_file {
+        println!("provider env: {}", path.display());
+    }
     println!("\nStart the host with:\n");
-    print_start(&dir, &password);
+    print_start(&dir, &password, env_file.as_deref());
     Ok(ExitCode::SUCCESS)
+}
+
+fn write_provider_env(dir: &Path) -> anyhow::Result<PathBuf> {
+    let key = std::env::var("DEEPSEEK_API_KEY")
+        .context("--env-file requires DEEPSEEK_API_KEY in the current environment")?;
+    if key.trim().is_empty() {
+        bail!("DEEPSEEK_API_KEY is empty");
+    }
+    let path = dir.join("state/provider.env");
+    std::fs::write(&path, format!("DEEPSEEK_API_KEY={key}\n"))
+        .with_context(|| format!("writing {}", path.display()))?;
+    set_mode(&path, 0o600)?;
+    Ok(path)
 }
 
 struct Models {
@@ -157,7 +178,7 @@ fn import_default_auth(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn print_start(dir: &Path, password: &str) {
+fn print_start(dir: &Path, password: &str, env_file: Option<&Path>) {
     println!(
         "OPENCODE_CONFIG_DIR={} \\\nOPENCODE_DB={} \\\nOPENCODE_SERVER_PASSWORD={} \\\nHOME={} \\\nopencode serve --hostname 127.0.0.1 --port 4100",
         dir.join("config").display(),
@@ -165,6 +186,16 @@ fn print_start(dir: &Path, password: &str) {
         password,
         dir.join("state").display()
     );
+    if let Some(env_file) = env_file {
+        println!(
+            "\n# or with the provider environment file:\nset -a; . {}; set +a\nOPENCODE_CONFIG_DIR={} OPENCODE_DB={} OPENCODE_SERVER_PASSWORD={} HOME={} opencode serve --hostname 127.0.0.1 --port 4100",
+            env_file.display(),
+            dir.join("config").display(),
+            dir.join("state/opencode.db").display(),
+            password,
+            dir.join("state").display()
+        );
+    }
 }
 
 fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
