@@ -21,8 +21,11 @@ authors = ["Kongchi contributors"]
 repository = "https://example.invalid/kongchi"
 
 [workspace.dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
 axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+base64 = "0.22"
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"

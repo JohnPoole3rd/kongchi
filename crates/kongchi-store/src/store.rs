@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    AgentMessage, AgentSession, BrokerLease, ChangeSet, Evidence, NewAgentMessage, NewEvidence,
-    NewReview, NewRun, NewTask, Review, Run, Task, Worktree,
+    AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence, NewAgentMessage,
+    NewEvidence, NewReview, NewRun, NewTask, Review, Run, Task, Worktree,
 };
 
 const SCHEMA: &str = r#"
@@ -145,6 +145,18 @@ CREATE TABLE IF NOT EXISTS broker_leases (
 );
 
 CREATE INDEX IF NOT EXISTS broker_leases_host_idx ON broker_leases(host, issued_at);
+
+CREATE TABLE IF NOT EXISTS broker_requests (
+    id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT,
+    status INTEGER NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS broker_requests_host_idx ON broker_requests(host, created_at);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -639,6 +651,51 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn create_broker_request(
+        &self,
+        host: &str,
+        provider: &str,
+        model: Option<&str>,
+        status: i64,
+        latency_ms: i64,
+    ) -> Result<BrokerRequest> {
+        let id = format!("req_{}", Uuid::new_v4().simple());
+        let created_at = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO broker_requests
+             (id, host, provider, model, status, latency_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, host, provider, model, status, latency_ms, created_at],
+        )?;
+        drop(conn);
+        self.get_broker_request(&id)?
+            .ok_or_else(|| StoreError::NotFound(format!("broker request {id}")))
+    }
+
+    pub fn get_broker_request(&self, id: &str) -> Result<Option<BrokerRequest>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, host, provider, model, status, latency_ms, created_at
+             FROM broker_requests WHERE id = ?1",
+            params![id],
+            map_broker_request,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_broker_requests(&self, limit: usize) -> Result<Vec<BrokerRequest>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, host, provider, model, status, latency_ms, created_at
+             FROM broker_requests ORDER BY created_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit.clamp(1, 500) as i64], map_broker_request)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn create_worktree_record(
         &self,
         task_id: &str,
@@ -949,6 +1006,18 @@ fn map_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
         state: row.get(5)?,
         created_at: row.get(6)?,
         ended_at: row.get(7)?,
+    })
+}
+
+fn map_broker_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerRequest> {
+    Ok(BrokerRequest {
+        id: row.get(0)?,
+        host: row.get(1)?,
+        provider: row.get(2)?,
+        model: row.get(3)?,
+        status: row.get(4)?,
+        latency_ms: row.get(5)?,
+        created_at: row.get(6)?,
     })
 }
 
@@ -1301,6 +1370,13 @@ mod tests {
         assert!(!store.revoke_broker_lease(&lease.id, "host-b").unwrap());
         assert!(store.revoke_broker_lease(&lease.id, "host-a").unwrap());
         assert_eq!(store.list_broker_leases(10).unwrap().len(), 1);
+
+        let request = store
+            .create_broker_request("host-a", "deepseek", Some("deepseek-flash"), 200, 12)
+            .unwrap();
+        assert_eq!(request.status, 200);
+        assert_eq!(request.provider, "deepseek");
+        assert_eq!(store.list_broker_requests(10).unwrap().len(), 1);
     }
 
     #[test]

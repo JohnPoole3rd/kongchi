@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aes_gcm::aead::{rand_core::RngCore, Aead, OsRng};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{bail, Context};
 use axum::body::Body;
 use axum::extract::{OriginalUri, Path as AxumPath, Request, State};
@@ -34,6 +36,8 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 const MAX_PROXY_BODY: usize = 32 * 1024 * 1024;
+const ENC_MAGIC: &[u8] = b"KONGCHI-ENC1\n";
+type SecretKey = [u8; 32];
 
 #[derive(Debug)]
 pub struct BrokerError {
@@ -108,15 +112,14 @@ struct HostTable {
     entries: HashMap<String, HostEntry>,
     tokens: HashMap<String, String>,
     file: PathBuf,
+    key: Option<SecretKey>,
 }
 
 impl HostTable {
-    fn load(path: &Path) -> anyhow::Result<Self> {
-        let file: HostsFile = serde_json::from_str(
-            &std::fs::read_to_string(path)
-                .with_context(|| format!("reading {}", path.display()))?,
-        )
-        .with_context(|| format!("parsing {}", path.display()))?;
+    fn load(path: &Path, key: Option<SecretKey>) -> anyhow::Result<Self> {
+        let value = read_secret_json(path, key.as_ref())?;
+        let file: HostsFile =
+            serde_json::from_value(value).with_context(|| format!("parsing {}", path.display()))?;
         let mut entries = HashMap::new();
         let mut tokens = HashMap::new();
         for entry in file.hosts {
@@ -139,6 +142,7 @@ impl HostTable {
             entries,
             tokens,
             file: path.to_path_buf(),
+            key,
         })
     }
 
@@ -164,16 +168,7 @@ impl HostTable {
     fn persist(&self) -> anyhow::Result<()> {
         let mut entries: Vec<_> = self.entries.values().cloned().collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let temp = self.file.with_extension("json.tmp");
-        std::fs::write(
-            &temp,
-            serde_json::to_vec_pretty(&json!({ "hosts": entries }))?,
-        )
-        .with_context(|| format!("writing {}", temp.display()))?;
-        set_private(&temp)?;
-        std::fs::rename(&temp, &self.file)
-            .with_context(|| format!("replacing {}", self.file.display()))?;
-        Ok(())
+        write_secret_json(&self.file, &json!({ "hosts": entries }), self.key.as_ref())
     }
 
     fn set_enabled(&mut self, name: &str, enabled: bool) -> anyhow::Result<()> {
@@ -253,6 +248,9 @@ struct ProviderConfig {
     oauth: Option<OAuthConfig>,
     #[serde(default)]
     models: Option<Vec<String>>,
+    /// OpenAI Codex originator header. Defaults to `codex_cli_rs`.
+    #[serde(default)]
+    originator: Option<String>,
 }
 
 fn default_auth_style() -> String {
@@ -261,9 +259,13 @@ fn default_auth_style() -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 struct OAuthConfig {
+    #[serde(default)]
     token_url: String,
+    #[serde(default)]
     client_id: String,
+    #[serde(default)]
     client_secret: String,
+    #[serde(default)]
     refresh_token: String,
     #[serde(default)]
     access_token: Option<String>,
@@ -273,16 +275,40 @@ struct OAuthConfig {
     scope: Option<String>,
     #[serde(default = "default_oauth_style")]
     auth_style: String,
+    /// Optional account/tenant ID for providers that need it.
+    #[serde(default)]
+    account_id: Option<String>,
 }
 
 fn default_oauth_style() -> String {
     "body".into()
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TokenState {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    /// Unix epoch seconds.
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
-struct CachedToken {
-    access_token: String,
-    expires_at: Instant,
+struct RateWindow {
+    start: Instant,
+    count: u32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct OAuthCacheFile {
+    #[serde(default)]
+    tokens: HashMap<String, TokenState>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -300,12 +326,23 @@ struct BrokerInner {
     store: Arc<Store>,
     hosts: Mutex<HostTable>,
     providers: HashMap<String, ProviderConfig>,
-    oauth: Mutex<HashMap<String, CachedToken>>,
+    oauth: Mutex<HashMap<String, TokenState>>,
+    oauth_file: PathBuf,
+    rate: Mutex<HashMap<String, RateWindow>>,
+    rate_limit: u32,
+    key: Option<SecretKey>,
     lease_credentials: Option<Value>,
     lease_secs: u64,
     admin_token: Option<String>,
     public_url: String,
     client: reqwest::Client,
+}
+
+/// Encrypt a broker JSON file with a 32-byte key file. The output is mode 0600.
+pub fn encrypt_file(source: &Path, key_path: &Path, output: &Path) -> anyhow::Result<()> {
+    let key = load_key(key_path)?;
+    let value = read_secret_json(source, Some(&key))?;
+    write_secret_json(output, &value, Some(&key))
 }
 
 /// Start the broker on the configured address and return the bound address.
@@ -327,19 +364,42 @@ pub async fn spawn(
     if !bind.ip().is_loopback() && config.public_url.is_none() {
         bail!("broker.public_url is required for a non-loopback bind");
     }
+    if config.tls_cert_file.is_some() && config.public_url.is_none() {
+        bail!("broker.public_url is required when TLS is enabled");
+    }
 
     let state = BrokerState::load(config, paths, store)?;
-    let listener = TcpListener::bind(bind)
-        .await
-        .with_context(|| format!("binding broker {bind}"))?;
-    let local = listener.local_addr().context("reading broker address")?;
-    tracing::info!(address = %local, "credential broker listening");
-    tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app(state)).await {
-            tracing::error!(error = %error, "credential broker stopped");
+    match (&config.tls_cert_file, &config.tls_key_file) {
+        (Some(cert), Some(key)) => {
+            let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+                .await
+                .with_context(|| format!("loading broker TLS from {}", cert.display()))?;
+            tracing::info!(address = %bind, "credential broker listening (TLS)");
+            tokio::spawn(async move {
+                if let Err(error) = axum_server::bind_rustls(bind, tls)
+                    .serve(app(state).into_make_service())
+                    .await
+                {
+                    tracing::error!(error = %error, "credential broker stopped");
+                }
+            });
+            Ok(bind)
         }
-    });
-    Ok(local)
+        (None, None) => {
+            let listener = TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("binding broker {bind}"))?;
+            let local = listener.local_addr().context("reading broker address")?;
+            tracing::info!(address = %local, "credential broker listening");
+            tokio::spawn(async move {
+                if let Err(error) = axum::serve(listener, app(state)).await {
+                    tracing::error!(error = %error, "credential broker stopped");
+                }
+            });
+            Ok(local)
+        }
+        _ => bail!("broker tls_cert_file and tls_key_file must be set together"),
+    }
 }
 
 impl BrokerState {
@@ -349,7 +409,12 @@ impl BrokerState {
             .clone()
             .unwrap_or_else(|| paths.config_dir.join("broker-hosts.json"));
         ensure_private_file(&hosts_path, "broker hosts")?;
-        let hosts = HostTable::load(&hosts_path)?;
+        let key = config
+            .encryption_key_file
+            .as_ref()
+            .map(|path| load_key(path))
+            .transpose()?;
+        let hosts = HostTable::load(&hosts_path, key)?;
 
         let providers_path = config
             .providers_file
@@ -372,13 +437,11 @@ impl BrokerState {
             None
         };
 
-        let providers = if providers_path.exists() {
+        let mut providers = if providers_path.exists() {
             ensure_private_file(&providers_path, "broker providers")?;
-            let file: ProvidersFile = serde_json::from_str(
-                &std::fs::read_to_string(&providers_path)
-                    .with_context(|| format!("reading {}", providers_path.display()))?,
-            )
-            .with_context(|| format!("parsing {}", providers_path.display()))?;
+            let value = read_secret_json(&providers_path, key.as_ref())?;
+            let file: ProvidersFile = serde_json::from_value(value)
+                .with_context(|| format!("parsing {}", providers_path.display()))?;
             file.providers
         } else {
             synthesize_providers(lease_credentials.as_ref())?
@@ -389,7 +452,7 @@ impl BrokerState {
                 providers_path.display()
             );
         }
-        for (name, provider) in &providers {
+        for (name, provider) in providers.iter_mut() {
             match provider.auth.as_str() {
                 "bearer" | "x-api-key" => {
                     if provider.credential.as_deref().unwrap_or("").is_empty() {
@@ -397,13 +460,50 @@ impl BrokerState {
                     }
                 }
                 "oauth" => {
-                    if provider.oauth.is_none() {
-                        bail!("provider {name} uses auth=oauth but has no oauth block");
+                    let oauth = provider.oauth.as_mut().with_context(|| {
+                        format!("provider {name} uses auth=oauth but has no oauth block")
+                    })?;
+                    if oauth.token_url.is_empty() || oauth.client_id.is_empty() {
+                        bail!("provider {name} oauth needs token_url and client_id");
+                    }
+                    if oauth.refresh_token.is_empty() && oauth.access_token.is_none() {
+                        bail!("provider {name} oauth needs a refresh_token or access_token");
+                    }
+                }
+                "openai-oauth" => {
+                    let oauth = provider.oauth.as_mut().with_context(|| {
+                        format!("provider {name} uses auth=openai-oauth but has no oauth block")
+                    })?;
+                    if oauth.token_url.is_empty() {
+                        oauth.token_url = "https://auth.openai.com/oauth/token".into();
+                    }
+                    if oauth.client_id.is_empty() {
+                        oauth.client_id = "app_EMoamEEZ73f0CkXaXp7hrann".into();
+                    }
+                    if oauth.scope.is_none() {
+                        oauth.scope = Some("openid profile email".into());
+                    }
+                    if oauth.refresh_token.is_empty() && oauth.access_token.is_none() {
+                        bail!("provider {name} openai-oauth needs a refresh_token or access_token");
                     }
                 }
                 other => bail!("provider {name} has unknown auth style {other}"),
             }
         }
+
+        let oauth_cache_path = config
+            .oauth_cache_file
+            .clone()
+            .unwrap_or_else(|| paths.config_dir.join("broker-oauth-cache.json"));
+        let oauth_tokens = if oauth_cache_path.exists() {
+            ensure_private_file(&oauth_cache_path, "broker oauth cache")?;
+            let value = read_secret_json(&oauth_cache_path, key.as_ref())?;
+            let file: OAuthCacheFile = serde_json::from_value(value)
+                .with_context(|| format!("parsing {}", oauth_cache_path.display()))?;
+            file.tokens
+        } else {
+            HashMap::new()
+        };
 
         let public_url = config
             .public_url
@@ -422,7 +522,11 @@ impl BrokerState {
                 store,
                 hosts: Mutex::new(hosts),
                 providers,
-                oauth: Mutex::new(HashMap::new()),
+                oauth: Mutex::new(oauth_tokens),
+                oauth_file: oauth_cache_path,
+                rate: Mutex::new(HashMap::new()),
+                rate_limit: config.rate_limit_per_minute,
+                key,
                 lease_credentials,
                 lease_secs: config.lease_secs.max(60),
                 admin_token: config.admin_token.clone(),
@@ -472,6 +576,7 @@ fn synthesize_providers(
                 credential: Some(key.to_owned()),
                 oauth: None,
                 models: None,
+                originator: None,
             },
         );
     }
@@ -494,6 +599,7 @@ fn app(state: BrokerState) -> Router {
         .route("/v1/hosts/{name}/rotate", post(rotate_host))
         .route("/v1/hosts/{name}/providers", post(set_host_providers))
         .route("/v1/providers", get(list_providers))
+        .route("/v1/requests", get(list_requests))
         .route("/proxy/{provider}", any(proxy))
         .route("/proxy/{provider}/{*rest}", any(proxy))
         .with_state(state)
@@ -535,6 +641,52 @@ fn authenticate(state: &BrokerState, headers: &HeaderMap) -> Result<HostEntry, B
     table
         .authenticate(token)
         .ok_or_else(|| BrokerError::unauthorized("unknown or disabled broker host"))
+}
+
+fn rate_limit(state: &BrokerState, host: &str) -> Result<(), BrokerError> {
+    let limit = state.inner().rate_limit;
+    if limit == 0 {
+        return Ok(());
+    }
+    let mut windows = state
+        .inner()
+        .rate
+        .lock()
+        .map_err(|_| BrokerError::internal("broker rate lock poisoned"))?;
+    let now = Instant::now();
+    let window = windows.entry(host.to_owned()).or_insert(RateWindow {
+        start: now,
+        count: 0,
+    });
+    if now.duration_since(window.start) >= Duration::from_secs(60) {
+        window.start = now;
+        window.count = 0;
+    }
+    window.count += 1;
+    if window.count > limit {
+        return Err(BrokerError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "broker rate limit exceeded for this host",
+        ));
+    }
+    Ok(())
+}
+
+fn audit(
+    state: &BrokerState,
+    host: &str,
+    provider: &str,
+    model: Option<&str>,
+    status: StatusCode,
+    started: Instant,
+) {
+    let _ = state.inner().store.create_broker_request(
+        host,
+        provider,
+        model,
+        status.as_u16() as i64,
+        started.elapsed().as_millis() as i64,
+    );
 }
 
 fn admin(state: &BrokerState, headers: &HeaderMap) -> Result<(), BrokerError> {
@@ -764,6 +916,19 @@ async fn list_providers(
     Ok(Json(json!({ "providers": providers })))
 }
 
+async fn list_requests(
+    State(state): State<BrokerState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, BrokerError> {
+    admin(&state, &headers)?;
+    let requests = state
+        .inner()
+        .store
+        .list_broker_requests(200)
+        .map_err(|error| BrokerError::internal(error.to_string()))?;
+    Ok(Json(json!({ "requests": requests })))
+}
+
 async fn proxy(
     State(state): State<BrokerState>,
     OriginalUri(uri): OriginalUri,
@@ -781,8 +946,18 @@ async fn proxy(
         .ok_or_else(|| BrokerError::new(StatusCode::NOT_FOUND, "unknown provider"))?;
 
     let host = authenticate(&state, request.headers())?;
+    let started = Instant::now();
+    rate_limit(&state, &host.name)?;
     if let Some(allowed) = &host.providers {
         if !allowed.iter().any(|name| name == provider_name) {
+            audit(
+                &state,
+                &host.name,
+                provider_name,
+                None,
+                StatusCode::FORBIDDEN,
+                started,
+            );
             return Err(BrokerError::forbidden(
                 "host is not allowed to use this provider",
             ));
@@ -793,10 +968,19 @@ async fn proxy(
     let body = axum::body::to_bytes(body, MAX_PROXY_BODY)
         .await
         .map_err(|error| BrokerError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+    let model = request_model(&body);
 
     if let Some(allowed) = &host.models {
-        if let Some(model) = request_model(&body) {
-            if !allowed.iter().any(|name| name.as_str() == model.as_str()) {
+        if let Some(model) = &model {
+            if !allowed.iter().any(|name| name == model) {
+                audit(
+                    &state,
+                    &host.name,
+                    provider_name,
+                    Some(model),
+                    StatusCode::FORBIDDEN,
+                    started,
+                );
                 return Err(BrokerError::forbidden(format!(
                     "host is not allowed to use model {model}"
                 )));
@@ -804,8 +988,16 @@ async fn proxy(
         }
     }
     if let Some(allowed) = &provider.models {
-        if let Some(model) = request_model(&body) {
-            if !allowed.iter().any(|name| name.as_str() == model.as_str()) {
+        if let Some(model) = &model {
+            if !allowed.iter().any(|name| name == model) {
+                audit(
+                    &state,
+                    &host.name,
+                    provider_name,
+                    Some(model),
+                    StatusCode::FORBIDDEN,
+                    started,
+                );
                 return Err(BrokerError::forbidden(format!(
                     "provider does not allow model {model}"
                 )));
@@ -814,6 +1006,14 @@ async fn proxy(
     }
 
     if tail.split('/').any(|segment| segment == "..") {
+        audit(
+            &state,
+            &host.name,
+            provider_name,
+            model.as_deref(),
+            StatusCode::BAD_REQUEST,
+            started,
+        );
         return Err(BrokerError::bad_request("path traversal is not allowed"));
     }
     let mut url = provider.upstream.trim_end_matches('/').to_owned();
@@ -826,7 +1026,6 @@ async fn proxy(
         url.push_str(query);
     }
 
-    let (auth_name, auth_value) = provider_auth(&state, provider_name, provider).await?;
     let mut headers = HeaderMap::new();
     for (name, value) in parts.headers.iter() {
         if hop_by_hop(name)
@@ -841,12 +1040,34 @@ async fn proxy(
         }
         headers.insert(name.clone(), value.clone());
     }
-    headers.insert(auth_name, auth_value);
+    if let Err(error) = apply_provider_auth(&mut headers, &state, provider_name, provider).await {
+        audit(
+            &state,
+            &host.name,
+            provider_name,
+            model.as_deref(),
+            error.status,
+            started,
+        );
+        return Err(error);
+    }
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
-    let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
-        .map_err(|error| BrokerError::bad_request(error.to_string()))?;
-    let upstream = state
+    let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
+        Ok(method) => method,
+        Err(error) => {
+            audit(
+                &state,
+                &host.name,
+                provider_name,
+                model.as_deref(),
+                StatusCode::BAD_REQUEST,
+                started,
+            );
+            return Err(BrokerError::bad_request(error.to_string()));
+        }
+    };
+    let upstream = match state
         .inner()
         .client
         .request(method, &url)
@@ -854,9 +1075,33 @@ async fn proxy(
         .body(body.to_vec())
         .send()
         .await
-        .map_err(|error| BrokerError::unavailable(format!("upstream request failed: {error}")))?;
+    {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            audit(
+                &state,
+                &host.name,
+                provider_name,
+                model.as_deref(),
+                StatusCode::BAD_GATEWAY,
+                started,
+            );
+            return Err(BrokerError::unavailable(format!(
+                "upstream request failed: {error}"
+            )));
+        }
+    };
 
-    let status = upstream.status();
+    let upstream_status = upstream.status();
+    let status = StatusCode::from_u16(upstream_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    audit(
+        &state,
+        &host.name,
+        provider_name,
+        model.as_deref(),
+        status,
+        started,
+    );
     let mut response_headers = HeaderMap::new();
     for (name, value) in upstream.headers().iter() {
         if hop_by_hop(name) || name == CONTENT_LENGTH {
@@ -893,71 +1138,299 @@ fn hop_by_hop(name: &HeaderName) -> bool {
         || name.as_str() == "proxy-authorization"
 }
 
-async fn provider_auth(
+async fn apply_provider_auth(
+    headers: &mut HeaderMap,
     state: &BrokerState,
     name: &str,
     provider: &ProviderConfig,
-) -> Result<(HeaderName, HeaderValue), BrokerError> {
-    let (header, value) = match provider.auth.as_str() {
-        "bearer" => (
-            AUTHORIZATION,
-            format!(
-                "Bearer {}",
+) -> Result<(), BrokerError> {
+    match provider.auth.as_str() {
+        "bearer" => {
+            insert_header(
+                headers,
+                AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    provider
+                        .credential
+                        .as_deref()
+                        .ok_or_else(|| BrokerError::internal("provider has no credential"))?
+                ),
+            )?;
+        }
+        "x-api-key" => {
+            insert_header(
+                headers,
+                HeaderName::from_static("x-api-key"),
                 provider
                     .credential
-                    .as_deref()
-                    .ok_or_else(|| BrokerError::internal("provider has no credential"))?
-            ),
-        ),
-        "x-api-key" => (
-            HeaderName::from_static("x-api-key"),
-            provider
-                .credential
-                .clone()
-                .ok_or_else(|| BrokerError::internal("provider has no credential"))?,
-        ),
-        "oauth" => (
-            AUTHORIZATION,
-            format!(
-                "Bearer {}",
-                oauth_access_token(state, name, provider).await?
-            ),
-        ),
+                    .clone()
+                    .ok_or_else(|| BrokerError::internal("provider has no credential"))?,
+            )?;
+        }
+        "oauth" => {
+            let token = oauth_access_token(state, name, provider).await?;
+            insert_header(
+                headers,
+                AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    token
+                        .access_token
+                        .as_deref()
+                        .ok_or_else(|| BrokerError::internal("oauth cache has no access token"))?
+                ),
+            )?;
+        }
+        "openai-oauth" => {
+            let token = oauth_access_token(state, name, provider).await?;
+            insert_header(
+                headers,
+                AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    token
+                        .access_token
+                        .as_deref()
+                        .ok_or_else(|| BrokerError::internal("oauth cache has no access token"))?
+                ),
+            )?;
+            let account_id = token.account_id.as_deref().ok_or_else(|| {
+                BrokerError::unavailable(
+                    "OpenAI OAuth token has no chatgpt_account_id; re-authenticate the provider",
+                )
+            })?;
+            insert_header(
+                headers,
+                HeaderName::from_static("chatgpt-account-id"),
+                account_id.to_owned(),
+            )?;
+            insert_header(
+                headers,
+                HeaderName::from_static("openai-beta"),
+                "responses=experimental".into(),
+            )?;
+            if !headers.contains_key("originator") {
+                insert_header(
+                    headers,
+                    HeaderName::from_static("originator"),
+                    provider
+                        .originator
+                        .clone()
+                        .unwrap_or_else(|| "codex_cli_rs".into()),
+                )?;
+            }
+            if !headers.contains_key("session_id") {
+                insert_header(
+                    headers,
+                    HeaderName::from_static("session_id"),
+                    Uuid::new_v4().to_string(),
+                )?;
+            }
+        }
         _ => return Err(BrokerError::internal("unsupported provider auth style")),
-    };
+    }
+    Ok(())
+}
+
+fn insert_header(
+    headers: &mut HeaderMap,
+    name: HeaderName,
+    value: String,
+) -> Result<(), BrokerError> {
     let value = HeaderValue::from_str(&value)
         .map_err(|_| BrokerError::internal("provider credential has invalid header characters"))?;
-    Ok((header, value))
+    headers.insert(name, value);
+    Ok(())
 }
 
 async fn oauth_access_token(
     state: &BrokerState,
     name: &str,
     provider: &ProviderConfig,
-) -> Result<String, BrokerError> {
-    if let Ok(cache) = state.inner().oauth.lock() {
-        if let Some(token) = cache.get(name) {
-            if token.expires_at > Instant::now() {
-                return Ok(token.access_token.clone());
-            }
-        }
-    }
+) -> Result<TokenState, BrokerError> {
     let oauth = provider
         .oauth
         .as_ref()
         .ok_or_else(|| BrokerError::internal("provider has no oauth block"))?;
-    if let Some(access) = &oauth.access_token {
-        if oauth
+
+    let cached = state
+        .inner()
+        .oauth
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(name).cloned());
+    if let Some(token) = &cached {
+        if token
             .expires_at
-            .is_some_and(|expires| expires > Utc::now().timestamp())
+            .is_some_and(|expires| expires > Utc::now().timestamp() + 60)
         {
-            return Ok(access.clone());
+            let mut token = token.clone();
+            if token.account_id.is_none() {
+                token.account_id = token
+                    .access_token
+                    .as_deref()
+                    .and_then(openai_account_id)
+                    .or_else(|| token.id_token.as_deref().and_then(openai_account_id))
+                    .or_else(|| oauth.account_id.clone());
+            }
+            return Ok(token);
         }
     }
 
+    let access = cached
+        .as_ref()
+        .and_then(|token| token.access_token.clone())
+        .or_else(|| oauth.access_token.clone());
+    let expires = cached
+        .as_ref()
+        .and_then(|token| token.expires_at)
+        .or(oauth.expires_at);
+    if let (Some(access), Some(expires)) = (&access, expires) {
+        if expires > Utc::now().timestamp() + 60 {
+            return Ok(TokenState {
+                access_token: Some(access.clone()),
+                refresh_token: cached
+                    .as_ref()
+                    .and_then(|token| token.refresh_token.clone())
+                    .or_else(|| {
+                        (!oauth.refresh_token.is_empty()).then(|| oauth.refresh_token.clone())
+                    }),
+                account_id: cached
+                    .as_ref()
+                    .and_then(|token| token.account_id.clone())
+                    .or_else(|| oauth.account_id.clone()),
+                ..TokenState::default()
+            });
+        }
+    }
+
+    let refresh_token = cached
+        .as_ref()
+        .and_then(|token| token.refresh_token.clone())
+        .or_else(|| (!oauth.refresh_token.is_empty()).then(|| oauth.refresh_token.clone()))
+        .ok_or_else(|| BrokerError::unavailable("oauth refresh token is not available"))?;
+
+    let value = if provider.auth == "openai-oauth" {
+        refresh_openai(state, oauth, &refresh_token).await?
+    } else {
+        refresh_oauth2(state, oauth, &refresh_token).await?
+    };
+    let access = value
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrokerError::unavailable("oauth response has no access_token"))?
+        .to_owned();
+    let new_refresh = value
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or(Some(refresh_token));
+    let id_token = value
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let account_id = value
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| openai_account_id(&access))
+        .or_else(|| id_token.as_deref().and_then(openai_account_id))
+        .or_else(|| oauth.account_id.clone());
+    let expires_in = value
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(3600);
+    let token = TokenState {
+        access_token: Some(access),
+        refresh_token: new_refresh,
+        id_token,
+        account_id,
+        expires_at: Some(Utc::now().timestamp() + expires_in as i64),
+    };
+    if let Ok(mut cache) = state.inner().oauth.lock() {
+        cache.insert(name.to_owned(), token.clone());
+    }
+    persist_oauth_cache(state)?;
+    Ok(token)
+}
+
+async fn refresh_openai(
+    state: &BrokerState,
+    oauth: &OAuthConfig,
+    refresh_token: &str,
+) -> Result<Value, BrokerError> {
+    let scope = oauth
+        .scope
+        .as_deref()
+        .unwrap_or("openid profile email")
+        .to_owned();
+    let body = json!({
+        "client_id": oauth.client_id,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "scope": scope,
+    });
+    let response = state
+        .inner()
+        .client
+        .post(&oauth.token_url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| {
+            BrokerError::unavailable(format!("openai oauth refresh failed: {error}"))
+        })?;
+    let status = response.status();
+    if status.is_success() {
+        return response
+            .json()
+            .await
+            .map_err(|error| BrokerError::unavailable(format!("openai oauth response: {error}")));
+    }
+    // Some deployments expect a form body. Retry once on a client/schema error.
+    if status == StatusCode::BAD_REQUEST || status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+        let form = [
+            ("client_id", oauth.client_id.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("scope", scope.as_str()),
+        ];
+        let response = state
+            .inner()
+            .client
+            .post(&oauth.token_url)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|error| {
+                BrokerError::unavailable(format!("openai oauth form refresh failed: {error}"))
+            })?;
+        let retry_status = response.status();
+        if retry_status.is_success() {
+            return response.json().await.map_err(|error| {
+                BrokerError::unavailable(format!("openai oauth form response: {error}"))
+            });
+        }
+        let body = response.text().await.unwrap_or_default();
+        return Err(BrokerError::unavailable(format!(
+            "openai oauth refresh returned {retry_status}: {body}"
+        )));
+    }
+    let body = response.text().await.unwrap_or_default();
+    Err(BrokerError::unavailable(format!(
+        "openai oauth refresh returned {status}: {body}"
+    )))
+}
+
+async fn refresh_oauth2(
+    state: &BrokerState,
+    oauth: &OAuthConfig,
+    refresh_token: &str,
+) -> Result<Value, BrokerError> {
     let mut form = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
-        ("refresh_token".to_string(), oauth.refresh_token.clone()),
+        ("refresh_token".to_string(), refresh_token.to_owned()),
     ];
     if oauth.auth_style != "basic" {
         form.push(("client_id".to_string(), oauth.client_id.clone()));
@@ -985,26 +1458,115 @@ async fn oauth_access_token(
             "oauth refresh returned {status}: {value}"
         )));
     }
-    let access = value
-        .get("access_token")
+    Ok(value)
+}
+
+fn openai_account_id(token: &str) -> Option<String> {
+    use base64::Engine;
+    let payload = token.split('.').nth(1)?.trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    claims
+        .get("https://api.openai.com/auth")
+        .and_then(|auth| auth.get("chatgpt_account_id"))
         .and_then(Value::as_str)
-        .ok_or_else(|| BrokerError::unavailable("oauth response has no access_token"))?
+        .or_else(|| claims.get("chatgpt_account_id").and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn persist_oauth_cache(state: &BrokerState) -> Result<(), BrokerError> {
+    let tokens = state
+        .inner()
+        .oauth
+        .lock()
+        .map_err(|_| BrokerError::internal("oauth cache lock poisoned"))?
+        .clone();
+    write_secret_json(
+        &state.inner().oauth_file,
+        &serde_json::to_value(OAuthCacheFile { tokens })
+            .map_err(|error| BrokerError::internal(error.to_string()))?,
+        state.inner().key.as_ref(),
+    )
+    .map_err(|error| BrokerError::internal(error.to_string()))?;
+    Ok(())
+}
+
+fn load_key(path: &Path) -> anyhow::Result<SecretKey> {
+    ensure_private_file(path, "broker encryption key")?;
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .trim()
         .to_owned();
-    let expires_in = value
-        .get("expires_in")
-        .and_then(Value::as_u64)
-        .unwrap_or(3600);
-    if let Ok(mut cache) = state.inner().oauth.lock() {
-        cache.insert(
-            name.to_owned(),
-            CachedToken {
-                access_token: access.clone(),
-                expires_at: Instant::now()
-                    + Duration::from_secs(expires_in.saturating_sub(60).max(30)),
-            },
-        );
+    let bytes = if text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        (0..64)
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&text[index..index + 2], 16))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(&text)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&text))
+            .context("broker encryption key must be hex or base64")?
+    };
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("broker encryption key must be 32 bytes"))
+}
+
+fn read_secret_json(path: &Path, key: Option<&SecretKey>) -> anyhow::Result<Value> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let json = if bytes.starts_with(ENC_MAGIC) {
+        let key = key.ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} is encrypted but broker.encryption_key_file is not set",
+                path.display()
+            )
+        })?;
+        decrypt(&bytes[ENC_MAGIC.len()..], key)?
+    } else {
+        bytes
+    };
+    serde_json::from_slice(&json).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn write_secret_json(path: &Path, value: &Value, key: Option<&SecretKey>) -> anyhow::Result<()> {
+    let json = serde_json::to_vec_pretty(value)?;
+    let bytes = match key {
+        Some(key) => encrypt(&json, key)?,
+        None => json,
+    };
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, bytes).with_context(|| format!("writing {}", temp.display()))?;
+    set_private(&temp)?;
+    std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+fn encrypt(data: &[u8], key: &SecretKey) -> anyhow::Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid key"))?;
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), data)
+        .map_err(|_| anyhow::anyhow!("encrypting broker secret"))?;
+    let mut output = ENC_MAGIC.to_vec();
+    output.extend_from_slice(&nonce);
+    output.extend_from_slice(&ciphertext);
+    Ok(output)
+}
+
+fn decrypt(data: &[u8], key: &SecretKey) -> anyhow::Result<Vec<u8>> {
+    if data.len() < 12 {
+        bail!("encrypted broker secret is truncated");
     }
-    Ok(access)
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid key"))?;
+    cipher
+        .decrypt(Nonce::from_slice(&data[..12]), &data[12..])
+        .map_err(|_| anyhow::anyhow!("decrypting broker secret"))
 }
 
 fn ensure_private_file(path: &Path, label: &str) -> anyhow::Result<()> {
@@ -1044,18 +1606,72 @@ mod tests {
     use kongchi_store::Store;
 
     #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<String>>);
+    struct Captured {
+        authorization: Arc<Mutex<String>>,
+        account_id: Arc<Mutex<String>>,
+        openai_beta: Arc<Mutex<String>>,
+        originator: Arc<Mutex<String>>,
+        refreshes: Arc<Mutex<u32>>,
+    }
 
-    async fn mock_upstream(
-        AxumState(captured): AxumState<Captured>,
-        headers: HeaderMap,
-    ) -> AxumJson<Value> {
-        *captured.0.lock().expect("capture lock") = headers
-            .get(AUTHORIZATION)
+    #[derive(Clone)]
+    struct MockState {
+        captured: Captured,
+        jwt: String,
+    }
+
+    fn capture(headers: &HeaderMap, name: &'static str) -> String {
+        headers
+            .get(name)
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
-            .to_owned();
+            .to_owned()
+    }
+
+    async fn mock_chat(
+        AxumState(state): AxumState<MockState>,
+        headers: HeaderMap,
+    ) -> AxumJson<Value> {
+        *state.captured.authorization.lock().expect("capture lock") =
+            capture(&headers, AUTHORIZATION.as_str());
         AxumJson(json!({ "ok": true }))
+    }
+
+    async fn mock_responses(
+        AxumState(state): AxumState<MockState>,
+        headers: HeaderMap,
+    ) -> AxumJson<Value> {
+        *state.captured.authorization.lock().expect("capture lock") =
+            capture(&headers, AUTHORIZATION.as_str());
+        *state.captured.account_id.lock().expect("capture lock") =
+            capture(&headers, "chatgpt-account-id");
+        *state.captured.openai_beta.lock().expect("capture lock") =
+            capture(&headers, "openai-beta");
+        *state.captured.originator.lock().expect("capture lock") = capture(&headers, "originator");
+        AxumJson(json!({ "ok": true }))
+    }
+
+    async fn mock_token(AxumState(state): AxumState<MockState>) -> AxumJson<Value> {
+        *state.captured.refreshes.lock().expect("capture lock") += 1;
+        AxumJson(json!({
+            "access_token": state.jwt,
+            "refresh_token": "rotated-refresh",
+            "id_token": state.jwt,
+            "expires_in": 3600,
+        }))
+    }
+
+    fn test_jwt() -> String {
+        use base64::Engine;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "https://api.openai.com/auth": { "chatgpt_account_id": "acct-123" }
+            }))
+            .expect("claims"),
+        );
+        format!("{header}.{payload}.sig")
     }
 
     fn write_private(path: &Path, value: &Value) {
@@ -1064,16 +1680,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_injects_credentials_and_enforces_host_policy() {
+    async fn proxy_injects_credentials_openai_oauth_and_enforces_policy() {
         let dir = std::env::temp_dir().join(format!("kongchi-broker-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create dir");
         let hosts_path = dir.join("hosts.json");
         let providers_path = dir.join("providers.json");
+        let oauth_cache_path = dir.join("oauth-cache.json");
 
-        let captured = Captured::default();
+        let jwt = test_jwt();
+        let mock_state = MockState {
+            captured: Captured::default(),
+            jwt: jwt.clone(),
+        };
+        let captured = mock_state.captured.clone();
         let upstream_app = Router::new()
-            .route("/chat/completions", post(mock_upstream))
-            .with_state(captured.clone());
+            .route("/chat/completions", post(mock_chat))
+            .route("/responses", post(mock_responses))
+            .route("/oauth/token", post(mock_token))
+            .with_state(mock_state);
         let upstream_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind upstream");
@@ -1090,8 +1714,8 @@ mod tests {
                         "name": "host-a",
                         "token": "host-token",
                         "enabled": true,
-                        "providers": ["deepseek"],
-                        "models": ["deepseek-flash"]
+                        "providers": ["deepseek", "openai"],
+                        "models": ["deepseek-flash", "gpt-5-codex"]
                     },
                     { "name": "admin", "token": "admin-token", "admin": true }
                 ]
@@ -1106,6 +1730,16 @@ mod tests {
                         "auth": "bearer",
                         "credential": "real-key",
                         "models": ["deepseek-flash"]
+                    },
+                    "openai": {
+                        "upstream": format!("http://{upstream}"),
+                        "auth": "openai-oauth",
+                        "models": ["gpt-5-codex"],
+                        "oauth": {
+                            "token_url": format!("http://{upstream}/oauth/token"),
+                            "client_id": "test-client",
+                            "refresh_token": "initial-refresh"
+                        }
                     }
                 }
             }),
@@ -1121,6 +1755,7 @@ mod tests {
             enabled: true,
             bind: "127.0.0.1:0".into(),
             providers_file: Some(providers_path),
+            oauth_cache_file: Some(oauth_cache_path.clone()),
             hosts_file: Some(hosts_path),
             admin_token: Some("admin-token".into()),
             public_url: Some("http://127.0.0.1".into()),
@@ -1140,7 +1775,69 @@ mod tests {
             .await
             .expect("proxy request");
         assert!(response.status().is_success());
-        assert_eq!(*captured.0.lock().expect("capture lock"), "Bearer real-key");
+        assert_eq!(
+            *captured.authorization.lock().expect("capture lock"),
+            "Bearer real-key"
+        );
+
+        let openai = client
+            .post(format!("{base}/proxy/openai/responses"))
+            .bearer_auth("host-token")
+            .json(&json!({ "model": "gpt-5-codex", "input": [] }))
+            .send()
+            .await
+            .expect("openai oauth request");
+        assert!(openai.status().is_success());
+        assert_eq!(
+            *captured.authorization.lock().expect("capture lock"),
+            format!("Bearer {jwt}")
+        );
+        assert_eq!(
+            *captured.account_id.lock().expect("capture lock"),
+            "acct-123"
+        );
+        assert_eq!(
+            *captured.openai_beta.lock().expect("capture lock"),
+            "responses=experimental"
+        );
+        assert_eq!(
+            *captured.originator.lock().expect("capture lock"),
+            "codex_cli_rs"
+        );
+        assert_eq!(*captured.refreshes.lock().expect("capture lock"), 1);
+
+        let cache: OAuthCacheFile =
+            serde_json::from_str(&std::fs::read_to_string(&oauth_cache_path).expect("oauth cache"))
+                .expect("parse cache");
+        let token = cache.tokens.get("openai").expect("openai token");
+        assert_eq!(token.refresh_token.as_deref(), Some("rotated-refresh"));
+        assert_eq!(token.account_id.as_deref(), Some("acct-123"));
+
+        let _ = client
+            .post(format!("{base}/proxy/openai/responses"))
+            .bearer_auth("host-token")
+            .json(&json!({ "model": "gpt-5-codex", "input": [] }))
+            .send()
+            .await
+            .expect("second openai request");
+        assert_eq!(*captured.refreshes.lock().expect("capture lock"), 1);
+
+        let bad_token = client
+            .post(format!("{base}/proxy/deepseek/chat/completions"))
+            .bearer_auth("bad-token")
+            .json(&json!({ "model": "deepseek-flash" }))
+            .send()
+            .await
+            .expect("bad token");
+        assert_eq!(bad_token.status(), StatusCode::UNAUTHORIZED);
+
+        let non_admin = client
+            .post(format!("{base}/v1/hosts/host-a/disable"))
+            .bearer_auth("host-token")
+            .send()
+            .await
+            .expect("non-admin");
+        assert_eq!(non_admin.status(), StatusCode::FORBIDDEN);
 
         let denied = client
             .post(format!("{base}/proxy/deepseek/chat/completions"))
@@ -1168,6 +1865,46 @@ mod tests {
             .expect("disabled host");
         assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
 
+        let audit = client
+            .get(format!("{base}/v1/requests"))
+            .bearer_auth("admin-token")
+            .send()
+            .await
+            .expect("audit");
+        assert!(audit.status().is_success());
+        let audit: Value = audit.json().await.expect("audit json");
+        assert!(audit["requests"]
+            .as_array()
+            .is_some_and(|requests| !requests.is_empty()));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn encrypts_broker_json() {
+        let dir = std::env::temp_dir().join(format!("kongchi-broker-enc-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let key_path = dir.join("key");
+        std::fs::write(&key_path, "11".repeat(32)).expect("key");
+        set_private(&key_path).expect("chmod key");
+        let source = dir.join("providers.json");
+        let output = dir.join("providers.json.enc");
+        let value = json!({ "providers": { "deepseek": { "upstream": "https://example" } } });
+        std::fs::write(&source, serde_json::to_vec(&value).unwrap()).expect("source");
+        encrypt_file(&source, &key_path, &output).expect("encrypt");
+        let bytes = std::fs::read(&output).expect("read encrypted");
+        assert!(bytes.starts_with(ENC_MAGIC));
+        let key = load_key(&key_path).expect("load key");
+        let decrypted = read_secret_json(&output, Some(&key)).expect("decrypt");
+        assert_eq!(decrypted, value);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -42,6 +42,8 @@ pub enum Command {
     Packet(PacketArgs),
     /// Land a run's branch onto its target branch through the daemon.
     Land(LandArgs),
+    /// Inspect and administer the local credential broker.
+    Broker(BrokerCli),
     /// Manage dedicated OpenCode hosts.
     Host(HostCli),
 }
@@ -181,6 +183,69 @@ pub struct LandArgs {
     /// Kongchi daemon URL; defaults to the configured bind address.
     #[arg(long)]
     pub server: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct BrokerHttpArgs {
+    /// Broker URL; defaults to the configured public URL or bind address.
+    #[arg(long)]
+    pub url: Option<String>,
+    /// Broker admin token; defaults to KONGCHI_BROKER_ADMIN_TOKEN.
+    #[arg(long, env = "KONGCHI_BROKER_ADMIN_TOKEN")]
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct BrokerCli {
+    #[command(subcommand)]
+    pub command: BrokerCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BrokerCommand {
+    /// List hosts and their policy.
+    Hosts(BrokerHttpArgs),
+    /// List providers without credentials.
+    Providers(BrokerHttpArgs),
+    /// List recent proxied requests.
+    Requests(BrokerHttpArgs),
+    /// Disable a host.
+    Disable {
+        #[command(flatten)]
+        http: BrokerHttpArgs,
+        name: String,
+    },
+    /// Enable a host.
+    Enable {
+        #[command(flatten)]
+        http: BrokerHttpArgs,
+        name: String,
+    },
+    /// Rotate a host token.
+    Rotate {
+        #[command(flatten)]
+        http: BrokerHttpArgs,
+        name: String,
+    },
+    /// Replace a host's provider allowlist.
+    SetProviders {
+        #[command(flatten)]
+        http: BrokerHttpArgs,
+        name: String,
+        #[arg(long = "provider")]
+        providers: Vec<String>,
+    },
+    /// Encrypt a broker JSON file with a 32-byte key file.
+    Encrypt {
+        /// Plaintext or previously encrypted broker JSON.
+        file: PathBuf,
+        /// Key file containing 32 bytes as hex or base64.
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Output path; defaults to `<file>.enc`.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]

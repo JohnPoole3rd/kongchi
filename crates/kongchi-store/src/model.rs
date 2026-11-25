@@ -114,6 +114,17 @@ fn default_message_kind() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerRequest {
+    pub id: String,
+    pub host: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub status: i64,
+    pub latency_ms: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrokerLease {
     pub id: String,
     pub host: String,

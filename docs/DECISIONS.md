@@ -69,36 +69,39 @@ stay in the broker.
 
 **Implemented:**
 
-- Proxy routes for bearer, `x-api-key`, and generic OAuth2 providers.
+- Proxy routes for bearer, `x-api-key`, generic OAuth2, and OpenAI OAuth.
+- OpenAI OAuth: Codex client ID/token endpoint, JSON refresh with form fallback,
+  rotated refresh-token persistence, `chatgpt_account_id` JWT extraction, and
+  the required `chatgpt-account-id`, `OpenAI-Beta`, `originator`, and
+  `session_id` headers.
 - Per-host policy: enabled/disabled, provider allowlist, model allowlist.
 - Per-host bearer tokens; admin token or `admin: true` hosts.
-- `GET /v1/hosts`, disable/enable/rotate, provider-allowlist updates, and
-  `GET /v1/providers`.
-- OAuth2 refresh-token exchange with an in-memory access-token cache.
+- Admin endpoints and `kongchi broker` CLI: hosts, providers, requests,
+  disable/enable/rotate, provider allowlist, encrypt.
+- `GET /v1/requests` audit records with host/provider/model/status/latency.
+- Per-host rate limiting.
+- Optional AES-256-GCM encryption for broker JSON, with `kongchi broker
+  encrypt` and an `encryption_key_file`.
 - `kongchi host config --broker-url` writes provider `baseURL` overrides and
-  uses the host token as the OpenCode API key; provider keys are not imported.
+  model entries; provider keys are not imported.
 - Request/response streaming, including SSE; request bodies capped at 32 MB.
-- Legacy lease endpoints (`/v1/lease`, `/v1/leases`) remain for
-  `--broker-lease`.
+- Legacy lease endpoints remain for `--broker-lease`.
 - Loopback-only bind by default; `allow_remote` requires a public URL and TLS
   in front.
 
 **Still open:**
 
-1. **Provider-specific OAuth adapters.** Generic OAuth2 refresh covers standard
-   providers; GitHub Copilot and other token-exchange flows may need adapters.
-2. **Credential storage.** Provider secrets live in a `0600` JSON file. Add
-   OS-keyring or encrypted-at-rest storage and memory hygiene.
-3. **Admin CLI.** Host token creation/rotation, provider policy, and lease
-   inspection are currently HTTP/JSON-file operations.
-4. **Transport hardening.** Unix socket or mTLS for multi-machine use; TLS
-   termination is not built in.
-5. **Rate limits and abuse controls.** Per-host request/rate limits and
-   per-provider quotas.
-6. **Broker red-team.** Token brute force, policy bypass, header smuggling,
-   SSRF/path handling, and OAuth refresh abuse.
-7. **Audit coverage.** Lease records exist; proxy requests are not yet recorded
-   with host/provider/model identity.
+1. **Provider-specific OAuth adapters beyond OpenAI.** GitHub Copilot and other
+   token-exchange flows may need adapters.
+2. **OS keyring.** AES-GCM covers encryption at rest; a keyring-backed key and
+   process memory hygiene are still future work.
+3. **mTLS and Unix sockets.** Built-in TLS is implemented via
+   `tls_cert_file`/`tls_key_file`; client-certificate mTLS and Unix sockets
+   remain.
+4. **Broker red-team.** Token brute force, policy bypass, header smuggling,
+   OAuth refresh abuse, and SSRF/path handling need a dedicated adversarial
+   pass.
+5. **Per-provider quotas.** Rate limits are per host only.
 
 **Decision:** proxy mode is the direction. Use the legacy lease mode only as a
 compatibility fallback.

@@ -1,0 +1,93 @@
+use std::process::ExitCode;
+
+use anyhow::{bail, Context};
+use kongchi_core::{KongchiConfig, Paths};
+use serde_json::{json, Value};
+
+use crate::cli::{BrokerCli, BrokerCommand, BrokerHttpArgs};
+
+pub async fn run(cli: BrokerCli) -> anyhow::Result<ExitCode> {
+    let (http, method, path, body) = match cli.command {
+        BrokerCommand::Encrypt {
+            file,
+            key_file,
+            output,
+        } => {
+            let output = output.unwrap_or_else(|| file.with_extension("json.enc"));
+            crate::broker::encrypt_file(&file, &key_file, &output)?;
+            println!("encrypted: {}", output.display());
+            return Ok(ExitCode::SUCCESS);
+        }
+        BrokerCommand::Hosts(http) => (http, reqwest::Method::GET, "/v1/hosts".to_owned(), None),
+        BrokerCommand::Providers(http) => {
+            (http, reqwest::Method::GET, "/v1/providers".to_owned(), None)
+        }
+        BrokerCommand::Requests(http) => {
+            (http, reqwest::Method::GET, "/v1/requests".to_owned(), None)
+        }
+        BrokerCommand::Disable { http, name } => (
+            http,
+            reqwest::Method::POST,
+            format!("/v1/hosts/{name}/disable"),
+            None,
+        ),
+        BrokerCommand::Enable { http, name } => (
+            http,
+            reqwest::Method::POST,
+            format!("/v1/hosts/{name}/enable"),
+            None,
+        ),
+        BrokerCommand::Rotate { http, name } => (
+            http,
+            reqwest::Method::POST,
+            format!("/v1/hosts/{name}/rotate"),
+            None,
+        ),
+        BrokerCommand::SetProviders {
+            http,
+            name,
+            providers,
+        } => (
+            http,
+            reqwest::Method::POST,
+            format!("/v1/hosts/{name}/providers"),
+            Some(json!({ "providers": providers })),
+        ),
+    };
+    let (base, token) = endpoint(http)?;
+    let mut request = reqwest::Client::new()
+        .request(method, format!("{base}{path}"))
+        .bearer_auth(token);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("{base}{path}"))?;
+    let status = response.status();
+    let value: Value = response.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        bail!("broker request failed ({status}): {value}");
+    }
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn endpoint(http: BrokerHttpArgs) -> anyhow::Result<(String, String)> {
+    let paths = Paths::discover();
+    let config_path = paths.config_file();
+    let (config, _) = KongchiConfig::load_or_default(&config_path)
+        .with_context(|| format!("reading {}", config_path.display()))?;
+    let url = http.url.unwrap_or_else(|| {
+        config
+            .broker
+            .public_url
+            .clone()
+            .unwrap_or_else(|| format!("http://{}", config.broker.bind))
+    });
+    let token = http
+        .token
+        .context("broker admin token is required (--token or KONGCHI_BROKER_ADMIN_TOKEN)")?;
+    Ok((url.trim_end_matches('/').to_owned(), token))
+}

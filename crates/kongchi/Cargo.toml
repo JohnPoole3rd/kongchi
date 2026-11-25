@@ -10,8 +10,11 @@ name = "kongchi"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+axum-server.workspace = true
+base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 kongchi-core = { path = "../kongchi-core" }

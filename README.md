@@ -96,10 +96,16 @@ Enable the broker in the daemon config:
 enabled = true
 bind = "127.0.0.1:8788"
 providers_file = "/home/john/.config/kongchi/broker-providers.json"
+oauth_cache_file = "/home/john/.config/kongchi/broker-oauth-cache.json"
+encryption_key_file = "/home/john/.config/kongchi/broker.key"
 hosts_file = "/home/john/.config/kongchi/broker-hosts.json"
 admin_token = "replace-with-a-random-admin-token"
 public_url = "http://127.0.0.1:8788"
 allow_remote = false
+rate_limit_per_minute = 120
+# Optional built-in TLS:
+# tls_cert_file = "/home/john/.config/kongchi/broker.crt"
+# tls_key_file = "/home/john/.config/kongchi/broker.key"
 ```
 
 `broker-providers.json` defines the real upstreams and credentials:
@@ -107,9 +113,31 @@ allow_remote = false
 {"providers":{
   "deepseek":{"upstream":"https://api.deepseek.com","auth":"bearer","credential":"sk-...","models":["deepseek-flash"]},
   "anthropic":{"upstream":"https://api.anthropic.com/v1","auth":"x-api-key","credential":"sk-ant-..."},
+  "openai":{
+    "upstream":"https://chatgpt.com/backend-api/codex",
+    "auth":"openai-oauth",
+    "models":["gpt-5-codex"],
+    "oauth":{
+      "token_url":"https://auth.openai.com/oauth/token",
+      "client_id":"app_EMoamEEZ73f0CkXaXp7hrann",
+      "refresh_token":"...",
+      "scope":"openid profile email"
+    }
+  },
   "oauth-provider":{"upstream":"https://api.example.com/v1","auth":"oauth","oauth":{"token_url":"https://auth.example.com/token","client_id":"...","client_secret":"...","refresh_token":"...","auth_style":"body"}}
 }}
 ```
+
+OpenAI OAuth is handled explicitly: the broker refreshes with the Codex client ID and scope, persists the rotated refresh token in `broker-oauth-cache.json`, extracts `chatgpt_account_id` from the access/id token JWT, and injects `Authorization`, `chatgpt-account-id`, `OpenAI-Beta: responses=experimental`, `originator`, and `session_id` on every request. The upstream must be `https://chatgpt.com/backend-api/codex`; the host config supplies `/responses` as the path.
+
+Enable encryption by creating a `0600` key file with 32 bytes of hex or base64 and running:
+
+```sh
+kongchi broker encrypt /home/john/.config/kongchi/broker-providers.json \
+  --key-file /home/john/.config/kongchi/broker.key
+```
+
+Then point `providers_file` at the encrypted output. Broker writes (host policy and OAuth cache) are encrypted too when `encryption_key_file` is set.
 
 `broker-hosts.json` defines host tokens and policy:
 ```json
@@ -129,12 +157,28 @@ The proxy checks host enabled state, provider allowlist, and model allowlist on 
 - `POST /v1/hosts/{name}/rotate`
 - `POST /v1/hosts/{name}/providers`
 - `GET /v1/providers`
+- `GET /v1/requests`
 
-They require `admin_token` or a host marked `admin: true`. Disabling or rotating a host takes effect on the next request.
+They require `admin_token` or a host marked `admin: true`. Disabling or rotating a host takes effect on the next request. Every proxied request is recorded with host, provider, model, status, and latency.
+
+Admin CLI:
+
+```sh
+export KONGCHI_BROKER_ADMIN_TOKEN=...
+kongchi broker hosts
+kongchi broker providers
+kongchi broker requests
+kongchi broker disable host-a
+kongchi broker enable host-a
+kongchi broker rotate host-a
+kongchi broker set-providers host-a --provider deepseek
+```
+
+`rate_limit_per_minute` applies per host; `0` disables it.
 
 The old token-vending flow is still available with `--broker-lease` and `credentials_file`. It is kept for compatibility; proxy mode is the default.
 
-The broker refuses a non-loopback bind unless `allow_remote = true` and a public URL are set. Put TLS in front before using that mode. `--auth-from-default` remains a development fallback that copies credentials from the trusted default profile.
+The broker refuses a non-loopback bind unless `allow_remote = true` and a public URL are set. For remote use, set `tls_cert_file`/`tls_key_file` and an `https://` public URL. Client-certificate mTLS and Unix sockets are not built in yet; terminate mTLS in front if needed. `--auth-from-default` remains a development fallback that copies credentials from the trusted default profile.
 
 Dispatch a task to a running host:
 
@@ -300,7 +344,7 @@ The Basic-auth password comes from `OPENCODE_PASSWORD` or `~/.config/opencode/se
 Two deliberate follow-ups are documented in [`docs/FUTURE.md`](docs/FUTURE.md):
 
 - **Deferred: remove the NixOS requirement from the sandbox**: Kongchi is NixOS-only for now; a generic read-only Linux base tree is documented for later.
-- **Broker hardening**: provider-specific OAuth adapters, encrypted-at-rest credential storage, and Unix-socket/mTLS transport.
+- **Broker hardening**: provider-specific OAuth adapters beyond OpenAI, OS-keyring-backed keys, and client-cert mTLS or Unix-socket transport. Built-in TLS is already supported.
 
 Confirmed decisions and the remaining open questions are tracked in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 

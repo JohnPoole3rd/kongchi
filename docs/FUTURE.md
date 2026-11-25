@@ -57,14 +57,17 @@ temporary export. Credentials therefore live in each host profile.
 all OpenCode instances. See [`docs/DECISIONS.md`](DECISIONS.md).
 
 **Implemented:** provider API proxy at `/proxy/<provider>` with bearer,
-`x-api-key`, and generic OAuth2 auth; per-host provider/model policy;
-enable/disable/rotate host tokens; provider allowlist updates; streaming;
-host config writes `baseURL` overrides instead of importing provider keys;
-legacy lease endpoints remain.
+`x-api-key`, generic OAuth2, and OpenAI OAuth (Codex client, rotated refresh
+tokens, account ID, required headers); per-host provider/model policy;
+enable/disable/rotate host tokens; provider allowlist updates; admin CLI;
+per-request audit; per-host rate limits; optional AES-256-GCM encryption;
+streaming; host config writes `baseURL` overrides instead of importing
+provider keys; legacy lease endpoints remain.
 
-**Still open:** provider-specific OAuth adapters (for example Copilot token
-exchange), encrypted-at-rest credential storage, an admin CLI, Unix-socket/mTLS
-transport, per-host rate limits, per-request audit, and a broker red-team pass.
+**Still open:** provider-specific OAuth adapters beyond OpenAI (for example
+Copilot token exchange), OS-keyring-backed keys and memory hygiene, client-cert
+mTLS or Unix-socket transport (TLS server is built in), per-provider quotas,
+and a dedicated broker red-team pass.
 
 Design goals:
 

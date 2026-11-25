@@ -211,15 +211,24 @@ async fn configure_broker_proxy(config: &mut Value, url: &str, token: &str) -> a
         let Some(base_url) = provider.get("base_url").and_then(Value::as_str) else {
             continue;
         };
-        provider_config.insert(
-            id.to_owned(),
-            json!({
-                "options": {
-                    "baseURL": base_url,
-                    "apiKey": token,
+        let mut entry = json!({
+            "options": {
+                "baseURL": base_url,
+                "apiKey": token,
+            }
+        });
+        if let Some(models) = provider.get("models").and_then(Value::as_array) {
+            let mut model_map = serde_json::Map::new();
+            for model in models {
+                if let Some(id) = model.as_str() {
+                    model_map.insert(id.to_owned(), json!({ "name": id }));
                 }
-            }),
-        );
+            }
+            if !model_map.is_empty() {
+                entry["models"] = Value::Object(model_map);
+            }
+        }
+        provider_config.insert(id.to_owned(), entry);
     }
     if provider_config.is_empty() {
         bail!("broker did not return any allowed providers for this host");

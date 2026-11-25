@@ -157,6 +157,14 @@ pub struct BrokerConfig {
     pub credentials_file: Option<PathBuf>,
     /// Proxy providers: upstream URL, auth style, credential/OAuth data.
     pub providers_file: Option<PathBuf>,
+    /// Rotated OAuth tokens and account IDs, mode 0600.
+    pub oauth_cache_file: Option<PathBuf>,
+    /// Optional 32-byte key file (hex or base64) used to encrypt broker JSON.
+    pub encryption_key_file: Option<PathBuf>,
+    /// Optional PEM certificate for broker TLS.
+    pub tls_cert_file: Option<PathBuf>,
+    /// Optional PEM private key for broker TLS.
+    pub tls_key_file: Option<PathBuf>,
     /// Host tokens and policies, mode 0600.
     pub hosts_file: Option<PathBuf>,
     /// Optional admin token for host revocation/rotation endpoints.
@@ -167,6 +175,8 @@ pub struct BrokerConfig {
     pub allow_remote: bool,
     /// Lease lifetime recorded for audit and refresh guidance.
     pub lease_secs: u64,
+    /// Per-host proxy request limit per minute. Zero disables the limit.
+    pub rate_limit_per_minute: u32,
 }
 
 impl Default for BrokerConfig {
@@ -176,11 +186,16 @@ impl Default for BrokerConfig {
             bind: "127.0.0.1:8788".into(),
             credentials_file: None,
             providers_file: None,
+            oauth_cache_file: None,
+            encryption_key_file: None,
+            tls_cert_file: None,
+            tls_key_file: None,
             hosts_file: None,
             admin_token: None,
             public_url: None,
             allow_remote: false,
             lease_secs: 3600,
+            rate_limit_per_minute: 0,
         }
     }
 }
