@@ -56,13 +56,15 @@ temporary export. Credentials therefore live in each host profile.
 **Decision:** the broker is a local part of Kongchi that handles requests from
 all OpenCode instances. See [`docs/DECISIONS.md`](DECISIONS.md).
 
-**Implemented (v1):** token vending over loopback HTTP with per-host bearer
-tokens, lease audit/revocation records, and `kongchi host config --broker-url`
-import. `--auth-from-default` is a development fallback.
+**Implemented:** provider API proxy at `/proxy/<provider>` with bearer,
+`x-api-key`, and generic OAuth2 auth; per-host provider/model policy;
+enable/disable/rotate host tokens; provider allowlist updates; streaming;
+host config writes `baseURL` overrides instead of importing provider keys;
+legacy lease endpoints remain.
 
-**Still open:** an API-proxy mode that keeps provider keys inside the broker
-(needed for effective revocation and multi-machine/untrusted hosts), broker-side
-OAuth refresh, and Unix-socket/mTLS transport.
+**Still open:** provider-specific OAuth adapters (for example Copilot token
+exchange), encrypted-at-rest credential storage, an admin CLI, Unix-socket/mTLS
+transport, per-host rate limits, per-request audit, and a broker red-team pass.
 
 Design goals:
 

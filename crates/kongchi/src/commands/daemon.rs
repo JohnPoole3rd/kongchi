@@ -5,12 +5,12 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use kongchi_core::{BrokerConfig, KongchiConfig, Paths};
+use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
 use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_opencode::{Endpoint, OpencodeClient};
@@ -60,8 +60,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     );
 
     if config.broker.enabled {
-        let broker = BrokerState::load(&config.broker, &paths, store.clone())?;
-        spawn_broker(broker, &config.broker.bind).await?;
+        crate::broker::spawn(&config.broker, &paths, store.clone()).await?;
     }
 
     let mcp = match (args.mcp_root, args.mcp_token) {
@@ -122,194 +121,6 @@ struct McpContext {
     workspaces: McpWorkspaces,
     default_workspace: Workspace,
     token: String,
-}
-
-#[derive(Clone)]
-struct BrokerState {
-    credentials: Arc<Value>,
-    hosts: Arc<std::collections::HashMap<String, String>>,
-    store: Arc<Store>,
-    lease_secs: u64,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct BrokerHostsFile {
-    hosts: Vec<BrokerHost>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct BrokerHost {
-    name: String,
-    token: String,
-}
-
-#[derive(Debug, Default, serde::Deserialize)]
-struct BrokerLeaseRequest {
-    #[serde(default)]
-    run_id: Option<String>,
-    #[serde(default)]
-    task_id: Option<String>,
-}
-
-impl BrokerState {
-    fn load(config: &BrokerConfig, paths: &Paths, store: Arc<Store>) -> anyhow::Result<Self> {
-        let credentials_path = config
-            .credentials_file
-            .clone()
-            .unwrap_or_else(|| paths.config_dir.join("broker-credentials.json"));
-        let hosts_path = config
-            .hosts_file
-            .clone()
-            .unwrap_or_else(|| paths.config_dir.join("broker-hosts.json"));
-        ensure_private_file(&credentials_path, "broker credentials")?;
-        ensure_private_file(&hosts_path, "broker hosts")?;
-
-        let credentials: Value = serde_json::from_str(
-            &std::fs::read_to_string(&credentials_path)
-                .with_context(|| format!("reading {}", credentials_path.display()))?,
-        )
-        .with_context(|| format!("parsing {}", credentials_path.display()))?;
-        if credentials
-            .as_array()
-            .map(|entries| entries.is_empty())
-            .unwrap_or(true)
-        {
-            anyhow::bail!(
-                "{} must contain a non-empty credential array",
-                credentials_path.display()
-            );
-        }
-
-        let hosts: BrokerHostsFile = serde_json::from_str(
-            &std::fs::read_to_string(&hosts_path)
-                .with_context(|| format!("reading {}", hosts_path.display()))?,
-        )
-        .with_context(|| format!("parsing {}", hosts_path.display()))?;
-        let mut map = std::collections::HashMap::new();
-        for host in hosts.hosts {
-            if host.token.trim().is_empty() {
-                continue;
-            }
-            map.insert(host.token, host.name);
-        }
-        if map.is_empty() {
-            anyhow::bail!("{} contains no host tokens", hosts_path.display());
-        }
-
-        Ok(Self {
-            credentials: Arc::new(credentials),
-            hosts: Arc::new(map),
-            store,
-            lease_secs: config.lease_secs.max(60),
-        })
-    }
-}
-
-fn ensure_private_file(path: &std::path::Path, label: &str) -> anyhow::Result<()> {
-    let metadata =
-        std::fs::metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            anyhow::bail!(
-                "{label} {} must not be readable by group or other (expected 0600)",
-                path.display()
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn spawn_broker(state: BrokerState, bind: &str) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(bind)
-        .await
-        .with_context(|| format!("binding credential broker {bind}"))?;
-    let local = listener.local_addr().context("reading broker address")?;
-    tracing::info!(address = %local, "credential broker listening");
-    tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, broker_app(state)).await {
-            tracing::error!(error = %error, "credential broker stopped");
-        }
-    });
-    Ok(())
-}
-
-fn broker_app(state: BrokerState) -> Router {
-    Router::new()
-        .route("/v1/health", get(broker_health))
-        .route("/v1/lease", post(issue_broker_lease))
-        .route("/v1/leases", get(list_broker_leases))
-        .route("/v1/leases/{id}", delete(revoke_broker_lease))
-        .with_state(state)
-}
-
-async fn broker_health() -> Json<Value> {
-    Json(json!({ "status": "ok" }))
-}
-
-fn broker_host(headers: &HeaderMap, state: &BrokerState) -> Result<String, ApiError> {
-    let token = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or_else(|| ApiError::unauthorized("missing broker token"))?;
-    state
-        .hosts
-        .get(token)
-        .cloned()
-        .ok_or_else(|| ApiError::unauthorized("invalid broker token"))
-}
-
-async fn issue_broker_lease(
-    State(state): State<BrokerState>,
-    headers: HeaderMap,
-    Json(body): Json<BrokerLeaseRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let host = broker_host(&headers, &state)?;
-    let expires_at =
-        (chrono::Utc::now() + chrono::Duration::seconds(state.lease_secs as i64)).to_rfc3339();
-    let lease = state.store.create_broker_lease(
-        &host,
-        body.run_id.as_deref(),
-        body.task_id.as_deref(),
-        &expires_at,
-    )?;
-    Ok(Json(json!({
-        "lease_id": lease.id,
-        "host": host,
-        "issued_at": lease.issued_at,
-        "expires_at": lease.expires_at,
-        "credentials": state.credentials.as_ref(),
-    })))
-}
-
-async fn list_broker_leases(
-    State(state): State<BrokerState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
-    let host = broker_host(&headers, &state)?;
-    let leases: Vec<_> = state
-        .store
-        .list_broker_leases(200)?
-        .into_iter()
-        .filter(|lease| lease.host == host)
-        .collect();
-    Ok(Json(json!({ "leases": leases })))
-}
-
-async fn revoke_broker_lease(
-    State(state): State<BrokerState>,
-    AxumPath(id): AxumPath<String>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
-    let host = broker_host(&headers, &state)?;
-    if !state.store.revoke_broker_lease(&id, &host)? {
-        return Err(ApiError::not_found(format!(
-            "broker lease {id} not found or already revoked"
-        )));
-    }
-    Ok(Json(json!({ "revoked": id })))
 }
 
 fn app(state: AppState, mcp: Option<McpContext>) -> Router {
@@ -2417,14 +2228,6 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             code: "not_found",
-            message: message.into(),
-        }
-    }
-
-    fn unauthorized(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            code: "unauthorized",
             message: message.into(),
         }
     }

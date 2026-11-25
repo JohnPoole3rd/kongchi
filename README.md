@@ -87,7 +87,7 @@ cargo run -- host config --dir /tmp/kongchi-host \
   --model-reviewer deepseek/deepseek-flash
 ```
 
-That writes an isolated OpenCode config, role agents, an empty location, and a state directory, fetches a credential lease from the local Kongchi broker, imports it into the host profile, and prints the exact `opencode serve` command.
+That writes an isolated OpenCode config, role agents, an empty location, and a state directory. It asks the broker for this host's allowed providers, writes `baseURL` overrides pointing at `/proxy/<provider>`, uses the host token as the OpenCode API key, and prints the exact `opencode serve` command. Provider keys stay in the broker.
 
 Enable the broker in the daemon config:
 
@@ -95,20 +95,46 @@ Enable the broker in the daemon config:
 [broker]
 enabled = true
 bind = "127.0.0.1:8788"
-credentials_file = "/home/john/.config/kongchi/broker-credentials.json"
+providers_file = "/home/john/.config/kongchi/broker-providers.json"
 hosts_file = "/home/john/.config/kongchi/broker-hosts.json"
-lease_secs = 3600
+admin_token = "replace-with-a-random-admin-token"
+public_url = "http://127.0.0.1:8788"
+allow_remote = false
 ```
 
-`broker-credentials.json` is the `opencode auth export` array; `broker-hosts.json` maps host tokens to names:
-
+`broker-providers.json` defines the real upstreams and credentials:
 ```json
-{"hosts":[{"name":"host-a","token":"..."}]}
+{"providers":{
+  "deepseek":{"upstream":"https://api.deepseek.com","auth":"bearer","credential":"sk-...","models":["deepseek-flash"]},
+  "anthropic":{"upstream":"https://api.anthropic.com/v1","auth":"x-api-key","credential":"sk-ant-..."},
+  "oauth-provider":{"upstream":"https://api.example.com/v1","auth":"oauth","oauth":{"token_url":"https://auth.example.com/token","client_id":"...","client_secret":"...","refresh_token":"...","auth_style":"body"}}
+}}
 ```
 
-Both files must be mode `0600`. Hosts request `POST /v1/lease` with their token, list their leases with `GET /v1/leases`, and revoke with `DELETE /v1/leases/{id}`. This is token vending: the broker is the central source and audit point, but provider keys are still materialized in a host profile for static-key providers. An API-proxy mode that keeps keys inside the broker is the next broker step.
+`broker-hosts.json` defines host tokens and policy:
+```json
+{"hosts":[
+  {"name":"host-a","token":"...","enabled":true,"providers":["deepseek"],"models":["deepseek-flash"]},
+  {"name":"admin","token":"...","admin":true}
+]}
+```
 
-`--auth-from-default` remains a development fallback that copies credentials from the trusted default profile.
+Both files must be mode `0600`. In proxy mode, `kongchi host config --broker-url ... --broker-token ...` writes `provider.<id>.options.baseURL` pointing at `/proxy/<provider>` and uses the host token as the OpenCode API key. The real provider key never enters the host profile.
+
+The proxy checks host enabled state, provider allowlist, and model allowlist on every request, injects the real credential (or a refreshed OAuth2 access token), and streams the response. Admin endpoints:
+
+- `GET /v1/hosts`
+- `POST /v1/hosts/{name}/disable`
+- `POST /v1/hosts/{name}/enable`
+- `POST /v1/hosts/{name}/rotate`
+- `POST /v1/hosts/{name}/providers`
+- `GET /v1/providers`
+
+They require `admin_token` or a host marked `admin: true`. Disabling or rotating a host takes effect on the next request.
+
+The old token-vending flow is still available with `--broker-lease` and `credentials_file`. It is kept for compatibility; proxy mode is the default.
+
+The broker refuses a non-loopback bind unless `allow_remote = true` and a public URL are set. Put TLS in front before using that mode. `--auth-from-default` remains a development fallback that copies credentials from the trusted default profile.
 
 Dispatch a task to a running host:
 
@@ -274,7 +300,7 @@ The Basic-auth password comes from `OPENCODE_PASSWORD` or `~/.config/opencode/se
 Two deliberate follow-ups are documented in [`docs/FUTURE.md`](docs/FUTURE.md):
 
 - **Deferred: remove the NixOS requirement from the sandbox**: Kongchi is NixOS-only for now; a generic read-only Linux base tree is documented for later.
-- **Central provider key / OAuth broker**: replace per-host credential copying with short-lived, host-scoped credentials and an audit trail.
+- **Broker hardening**: provider-specific OAuth adapters, encrypted-at-rest credential storage, and Unix-socket/mTLS transport.
 
 Confirmed decisions and the remaining open questions are tracked in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 

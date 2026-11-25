@@ -215,6 +215,9 @@ pub struct HostConfigArgs {
     /// Host token for the Kongchi broker.
     #[arg(long, env = "KONGCHI_BROKER_TOKEN")]
     pub broker_token: Option<String>,
+    /// Use the legacy lease import instead of pointing providers at the proxy.
+    #[arg(long)]
+    pub broker_lease: bool,
     /// Model for the implementer agent.
     #[arg(long, default_value = "deepseek/deepseek-flash")]
     pub model_implementer: Option<String>,

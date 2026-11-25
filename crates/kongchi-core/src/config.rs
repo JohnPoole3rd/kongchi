@@ -153,9 +153,18 @@ pub struct BrokerConfig {
     /// Broker listen address. Keep it on loopback or a private socket.
     pub bind: String,
     /// Credentials in the `opencode auth export` array format, mode 0600.
+    /// Used for legacy lease mode when no providers file is configured.
     pub credentials_file: Option<PathBuf>,
-    /// Host tokens: `{"hosts":[{"name":"...","token":"..."}]}`, mode 0600.
+    /// Proxy providers: upstream URL, auth style, credential/OAuth data.
+    pub providers_file: Option<PathBuf>,
+    /// Host tokens and policies, mode 0600.
     pub hosts_file: Option<PathBuf>,
+    /// Optional admin token for host revocation/rotation endpoints.
+    pub admin_token: Option<String>,
+    /// Public broker URL written into host configs; defaults to `http://<bind>`.
+    pub public_url: Option<String>,
+    /// Allow a non-loopback bind. Requires host/admin tokens and TLS in front.
+    pub allow_remote: bool,
     /// Lease lifetime recorded for audit and refresh guidance.
     pub lease_secs: u64,
 }
@@ -166,7 +175,11 @@ impl Default for BrokerConfig {
             enabled: false,
             bind: "127.0.0.1:8788".into(),
             credentials_file: None,
+            providers_file: None,
             hosts_file: None,
+            admin_token: None,
+            public_url: None,
+            allow_remote: false,
             lease_secs: 3600,
         }
     }

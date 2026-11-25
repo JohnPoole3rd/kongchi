@@ -61,33 +61,44 @@ integrator agents were removed from the generated host config. If flaky checks
 become a real problem, a verifier adjudicator can be added later; it would not
 own the check execution.
 
-## Broker design details still to decide
+## Broker
 
-The broker is confirmed as a local part of Kongchi.
+The broker is a local part of Kongchi and is a **provider API proxy**. All
+OpenCode providers point at `/proxy/<provider>`; the real provider credentials
+stay in the broker.
 
-**Implemented (v1):**
+**Implemented:**
 
-- **Token vending.** The daemon serves `POST /v1/lease`; `kongchi host config
-  --broker-url ... --broker-token ...` fetches a credential bundle and imports
-  it into the host profile.
-- **Per-host bearer tokens** from `broker-hosts.json`.
-- **Audit and revocation records** in `broker_leases`: host, optional run/task,
-  issued/expires timestamps, and revocation.
-- **Offline behavior:** host generation fails if the broker is unreachable.
-- Credential and host files must be `0600`.
+- Proxy routes for bearer, `x-api-key`, and generic OAuth2 providers.
+- Per-host policy: enabled/disabled, provider allowlist, model allowlist.
+- Per-host bearer tokens; admin token or `admin: true` hosts.
+- `GET /v1/hosts`, disable/enable/rotate, provider-allowlist updates, and
+  `GET /v1/providers`.
+- OAuth2 refresh-token exchange with an in-memory access-token cache.
+- `kongchi host config --broker-url` writes provider `baseURL` overrides and
+  uses the host token as the OpenCode API key; provider keys are not imported.
+- Request/response streaming, including SSE; request bodies capped at 32 MB.
+- Legacy lease endpoints (`/v1/lease`, `/v1/leases`) remain for
+  `--broker-lease`.
+- Loopback-only bind by default; `allow_remote` requires a public URL and TLS
+  in front.
 
 **Still open:**
 
-1. **API proxy mode.** For static-key providers the keys are still materialized
-   in a host profile. An API proxy would keep keys inside the broker; it needs
-   provider-specific base URLs, streaming, auth, and TLS work.
-2. **OAuth refresh in the broker.** The v1 broker hands out the stored
-   credential bundle; it does not yet own OAuth refresh cycles.
-3. **Transport hardening.** v1 listens on loopback TCP with bearer tokens. A
-   Unix socket or mTLS is the next step if hosts move to other machines.
-4. **Lease enforcement.** The lease is audit metadata; revoking it records the
-   revocation but cannot claw back a static key already imported into a host.
-   The API proxy is what makes revocation effective.
+1. **Provider-specific OAuth adapters.** Generic OAuth2 refresh covers standard
+   providers; GitHub Copilot and other token-exchange flows may need adapters.
+2. **Credential storage.** Provider secrets live in a `0600` JSON file. Add
+   OS-keyring or encrypted-at-rest storage and memory hygiene.
+3. **Admin CLI.** Host token creation/rotation, provider policy, and lease
+   inspection are currently HTTP/JSON-file operations.
+4. **Transport hardening.** Unix socket or mTLS for multi-machine use; TLS
+   termination is not built in.
+5. **Rate limits and abuse controls.** Per-host request/rate limits and
+   per-provider quotas.
+6. **Broker red-team.** Token brute force, policy bypass, header smuggling,
+   SSRF/path handling, and OAuth refresh abuse.
+7. **Audit coverage.** Lease records exist; proxy requests are not yet recorded
+   with host/provider/model identity.
 
-**Recommendation:** use v1 for the current single-host setup; build the API proxy
-before multi-machine or untrusted-host deployment.
+**Decision:** proxy mode is the direction. Use the legacy lease mode only as a
+compatibility fallback.

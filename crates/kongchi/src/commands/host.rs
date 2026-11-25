@@ -37,7 +37,7 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     }
 
     let password = Uuid::new_v4().simple().to_string();
-    let config = json!({
+    let mut config = json!({
         "$schema": "https://opencode.ai/config.json",
         "shell": "/bin/false",
         "plugins": [],
@@ -59,9 +59,6 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
             }
         }
     });
-    std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)
-        .with_context(|| format!("writing {}", config_path.display()))?;
-    set_mode(&config_path, 0o600)?;
 
     let models = Models {
         implementer: args.model_implementer,
@@ -92,11 +89,19 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
             .broker_token
             .as_deref()
             .context("--broker-url requires --broker-token or KONGCHI_BROKER_TOKEN")?;
-        let lease = import_broker_auth(&dir, url, token).await?;
-        println!("auth:        imported from broker lease {lease}");
+        if args.broker_lease {
+            let lease = import_broker_auth(&dir, url, token).await?;
+            println!("auth:        imported from broker lease {lease}");
+        } else {
+            configure_broker_proxy(&mut config, url, token).await?;
+            println!("auth:        provider proxy via {url}");
+        }
     } else if args.auth_from_default {
         import_default_auth(&dir)?;
     }
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)
+        .with_context(|| format!("writing {}", config_path.display()))?;
+    set_mode(&config_path, 0o600)?;
 
     println!("host config: {}", config_path.display());
     println!("agents:      {}", agents_dir.display());
@@ -179,6 +184,48 @@ async fn import_broker_auth(dir: &Path, url: &str, token: &str) -> anyhow::Resul
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_owned())
+}
+
+async fn configure_broker_proxy(config: &mut Value, url: &str, token: &str) -> anyhow::Result<()> {
+    let endpoint = format!("{}/v1/host", url.trim_end_matches('/'));
+    let response = reqwest::Client::new()
+        .get(&endpoint)
+        .bearer_auth(token)
+        .send()
+        .await
+        .with_context(|| format!("GET {endpoint}"))?;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        bail!("broker host config failed ({status}): {body}");
+    }
+    let providers = body
+        .get("providers")
+        .and_then(Value::as_array)
+        .context("broker response has no providers")?;
+    let mut provider_config = serde_json::Map::new();
+    for provider in providers {
+        let Some(id) = provider.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(base_url) = provider.get("base_url").and_then(Value::as_str) else {
+            continue;
+        };
+        provider_config.insert(
+            id.to_owned(),
+            json!({
+                "options": {
+                    "baseURL": base_url,
+                    "apiKey": token,
+                }
+            }),
+        );
+    }
+    if provider_config.is_empty() {
+        bail!("broker did not return any allowed providers for this host");
+    }
+    config["provider"] = Value::Object(provider_config);
+    Ok(())
 }
 
 fn import_auth_payload(dir: &Path, payload: &Value) -> anyhow::Result<()> {
