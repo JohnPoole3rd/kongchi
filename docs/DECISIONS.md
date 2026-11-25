@@ -17,6 +17,7 @@ Status of the product and architecture decisions discussed for Kongchi.
 | 9 | **Concurrency** | Measure actual usage before raising the default above 4. Scale per host after measurement. |
 | 10 | **License** | GPL-3.0-or-later. Already set in `Cargo.toml` and `LICENSE`. |
 | 11 | **Data retention** | Keep local run/task/evidence/review/message records and landing records indefinitely by default. Do not auto-delete. Add an explicit `kongchi prune` later if privacy requirements demand it. Secrets are never stored by Kongchi; auth exports are deleted after import. |
+| 12 | **Single machine for now** | No multi-machine deployment is planned. The broker defaults to loopback HTTP; TLS, mTLS, and Unix-socket transport stay built in but unused. Revisiting this needs a new decision. |
 
 ## Landing and controller notes
 
