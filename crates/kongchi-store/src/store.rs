@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
-use crate::model::{NewRun, NewTask, Run, Task};
+use crate::model::{NewRun, NewTask, Run, Task, Worktree};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -40,6 +40,20 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 CREATE INDEX IF NOT EXISTS tasks_run_idx ON tasks(run_id, state);
+
+CREATE TABLE IF NOT EXISTS worktrees (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base_sha TEXT,
+    head_sha TEXT,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    removed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS worktrees_task_idx ON worktrees(task_id);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,6 +202,43 @@ impl Store {
         .map_err(StoreError::from)
     }
 
+    pub fn create_worktree_record(
+        &self,
+        task_id: &str,
+        path: &str,
+        branch: &str,
+        base_sha: Option<&str>,
+    ) -> Result<Worktree> {
+        let id = format!("wt_{}", Uuid::new_v4().simple());
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO worktrees
+             (id, task_id, path, branch, base_sha, head_sha, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'active', ?6)",
+            params![id, task_id, path, branch, base_sha, now],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET state = 'assigned', updated_at = ?1 WHERE id = ?2",
+            params![now, task_id],
+        )?;
+        drop(conn);
+        self.get_worktree(task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("worktree for task {task_id}")))
+    }
+
+    pub fn get_worktree(&self, task_id: &str) -> Result<Option<Worktree>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, task_id, path, branch, base_sha, head_sha, state, created_at
+             FROM worktrees WHERE task_id = ?1 AND state = 'active'",
+            params![task_id],
+            map_worktree,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
     pub fn update_task_state(&self, id: &str, state: &str) -> Result<Task> {
         let now = now();
         let conn = self.lock()?;
@@ -233,6 +284,19 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         spent_usd: row.get(8)?,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
+    })
+}
+
+fn map_worktree(row: &rusqlite::Row<'_>) -> rusqlite::Result<Worktree> {
+    Ok(Worktree {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        path: row.get(2)?,
+        branch: row.get(3)?,
+        base_sha: row.get(4)?,
+        head_sha: row.get(5)?,
+        state: row.get(6)?,
+        created_at: row.get(7)?,
     })
 }
 
@@ -288,6 +352,22 @@ mod tests {
         let ready = store.update_task_state(&task.id, "ready").unwrap();
         assert_eq!(ready.state, "ready");
         assert!(store.get_task("missing").unwrap().is_none());
+
+        let worktree = store
+            .create_worktree_record(
+                &task.id,
+                "/tmp/worktree",
+                "kongchi/run/task",
+                Some("abc123"),
+            )
+            .unwrap();
+        assert!(worktree.id.starts_with("wt_"));
+        assert_eq!(worktree.state, "active");
+        assert_eq!(
+            store.get_worktree(&task.id).unwrap().unwrap().path,
+            "/tmp/worktree"
+        );
+        assert_eq!(store.get_task(&task.id).unwrap().unwrap().state, "assigned");
     }
 
     #[test]

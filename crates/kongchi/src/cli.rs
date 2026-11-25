@@ -108,6 +108,12 @@ pub struct DaemonArgs {
     /// Override the configured bind address.
     #[arg(long)]
     pub bind: Option<String>,
+    /// Serve MCP file tools over Streamable HTTP for this task workspace.
+    #[arg(long)]
+    pub mcp_root: Option<PathBuf>,
+    /// Bearer token required by the HTTP MCP endpoint.
+    #[arg(long, env = "KONGCHI_MCP_TOKEN")]
+    pub mcp_token: Option<String>,
 }
 
 #[derive(Debug, Args)]

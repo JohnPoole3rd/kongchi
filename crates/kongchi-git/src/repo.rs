@@ -1,0 +1,257 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum GitError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("git failed: {0}")]
+    Command(String),
+
+    #[error("not a git repository: {0}")]
+    NotARepository(String),
+
+    #[error("worktree already exists: {0}")]
+    WorktreeExists(String),
+
+    #[error("no changes to commit")]
+    NothingToCommit,
+}
+
+pub type Result<T> = std::result::Result<T, GitError>;
+
+/// A git repository with a canonical root.
+#[derive(Debug, Clone)]
+pub struct Repo {
+    root: PathBuf,
+}
+
+impl Repo {
+    pub fn discover(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let output = git_command(path, &["rev-parse", "--show-toplevel"])
+            .output()
+            .map_err(GitError::Io)?;
+        if !output.status.success() {
+            return Err(GitError::NotARepository(path.display().to_string()));
+        }
+        let root = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let root = std::fs::canonicalize(root)?;
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn current_branch(&self) -> Result<String> {
+        Ok(self
+            .run(&["rev-parse", "--abbrev-ref", "HEAD"])?
+            .trim()
+            .to_owned())
+    }
+
+    pub fn head_sha(&self) -> Result<String> {
+        Ok(self.run(&["rev-parse", "HEAD"])?.trim().to_owned())
+    }
+
+    pub fn head_sha_in(&self, worktree: &Path) -> Result<String> {
+        Ok(self
+            .run_in(worktree, &["rev-parse", "HEAD"])?
+            .trim()
+            .to_owned())
+    }
+
+    pub fn create_worktree(&self, branch: &str, path: &Path, base: &str) -> Result<()> {
+        if path.exists() {
+            return Err(GitError::WorktreeExists(path.display().to_string()));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let path_text = path.to_string_lossy();
+        self.run(&["worktree", "add", "-b", branch, path_text.as_ref(), base])?;
+        Ok(())
+    }
+
+    pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<()> {
+        let path_text = path.to_string_lossy();
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.push(path_text.as_ref());
+        self.run(&args)?;
+        Ok(())
+    }
+
+    pub fn status_porcelain(&self, worktree: &Path) -> Result<String> {
+        self.run_in(worktree, &["status", "--porcelain"])
+    }
+
+    pub fn diff_name_status(&self, worktree: &Path, base: &str) -> Result<String> {
+        self.run_in(worktree, &["diff", "--name-status", base])
+    }
+
+    pub fn diff(&self, worktree: &Path, base: &str) -> Result<String> {
+        self.run_in(worktree, &["diff", base])
+    }
+
+    /// Stage and commit everything in a task worktree.
+    pub fn commit_all(&self, worktree: &Path, message: &str, trailers: &str) -> Result<String> {
+        if self.status_porcelain(worktree)?.trim().is_empty() {
+            return Err(GitError::NothingToCommit);
+        }
+        self.run_in(worktree, &["add", "-A", "--", "."])?;
+        self.run_in(worktree, &["commit", "-m", message, "-m", trailers])?;
+        self.head_sha_in(worktree)
+    }
+
+    pub fn merge_no_ff(&self, worktree: &Path, branch: &str, message: &str) -> Result<String> {
+        self.run_in(worktree, &["merge", "--no-ff", "-m", message, branch])?;
+        self.head_sha_in(worktree)
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String> {
+        self.run_in(&self.root, args)
+    }
+
+    fn run_in(&self, directory: &Path, args: &[&str]) -> Result<String> {
+        let output = git_command(directory, args)
+            .output()
+            .map_err(GitError::Io)?;
+        check_output(output)
+    }
+}
+
+fn git_command(directory: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(directory)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "user.name=Kongchi",
+            "-c",
+            "user.email=kongchi@localhost",
+        ])
+        .args(args)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", std::env::temp_dir())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/bin/false")
+        .env("LC_ALL", "C");
+    command
+}
+
+fn check_output(output: Output) -> Result<String> {
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let message = if stderr.trim().is_empty() {
+        stdout.trim().to_owned()
+    } else {
+        stderr.trim().to_owned()
+    };
+    Err(GitError::Command(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn test_repo() -> (Repo, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kongchi-git-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "# test\n").unwrap();
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "add",
+                "README.md",
+            ])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = Repo::discover(&dir).unwrap();
+        (repo, dir)
+    }
+
+    #[test]
+    fn creates_commits_diffs_and_removes_worktree() {
+        let (repo, dir) = test_repo();
+        let worktree = dir.join("wt");
+        repo.create_worktree("kongchi/test", &worktree, "main")
+            .unwrap();
+        assert!(worktree.join("README.md").exists());
+
+        std::fs::write(worktree.join("new.txt"), "hello\n").unwrap();
+        let sha = repo
+            .commit_all(&worktree, "add new", "Kongchi-Task: tsk_test")
+            .unwrap();
+        assert_eq!(sha.len(), 40);
+        assert!(repo
+            .diff_name_status(&worktree, "main")
+            .unwrap()
+            .contains("new.txt"));
+        assert!(repo.diff(&worktree, "main").unwrap().contains("+hello"));
+
+        repo.remove_worktree(&worktree, true).unwrap();
+        assert!(!worktree.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_op_commit_is_rejected() {
+        let (repo, dir) = test_repo();
+        let worktree = dir.join("wt2");
+        repo.create_worktree("kongchi/test2", &worktree, "main")
+            .unwrap();
+        assert!(matches!(
+            repo.commit_all(&worktree, "nothing", ""),
+            Err(GitError::NothingToCommit)
+        ));
+        repo.remove_worktree(&worktree, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

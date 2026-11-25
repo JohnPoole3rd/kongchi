@@ -59,6 +59,10 @@ impl Paths {
         self.data_dir.join("runs")
     }
 
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.data_dir.join("worktrees")
+    }
+
     pub fn repo_config(repo: &std::path::Path) -> PathBuf {
         repo.join(".kongchi").join("repo.toml")
     }

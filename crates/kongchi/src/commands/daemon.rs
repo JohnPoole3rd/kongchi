@@ -2,13 +2,21 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::Context;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, Paths};
-use kongchi_store::{NewRun, NewTask, Run, Store, StoreError, Task};
+use kongchi_git::Repo;
+use kongchi_mcp::KongchiMcp;
+use kongchi_store::{NewRun, NewTask, Run, Store, StoreError, Task, Worktree};
+use kongchi_tools::Workspace;
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
@@ -39,6 +47,23 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     let store = Store::open(&database)
         .with_context(|| format!("opening state store {}", database.display()))?;
 
+    let mcp = match (args.mcp_root, args.mcp_token) {
+        (Some(root), Some(token)) => {
+            let workspace = Workspace::open(&root)
+                .with_context(|| format!("opening MCP workspace {}", root.display()))?;
+            Some((workspace, token))
+        }
+        (Some(_), None) => {
+            anyhow::bail!("--mcp-root requires --mcp-token (or KONGCHI_MCP_TOKEN)")
+        }
+        (None, Some(_)) => {
+            tracing::warn!("--mcp-token was provided without --mcp-root; MCP is disabled");
+            None
+        }
+        (None, None) => None,
+    };
+    let mcp_enabled = mcp.is_some();
+
     let bind = args.bind.unwrap_or_else(|| config.server.bind.clone());
     let listener = TcpListener::bind(&bind)
         .await
@@ -52,8 +77,13 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         bind: local.to_string(),
     };
 
-    tracing::info!(address = %local, database = %database.display(), "kongchi daemon listening");
-    axum::serve(listener, app(state))
+    tracing::info!(
+        address = %local,
+        database = %database.display(),
+        mcp = mcp_enabled,
+        "kongchi daemon listening"
+    );
+    axum::serve(listener, app(state, mcp))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("serving HTTP API")?;
@@ -62,15 +92,45 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn app(state: AppState) -> Router {
-    Router::new()
+fn app(state: AppState, mcp: Option<(Workspace, String)>) -> Router {
+    let mut router = Router::new()
         .route("/health", get(health))
         .route("/api/v1/info", get(info))
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task).patch(update_task_state))
-        .with_state(state)
+        .route(
+            "/api/v1/tasks/{id}/worktree",
+            get(get_worktree).post(create_worktree),
+        );
+
+    if let Some((workspace, token)) = mcp {
+        let service = StreamableHttpService::new(
+            move || Ok(KongchiMcp::new(workspace.clone())),
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default(),
+        );
+        let mcp_router = Router::new()
+            .nest_service("/mcp", service)
+            .route_layer(middleware::from_fn_with_state(token, require_bearer));
+        router = router.merge(mcp_router);
+    }
+
+    router.with_state(state)
+}
+
+async fn require_bearer(State(token): State<String>, request: Request, next: Next) -> Response {
+    let provided = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if provided == Some(token.as_str()) {
+        next.run(request).await
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
+    }
 }
 
 async fn health() -> Json<Value> {
@@ -225,6 +285,69 @@ async fn update_task_state(
         .map_err(ApiError::from)
 }
 
+async fn get_worktree(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Worktree>, ApiError> {
+    state
+        .store
+        .get_worktree(&id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("active worktree for task {id} not found")))
+}
+
+async fn create_worktree(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<(StatusCode, Json<Worktree>), ApiError> {
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    if !matches!(task.state.as_str(), "draft" | "ready") {
+        return Err(ApiError::conflict(format!(
+            "task {id} is {}, expected draft or ready",
+            task.state
+        )));
+    }
+    if state.store.get_worktree(&id)?.is_some() {
+        return Err(ApiError::conflict(format!(
+            "task {id} already has an active worktree"
+        )));
+    }
+
+    let run = state
+        .store
+        .get_run(&task.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let base = run
+        .base_sha
+        .clone()
+        .unwrap_or_else(|| run.base_branch.clone());
+    let branch = format!("kongchi/{}/{}", run.id, task.id);
+    let path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
+
+    repo.create_worktree(&branch, &path, &base)
+        .map_err(|error| ApiError::internal(format!("creating worktree: {error}")))?;
+
+    let worktree = match state.store.create_worktree_record(
+        &task.id,
+        &path.to_string_lossy(),
+        &branch,
+        Some(&base),
+    ) {
+        Ok(worktree) => worktree,
+        Err(error) => {
+            let _ = repo.remove_worktree(&path, true);
+            return Err(ApiError::from(error));
+        }
+    };
+
+    Ok((StatusCode::CREATED, Json(worktree)))
+}
+
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
@@ -245,6 +368,22 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             code: "not_found",
+            message: message.into(),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "conflict",
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "internal",
             message: message.into(),
         }
     }
@@ -314,7 +453,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_returns_ok() {
-        let response = app(test_state())
+        let response = app(test_state(), None)
             .oneshot(
                 Request::builder()
                     .uri("/health")
@@ -338,13 +477,13 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(r#"{"goal":"add rate limiting","repo":"/repo"}"#))
             .unwrap();
-        let response = app(state.clone()).oneshot(create).await.unwrap();
+        let response = app(state.clone(), None).oneshot(create).await.unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
         let created = body_json(response).await;
         let id = created["id"].as_str().unwrap().to_string();
         assert_eq!(created["state"], "created");
 
-        let response = app(state.clone())
+        let response = app(state.clone(), None)
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/runs")
@@ -357,7 +496,7 @@ mod tests {
         let runs = body_json(response).await;
         assert_eq!(runs.as_array().unwrap().len(), 1);
 
-        let response = app(state)
+        let response = app(state, None)
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/v1/runs/{id}"))
@@ -374,7 +513,7 @@ mod tests {
     #[tokio::test]
     async fn creates_lists_and_updates_tasks() {
         let state = test_state();
-        let response = app(state.clone())
+        let response = app(state.clone(), None)
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -388,7 +527,7 @@ mod tests {
         let run = body_json(response).await;
         let run_id = run["id"].as_str().unwrap();
 
-        let response = app(state.clone())
+        let response = app(state.clone(), None)
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -405,7 +544,7 @@ mod tests {
         assert_eq!(task["state"], "draft");
         assert_eq!(task["role"], "implementer");
 
-        let response = app(state.clone())
+        let response = app(state.clone(), None)
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/v1/runs/{run_id}/tasks"))
@@ -418,7 +557,7 @@ mod tests {
         let tasks = body_json(response).await;
         assert_eq!(tasks.as_array().unwrap().len(), 1);
 
-        let response = app(state.clone())
+        let response = app(state.clone(), None)
             .oneshot(
                 Request::builder()
                     .method("PATCH")
@@ -436,7 +575,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_empty_goal() {
-        let response = app(test_state())
+        let response = app(test_state(), None)
             .oneshot(
                 Request::builder()
                     .method("POST")

@@ -13,7 +13,7 @@ A working Rust workspace and the first operational slice:
 - `kongchi config` — reads the ordered effective OpenCode config documents for a location, with secret redaction in JSON output.
 - `kongchi probe` — creates a disposable OpenCode session, prompts it, waits for completion, reads the reply, and deletes it.
 - `kongchi mcp --root <dir>` — serves task-scoped file tools over MCP stdio.
-- `kongchi daemon` — runs the HTTP daemon skeleton (`/health`, `/api/v1/info`, `/api/v1/runs`, tasks).
+- `kongchi daemon` — runs the HTTP daemon (`/health`, runs, tasks, worktrees) and optionally mounts MCP over Streamable HTTP.
 - `kongchi init` — creates user config and a repository-local `.kongchi/repo.toml`.
 - `kongchi status` — reports local state, the run count, and configuration.
 - `kongchi tasks <run>` / `kongchi task <id>` — inspect task records.
@@ -28,15 +28,22 @@ curl -s -X POST http://127.0.0.1:8787/api/v1/runs \
 curl -s -X POST http://127.0.0.1:8787/api/v1/runs/<run-id>/tasks \
   -H 'content-type: application/json' \
   -d '{"title":"add task API"}'
+
+curl -s -X POST http://127.0.0.1:8787/api/v1/tasks/<task-id>/worktree
 ```
 
-MCP file tools are available over stdio for testing:
+Worktrees are real git branches under `~/.local/share/kongchi/worktrees/<run>/<task>`, created from the run's repo and base ref.
+
+MCP file tools are available over stdio and Streamable HTTP:
 
 ```sh
 cargo run -- mcp --root /path/to/task-worktree
+
+# HTTP (bearer auth)
+cargo run -- daemon --mcp-root /path/to/task-worktree --mcp-token secret
 ```
 
-The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection. Streamable HTTP MCP, the scheduler, and the sandbox launcher are next.
+The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection. The scheduler, agent dispatch, and sandbox launcher are next.
 
 ## Build
 
