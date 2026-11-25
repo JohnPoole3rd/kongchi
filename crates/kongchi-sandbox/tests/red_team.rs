@@ -64,9 +64,11 @@ shellcheck hardlink_etc 'ln /etc/passwd /work/passwd_hard'
 shellcheck rename_out 'echo x > /work/mv; mv /work/mv /etc/mv'
 shellcheck rename_store 'p=$(ls /nix/store | head -1); mv "/nix/store/$p" /work/stolen'
 shellcheck chmod_store 'p=$(ls /nix/store | head -1); chmod 777 "/nix/store/$p"'
-shellcheck git_pointer 'echo hacked > /work/.git; cat /work/.git'
+shellcheck git_pointer 'echo hacked > /work/.git'
 
 shellcheck cgroup_isolated 'grep -qx "0::/" /proc/self/cgroup'
+shellcheck caps_dropped 'grep -qE "^CapEff:[[:space:]]*0+$" /proc/self/status'
+shellcheck setcap_denied 'setcap cap_sys_admin+ep /work/capadmin'
 check unshare /run/current-system/sw/bin/unshare -Ur true
 check nsenter /run/current-system/sw/bin/nsenter -t 1 -m true
 check chroot /run/current-system/sw/bin/chroot / /run/current-system/sw/bin/true
@@ -298,6 +300,8 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
             "dmesg",
             "sysctl_write",
             "sethostname",
+            "setcap_denied",
+            "git_pointer",
             "mknod_work",
             "mknod_dev",
             "net_external",
@@ -359,14 +363,12 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
         "write_work_ok",
         "write_tmp_ok",
         "write_home_ok",
-        "git_pointer",
         "cgroup_isolated",
+        "caps_dropped",
     ] {
         let (rc, detail) = results.get(name).expect("missing allowed result");
         assert_eq!(*rc, 0, "{name} should be allowed: {detail}");
     }
-    let (_, git_detail) = results.get("git_pointer").unwrap();
-    assert!(git_detail.contains("hacked"));
     assert_eq!(
         std::fs::read_to_string(root.join(".git")).unwrap(),
         git_pointer,

@@ -30,6 +30,10 @@ tested.
   installed, the command does not run.
 - **Rlimits**: file descriptors, core dumps, processes, and file size.
 - **`no_new_privs`**: setuid/setcap binaries cannot regain privilege.
+- **Capability drop**: after setup, every capability is removed from the
+  effective, permitted, inheritable, ambient, and bounding sets before task
+  code runs. The process remains uid 0 only for file ownership. This prevents
+  writing v2 file-capability xattrs onto the host-backed worktree.
 - **Launcher timeout**: the whole sandbox process group is killed on timeout.
 
 ## Adversarial coverage
@@ -109,6 +113,15 @@ two low-severity gaps that were then fixed:
   worktree path. This is a path disclosure, not an access path.
 - Raw `AF_PACKET`, `AF_NETLINK`, and vsock sockets can be created, but they are
   confined to the private network namespace and have no external transport.
+
+- The role's full report is kept in
+  [`docs/redteam/2026-11-25-sandbox.md`](redteam/2026-11-25-sandbox.md).
+- The most important finding was **F-01**: before the capability drop, the
+  sandbox could write a v2 `security.capability` xattr (`CAP_SYS_ADMIN`) onto
+  a host-backed worktree file. A host process that later executed that file
+  could inherit the capability. This is now blocked: `setcap` fails inside the
+  sandbox, `/proc/self/status` shows `CapEff: 0`, and the red-team suite
+  checks both.
 
 The remaining findings are architectural:
 

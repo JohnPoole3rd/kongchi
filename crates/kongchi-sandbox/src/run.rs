@@ -199,12 +199,86 @@ mod linux {
         )
         .map_err(|error| with_step("install Landlock rules", error))?;
         crate::seccomp::install().map_err(|error| with_step("install seccomp filter", error))?;
+        drop_capabilities().map_err(|error| with_step("drop capabilities", error))?;
 
         let work = cstring("/work")?;
         if libc::chdir(work.as_ptr()) != 0 {
             return Err(with_step("chdir /work", io::Error::last_os_error()));
         }
         exec(command).map_err(|error| with_step("exec", error))
+    }
+
+    /// The sandbox uses root inside its user namespace for setup only. Drop
+    /// every capability before executing task code so it cannot set file
+    /// capabilities on the host-backed worktree (a v2 capability xattr would
+    /// be interpreted in the initial user namespace if a host process later
+    /// executed that file).
+    fn drop_capabilities() -> io::Result<()> {
+        const PR_CAPBSET_DROP: libc::c_int = 24;
+        const PR_CAP_AMBIENT: libc::c_int = 47;
+        const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+        const CAP_LAST_CAP: u32 = 63;
+        const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+        #[repr(C)]
+        struct CapHeader {
+            version: u32,
+            pid: i32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct CapData {
+            effective: u32,
+            permitted: u32,
+            inheritable: u32,
+        }
+
+        for capability in 0..=CAP_LAST_CAP {
+            unsafe {
+                libc::prctl(PR_CAPBSET_DROP, capability as libc::c_ulong, 0, 0, 0);
+            }
+        }
+        unsafe {
+            libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+        }
+
+        let header = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let data = [CapData::default(); 2];
+        let result =
+            unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut check_header = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut check = [CapData::default(); 2];
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_capget,
+                &mut check_header as *mut CapHeader,
+                check.as_mut_ptr(),
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if check
+            .iter()
+            .any(|set| set.effective != 0 || set.permitted != 0 || set.inheritable != 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "capabilities remain after capset",
+            ));
+        }
+        Ok(())
     }
 
     fn exec(command: &[String]) -> io::Result<()> {
