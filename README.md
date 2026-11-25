@@ -18,7 +18,7 @@ A working Rust workspace and the first operational slice:
 - `kongchi status` — reports local state, the run count, and configuration.
 - `kongchi tasks <run>` / `kongchi task <id>` — inspect task records.
 - `kongchi changeset <task>` — inspect the latest submitted change set.
-- `kongchi packet <task>` — inspect the change set, evidence, and reviews together.
+- `kongchi packet <task>` — inspect the change set, evidence, reviews, and agent messages together.
 - `kongchi land <run>` — ask the daemon to land a run's branch on its target branch.
 - `kongchi host config` — generate a strict-mode OpenCode host config and role agents.
 

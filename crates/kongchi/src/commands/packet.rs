@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use anyhow::Context;
-use kongchi_store::{ChangeSet, Evidence, Review, Task};
+use kongchi_store::{AgentMessage, ChangeSet, Evidence, Review, Task};
 use serde::Serialize;
 
 use crate::cli::PacketArgs;
@@ -14,6 +14,7 @@ struct Packet {
     changeset: Option<ChangeSet>,
     evidence: Vec<Evidence>,
     reviews: Vec<Review>,
+    messages: Vec<AgentMessage>,
 }
 
 pub fn run(args: PacketArgs) -> anyhow::Result<ExitCode> {
@@ -25,6 +26,7 @@ pub fn run(args: PacketArgs) -> anyhow::Result<ExitCode> {
         changeset: store.get_changeset(&task.id)?,
         evidence: store.list_evidence(&task.id)?,
         reviews: store.list_reviews(&task.id)?,
+        messages: store.list_agent_messages(&task.id, false, 100)?,
         task,
     };
 
@@ -64,6 +66,18 @@ fn print_packet(packet: &Packet) {
             evidence.kind,
             evidence.exit_code,
             evidence.output_tail.as_deref().unwrap_or("")
+        );
+    }
+
+    println!("  messages: {}", packet.messages.len());
+    for message in &packet.messages {
+        println!(
+            "    {} -> {} [{}] read={} {}",
+            message.from_task_id,
+            message.to_task_id,
+            message.kind,
+            message.read_at.is_some(),
+            message.body
         );
     }
 

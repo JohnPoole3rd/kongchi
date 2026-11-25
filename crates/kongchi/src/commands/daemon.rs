@@ -726,6 +726,7 @@ struct Packet {
     changeset: Option<ChangeSet>,
     evidence: Vec<Evidence>,
     reviews: Vec<Review>,
+    messages: Vec<kongchi_store::AgentMessage>,
 }
 
 async fn get_packet(
@@ -739,11 +740,13 @@ async fn get_packet(
     let changeset = state.store.get_changeset(&id)?;
     let evidence = state.store.list_evidence(&id)?;
     let reviews = state.store.list_reviews(&id)?;
+    let messages = state.store.list_agent_messages(&id, false, 100)?;
     Ok(Json(Packet {
         task,
         changeset,
         evidence,
         reviews,
+        messages,
     }))
 }
 
