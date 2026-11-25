@@ -330,6 +330,7 @@ struct BrokerInner {
     oauth_file: PathBuf,
     rate: Mutex<HashMap<String, RateWindow>>,
     rate_limit: u32,
+    provider_limits: HashMap<String, u32>,
     key: Option<SecretKey>,
     lease_credentials: Option<Value>,
     lease_secs: u64,
@@ -367,13 +368,14 @@ pub async fn spawn(
     if config.tls_cert_file.is_some() && config.public_url.is_none() {
         bail!("broker.public_url is required when TLS is enabled");
     }
+    if config.tls_cert_file.is_some() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
 
     let state = BrokerState::load(config, paths, store)?;
     match (&config.tls_cert_file, &config.tls_key_file) {
         (Some(cert), Some(key)) => {
-            let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
-                .await
-                .with_context(|| format!("loading broker TLS from {}", cert.display()))?;
+            let tls = build_tls(cert, key, config.tls_client_ca_file.as_deref())?;
             tracing::info!(address = %bind, "credential broker listening (TLS)");
             tokio::spawn(async move {
                 if let Err(error) = axum_server::bind_rustls(bind, tls)
@@ -400,6 +402,59 @@ pub async fn spawn(
         }
         _ => bail!("broker tls_cert_file and tls_key_file must be set together"),
     }
+}
+
+fn build_tls(
+    cert: &Path,
+    key: &Path,
+    client_ca: Option<&Path>,
+) -> anyhow::Result<axum_server::tls_rustls::RustlsConfig> {
+    use std::fs::File;
+    use std::io::BufReader;
+
+    let certs = rustls_pemfile::certs(&mut BufReader::new(
+        File::open(cert).with_context(|| format!("opening {}", cert.display()))?,
+    ))
+    .collect::<Result<Vec<_>, _>>()
+    .with_context(|| format!("reading certificates from {}", cert.display()))?;
+    if certs.is_empty() {
+        bail!("{} contains no certificates", cert.display());
+    }
+    let key = rustls_pemfile::private_key(&mut BufReader::new(
+        File::open(key).with_context(|| format!("opening {}", key.display()))?,
+    ))
+    .with_context(|| format!("reading private key from {}", key.display()))?
+    .context("TLS private key file is empty")?;
+
+    let builder = rustls::ServerConfig::builder();
+    let server_config = if let Some(ca) = client_ca {
+        let mut roots = rustls::RootCertStore::empty();
+        let ca_certs = rustls_pemfile::certs(&mut BufReader::new(
+            File::open(ca).with_context(|| format!("opening {}", ca.display()))?,
+        ))
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("reading client CA from {}", ca.display()))?;
+        for certificate in ca_certs {
+            roots
+                .add(certificate)
+                .with_context(|| format!("adding client CA {}", ca.display()))?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .context("building client certificate verifier")?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .context("building mutual TLS config")?
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .context("building TLS config")?
+    };
+    Ok(axum_server::tls_rustls::RustlsConfig::from_config(
+        Arc::new(server_config),
+    ))
 }
 
 impl BrokerState {
@@ -526,6 +581,7 @@ impl BrokerState {
                 oauth_file: oauth_cache_path,
                 rate: Mutex::new(HashMap::new()),
                 rate_limit: config.rate_limit_per_minute,
+                provider_limits: config.provider_rate_limits.clone(),
                 key,
                 lease_credentials,
                 lease_secs: config.lease_secs.max(60),
@@ -643,9 +699,15 @@ fn authenticate(state: &BrokerState, headers: &HeaderMap) -> Result<HostEntry, B
         .ok_or_else(|| BrokerError::unauthorized("unknown or disabled broker host"))
 }
 
-fn rate_limit(state: &BrokerState, host: &str) -> Result<(), BrokerError> {
-    let limit = state.inner().rate_limit;
-    if limit == 0 {
+fn rate_limit(state: &BrokerState, host: &str, provider: &str) -> Result<(), BrokerError> {
+    let host_limit = state.inner().rate_limit;
+    let provider_limit = state
+        .inner()
+        .provider_limits
+        .get(provider)
+        .copied()
+        .unwrap_or(0);
+    if host_limit == 0 && provider_limit == 0 {
         return Ok(());
     }
     let mut windows = state
@@ -654,7 +716,27 @@ fn rate_limit(state: &BrokerState, host: &str) -> Result<(), BrokerError> {
         .lock()
         .map_err(|_| BrokerError::internal("broker rate lock poisoned"))?;
     let now = Instant::now();
-    let window = windows.entry(host.to_owned()).or_insert(RateWindow {
+    if host_limit > 0 {
+        check_rate(&mut windows, host, host_limit, now)?;
+    }
+    if provider_limit > 0 {
+        check_rate(
+            &mut windows,
+            &format!("{host}|{provider}"),
+            provider_limit,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_rate(
+    windows: &mut HashMap<String, RateWindow>,
+    key: &str,
+    limit: u32,
+    now: Instant,
+) -> Result<(), BrokerError> {
+    let window = windows.entry(key.to_owned()).or_insert(RateWindow {
         start: now,
         count: 0,
     });
@@ -666,7 +748,7 @@ fn rate_limit(state: &BrokerState, host: &str) -> Result<(), BrokerError> {
     if window.count > limit {
         return Err(BrokerError::new(
             StatusCode::TOO_MANY_REQUESTS,
-            "broker rate limit exceeded for this host",
+            "broker rate limit exceeded",
         ));
     }
     Ok(())
@@ -947,7 +1029,7 @@ async fn proxy(
 
     let host = authenticate(&state, request.headers())?;
     let started = Instant::now();
-    rate_limit(&state, &host.name)?;
+    rate_limit(&state, &host.name, provider_name)?;
     if let Some(allowed) = &host.providers {
         if !allowed.iter().any(|name| name == provider_name) {
             audit(
@@ -1878,6 +1960,22 @@ mod tests {
             .is_some_and(|requests| !requests.is_empty()));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rate_limits_enforce_per_window() {
+        let mut windows = HashMap::new();
+        let now = Instant::now();
+        check_rate(&mut windows, "host|provider", 2, now).expect("first");
+        check_rate(&mut windows, "host|provider", 2, now).expect("second");
+        assert!(check_rate(&mut windows, "host|provider", 2, now).is_err());
+        check_rate(
+            &mut windows,
+            "host|provider",
+            2,
+            now + Duration::from_secs(61),
+        )
+        .expect("new window");
     }
 
     #[test]

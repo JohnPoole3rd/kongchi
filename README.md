@@ -103,9 +103,11 @@ admin_token = "replace-with-a-random-admin-token"
 public_url = "http://127.0.0.1:8788"
 allow_remote = false
 rate_limit_per_minute = 120
+provider_rate_limits = { deepseek = 60, openai = 30 }
 # Optional built-in TLS:
 # tls_cert_file = "/home/john/.config/kongchi/broker.crt"
 # tls_key_file = "/home/john/.config/kongchi/broker.key"
+# tls_client_ca_file = "/home/john/.config/kongchi/broker-client-ca.crt"
 ```
 
 `broker-providers.json` defines the real upstreams and credentials:
@@ -174,7 +176,19 @@ kongchi broker rotate host-a
 kongchi broker set-providers host-a --provider deepseek
 ```
 
-`rate_limit_per_minute` applies per host; `0` disables it.
+For a private CA or mutual TLS:
+
+```sh
+kongchi broker hosts \
+  --ca-cert ca.crt \
+  --client-cert admin.crt --client-key admin.key
+```
+
+`rate_limit_per_minute` applies per host; `provider_rate_limits` applies per
+host/provider pair. `0` disables a limit. When `tls_client_ca_file` is set, the
+broker requires a client certificate signed by that CA. OpenCode's provider
+transport does not carry client certificates today, so host runtime mTLS needs a
+local TLS-terminating proxy; the broker admin CLI supports mTLS directly.
 
 The old token-vending flow is still available with `--broker-lease` and `credentials_file`. It is kept for compatibility; proxy mode is the default.
 
@@ -344,7 +358,7 @@ The Basic-auth password comes from `OPENCODE_PASSWORD` or `~/.config/opencode/se
 Two deliberate follow-ups are documented in [`docs/FUTURE.md`](docs/FUTURE.md):
 
 - **Deferred: remove the NixOS requirement from the sandbox**: Kongchi is NixOS-only for now; a generic read-only Linux base tree is documented for later.
-- **Broker hardening**: provider-specific OAuth adapters beyond OpenAI, OS-keyring-backed keys, and client-cert mTLS or Unix-socket transport. Built-in TLS is already supported.
+- **Broker hardening**: OpenCode host runtime mTLS, a live OpenAI OAuth test, a dedicated broker red-team pass, and Unix-socket transport. Built-in TLS and client-certificate verification are already supported.
 
 Confirmed decisions and the remaining open questions are tracked in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 

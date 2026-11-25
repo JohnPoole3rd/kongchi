@@ -165,6 +165,8 @@ pub struct BrokerConfig {
     pub tls_cert_file: Option<PathBuf>,
     /// Optional PEM private key for broker TLS.
     pub tls_key_file: Option<PathBuf>,
+    /// Optional PEM CA bundle; when set, broker TLS requires client certs.
+    pub tls_client_ca_file: Option<PathBuf>,
     /// Host tokens and policies, mode 0600.
     pub hosts_file: Option<PathBuf>,
     /// Optional admin token for host revocation/rotation endpoints.
@@ -177,6 +179,9 @@ pub struct BrokerConfig {
     pub lease_secs: u64,
     /// Per-host proxy request limit per minute. Zero disables the limit.
     pub rate_limit_per_minute: u32,
+    /// Optional per-provider request limits per minute.
+    #[serde(default)]
+    pub provider_rate_limits: std::collections::HashMap<String, u32>,
 }
 
 impl Default for BrokerConfig {
@@ -190,12 +195,14 @@ impl Default for BrokerConfig {
             encryption_key_file: None,
             tls_cert_file: None,
             tls_key_file: None,
+            tls_client_ca_file: None,
             hosts_file: None,
             admin_token: None,
             public_url: None,
             allow_remote: false,
             lease_secs: 3600,
             rate_limit_per_minute: 0,
+            provider_rate_limits: std::collections::HashMap::new(),
         }
     }
 }

@@ -193,6 +193,15 @@ pub struct BrokerHttpArgs {
     /// Broker admin token; defaults to KONGCHI_BROKER_ADMIN_TOKEN.
     #[arg(long, env = "KONGCHI_BROKER_ADMIN_TOKEN")]
     pub token: Option<String>,
+    /// Optional PEM client certificate for mutual TLS.
+    #[arg(long)]
+    pub client_cert: Option<PathBuf>,
+    /// Optional PEM client private key for mutual TLS.
+    #[arg(long)]
+    pub client_key: Option<PathBuf>,
+    /// Optional PEM CA certificate for a self-signed broker.
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

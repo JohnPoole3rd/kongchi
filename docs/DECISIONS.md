@@ -79,9 +79,11 @@ stay in the broker.
 - Admin endpoints and `kongchi broker` CLI: hosts, providers, requests,
   disable/enable/rotate, provider allowlist, encrypt.
 - `GET /v1/requests` audit records with host/provider/model/status/latency.
-- Per-host rate limiting.
+- Per-host and per-provider rate limits.
 - Optional AES-256-GCM encryption for broker JSON, with `kongchi broker
   encrypt` and an `encryption_key_file`.
+- Built-in TLS and optional client-certificate mTLS (`tls_client_ca_file`);
+  the admin CLI supports client certs and a private CA.
 - `kongchi host config --broker-url` writes provider `baseURL` overrides and
   model entries; provider keys are not imported.
 - Request/response streaming, including SSE; request bodies capped at 32 MB.
@@ -89,19 +91,24 @@ stay in the broker.
 - Loopback-only bind by default; `allow_remote` requires a public URL and TLS
   in front.
 
+**Out of scope by decision:**
+
+- GitHub Copilot OAuth.
+- OS-keyring-backed key storage; AES-GCM file encryption is the chosen
+  at-rest mechanism.
+- Provider-specific OAuth adapters other than OpenAI.
+
 **Still open:**
 
-1. **Provider-specific OAuth adapters beyond OpenAI.** GitHub Copilot and other
-   token-exchange flows may need adapters.
-2. **OS keyring.** AES-GCM covers encryption at rest; a keyring-backed key and
-   process memory hygiene are still future work.
-3. **mTLS and Unix sockets.** Built-in TLS is implemented via
-   `tls_cert_file`/`tls_key_file`; client-certificate mTLS and Unix sockets
-   remain.
-4. **Broker red-team.** Token brute force, policy bypass, header smuggling,
-   OAuth refresh abuse, and SSRF/path handling need a dedicated adversarial
-   pass.
-5. **Per-provider quotas.** Rate limits are per host only.
+1. **OpenCode host mTLS.** The broker verifies client certificates, but the
+   OpenCode provider transport does not carry client certs. Host runtime mTLS
+   needs a local TLS proxy; the admin CLI works directly.
+2. **Real-credential OpenAI OAuth test.** The wire format is covered by a mock
+   test; a live ChatGPT login test remains for later.
+3. **Dedicated broker red-team.** Basic coverage exists for invalid tokens,
+   non-admin access, policy denial, disabled hosts, and audit; a broader
+   adversarial pass (header smuggling, SSRF/path tricks, OAuth abuse) remains.
+4. **Unix socket transport.** TCP with optional TLS is the current transport.
 
 **Decision:** proxy mode is the direction. Use the legacy lease mode only as a
 compatibility fallback.
