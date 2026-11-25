@@ -77,6 +77,36 @@ impl Repo {
         Ok(())
     }
 
+    pub fn branch_exists(&self, branch: &str) -> Result<bool> {
+        let reference = format!("refs/heads/{branch}");
+        let output = git_command(&self.root, &["show-ref", "--verify", "--quiet", &reference])
+            .output()
+            .map_err(GitError::Io)?;
+        Ok(output.status.success())
+    }
+
+    /// Attach an existing branch to a worktree, or create the branch if needed.
+    pub fn ensure_worktree(&self, branch: &str, path: &Path, base: &str) -> Result<()> {
+        if path.exists() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let path_text = path.to_string_lossy();
+        if self.branch_exists(branch)? {
+            self.run(&["worktree", "add", path_text.as_ref(), branch])?;
+        } else {
+            self.run(&["worktree", "add", "-b", branch, path_text.as_ref(), base])?;
+        }
+        Ok(())
+    }
+
+    pub fn merge_abort(&self, worktree: &Path) -> Result<()> {
+        self.run_in(worktree, &["merge", "--abort"])?;
+        Ok(())
+    }
+
     pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<()> {
         let path_text = path.to_string_lossy();
         let mut args = vec!["worktree", "remove"];
@@ -236,6 +266,16 @@ mod tests {
             .contains("new.txt"));
         assert!(repo.diff(&worktree, "main").unwrap().contains("+hello"));
 
+        let run_worktree = dir.join("run-wt");
+        repo.ensure_worktree("kongchi/run/test", &run_worktree, "main")
+            .unwrap();
+        let run_head = repo
+            .merge_no_ff(&run_worktree, "kongchi/test", "merge task")
+            .unwrap();
+        assert_eq!(run_head.len(), 40);
+        assert!(run_worktree.join("new.txt").exists());
+
+        repo.remove_worktree(&run_worktree, true).unwrap();
         repo.remove_worktree(&worktree, true).unwrap();
         assert!(!worktree.exists());
         let _ = std::fs::remove_dir_all(dir);

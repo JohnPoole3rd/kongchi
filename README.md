@@ -49,7 +49,16 @@ MCP file tools are available over stdio and Streamable HTTP:
 cargo run -- mcp --root /path/to/task-worktree
 
 # HTTP (bearer auth)
-cargo run -- daemon --mcp-root /path/to/task-worktree --mcp-token secret
+cargo run -- daemon --mcp-root /path/to/default-worktree --mcp-token secret
+```
+
+HTTP MCP is session-aware. Register an OpenCode session's worktree, then the agent's MCP calls are routed by `_meta["ai.opencode/sessionID"]`:
+
+```sh
+curl -s -X POST http://127.0.0.1:8787/api/v1/mcp/sessions \
+  -H 'Authorization: Bearer secret' \
+  -H 'content-type: application/json' \
+  -d '{"session_id":"ses_...","root":"/path/to/task-worktree"}'
 ```
 
 The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection. The scheduler, agent dispatch, and sandbox launcher are next.

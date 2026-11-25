@@ -7,11 +7,11 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
-use kongchi_mcp::KongchiMcp;
+use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_store::{
     ChangeSet, Evidence, Finding, NewEvidence, NewReview, NewRun, NewTask, Review, Run, Store,
     StoreError, Task, Worktree,
@@ -55,7 +55,11 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         (Some(root), Some(token)) => {
             let workspace = Workspace::open(&root)
                 .with_context(|| format!("opening MCP workspace {}", root.display()))?;
-            Some((workspace, token))
+            Some(McpContext {
+                workspaces: McpWorkspaces::new(),
+                default_workspace: workspace,
+                token,
+            })
         }
         (Some(_), None) => {
             anyhow::bail!("--mcp-root requires --mcp-token (or KONGCHI_MCP_TOKEN)")
@@ -96,7 +100,14 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn app(state: AppState, mcp: Option<(Workspace, String)>) -> Router {
+#[derive(Clone)]
+struct McpContext {
+    workspaces: McpWorkspaces,
+    default_workspace: Workspace,
+    token: String,
+}
+
+fn app(state: AppState, mcp: Option<McpContext>) -> Router {
     let mut router = Router::new()
         .route("/health", get(health))
         .route("/api/v1/info", get(info))
@@ -118,18 +129,32 @@ fn app(state: AppState, mcp: Option<(Workspace, String)>) -> Router {
             "/api/v1/tasks/{id}/reviews",
             get(list_reviews).post(create_review),
         )
-        .route("/api/v1/tasks/{id}/packet", get(get_packet));
+        .route("/api/v1/tasks/{id}/packet", get(get_packet))
+        .route("/api/v1/tasks/{id}/merge", post(merge_task));
 
-    if let Some((workspace, token)) = mcp {
+    if let Some(mcp) = mcp {
+        let workspaces = mcp.workspaces.clone();
+        let default_workspace = mcp.default_workspace.clone();
         let service = StreamableHttpService::new(
-            move || Ok(KongchiMcp::new(workspace.clone())),
+            move || {
+                Ok(KongchiMcp::shared_with_default(
+                    workspaces.clone(),
+                    default_workspace.clone(),
+                ))
+            },
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
         );
-        let mcp_router = Router::new()
-            .nest_service("/mcp", service)
+        let token = mcp.token.clone();
+        let mcp_router = Router::new().nest_service("/mcp", service).route_layer(
+            middleware::from_fn_with_state(token.clone(), require_bearer),
+        );
+        let session_router = Router::new()
+            .route("/api/v1/mcp/sessions", post(register_mcp_session))
+            .route("/api/v1/mcp/sessions/{id}", delete(unregister_mcp_session))
+            .with_state(mcp.workspaces)
             .route_layer(middleware::from_fn_with_state(token, require_bearer));
-        router = router.merge(mcp_router);
+        router = router.merge(mcp_router).merge(session_router);
     }
 
     router.with_state(state)
@@ -593,6 +618,106 @@ async fn get_packet(
         evidence,
         reviews,
     }))
+}
+
+#[derive(Debug, serde::Serialize)]
+struct MergeResult {
+    task: Task,
+    run_branch: String,
+    run_head: String,
+}
+
+async fn merge_task(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<MergeResult>, ApiError> {
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    if task.state != "approved" {
+        return Err(ApiError::conflict(format!(
+            "task {id} is {}, expected approved",
+            task.state
+        )));
+    }
+    if state.store.get_changeset(&id)?.is_none() {
+        return Err(ApiError::conflict(format!("task {id} has no change set")));
+    }
+    let worktree = state
+        .store
+        .get_worktree(&id)?
+        .ok_or_else(|| ApiError::conflict(format!("task {id} has no active worktree")))?;
+    let run = state
+        .store
+        .get_run(&task.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let base = run
+        .base_sha
+        .clone()
+        .unwrap_or_else(|| run.base_branch.clone());
+    let run_branch = format!("kongchi/run/{}", run.id);
+    let run_worktree = state
+        .paths
+        .worktrees_dir()
+        .join(&run.id)
+        .join("integration");
+    repo.ensure_worktree(&run_branch, &run_worktree, &base)
+        .map_err(|error| ApiError::internal(format!("preparing integration worktree: {error}")))?;
+
+    match repo.merge_no_ff(
+        &run_worktree,
+        &worktree.branch,
+        &format!("Merge task {}: {}", task.id, task.title),
+    ) {
+        Ok(run_head) => {
+            let task = state.store.update_task_state(&id, "merged")?;
+            Ok(Json(MergeResult {
+                task,
+                run_branch,
+                run_head,
+            }))
+        }
+        Err(error) => {
+            let _ = repo.merge_abort(&run_worktree);
+            Err(ApiError::conflict(format!("merge conflict: {error}")))
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RegisterSessionRequest {
+    session_id: String,
+    root: String,
+}
+
+async fn register_mcp_session(
+    State(workspaces): State<McpWorkspaces>,
+    Json(input): Json<RegisterSessionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if input.session_id.trim().is_empty() {
+        return Err(ApiError::bad_request("session_id must not be empty"));
+    }
+    let workspace = Workspace::open(&input.root)
+        .map_err(|error| ApiError::bad_request(format!("opening workspace: {error}")))?;
+    workspaces.insert(input.session_id.clone(), workspace).await;
+    Ok(Json(json!({
+        "session_id": input.session_id,
+        "sessions": workspaces.len().await,
+    })))
+}
+
+async fn unregister_mcp_session(
+    State(workspaces): State<McpWorkspaces>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !workspaces.remove(&id).await {
+        return Err(ApiError::not_found(format!("MCP session {id} not found")));
+    }
+    Ok(Json(json!({ "removed": id })))
 }
 
 #[derive(Debug)]
