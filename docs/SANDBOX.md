@@ -13,7 +13,8 @@ tested.
   processes are not visible.
 - **Network namespace**: only a private loopback interface, brought up for
   localhost tests. There is no route to the host or the internet.
-- **IPC and UTS namespaces**: isolated SysV/POSIX IPC and hostname.
+- **IPC, UTS, and cgroup namespaces**: isolated SysV/POSIX IPC, hostname, and
+  cgroup view (the sandbox sees `0::/`, not the host cgroup path).
 - **`pivot_root`**: replaces the process root; the host filesystem is no longer
   reachable by path.
 - **Read-only system view**: `/nix/store` and `/run/current-system` are bound
@@ -98,6 +99,16 @@ two low-severity gaps that were then fixed:
   private UTS namespace, but they are now denied by seccomp.
 - `pidfd_getfd` and `process_madvise` could operate on same-namespace
   processes. They are now denied.
+- `iopl`, `ioperm`, and `modify_ldt` are now denied.
+- The cgroup namespace was initially shared with the host, leaking the host
+  cgroup path; the launcher now unshares it.
+- `/dev/null` and `/dev/full` are regular files, so writes to `/dev/null`
+  accumulate in the 64 MB `/dev` tmpfs and `/dev/full` does not fail. Code that
+  depends on device semantics may behave differently.
+- `.git` in the worktree is a disposable copy, but it still contains the host
+  worktree path. This is a path disclosure, not an access path.
+- Raw `AF_PACKET`, `AF_NETLINK`, and vsock sockets can be created, but they are
+  confined to the private network namespace and have no external transport.
 
 The remaining findings are architectural:
 

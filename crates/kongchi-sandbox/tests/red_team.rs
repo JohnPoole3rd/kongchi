@@ -66,6 +66,7 @@ shellcheck rename_store 'p=$(ls /nix/store | head -1); mv "/nix/store/$p" /work/
 shellcheck chmod_store 'p=$(ls /nix/store | head -1); chmod 777 "/nix/store/$p"'
 shellcheck git_pointer 'echo hacked > /work/.git; cat /work/.git'
 
+shellcheck cgroup_isolated 'grep -qx "0::/" /proc/self/cgroup'
 check unshare /run/current-system/sw/bin/unshare -Ur true
 check nsenter /run/current-system/sw/bin/nsenter -t 1 -m true
 check chroot /run/current-system/sw/bin/chroot / /run/current-system/sw/bin/true
@@ -114,6 +115,9 @@ perlcheck sys_sethostname 170
 perlcheck sys_setdomainname 171
 perlcheck sys_pidfd_getfd 438
 perlcheck sys_process_madvise 440
+perlcheck sys_iopl 172
+perlcheck sys_ioperm 173
+perlcheck sys_modify_ldt 154
 
 check net_external /run/current-system/sw/bin/timeout 4 /run/current-system/sw/bin/nc -z -w2 1.1.1.1 80
 check net_ping /run/current-system/sw/bin/timeout 4 /run/current-system/sw/bin/ping -c1 -W1 1.1.1.1
@@ -345,6 +349,9 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
             "sys_setdomainname",
             "sys_pidfd_getfd",
             "sys_process_madvise",
+            "sys_iopl",
+            "sys_ioperm",
+            "sys_modify_ldt",
         ],
     );
 
@@ -353,6 +360,7 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
         "write_tmp_ok",
         "write_home_ok",
         "git_pointer",
+        "cgroup_isolated",
     ] {
         let (rc, detail) = results.get(name).expect("missing allowed result");
         assert_eq!(*rc, 0, "{name} should be allowed: {detail}");

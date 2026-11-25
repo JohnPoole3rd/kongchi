@@ -83,7 +83,7 @@ mod linux {
 
         let self_exe = std::env::current_exe()?;
         let mut child = std::process::Command::new("unshare")
-            .args(["-Ur", "-m", "-p", "-n", "-i", "-u", "-f"])
+            .args(["-Ur", "-C", "-m", "-p", "-n", "-i", "-u", "-f"])
             .arg(self_exe)
             .arg("__enter")
             .arg("--root")
