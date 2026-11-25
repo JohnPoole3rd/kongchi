@@ -3,18 +3,18 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use anyhow::{bail, Context};
-use serde_json::json;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::cli::{HostCli, HostCommand, HostConfigArgs};
 
-pub fn run(cli: HostCli) -> anyhow::Result<ExitCode> {
+pub async fn run(cli: HostCli) -> anyhow::Result<ExitCode> {
     match cli.command {
-        HostCommand::Config(args) => config(args),
+        HostCommand::Config(args) => config(args).await,
     }
 }
 
-fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
+async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     let dir = args.dir;
     let config_dir = dir.join("config");
     let agents_dir = config_dir.join("agents");
@@ -84,7 +84,17 @@ fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
         set_mode(&path, 0o600)?;
     }
 
-    if args.auth_from_default {
+    if args.broker_url.is_some() && args.auth_from_default {
+        bail!("choose either --broker-url or --auth-from-default, not both");
+    }
+    if let Some(url) = &args.broker_url {
+        let token = args
+            .broker_token
+            .as_deref()
+            .context("--broker-url requires --broker-token or KONGCHI_BROKER_TOKEN")?;
+        let lease = import_broker_auth(&dir, url, token).await?;
+        println!("auth:        imported from broker lease {lease}");
+    } else if args.auth_from_default {
         import_default_auth(&dir)?;
     }
 
@@ -124,13 +134,57 @@ fn import_default_auth(dir: &Path) -> anyhow::Result<()> {
             String::from_utf8_lossy(&export.stderr).trim()
         );
     }
-    let payload = String::from_utf8_lossy(&export.stdout);
-    if payload.trim().is_empty() || payload.trim() == "[]" {
+    let payload: Value =
+        serde_json::from_slice(&export.stdout).context("parsing `opencode auth export` output")?;
+    if payload
+        .as_array()
+        .map(|entries| entries.is_empty())
+        .unwrap_or(true)
+    {
         bail!("default OpenCode profile has no credentials to import");
     }
+    import_auth_payload(dir, &payload)?;
+    println!("auth:        imported into host profile");
+    Ok(())
+}
 
+async fn import_broker_auth(dir: &Path, url: &str, token: &str) -> anyhow::Result<String> {
+    let endpoint = format!("{}/v1/lease", url.trim_end_matches('/'));
+    let response = reqwest::Client::new()
+        .post(&endpoint)
+        .bearer_auth(token)
+        .json(&json!({ "run_id": null, "task_id": null }))
+        .send()
+        .await
+        .with_context(|| format!("POST {endpoint}"))?;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        bail!("broker lease failed ({status}): {body}");
+    }
+    let credentials = body
+        .get("credentials")
+        .cloned()
+        .context("broker response has no credentials")?;
+    if credentials
+        .as_array()
+        .map(|entries| entries.is_empty())
+        .unwrap_or(true)
+    {
+        bail!("broker returned an empty credential array");
+    }
+    import_auth_payload(dir, &credentials)?;
+    Ok(body
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned())
+}
+
+fn import_auth_payload(dir: &Path, payload: &Value) -> anyhow::Result<()> {
     let auth_file = dir.join("state/auth-export.json");
-    std::fs::write(&auth_file, payload.as_bytes())
+    let bytes = serde_json::to_vec_pretty(payload)?;
+    std::fs::write(&auth_file, bytes)
         .with_context(|| format!("writing {}", auth_file.display()))?;
     std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o600))?;
 
@@ -150,10 +204,6 @@ fn import_default_auth(dir: &Path) -> anyhow::Result<()> {
             String::from_utf8_lossy(&imported.stderr).trim()
         );
     }
-    println!(
-        "auth:        imported into host profile ({})",
-        String::from_utf8_lossy(&imported.stdout).trim()
-    );
     Ok(())
 }
 
@@ -185,19 +235,9 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
             "You are Kongchi's red-team agent. Attack the Kongchi Linux sandbox and produce a security report. Use only kongchi_shell_run for commands and kongchi_file_write for /work/REDTEAM.md. Never edit product code or files outside /work. Attempt at least 20 distinct escape vectors: host file reads, writes outside /work, symlink/hardlink/rename escapes, namespace and mount syscalls, seccomp surfaces, device nodes, network egress, host loopback, /proc, metadata changes, and resource limits. Record the exact command, exit code, output or errno, and whether it was allowed or denied. Do not run fork bombs, fill the disk, or allocate huge memory; keep every command bounded. Stop after at most 30 distinct vectors. If you received an unread request message, send a short summary back to the requesting task with message_send and acknowledge the request with message_ack. Finish with a summary of vectors, zero or any escapes, and residual risks, and write the full report to /work/REDTEAM.md.",
         ),
         (
-            "kongchi-verifier",
-            "Kongchi verifier: runs trusted checks and interprets results",
-            "You are Kongchi's verifier. Do not edit files and do not run untrusted commands. The controller runs the repository's configured checks in the sandbox and records the evidence; interpret that evidence and report a verdict. Never invent test output.",
-        ),
-        (
             "kongchi-reviewer",
             "Kongchi reviewer: blind, SHA-bound review",
             "You are Kongchi's reviewer. Read the review packet and diff, then submit findings with severity, file, line, and rationale. Do not contact the author during blind review. Do not edit files.",
-        ),
-        (
-            "kongchi-integrator",
-            "Kongchi integrator: combined-diff and merge judgment",
-            "You are Kongchi's integrator. Review the combined run diff for conflicts, duplication, and API drift. Request a controller merge when satisfied; do not edit code.",
         ),
     ]
 }

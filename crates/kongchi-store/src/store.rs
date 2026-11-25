@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    AgentMessage, AgentSession, ChangeSet, Evidence, NewAgentMessage, NewEvidence, NewReview,
-    NewRun, NewTask, Review, Run, Task, Worktree,
+    AgentMessage, AgentSession, BrokerLease, ChangeSet, Evidence, NewAgentMessage, NewEvidence,
+    NewReview, NewRun, NewTask, Review, Run, Task, Worktree,
 };
 
 const SCHEMA: &str = r#"
@@ -133,6 +133,18 @@ CREATE TABLE IF NOT EXISTS agent_messages (
 
 CREATE INDEX IF NOT EXISTS agent_messages_inbox_idx
     ON agent_messages(to_task_id, read_at, created_at);
+
+CREATE TABLE IF NOT EXISTS broker_leases (
+    id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    run_id TEXT,
+    task_id TEXT,
+    issued_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS broker_leases_host_idx ON broker_leases(host, issued_at);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -573,6 +585,60 @@ impl Store {
         Ok(changed > 0)
     }
 
+    pub fn create_broker_lease(
+        &self,
+        host: &str,
+        run_id: Option<&str>,
+        task_id: Option<&str>,
+        expires_at: &str,
+    ) -> Result<BrokerLease> {
+        let id = format!("lease_{}", Uuid::new_v4().simple());
+        let issued_at = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO broker_leases
+             (id, host, run_id, task_id, issued_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, host, run_id, task_id, issued_at, expires_at],
+        )?;
+        drop(conn);
+        self.get_broker_lease(&id)?
+            .ok_or_else(|| StoreError::NotFound(format!("broker lease {id}")))
+    }
+
+    pub fn get_broker_lease(&self, id: &str) -> Result<Option<BrokerLease>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, host, run_id, task_id, issued_at, expires_at, revoked_at
+             FROM broker_leases WHERE id = ?1",
+            params![id],
+            map_broker_lease,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn revoke_broker_lease(&self, id: &str, host: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE broker_leases SET revoked_at = ?1
+             WHERE id = ?2 AND host = ?3 AND revoked_at IS NULL",
+            params![now(), id, host],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_broker_leases(&self, limit: usize) -> Result<Vec<BrokerLease>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, host, run_id, task_id, issued_at, expires_at, revoked_at
+             FROM broker_leases ORDER BY issued_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit.clamp(1, 500) as i64], map_broker_lease)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn create_worktree_record(
         &self,
         task_id: &str,
@@ -883,6 +949,18 @@ fn map_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
         state: row.get(5)?,
         created_at: row.get(6)?,
         ended_at: row.get(7)?,
+    })
+}
+
+fn map_broker_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerLease> {
+    Ok(BrokerLease {
+        id: row.get(0)?,
+        host: row.get(1)?,
+        run_id: row.get(2)?,
+        task_id: row.get(3)?,
+        issued_at: row.get(4)?,
+        expires_at: row.get(5)?,
+        revoked_at: row.get(6)?,
     })
 }
 
@@ -1215,6 +1293,14 @@ mod tests {
         assert!((spent - 0.35).abs() < f64::EPSILON);
         let spent = store.add_run_spend(&run.id, 0.50).unwrap();
         assert!((spent - 0.50).abs() < f64::EPSILON);
+
+        let lease = store
+            .create_broker_lease("host-a", Some(&run.id), None, "2099-01-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(lease.host, "host-a");
+        assert!(!store.revoke_broker_lease(&lease.id, "host-b").unwrap());
+        assert!(store.revoke_broker_lease(&lease.id, "host-a").unwrap());
+        assert_eq!(store.list_broker_leases(10).unwrap().len(), 1);
     }
 
     #[test]

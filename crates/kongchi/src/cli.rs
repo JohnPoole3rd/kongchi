@@ -209,6 +209,12 @@ pub struct HostConfigArgs {
     /// Copy credentials from the default OpenCode profile into this host.
     #[arg(long)]
     pub auth_from_default: bool,
+    /// Fetch credentials from a running Kongchi broker instead.
+    #[arg(long)]
+    pub broker_url: Option<String>,
+    /// Host token for the Kongchi broker.
+    #[arg(long, env = "KONGCHI_BROKER_TOKEN")]
+    pub broker_token: Option<String>,
     /// Model for the implementer agent.
     #[arg(long, default_value = "deepseek/deepseek-flash")]
     pub model_implementer: Option<String>,

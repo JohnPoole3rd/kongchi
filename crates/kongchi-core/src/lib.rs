@@ -4,6 +4,6 @@ pub mod config;
 pub mod error;
 pub mod paths;
 
-pub use config::{KongchiConfig, RepoConfig};
+pub use config::{BrokerConfig, KongchiConfig, RepoConfig};
 pub use error::{Error, Result};
 pub use paths::Paths;

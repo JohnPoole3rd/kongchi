@@ -53,12 +53,16 @@ trusted default OpenCode profile with `opencode auth export`, imports them into
 the dedicated host with `opencode auth import --standalone`, and deletes the
 temporary export. Credentials therefore live in each host profile.
 
-**Decision:** the broker will be a local part of Kongchi that handles requests
-from all OpenCode instances. The remaining design choice is token vending
-versus an API proxy; see [`docs/DECISIONS.md`](DECISIONS.md).
+**Decision:** the broker is a local part of Kongchi that handles requests from
+all OpenCode instances. See [`docs/DECISIONS.md`](DECISIONS.md).
 
-The broker should become the only component that holds long-lived provider
-credentials.
+**Implemented (v1):** token vending over loopback HTTP with per-host bearer
+tokens, lease audit/revocation records, and `kongchi host config --broker-url`
+import. `--auth-from-default` is a development fallback.
+
+**Still open:** an API-proxy mode that keeps provider keys inside the broker
+(needed for effective revocation and multi-machine/untrusted hosts), broker-side
+OAuth refresh, and Unix-socket/mTLS transport.
 
 Design goals:
 

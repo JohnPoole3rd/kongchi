@@ -14,6 +14,7 @@ pub struct KongchiConfig {
     pub models: ModelsConfig,
     pub workspace: WorkspaceConfig,
     pub sandbox: SandboxConfig,
+    pub broker: BrokerConfig,
     pub limits: LimitsConfig,
 }
 
@@ -65,6 +66,8 @@ pub struct SchedulerConfig {
     pub interval_secs: u64,
     pub max_concurrent: u32,
     pub auto_review: bool,
+    pub auto_merge: bool,
+    pub require_redteam_for_landing: bool,
 }
 
 impl Default for SchedulerConfig {
@@ -74,6 +77,8 @@ impl Default for SchedulerConfig {
             interval_secs: 2,
             max_concurrent: 8,
             auto_review: true,
+            auto_merge: true,
+            require_redteam_for_landing: true,
         }
     }
 }
@@ -136,6 +141,33 @@ impl Default for SandboxConfig {
             require_cgroup_v2: false,
             binary: None,
             shell_timeout_secs: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrokerConfig {
+    /// Serve the local credential broker alongside the daemon.
+    pub enabled: bool,
+    /// Broker listen address. Keep it on loopback or a private socket.
+    pub bind: String,
+    /// Credentials in the `opencode auth export` array format, mode 0600.
+    pub credentials_file: Option<PathBuf>,
+    /// Host tokens: `{"hosts":[{"name":"...","token":"..."}]}`, mode 0600.
+    pub hosts_file: Option<PathBuf>,
+    /// Lease lifetime recorded for audit and refresh guidance.
+    pub lease_secs: u64,
+}
+
+impl Default for BrokerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "127.0.0.1:8788".into(),
+            credentials_file: None,
+            hosts_file: None,
+            lease_secs: 3600,
         }
     }
 }
@@ -264,6 +296,7 @@ mod tests {
         assert_eq!(parsed.models.implementer, "deepseek/deepseek-flash");
         assert_eq!(parsed.models.redteam, "deepseek/deepseek-flash");
         assert!(!parsed.sandbox.allow_degraded);
+        assert!(!parsed.broker.enabled);
     }
 
     #[test]
