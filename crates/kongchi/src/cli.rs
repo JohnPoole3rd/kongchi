@@ -20,6 +20,10 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Print the running OpenCode server info.
     Info(InfoArgs),
+    /// Inspect the effective OpenCode configuration for a location.
+    Config(ConfigArgs),
+    /// Run the Kongchi daemon in the foreground.
+    Daemon(DaemonArgs),
     /// Create user config and a repository-local .kongchi/repo.toml.
     Init(InitArgs),
     /// Show local configuration and state locations.
@@ -47,6 +51,26 @@ pub struct InfoArgs {
     /// OpenCode server URL; otherwise discovery is used.
     #[arg(long, env = "OPENCODE_SERVER")]
     pub server: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    /// Location to inspect; defaults to the current directory.
+    #[arg(long, default_value = ".")]
+    pub location: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// OpenCode server URL; otherwise discovery is used.
+    #[arg(long, env = "OPENCODE_SERVER")]
+    pub server: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    /// Override the configured bind address.
+    #[arg(long)]
+    pub bind: Option<String>,
 }
 
 #[derive(Debug, Args)]

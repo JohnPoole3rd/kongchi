@@ -10,10 +10,12 @@ A working Rust workspace and the first operational slice:
 
 - `kongchi doctor` — checks the host, sandbox prerequisites, OpenCode service discovery, authentication, and version.
 - `kongchi info` — reads `/api/info` from the running OpenCode service.
+- `kongchi config` — reads the ordered effective OpenCode config documents for a location, with secret redaction in JSON output.
+- `kongchi daemon` — runs the HTTP daemon skeleton (`/health`, `/api/v1/info`).
 - `kongchi init` — creates user config and a repository-local `.kongchi/repo.toml`.
-- `kongchi status` — reports local state and configuration (daemon state comes later).
+- `kongchi status` — reports local state and configuration.
 
-No scheduling, MCP server, daemon, or sandbox execution is implemented yet.
+No scheduling, MCP tool execution, state store, or sandbox execution is implemented yet.
 
 ## Build
 
@@ -36,6 +38,8 @@ nix shell nixpkgs#cargo nixpkgs#rustc -c cargo test
 ```sh
 cargo run -- doctor
 cargo run -- info
+cargo run -- config --location .
+cargo run -- daemon --bind 127.0.0.1:8787
 cargo run -- init --repo .
 ```
 

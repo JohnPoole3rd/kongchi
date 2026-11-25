@@ -1,11 +1,12 @@
+use std::path::Path;
 use std::time::Duration;
 
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::discovery::Endpoint;
-use crate::types::ServerInfo;
+use crate::types::{ConfigEntry, ServerInfo};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -55,13 +56,32 @@ impl OpencodeClient {
         self.get_json("/api/info").await
     }
 
+    /// Read the ordered configuration documents for a location.
+    pub async fn config(&self, location: &Path) -> Result<Vec<ConfigEntry>, ClientError> {
+        let url = self.base.join("/api/config")?;
+        let request = self
+            .http
+            .get(url)
+            .query(&[("location[directory]", location.to_string_lossy().as_ref())]);
+        self.send_json(self.with_auth(request)).await
+    }
+
     async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
         let url = self.base.join(path)?;
-        let mut request = self.http.get(url);
+        self.send_json(self.with_auth(self.http.get(url))).await
+    }
+
+    fn with_auth(&self, mut request: RequestBuilder) -> RequestBuilder {
         if let Some(password) = &self.password {
             request = request.basic_auth("opencode", Some(password.as_str()));
         }
+        request
+    }
 
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<T, ClientError> {
         let response = request.send().await.map_err(ClientError::Request)?;
         let status = response.status();
         if !status.is_success() {

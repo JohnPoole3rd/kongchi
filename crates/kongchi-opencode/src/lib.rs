@@ -9,4 +9,4 @@ pub mod types;
 
 pub use client::{ClientError, OpencodeClient};
 pub use discovery::{discover, DiscoveryError, Endpoint};
-pub use types::ServerInfo;
+pub use types::{ConfigEntry, ServerInfo};

@@ -17,6 +17,8 @@ async fn main() -> ExitCode {
     let result = match cli.command {
         Command::Doctor(args) => commands::doctor::run(args).await,
         Command::Info(args) => commands::info::run(args).await,
+        Command::Config(args) => commands::config::run(args).await,
+        Command::Daemon(args) => commands::daemon::run(args).await,
         Command::Init(args) => commands::init::run(args),
         Command::Status(args) => commands::status::run(args),
     };

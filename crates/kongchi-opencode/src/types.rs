@@ -1,5 +1,22 @@
 use serde::{Deserialize, Serialize};
 
+/// One configuration document returned by `GET /api/config`.
+///
+/// OpenCode returns documents from lowest to highest priority; Kongchi merges
+/// them for the effective-config gate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ConfigEntry {
+    Document {
+        #[serde(default)]
+        path: Option<String>,
+        info: serde_json::Value,
+    },
+    Directory {
+        path: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerInfo {
     pub version: String,
