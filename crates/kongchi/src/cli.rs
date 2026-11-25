@@ -42,6 +42,8 @@ pub enum Command {
     Packet(PacketArgs),
     /// Land a run's branch onto its target branch through the daemon.
     Land(LandArgs),
+    /// Create, list, inspect, or approve runs through the daemon.
+    Run(RunCli),
     /// Inspect and administer the local credential broker.
     Broker(BrokerCli),
     /// Manage dedicated OpenCode hosts.
@@ -183,6 +185,115 @@ pub struct LandArgs {
     /// Kongchi daemon URL; defaults to the configured bind address.
     #[arg(long)]
     pub server: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RunCli {
+    #[command(subcommand)]
+    pub command: RunCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RunCommand {
+    /// Create a run.
+    Create(RunCreateArgs),
+    /// List runs.
+    List(RunListArgs),
+    /// Show one run.
+    Show(RunShowArgs),
+    /// Approve a plan_approval run's plan.
+    Approve(RunApproveArgs),
+    /// Add a task to a run.
+    AddTask(RunAddTaskArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RunCreateArgs {
+    /// Goal for the run.
+    #[arg(long)]
+    pub goal: String,
+    /// Repository to work in; defaults to the current directory.
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// Target branch.
+    #[arg(long, default_value = "main")]
+    pub base_branch: String,
+    /// Run mode.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "plan_approval"])]
+    pub mode: String,
+    /// Risk level.
+    #[arg(long, default_value = "medium", value_parser = ["low", "medium", "high"])]
+    pub risk: String,
+    /// Run budget in USD; 0 disables the cap.
+    #[arg(long, default_value_t = 2.0)]
+    pub budget: f64,
+    /// Kongchi daemon URL; defaults to the configured bind address.
+    #[arg(long)]
+    pub server: Option<String>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RunListArgs {
+    /// Kongchi daemon URL; defaults to the configured bind address.
+    #[arg(long)]
+    pub server: Option<String>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RunShowArgs {
+    /// Run ID.
+    pub run: String,
+    /// Kongchi daemon URL; defaults to the configured bind address.
+    #[arg(long)]
+    pub server: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RunApproveArgs {
+    /// Run ID.
+    pub run: String,
+    /// Kongchi daemon URL; defaults to the configured bind address.
+    #[arg(long)]
+    pub server: Option<String>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RunAddTaskArgs {
+    /// Run ID.
+    pub run: String,
+    /// Task title.
+    #[arg(long)]
+    pub title: String,
+    /// Task role.
+    #[arg(long, default_value = "implementer", value_parser = ["implementer", "reviewer", "redteam"])]
+    pub role: String,
+    /// Task risk.
+    #[arg(long, default_value = "medium", value_parser = ["low", "medium", "high"])]
+    pub risk: String,
+    /// Scheduling priority; higher runs first.
+    #[arg(long, default_value_t = 50)]
+    pub priority: i64,
+    /// Task budget in USD; 0 disables the cap.
+    #[arg(long, default_value_t = 0.5)]
+    pub budget: f64,
+    /// Leave the task in draft instead of marking it ready for the scheduler.
+    #[arg(long)]
+    pub draft: bool,
+    /// Kongchi daemon URL; defaults to the configured bind address.
+    #[arg(long)]
+    pub server: Option<String>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

@@ -79,6 +79,12 @@ credentials. OpenCode hosts point their provider `baseURL` at
   credentials or host tokens.
 - mTLS rejects clients without a certificate and accepts clients signed by the
   configured CA.
+- **Live end-to-end:** `kongchi host config --broker-url` generated a host whose
+  provider `baseURL` pointed at the broker and whose OpenCode API key was the
+  host token. A real `opencode serve` host through the broker reached DeepSeek
+  and returned `KONGCHI_PROBE_OK`; the provider key never entered the host
+  config, and the broker audit recorded `host-a`/`deepseek`/`deepseek-flash`
+  with status `200`.
 
 ## Residual risks
 

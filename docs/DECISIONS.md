@@ -14,10 +14,11 @@ Status of the product and architecture decisions discussed for Kongchi.
 | 6 | **Denylist is the seccomp default** | The denylist remains the chosen default. The allowlist stays opt-in/experimental and is not on the path to becoming the default without a new decision. |
 | 7 | **Resource limits** | Best-effort rlimits and cgroups are accepted for now. Disk quota and cgroup delegation are not blocking. |
 | 8 | **Remove unused verifier/integrator agents** | Verification stays controller-run (the `kongchi` daemon, not an agent); landing stays explicit. The verifier and integrator agents were removed from the generated host config. |
-| 9 | **Concurrency** | Measure actual usage before raising the default above 4. Scale per host after measurement. |
+| 9 | **Concurrency** | The scheduler default is 8 agents. A mock-host test with 40 ready tasks starts exactly 8 sessions and leaves the rest ready. Measure real model throughput and cost at 30–60 before raising it further. Scale per host after measurement. |
 | 10 | **License** | GPL-3.0-or-later. Already set in `Cargo.toml` and `LICENSE`. |
 | 11 | **Data retention** | Keep local run/task/evidence/review/message records and landing records indefinitely by default. Do not auto-delete. Add an explicit `kongchi prune` later if privacy requirements demand it. Secrets are never stored by Kongchi; auth exports are deleted after import. |
 | 12 | **Single machine for now** | No multi-machine deployment is planned. The broker defaults to loopback HTTP; TLS, mTLS, and Unix-socket transport stay built in but unused. Revisiting this needs a new decision. |
+| 13 | **Restart recovery** | On startup the daemon reconciles `starting`/`running` agent sessions: reattach to live implementer and reviewer sessions, stop orphaned sessions for tasks that moved on, and mark tasks blocked when the host session is gone. |
 
 ## Landing and controller notes
 

@@ -17,12 +17,24 @@ A working Rust workspace and the first operational slice:
 - `kongchi init` — creates user config and a repository-local `.kongchi/repo.toml`.
 - `kongchi status` — reports local state, the run count, and configuration.
 - `kongchi tasks <run>` / `kongchi task <id>` — inspect task records.
+- `kongchi run create|list|show|approve|add-task` — create and drive runs from a terminal.
 - `kongchi changeset <task>` — inspect the latest submitted change set.
 - `kongchi packet <task>` — inspect the change set, evidence, reviews, and agent messages together.
 - `kongchi land <run>` — ask the daemon to land a run's branch on its target branch.
 - `kongchi host config` — generate a strict-mode OpenCode host config and role agents.
 
-The SQLite store holds runs and tasks. The daemon can create and list runs and tasks:
+The SQLite store holds runs and tasks. The shortest terminal workflow is:
+
+```sh
+kongchi run create --goal "add rate limiting" --repo /path/to/repo --budget 2
+kongchi run add-task <run-id> --title "add the limiter" --budget 0.5
+kongchi run list
+kongchi run show <run-id>
+kongchi run approve <run-id>   # plan_approval runs only
+```
+
+`run add-task` marks the task `ready` for the scheduler; pass `--draft` to
+leave it in draft. The equivalent HTTP API is available too:
 
 ```sh
 curl -s -X POST http://127.0.0.1:8787/api/v1/runs \
@@ -205,6 +217,8 @@ The broker refuses a non-loopback bind unless `allow_remote = true` and a public
 
 Broker threat model, controls, and tested adversary cases are in [`docs/BROKER.md`](docs/BROKER.md).
 
+The proxy has been verified end-to-end with a real host: `kongchi host config --broker-url` wrote a `baseURL` override and used the host token as the OpenCode API key; an `opencode serve` host then reached DeepSeek through the broker, the model replied, and the broker audit recorded the request with status `200`. The provider key stayed in the broker.
+
 Dispatch a task to a running host:
 
 ```sh
@@ -232,7 +246,9 @@ Enable the scheduler in `~/.config/kongchi/kongchi.toml`:
 [scheduler]
 enabled = true
 interval_secs = 2
-max_concurrent = 4
+max_concurrent = 8
+# Block a task whose worktree grows beyond this many bytes; 0 disables.
+max_worktree_bytes = 0
 auto_review = true
 auto_merge = true
 require_redteam_for_landing = true
@@ -248,7 +264,9 @@ architect = "deepseek/deepseek-flash"
 redteam = "deepseek/deepseek-flash"
 ```
 
-The scheduler only dispatches tasks in `ready` state, respects `max_concurrent`, and uses `KONGCHI_OPENCODE_PASSWORD` or `[opencode].password_file`. Default test budgets are $0.25 per task and $2.00 per run.
+The scheduler only dispatches tasks in `ready` state, respects `max_concurrent`, and uses `KONGCHI_OPENCODE_PASSWORD` or `[opencode].password_file`. The default is 8 concurrent agents; a 40-task mock-host test confirms the scheduler starts exactly `max_concurrent` sessions and leaves the rest `ready`. Real-model concurrency and cost at 30–60 agents still need measurement before raising it further. Default test budgets are $0.25 per task and $2.00 per run.
+
+On startup the daemon reconciles agent sessions left `starting`/`running` by a previous process. It reattaches to live implementer and reviewer sessions (an already-idle implementer submits normally), stops orphaned sessions whose task moved on, and marks tasks `blocked` when the host session is gone. This keeps `max_concurrent` accounting correct across restarts.
 
 Submitted tasks are verified before review. Kongchi reads `checks` from the repository's `.kongchi/repo.toml` on the base checkout (never from the agent's worktree), runs each command in the task sandbox against a fresh commit, and records `verify` evidence bound to the change set. A failing check moves the task to `changes_requested`; a sandbox setup failure moves it to `blocked`. A task with no configured checks passes trivially.
 

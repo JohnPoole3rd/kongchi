@@ -465,6 +465,20 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Every agent session left in `starting` or `running`. Used at daemon
+    /// startup to reconcile work that was interrupted by a restart.
+    pub fn list_active_agents(&self) -> Result<Vec<AgentSession>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, task_id, role, session_id, host, state, created_at, ended_at
+             FROM agent_sessions WHERE state IN ('starting','running')
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map([], map_agent)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn add_task_spend(&self, task_id: &str, usd: f64) -> Result<f64> {
         let conn = self.lock()?;
         let changed = conn.execute(

@@ -15,8 +15,8 @@ use kongchi_git::Repo;
 use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::{
-    ChangeSet, Evidence, Finding, NewEvidence, NewReview, NewRun, NewTask, Review, Run, Store,
-    StoreError, Task, Worktree,
+    AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewReview, NewRun, NewTask, Review,
+    Run, Store, StoreError, Task, Worktree,
 };
 use kongchi_tools::Workspace;
 use rmcp::transport::streamable_http_server::{
@@ -106,6 +106,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         scheduler = state.config.scheduler.enabled,
         "kongchi daemon listening"
     );
+    recover_sessions(state.clone()).await;
     spawn_scheduler(state.clone());
     axum::serve(listener, app(state, mcp))
         .with_graceful_shutdown(shutdown_signal())
@@ -1108,7 +1109,8 @@ async fn dispatch_inner(
         task: task.clone(),
         worktree: worktree.clone(),
         run: run.clone(),
-        empty_dir: empty_dir.clone(),
+        empty_dir: Some(empty_dir.clone()),
+        initial_cost: 0.0,
     };
     tokio::spawn(async move {
         monitor.run().await;
@@ -1127,6 +1129,7 @@ async fn dispatch_inner(
 enum WaitOutcome {
     Completed,
     BudgetExceeded,
+    DiskExceeded,
     TimedOut,
     Error,
 }
@@ -1135,20 +1138,49 @@ fn budget_exceeded(task_spent: f64, task_budget: f64, run_spent: f64, run_budget
     (task_budget > 0.0 && task_spent > task_budget) || (run_budget > 0.0 && run_spent > run_budget)
 }
 
+struct WaitSpec<'a> {
+    timeout: Duration,
+    initial_cost: f64,
+    worktree: Option<&'a std::path::Path>,
+    max_worktree_bytes: u64,
+}
+
 async fn wait_with_budget(
     state: &AppState,
     client: &OpencodeClient,
     session_id: &str,
     task: &Task,
     run: &Run,
-    timeout: Duration,
+    spec: WaitSpec<'_>,
 ) -> WaitOutcome {
+    let WaitSpec {
+        timeout,
+        initial_cost,
+        worktree,
+        max_worktree_bytes,
+    } = spec;
     let started = std::time::Instant::now();
-    let mut last_cost = 0.0;
+    let mut last_cost = initial_cost;
+    let mut next_size_check = Duration::ZERO;
     let mut errors = 0u32;
     loop {
         if started.elapsed() >= timeout {
             return WaitOutcome::TimedOut;
+        }
+        if max_worktree_bytes > 0 && started.elapsed() >= next_size_check {
+            if let Some(worktree) = worktree {
+                let size = directory_size(worktree);
+                if size > max_worktree_bytes {
+                    tracing::warn!(
+                        task = %task.id,
+                        bytes = size,
+                        limit = max_worktree_bytes,
+                        "worktree exceeded the configured size limit"
+                    );
+                    return WaitOutcome::DiskExceeded;
+                }
+            }
+            next_size_check = started.elapsed() + Duration::from_secs(15);
         }
         match client.session(session_id).await {
             Ok(value) => {
@@ -1200,7 +1232,8 @@ struct ImplementerMonitor {
     task: Task,
     worktree: Worktree,
     run: Run,
-    empty_dir: std::path::PathBuf,
+    empty_dir: Option<std::path::PathBuf>,
+    initial_cost: f64,
 }
 
 impl ImplementerMonitor {
@@ -1211,7 +1244,12 @@ impl ImplementerMonitor {
             &self.session_id,
             &self.task,
             &self.run,
-            Duration::from_secs(1800),
+            WaitSpec {
+                timeout: Duration::from_secs(1800),
+                initial_cost: self.initial_cost,
+                worktree: Some(std::path::Path::new(&self.worktree.path)),
+                max_worktree_bytes: self.state.config.scheduler.max_worktree_bytes,
+            },
         )
         .await;
         if outcome != WaitOutcome::Completed {
@@ -1288,7 +1326,9 @@ impl ImplementerMonitor {
             workspaces.remove(&self.session_id).await;
         }
         let _ = self.client.delete_session(&self.session_id).await;
-        let _ = std::fs::remove_dir_all(&self.empty_dir);
+        if let Some(empty_dir) = &self.empty_dir {
+            let _ = std::fs::remove_dir_all(empty_dir);
+        }
     }
 }
 
@@ -1313,6 +1353,190 @@ fn parse_model(value: &str) -> Result<Value, ApiError> {
         model["variant"] = Value::String(variant.to_owned());
     }
     Ok(model)
+}
+
+/// Reconcile agent sessions that were left `starting`/`running` by a previous
+/// daemon process.
+///
+/// The OpenCode hosts outlive the daemon, so an interrupted implementer or
+/// reviewer session may still be working. Recovery reattaches to it instead of
+/// abandoning the task: the existing monitor loop resumes, and an already-idle
+/// implementer submits normally. Sessions that no longer exist on the host are
+/// marked interrupted and their tasks are blocked rather than silently counted
+/// as active forever.
+async fn recover_sessions(state: AppState) {
+    let sessions = match state.store.list_active_agents() {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::warn!(error = %error, "could not list interrupted agent sessions");
+            return;
+        }
+    };
+    if sessions.is_empty() {
+        return;
+    }
+    tracing::info!(
+        count = sessions.len(),
+        "reconciling interrupted agent sessions"
+    );
+    let mut tasks = tokio::task::JoinSet::new();
+    for session in sessions {
+        let state = state.clone();
+        tasks.spawn(async move {
+            recover_session(state, session).await;
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        if let Err(error) = result {
+            tracing::warn!(error = %error, "session recovery task failed");
+        }
+    }
+    tracing::info!(
+        active = state.store.count_active_agents().unwrap_or_default(),
+        "session recovery finished"
+    );
+}
+
+async fn recover_session(state: AppState, session: AgentSession) {
+    let task = match state.store.get_task(&session.task_id) {
+        Ok(Some(task)) => task,
+        Ok(None) => {
+            let _ = state
+                .store
+                .finish_agent_session(&session.session_id, "interrupted");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(session = %session.session_id, error = %error, "reading task for recovery");
+            return;
+        }
+    };
+    let active = matches!(task.state.as_str(), "running" | "reviewing");
+    let server = session
+        .host
+        .clone()
+        .or_else(|| host_settings(&state.config).map(|(server, _)| server));
+    let password = host_settings(&state.config).and_then(|(_, password)| password);
+    let client = server
+        .as_deref()
+        .and_then(|server| Url::parse(server).ok())
+        .and_then(|url| OpencodeClient::new(&Endpoint::new(url, password)).ok());
+
+    let Some(client) = client else {
+        tracing::warn!(
+            task = %task.id,
+            session = %session.session_id,
+            "cannot rebuild OpenCode client for interrupted session"
+        );
+        finish_interrupted(&state, &session);
+        if active {
+            let _ = state.store.update_task_state(&task.id, "blocked");
+        }
+        return;
+    };
+
+    match client.session(&session.session_id).await {
+        Ok(value) => {
+            if !active {
+                // The task was moved on while the daemon was down; stop the
+                // orphaned host session so it cannot keep spending budget.
+                let _ = client.delete_session(&session.session_id).await;
+                finish_interrupted(&state, &session);
+                return;
+            }
+            let initial_cost = value
+                .pointer("/data/cost")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            if session.role == "kongchi-reviewer" {
+                let Some(changeset) = state.store.get_changeset(&task.id).ok().flatten() else {
+                    tracing::warn!(
+                        task = %task.id,
+                        session = %session.session_id,
+                        "reviewer session has no change set to review"
+                    );
+                    let _ = client.delete_session(&session.session_id).await;
+                    finish_interrupted(&state, &session);
+                    let _ = state.store.update_task_state(&task.id, "blocked");
+                    return;
+                };
+                tracing::info!(
+                    task = %task.id,
+                    session = %session.session_id,
+                    "reattached to reviewer session"
+                );
+                tokio::spawn(monitor_review(
+                    state,
+                    client,
+                    session.session_id,
+                    task.id,
+                    changeset,
+                    None,
+                    initial_cost,
+                ));
+            } else {
+                let run = match state.store.get_run(&task.run_id) {
+                    Ok(Some(run)) => run,
+                    _ => {
+                        let _ = client.delete_session(&session.session_id).await;
+                        finish_interrupted(&state, &session);
+                        let _ = state.store.update_task_state(&task.id, "blocked");
+                        return;
+                    }
+                };
+                let worktree = match ensure_task_worktree(&state, &task, &run).await {
+                    Ok(worktree) => worktree,
+                    Err(error) => {
+                        tracing::warn!(
+                            task = %task.id,
+                            error = %error.message,
+                            "could not restore worktree for interrupted session"
+                        );
+                        let _ = client.delete_session(&session.session_id).await;
+                        finish_interrupted(&state, &session);
+                        let _ = state.store.update_task_state(&task.id, "blocked");
+                        return;
+                    }
+                };
+                tracing::info!(
+                    task = %task.id,
+                    session = %session.session_id,
+                    "reattached to implementer session"
+                );
+                let monitor = ImplementerMonitor {
+                    state,
+                    client,
+                    session_id: session.session_id,
+                    task,
+                    worktree,
+                    run,
+                    empty_dir: None,
+                    initial_cost,
+                };
+                tokio::spawn(async move {
+                    monitor.run().await;
+                });
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                task = %task.id,
+                session = %session.session_id,
+                error = %error,
+                "interrupted session is gone; marking task blocked"
+            );
+            finish_interrupted(&state, &session);
+            if active {
+                let _ = state.store.update_task_state(&task.id, "blocked");
+            }
+        }
+    }
+}
+
+fn finish_interrupted(state: &AppState, session: &AgentSession) {
+    let _ = state
+        .store
+        .finish_agent_session(&session.session_id, "interrupted");
 }
 
 fn spawn_scheduler(state: AppState) {
@@ -2014,7 +2238,8 @@ async fn dispatch_review(
             session_id_clone,
             task_id,
             changeset_clone,
-            empty_dir,
+            Some(empty_dir),
+            0.0,
         )
         .await;
     });
@@ -2028,7 +2253,8 @@ async fn monitor_review(
     session_id: String,
     task_id: String,
     changeset: ChangeSet,
-    empty_dir: std::path::PathBuf,
+    empty_dir: Option<std::path::PathBuf>,
+    initial_cost: f64,
 ) {
     let task = state.store.get_task(&task_id).ok().flatten();
     let run = task
@@ -2042,7 +2268,12 @@ async fn monitor_review(
                 &session_id,
                 task,
                 run,
-                Duration::from_secs(900),
+                WaitSpec {
+                    timeout: Duration::from_secs(900),
+                    initial_cost,
+                    worktree: None,
+                    max_worktree_bytes: 0,
+                },
             )
             .await
         }
@@ -2143,7 +2374,9 @@ async fn monitor_review(
         workspaces.remove(&session_id).await;
     }
     let _ = client.delete_session(&session_id).await;
-    let _ = std::fs::remove_dir_all(&empty_dir);
+    if let Some(empty_dir) = &empty_dir {
+        let _ = std::fs::remove_dir_all(empty_dir);
+    }
 }
 
 fn parse_review(text: &str) -> Result<ReviewerOutput, String> {
@@ -2179,6 +2412,32 @@ fn last_assistant_text(messages: &Value) -> Option<String> {
         }
     }
     last
+}
+
+/// Sum regular-file sizes under `root` without following symlinks. Used as a
+/// cheap fallback when no filesystem quota is available.
+fn directory_size(root: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                total = total.saturating_add(metadata.len());
+            } else if file_type.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    total
 }
 
 fn truncate_text(value: &str, max: usize) -> String {
@@ -2724,6 +2983,287 @@ mod tests {
         assert_eq!(
             verification_state(&[sample_evidence("check", Some("chg"), Some(1))], "chg"),
             VerifyState::Pending
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct MockHost {
+        session: Arc<std::sync::Mutex<Option<Value>>>,
+        deletes: Arc<std::sync::Mutex<u32>>,
+        sessions: Arc<std::sync::Mutex<u32>>,
+    }
+
+    async fn mock_create_session(
+        axum::extract::State(mock): axum::extract::State<MockHost>,
+    ) -> (StatusCode, Json<Value>) {
+        let mut sessions = mock.sessions.lock().unwrap();
+        *sessions += 1;
+        (
+            StatusCode::CREATED,
+            Json(json!({ "data": { "id": format!("ses_{sessions}") } })),
+        )
+    }
+
+    async fn mock_prompt(AxumPath(_id): AxumPath<String>) -> Json<Value> {
+        Json(json!({}))
+    }
+
+    async fn mock_messages(AxumPath(_id): AxumPath<String>) -> Json<Value> {
+        Json(json!({
+            "data": [{
+                "type": "assistant",
+                "content": [{ "type": "text", "text": "done" }]
+            }]
+        }))
+    }
+
+    async fn mock_get_session(
+        axum::extract::State(mock): axum::extract::State<MockHost>,
+        AxumPath(_id): AxumPath<String>,
+    ) -> Response {
+        match mock.session.lock().unwrap().clone() {
+            Some(value) => Json(value).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn mock_delete_session(
+        axum::extract::State(mock): axum::extract::State<MockHost>,
+        AxumPath(_id): AxumPath<String>,
+    ) -> StatusCode {
+        *mock.deletes.lock().unwrap() += 1;
+        StatusCode::NO_CONTENT
+    }
+
+    async fn start_mock_host(session: Option<Value>) -> (MockHost, String) {
+        let mock = MockHost {
+            session: Arc::new(std::sync::Mutex::new(session)),
+            deletes: Arc::new(std::sync::Mutex::new(0)),
+            sessions: Arc::new(std::sync::Mutex::new(0)),
+        };
+        let router = Router::new()
+            .route("/api/session", post(mock_create_session))
+            .route(
+                "/api/session/{id}",
+                get(mock_get_session).delete(mock_delete_session),
+            )
+            .route("/api/session/{id}/prompt", post(mock_prompt))
+            .route("/api/session/{id}/message", get(mock_messages))
+            .with_state(mock.clone());
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock host");
+        let address = listener.local_addr().expect("mock address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (mock, format!("http://{address}"))
+    }
+
+    fn test_state_with_host(host: &str) -> AppState {
+        let dir = std::env::temp_dir().join(format!("kongchi-recovery-{}", Uuid::new_v4()));
+        let mut config = KongchiConfig::default();
+        config.opencode.server = Some(host.to_owned());
+        AppState {
+            config: Arc::new(config),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: Arc::new(Store::open_in_memory().unwrap()),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        }
+    }
+
+    fn setup_recovery_task(state: &AppState, status: &str) -> (Run, Task) {
+        let run = state
+            .store
+            .create_run(NewRun::new("recovery run", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "recover me".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, status).unwrap();
+        (run, task)
+    }
+
+    #[tokio::test]
+    async fn recovery_blocks_tasks_whose_host_session_is_gone() {
+        let (_mock, host) = start_mock_host(None).await;
+        let state = test_state_with_host(&host);
+        let (_run, task) = setup_recovery_task(&state, "running");
+        state
+            .store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_gone", Some(&host))
+            .unwrap();
+        assert_eq!(state.store.count_active_agents().unwrap(), 1);
+
+        recover_sessions(state.clone()).await;
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "blocked");
+        assert_eq!(state.store.count_active_agents().unwrap(), 0);
+        let sessions = state.store.list_agents(&task.id).unwrap();
+        assert_eq!(sessions[0].state, "interrupted");
+    }
+
+    #[tokio::test]
+    async fn recovery_stops_orphans_for_tasks_that_moved_on() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = test_state_with_host(&host);
+        let (_run, task) = setup_recovery_task(&state, "submitted");
+        state
+            .store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_orphan", Some(&host))
+            .unwrap();
+
+        recover_sessions(state.clone()).await;
+
+        assert_eq!(*mock.deletes.lock().unwrap(), 1);
+        assert_eq!(state.store.count_active_agents().unwrap(), 0);
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "submitted");
+    }
+
+    #[tokio::test]
+    async fn recovery_reattaches_to_a_live_implementer() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (_mock, host) = start_mock_host(Some(busy)).await;
+        let state = test_state_with_host(&host);
+        let (run, task) = setup_recovery_task(&state, "assigned");
+        state
+            .store
+            .create_worktree_record(
+                &task.id,
+                "/tmp/kongchi-recovery-worktree",
+                &format!("kongchi/{}/{}", run.id, task.id),
+                Some("base"),
+            )
+            .unwrap();
+        state.store.update_task_state(&task.id, "running").unwrap();
+        state
+            .store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_live", Some(&host))
+            .unwrap();
+
+        recover_sessions(state.clone()).await;
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "running");
+        assert_eq!(state.store.count_active_agents().unwrap(), 1);
+        let sessions = state.store.list_agents(&task.id).unwrap();
+        assert_eq!(sessions[0].state, "running");
+    }
+
+    #[test]
+    fn directory_size_sums_files_without_following_symlinks() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = std::env::temp_dir().join(format!("kongchi-dir-size-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("nested")).expect("dir");
+            std::fs::write(dir.join("a"), vec![0u8; 100]).expect("a");
+            std::fs::write(dir.join("nested/b"), vec![0u8; 50]).expect("b");
+            let outside =
+                std::env::temp_dir().join(format!("kongchi-size-target-{}", Uuid::new_v4()));
+            std::fs::write(&outside, vec![0u8; 10_000]).expect("outside");
+            symlink(&outside, dir.join("link")).expect("symlink");
+
+            let total = directory_size(&dir);
+            assert!(total >= 150, "total {total}");
+            assert!(total < 1000, "symlink target was followed: {total}");
+            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::remove_file(outside);
+        }
+    }
+
+    fn state_for_load(host: &str, max_concurrent: u32) -> AppState {
+        let state = test_state_with_host(host);
+        let mut config = (*state.config).clone();
+        config.scheduler.enabled = true;
+        config.scheduler.max_concurrent = max_concurrent;
+        AppState {
+            config: Arc::new(config),
+            mcp_workspaces: Some(McpWorkspaces::new()),
+            ..state
+        }
+    }
+
+    fn seed_ready_tasks(state: &AppState, count: usize) -> String {
+        let run = state
+            .store
+            .create_run(NewRun::new("load run", "/repo"))
+            .unwrap();
+        let worktree = std::env::temp_dir().join(format!("kongchi-load-wt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&worktree).expect("load worktree");
+        let worktree_path = worktree.to_string_lossy().to_string();
+        for index in 0..count {
+            let task = state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: format!("task {index}"),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 50,
+                    budget_usd: 1.0,
+                })
+                .unwrap();
+            state
+                .store
+                .create_worktree_record(&task.id, &worktree_path, "branch", Some("base"))
+                .unwrap();
+            state.store.update_task_state(&task.id, "ready").unwrap();
+        }
+        run.id
+    }
+
+    #[tokio::test]
+    async fn scheduler_enforces_max_concurrent() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 3);
+        seed_ready_tasks(&state, 12);
+
+        scheduler_tick(&state).await.expect("first tick");
+        assert_eq!(state.store.count_active_agents().unwrap(), 3);
+        assert_eq!(*mock.sessions.lock().unwrap(), 3);
+
+        scheduler_tick(&state).await.expect("second tick");
+        assert_eq!(state.store.count_active_agents().unwrap(), 3);
+        assert_eq!(*mock.sessions.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn scheduler_starts_the_default_limit_and_leaves_the_rest_ready() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 8);
+        let run = seed_ready_tasks(&state, 40);
+
+        let started = std::time::Instant::now();
+        scheduler_tick(&state).await.expect("load tick");
+        let elapsed = started.elapsed();
+
+        assert_eq!(state.store.count_active_agents().unwrap(), 8);
+        assert_eq!(*mock.sessions.lock().unwrap(), 8);
+        assert_eq!(state.store.ready_tasks(&run).unwrap().len(), 32);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "scheduler tick took {elapsed:?}"
         );
     }
 }

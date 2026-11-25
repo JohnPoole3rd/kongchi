@@ -97,11 +97,12 @@ Migration:
 
 Tests:
 
-- Issue, refresh, and revoke credentials.
-- A host cannot read another host's credentials.
-- Audit records contain host/run/task identity but never secret values.
-- Broker outage produces a clear host startup error, not a partial launch.
-- Red-team tasks cannot reach the broker from inside the sandbox.
+- Host isolation, policy denial, audit secrecy, lease scoping, OAuth refresh,
+  path/header/method hardening, and the live host-through-broker path are
+  covered in `docs/BROKER.md` and the broker test suite.
+- Audit records carry host, provider, model, status, and latency. Run/task
+  identity is not in the broker audit because the proxy only knows the host;
+  the controller's host assignment remains the correlation source.
 
 ## 3. Per-run resource limits
 
@@ -112,9 +113,11 @@ development host it does not, so this falls back to rlimits.
 
 Still missing:
 
-- A per-run disk budget for the worktree. A red-team run showed that a
-  cross-device `mv` from `/nix/store` degrades to a copy and can consume
-  worktree disk space. Add a btrfs qgroup or a quota-aware host-side guard.
+- A real per-run disk quota. `scheduler.max_worktree_bytes` now blocks a task
+  when its worktree grows past the configured size (checked every 15 seconds
+  while the implementer runs), but that is detection, not an enforced quota:
+  the agent can overshoot between checks. A btrfs qgroup or a quota-aware
+  host-side guard is still the right fix.
 - A portable way to request cgroup delegation (or a systemd scope) so memory,
   pids, and CPU limits work without host-specific setup.
 - A bounded fork-storm and disk-fill test once the quota path exists.
