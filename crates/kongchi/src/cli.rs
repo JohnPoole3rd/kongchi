@@ -198,11 +198,11 @@ pub struct HostConfigArgs {
     /// Copy credentials from the default OpenCode profile into this host.
     #[arg(long)]
     pub auth_from_default: bool,
-    /// Model for the implementer agent, e.g. deepseek/deepseek-flash.
-    #[arg(long)]
+    /// Model for the implementer agent.
+    #[arg(long, default_value = "deepseek/deepseek-flash")]
     pub model_implementer: Option<String>,
     /// Model for reviewer/architect/verifier/integrator agents.
-    #[arg(long)]
+    #[arg(long, default_value = "deepseek/deepseek-flash")]
     pub model_reviewer: Option<String>,
     /// Overwrite an existing config.
     #[arg(long)]

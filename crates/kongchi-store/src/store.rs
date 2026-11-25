@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS runs (
     base_branch TEXT NOT NULL,
     base_sha TEXT,
     state TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'auto',
+    plan_approved_at TEXT,
     risk TEXT NOT NULL,
     budget_usd REAL NOT NULL,
     spent_usd REAL NOT NULL DEFAULT 0,
@@ -149,6 +151,8 @@ impl Store {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        ensure_column(&conn, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
+        ensure_column(&conn, "runs", "plan_approved_at", "TEXT")?;
         Ok(())
     }
 
@@ -159,16 +163,24 @@ impl Store {
     pub fn create_run(&self, input: NewRun) -> Result<Run> {
         let id = format!("run_{}", Uuid::new_v4().simple());
         let now = now();
+        let state = if input.mode == "auto" {
+            "running"
+        } else {
+            "plan_review"
+        };
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO runs
-             (id, goal, repo, base_branch, base_sha, state, risk, budget_usd, spent_usd, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, 'created', ?5, ?6, 0, ?7, ?7)",
+             (id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at,
+              risk, budget_usd, spent_usd, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL, ?7, ?8, 0, ?9, ?9)",
             params![
                 id,
                 input.goal,
                 input.repo,
                 input.base_branch,
+                state,
+                input.mode,
                 input.risk,
                 input.budget_usd,
                 now,
@@ -182,7 +194,7 @@ impl Store {
     pub fn get_run(&self, id: &str) -> Result<Option<Run>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, goal, repo, base_branch, base_sha, state, risk,
+            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs WHERE id = ?1",
             params![id],
@@ -195,7 +207,7 @@ impl Store {
     pub fn list_runs(&self) -> Result<Vec<Run>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, goal, repo, base_branch, base_sha, state, risk,
+            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs ORDER BY created_at DESC, id DESC LIMIT 200",
         )?;
@@ -208,6 +220,66 @@ impl Store {
         let conn = self.lock()?;
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))?;
         Ok(count as usize)
+    }
+
+    pub fn active_runs(&self) -> Result<Vec<Run>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, risk,
+                    budget_usd, spent_usd, created_at, updated_at
+             FROM runs WHERE state = 'running' ORDER BY created_at ASC",
+        )?;
+        let rows = statement.query_map([], map_run)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn approve_plan(&self, run_id: &str) -> Result<Run> {
+        let now = now();
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE runs SET state = 'running', plan_approved_at = ?1, updated_at = ?1
+             WHERE id = ?2 AND state = 'plan_review'",
+            params![now, run_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::Conflict(format!(
+                "run {run_id} is not awaiting plan approval"
+            )));
+        }
+        conn.execute(
+            "UPDATE tasks SET state = 'ready', updated_at = ?1
+             WHERE run_id = ?2 AND state = 'draft'",
+            params![now, run_id],
+        )?;
+        drop(conn);
+        self.get_run(run_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))
+    }
+
+    pub fn ready_tasks(&self, run_id: &str) -> Result<Vec<Task>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, run_id, title, role, risk, state, priority,
+                    budget_usd, spent_usd, created_at, updated_at
+             FROM tasks WHERE run_id = ?1 AND state = 'ready'
+             ORDER BY priority DESC, created_at ASC",
+        )?;
+        let rows = statement.query_map(params![run_id], map_task)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn count_active_tasks(&self) -> Result<u32> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks
+             WHERE state IN ('assigned','running','submitted','verifying','reviewing',
+                             'changes_requested','merging')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as u32)
     }
 
     pub fn create_task(&self, input: NewTask) -> Result<Task> {
@@ -501,6 +573,19 @@ fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    if !names.iter().any(|name| name == column) {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
+    Ok(())
+}
+
 fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
         id: row.get(0)?,
@@ -509,11 +594,13 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         base_branch: row.get(3)?,
         base_sha: row.get(4)?,
         state: row.get(5)?,
-        risk: row.get(6)?,
-        budget_usd: row.get(7)?,
-        spent_usd: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        mode: row.get(6)?,
+        plan_approved_at: row.get(7)?,
+        risk: row.get(8)?,
+        budget_usd: row.get(9)?,
+        spent_usd: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -606,8 +693,10 @@ mod tests {
             .create_run(NewRun::new("add rate limiting", "/repo"))
             .unwrap();
         assert!(run.id.starts_with("run_"));
-        assert_eq!(run.state, "created");
+        assert_eq!(run.state, "running");
+        assert_eq!(run.mode, "auto");
         assert_eq!(store.count_runs().unwrap(), 1);
+        assert_eq!(store.active_runs().unwrap().len(), 1);
 
         let fetched = store.get_run(&run.id).unwrap().unwrap();
         assert_eq!(fetched.goal, "add rate limiting");
@@ -696,6 +785,34 @@ mod tests {
         assert_eq!(review.verdict, "approve");
         assert_eq!(store.list_reviews(&task.id).unwrap().len(), 1);
         assert_eq!(store.get_task(&task.id).unwrap().unwrap().state, "approved");
+    }
+
+    #[test]
+    fn plan_approval_releases_draft_tasks() {
+        let store = Store::open_in_memory().unwrap();
+        let mut input = NewRun::new("plan mode", "/repo");
+        input.mode = "plan_approval".into();
+        let run = store.create_run(input).unwrap();
+        assert_eq!(run.state, "plan_review");
+        assert!(store.active_runs().unwrap().is_empty());
+
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "draft task".into(),
+                role: "implementer".into(),
+                risk: "medium".into(),
+                priority: 50,
+                budget_usd: 0.25,
+            })
+            .unwrap();
+        assert_eq!(task.state, "draft");
+        assert!(store.ready_tasks(&run.id).unwrap().is_empty());
+
+        let approved = store.approve_plan(&run.id).unwrap();
+        assert_eq!(approved.state, "running");
+        assert!(approved.plan_approved_at.is_some());
+        assert_eq!(store.ready_tasks(&run.id).unwrap().len(), 1);
     }
 
     #[test]

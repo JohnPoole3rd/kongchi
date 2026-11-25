@@ -8,6 +8,8 @@ pub struct Run {
     pub base_branch: String,
     pub base_sha: Option<String>,
     pub state: String,
+    pub mode: String,
+    pub plan_approved_at: Option<String>,
     pub risk: String,
     pub budget_usd: f64,
     pub spent_usd: f64,
@@ -25,6 +27,12 @@ pub struct NewRun {
     pub risk: String,
     #[serde(default = "default_budget")]
     pub budget_usd: f64,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+}
+
+fn default_mode() -> String {
+    "auto".into()
 }
 
 fn default_base_branch() -> String {
@@ -36,7 +44,7 @@ fn default_risk() -> String {
 }
 
 fn default_budget() -> f64 {
-    50.0
+    2.0
 }
 
 impl NewRun {
@@ -46,7 +54,8 @@ impl NewRun {
             repo: repo.into(),
             base_branch: "main".into(),
             risk: "medium".into(),
-            budget_usd: 50.0,
+            budget_usd: 2.0,
+            mode: "auto".into(),
         }
     }
 }
@@ -74,7 +83,7 @@ fn default_priority() -> i64 {
 }
 
 fn default_task_budget() -> f64 {
-    10.0
+    0.25
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

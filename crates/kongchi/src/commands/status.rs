@@ -16,7 +16,9 @@ struct Status {
     database_exists: bool,
     runs_dir: String,
     runs: usize,
-    daemon: &'static str,
+    daemon: String,
+    scheduler_enabled: bool,
+    scheduler_max_concurrent: u32,
 }
 
 pub fn run(args: StatusArgs) -> anyhow::Result<ExitCode> {
@@ -42,7 +44,13 @@ pub fn run(args: StatusArgs) -> anyhow::Result<ExitCode> {
         database_exists,
         runs_dir: runs.display().to_string(),
         runs: run_count,
-        daemon: "run-store milestone (scheduler not implemented)",
+        daemon: if config.scheduler.enabled {
+            "scheduler enabled".into()
+        } else {
+            "scheduler disabled".into()
+        },
+        scheduler_enabled: config.scheduler.enabled,
+        scheduler_max_concurrent: config.scheduler.max_concurrent,
     };
 
     if args.json {
@@ -65,7 +73,10 @@ pub fn run(args: StatusArgs) -> anyhow::Result<ExitCode> {
             }
         );
         println!("runs:     {} (state store)", status.runs);
-        println!("daemon:   {}", status.daemon);
+        println!(
+            "daemon:   {} (max {} concurrent)",
+            status.daemon, status.scheduler_max_concurrent
+        );
         println!(
             "limits:   {} agents, {} per host, ${:.2}/run",
             config.limits.max_agents,

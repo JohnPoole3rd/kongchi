@@ -64,6 +64,8 @@ curl -s -X POST http://127.0.0.1:8787/api/v1/mcp/sessions \
 
 The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection.
 
+Demo target: `/home/john/kongchi-demo` contains **Orbit Dodge**, a small browser arcade game with Node logic tests, used for Kongchi dogfooding.
+
 Generate a dedicated host for strict-mode agents:
 
 ```sh
@@ -90,7 +92,34 @@ curl -s -X POST http://127.0.0.1:8787/api/v1/tasks/<task-id>/dispatch \
 
 Kongchi creates the worktree if needed, creates the OpenCode session, registers the session's MCP workspace, and prompts the agent. Verified end-to-end: a DeepSeek implementer used `kongchi_file_write` through MCP, created the file in the task worktree, and the change was submitted as a change set.
 
-The scheduler, shell sandbox, and landing handoff are next.
+## Scheduler modes
+
+Runs have two modes:
+
+- `auto` — ready tasks dispatch immediately.
+- `plan_approval` — tasks stay `draft` until `POST /api/v1/runs/{id}/plan/approve`, which moves them to `ready` and starts the run.
+
+Enable the scheduler in `~/.config/kongchi/kongchi.toml`:
+
+```toml
+[scheduler]
+enabled = true
+interval_secs = 2
+max_concurrent = 4
+
+[opencode]
+server = "http://127.0.0.1:4100"
+# Prefer KONGCHI_OPENCODE_PASSWORD in the daemon environment.
+
+[models]
+implementer = "deepseek/deepseek-flash"
+reviewer = "deepseek/deepseek-flash"
+architect = "deepseek/deepseek-flash"
+```
+
+The scheduler only dispatches tasks in `ready` state, respects `max_concurrent`, and uses `KONGCHI_OPENCODE_PASSWORD` or `[opencode].password_file`. Default test budgets are $0.25 per task and $2.00 per run.
+
+The shell sandbox and landing handoff are next.
 
 ## Build
 

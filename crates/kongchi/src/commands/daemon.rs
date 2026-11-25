@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::extract::{Path as AxumPath, Request, State};
@@ -94,8 +95,10 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         address = %local,
         database = %database.display(),
         mcp = mcp_enabled,
+        scheduler = state.config.scheduler.enabled,
         "kongchi daemon listening"
     );
+    spawn_scheduler(state.clone());
     axum::serve(listener, app(state, mcp))
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -118,6 +121,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/info", get(info))
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}/plan/approve", post(approve_plan))
         .route("/api/v1/runs/{id}/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task).patch(update_task_state))
         .route(
@@ -249,6 +253,17 @@ async fn list_tasks(
         .map_err(ApiError::from)
 }
 
+async fn approve_plan(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Run>, ApiError> {
+    state
+        .store
+        .approve_plan(&id)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct CreateTaskRequest {
     title: String,
@@ -275,7 +290,7 @@ fn default_task_priority() -> i64 {
 }
 
 fn default_task_budget() -> f64 {
-    10.0
+    0.25
 }
 
 async fn create_task(
@@ -759,6 +774,14 @@ struct DispatchResult {
     model: Option<String>,
 }
 
+struct DispatchOptions {
+    server: String,
+    password: Option<String>,
+    agent: String,
+    model: Option<String>,
+    prompt: Option<String>,
+}
+
 async fn dispatch_task(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -768,10 +791,28 @@ async fn dispatch_task(
         .store
         .get_task(&id)?
         .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    let options = DispatchOptions {
+        server: input.server,
+        password: input.password,
+        agent: input
+            .agent
+            .unwrap_or_else(|| "kongchi-implementer".to_string()),
+        model: input.model,
+        prompt: input.prompt,
+    };
+    let result = dispatch_inner(&state, task, options).await?;
+    Ok((StatusCode::ACCEPTED, Json(result)))
+}
+
+async fn dispatch_inner(
+    state: &AppState,
+    task: Task,
+    options: DispatchOptions,
+) -> Result<DispatchResult, ApiError> {
     if !matches!(task.state.as_str(), "draft" | "ready" | "assigned") {
         return Err(ApiError::conflict(format!(
-            "task {id} is {}, expected draft, ready, or assigned",
-            task.state
+            "task {} is {}, expected draft, ready, or assigned",
+            task.id, task.state
         )));
     }
     let workspaces = state
@@ -782,17 +823,16 @@ async fn dispatch_task(
         .store
         .get_run(&task.run_id)?
         .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
-    let worktree = ensure_task_worktree(&state, &task, &run).await?;
+    let worktree = ensure_task_worktree(state, &task, &run).await?;
 
-    let url = Url::parse(&input.server)
+    let url = Url::parse(&options.server)
         .map_err(|error| ApiError::bad_request(format!("invalid server URL: {error}")))?;
-    let endpoint = Endpoint::new(url, input.password);
+    let endpoint = Endpoint::new(url, options.password);
     let client = OpencodeClient::new(&endpoint)
         .map_err(|error| ApiError::internal(format!("building OpenCode client: {error}")))?;
 
-    let agent = input
-        .agent
-        .unwrap_or_else(|| "kongchi-implementer".to_string());
+    let agent = options.agent;
+    let model = options.model;
     let empty_dir = state
         .paths
         .data_dir
@@ -813,7 +853,7 @@ async fn dispatch_task(
             }
         }
     });
-    if let Some(model) = &input.model {
+    if let Some(model) = &model {
         body["model"] = parse_model(model)?;
     }
 
@@ -835,7 +875,7 @@ async fn dispatch_task(
         .map_err(|error| ApiError::internal(format!("opening worktree: {error}")))?;
     workspaces.insert(session_id.clone(), workspace).await;
 
-    let prompt = input.prompt.unwrap_or_else(|| {
+    let prompt = options.prompt.unwrap_or_else(|| {
         format!(
             "You are implementing Kongchi task {}: {}.\n\nUse the Kongchi MCP file tools for all reads and edits. Do not use native OpenCode tools. Work only inside the task workspace. When finished, reply with a concise summary of the change and anything the reviewer should check.",
             task.id, task.title
@@ -850,16 +890,13 @@ async fn dispatch_task(
     }
 
     let task = state.store.update_task_state(&task.id, "running")?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(DispatchResult {
-            task,
-            session_id,
-            worktree,
-            agent,
-            model: input.model,
-        }),
-    ))
+    Ok(DispatchResult {
+        task,
+        session_id,
+        worktree,
+        agent,
+        model,
+    })
 }
 
 fn extract_session_id(value: &Value) -> Option<String> {
@@ -883,6 +920,92 @@ fn parse_model(value: &str) -> Result<Value, ApiError> {
         model["variant"] = Value::String(variant.to_owned());
     }
     Ok(model)
+}
+
+fn spawn_scheduler(state: AppState) {
+    if !state.config.scheduler.enabled {
+        return;
+    }
+    if host_settings(&state.config).is_none() {
+        tracing::warn!(
+            "scheduler is enabled but no OpenCode host is configured; set [opencode].server and KONGCHI_OPENCODE_PASSWORD"
+        );
+        return;
+    }
+    tokio::spawn(async move {
+        let interval = Duration::from_secs(state.config.scheduler.interval_secs.max(1));
+        let mut ticker = tokio::time::interval(interval);
+        loop {
+            ticker.tick().await;
+            if let Err(error) = scheduler_tick(&state).await {
+                tracing::warn!(error = %error.message, "scheduler tick failed");
+            }
+        }
+    });
+}
+
+async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
+    let Some((server, password)) = host_settings(&state.config) else {
+        return Ok(());
+    };
+    let max = state.config.scheduler.max_concurrent;
+    let active = state.store.count_active_tasks()?;
+    let mut slots = max.saturating_sub(active);
+    if slots == 0 {
+        return Ok(());
+    }
+
+    for run in state.store.active_runs()? {
+        if run.mode == "plan_approval" && run.plan_approved_at.is_none() {
+            continue;
+        }
+        for task in state.store.ready_tasks(&run.id)? {
+            if slots == 0 {
+                break;
+            }
+            let options = DispatchOptions {
+                server: server.clone(),
+                password: password.clone(),
+                agent: "kongchi-implementer".into(),
+                model: Some(state.config.models.implementer.clone()),
+                prompt: None,
+            };
+            match dispatch_inner(state, task.clone(), options).await {
+                Ok(result) => {
+                    slots -= 1;
+                    tracing::info!(
+                        task = %task.id,
+                        session = %result.session_id,
+                        "scheduler dispatched task"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        task = %task.id,
+                        error = %error.message,
+                        "scheduler dispatch failed"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn host_settings(config: &KongchiConfig) -> Option<(String, Option<String>)> {
+    let server = config.opencode.server.clone()?;
+    let password = std::env::var("KONGCHI_OPENCODE_PASSWORD")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| config.opencode.password.clone())
+        .or_else(|| {
+            config.opencode.password_file.as_ref().and_then(|path| {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+            })
+        });
+    Some((server, password))
 }
 
 #[derive(Debug)]
@@ -1020,7 +1143,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let created = body_json(response).await;
         let id = created["id"].as_str().unwrap().to_string();
-        assert_eq!(created["state"], "created");
+        assert_eq!(created["state"], "running");
 
         let response = app(state.clone(), None)
             .oneshot(

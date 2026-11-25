@@ -10,6 +10,8 @@ use crate::error::{Error, Result};
 pub struct KongchiConfig {
     pub server: ServerConfig,
     pub opencode: OpenCodeConfig,
+    pub scheduler: SchedulerConfig,
+    pub models: ModelsConfig,
     pub workspace: WorkspaceConfig,
     pub sandbox: SandboxConfig,
     pub limits: LimitsConfig,
@@ -38,8 +40,11 @@ pub struct OpenCodeConfig {
     pub min_version: String,
     /// Optional explicit OpenCode URL; otherwise discovery is used.
     pub server: Option<String>,
-    /// Optional password file; otherwise the OpenCode service file is used.
+    /// Optional password file for a dedicated host.
     pub password_file: Option<PathBuf>,
+    /// Development-only inline password. Prefer `KONGCHI_OPENCODE_PASSWORD`
+    /// or a password file.
+    pub password: Option<String>,
 }
 
 impl Default for OpenCodeConfig {
@@ -48,6 +53,43 @@ impl Default for OpenCodeConfig {
             min_version: "2.2.6".into(),
             server: None,
             password_file: None,
+            password: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchedulerConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub max_concurrent: u32,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: 2,
+            max_concurrent: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelsConfig {
+    pub implementer: String,
+    pub reviewer: String,
+    pub architect: String,
+}
+
+impl Default for ModelsConfig {
+    fn default() -> Self {
+        Self {
+            implementer: "deepseek/deepseek-flash".into(),
+            reviewer: "deepseek/deepseek-flash".into(),
+            architect: "deepseek/deepseek-flash".into(),
         }
     }
 }
@@ -101,7 +143,7 @@ impl Default for LimitsConfig {
         Self {
             max_agents: 40,
             max_sessions_per_host: 20,
-            run_budget_usd: 200.0,
+            run_budget_usd: 2.0,
         }
     }
 }
@@ -207,6 +249,9 @@ mod tests {
         let parsed: KongchiConfig = toml::from_str(&text).unwrap();
         assert_eq!(parsed.opencode.min_version, "2.2.6");
         assert_eq!(parsed.limits.max_agents, 40);
+        assert_eq!(parsed.limits.run_budget_usd, 2.0);
+        assert!(!parsed.scheduler.enabled);
+        assert_eq!(parsed.models.implementer, "deepseek/deepseek-flash");
         assert!(!parsed.sandbox.allow_degraded);
     }
 
