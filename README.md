@@ -192,7 +192,13 @@ local TLS-terminating proxy; the broker admin CLI supports mTLS directly.
 
 The old token-vending flow is still available with `--broker-lease` and `credentials_file`. It is kept for compatibility; proxy mode is the default.
 
-The broker refuses a non-loopback bind unless `allow_remote = true` and a public URL are set. For remote use, set `tls_cert_file`/`tls_key_file` and an `https://` public URL. Client-certificate mTLS and Unix sockets are not built in yet; terminate mTLS in front if needed. `--auth-from-default` remains a development fallback that copies credentials from the trusted default profile.
+The broker refuses a non-loopback bind unless `allow_remote = true` and a public URL are set. For remote use, set `tls_cert_file`/`tls_key_file` and an `https://` public URL. Set `tls_client_ca_file` to require client certificates; the admin CLI supports `--ca-cert`, `--client-cert`, and `--client-key`.
+
+`bind` may also be `unix:/path/to/broker.sock`; the socket is created with mode `0600`. `public_url` is still required for host base URLs. The admin CLI speaks TCP, so use `curl --unix-socket` for local Unix-socket administration. OpenCode hosts need a TCP listener or a local bridge.
+
+`--auth-from-default` remains a development fallback that copies credentials from the trusted default profile.
+
+Broker threat model, controls, and tested adversary cases are in [`docs/BROKER.md`](docs/BROKER.md).
 
 Dispatch a task to a running host:
 
@@ -358,7 +364,7 @@ The Basic-auth password comes from `OPENCODE_PASSWORD` or `~/.config/opencode/se
 Two deliberate follow-ups are documented in [`docs/FUTURE.md`](docs/FUTURE.md):
 
 - **Deferred: remove the NixOS requirement from the sandbox**: Kongchi is NixOS-only for now; a generic read-only Linux base tree is documented for later.
-- **Broker hardening**: OpenCode host runtime mTLS, a live OpenAI OAuth test, a dedicated broker red-team pass, and Unix-socket transport. Built-in TLS and client-certificate verification are already supported.
+- **Broker hardening**: OpenCode host runtime mTLS, a live OpenAI OAuth test, and a dedicated broker red-team pass. Built-in TLS, client-certificate mTLS, Unix sockets, and per-provider quotas are already supported.
 
 Confirmed decisions and the remaining open questions are tracked in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 

@@ -84,6 +84,7 @@ stay in the broker.
   encrypt` and an `encryption_key_file`.
 - Built-in TLS and optional client-certificate mTLS (`tls_client_ca_file`);
   the admin CLI supports client certs and a private CA.
+- Unix-socket transport via `bind = "unix:/path"` (mode 0600).
 - `kongchi host config --broker-url` writes provider `baseURL` overrides and
   model entries; provider keys are not imported.
 - Request/response streaming, including SSE; request bodies capped at 32 MB.
@@ -106,9 +107,9 @@ stay in the broker.
 2. **Real-credential OpenAI OAuth test.** The wire format is covered by a mock
    test; a live ChatGPT login test remains for later.
 3. **Dedicated broker red-team.** Basic coverage exists for invalid tokens,
-   non-admin access, policy denial, disabled hosts, and audit; a broader
-   adversarial pass (header smuggling, SSRF/path tricks, OAuth abuse) remains.
-4. **Unix socket transport.** TCP with optional TLS is the current transport.
+   non-admin access, policy denial, disabled hosts, path handling, and audit;
+   a broader adversarial pass (header smuggling, SSRF/path tricks, OAuth abuse)
+   remains.
 
 **Decision:** proxy mode is the direction. Use the legacy lease mode only as a
 compatibility fallback.

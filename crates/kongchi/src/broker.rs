@@ -352,6 +352,45 @@ pub async fn spawn(
     paths: &Paths,
     store: Arc<Store>,
 ) -> anyhow::Result<SocketAddr> {
+    if let Some(path) = config.bind.strip_prefix("unix:") {
+        #[cfg(not(unix))]
+        {
+            let _ = (path, config, paths, store);
+            bail!("Unix-socket broker transport requires Unix");
+        }
+        #[cfg(unix)]
+        {
+            if config.tls_cert_file.is_some() || config.tls_key_file.is_some() {
+                bail!("TLS is not used with a Unix-socket broker");
+            }
+            if config.public_url.is_none() {
+                bail!("broker.public_url is required for a Unix-socket broker");
+            }
+            use std::os::unix::fs::FileTypeExt;
+            let path = PathBuf::from(path);
+            if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                if metadata.file_type().is_socket() {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    bail!("{} exists and is not a socket", path.display());
+                }
+            }
+            let state = BrokerState::load(config, paths, store)?;
+            let listener = tokio::net::UnixListener::bind(&path)
+                .with_context(|| format!("binding broker Unix socket {}", path.display()))?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("setting permissions on {}", path.display()))?;
+            tracing::info!(path = %path.display(), "credential broker listening (Unix socket)");
+            tokio::spawn(async move {
+                if let Err(error) = axum::serve(listener, app(state)).await {
+                    tracing::error!(error = %error, "credential broker stopped");
+                }
+            });
+            return Ok(SocketAddr::from(([0, 0, 0, 0], 0)));
+        }
+    }
+
     let bind: SocketAddr = config
         .bind
         .parse()
@@ -1087,7 +1126,7 @@ async fn proxy(
         }
     }
 
-    if tail.split('/').any(|segment| segment == "..") {
+    if path_is_suspicious(tail) {
         audit(
             &state,
             &host.name,
@@ -1196,6 +1235,14 @@ async fn proxy(
     *response.status_mut() = status;
     *response.headers_mut() = response_headers;
     Ok(response)
+}
+
+fn path_is_suspicious(tail: &str) -> bool {
+    let lower = tail.to_ascii_lowercase();
+    tail.split('/').any(|segment| segment == "..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
 }
 
 fn request_model(body: &[u8]) -> Option<String> {
@@ -1799,6 +1846,12 @@ mod tests {
                         "providers": ["deepseek", "openai"],
                         "models": ["deepseek-flash", "gpt-5-codex"]
                     },
+                    {
+                        "name": "host-b",
+                        "token": "host-b-token",
+                        "enabled": true,
+                        "providers": ["deepseek"]
+                    },
                     { "name": "admin", "token": "admin-token", "admin": true }
                 ]
             }),
@@ -1921,6 +1974,15 @@ mod tests {
             .expect("non-admin");
         assert_eq!(non_admin.status(), StatusCode::FORBIDDEN);
 
+        let provider_denied = client
+            .post(format!("{base}/proxy/openai/responses"))
+            .bearer_auth("host-b-token")
+            .json(&json!({ "model": "gpt-5-codex" }))
+            .send()
+            .await
+            .expect("provider denial");
+        assert_eq!(provider_denied.status(), StatusCode::FORBIDDEN);
+
         let denied = client
             .post(format!("{base}/proxy/deepseek/chat/completions"))
             .bearer_auth("host-token")
@@ -1960,6 +2022,16 @@ mod tests {
             .is_some_and(|requests| !requests.is_empty()));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_path_tricks() {
+        assert!(path_is_suspicious("../admin"));
+        assert!(path_is_suspicious("%2e%2e/admin"));
+        assert!(path_is_suspicious("%2Fadmin"));
+        assert!(path_is_suspicious("%5cadmin"));
+        assert!(!path_is_suspicious("v1/responses"));
+        assert!(!path_is_suspicious("chat/completions"));
     }
 
     #[test]
