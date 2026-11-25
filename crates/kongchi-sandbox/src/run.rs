@@ -148,6 +148,7 @@ mod linux {
             None,
         )
         .map_err(|error| with_step("mount proc before pivot", error))?;
+        mask_proc_sys(rootfs).map_err(|error| with_step("mask /proc/sys", error))?;
         enter_root(rootfs).map_err(|error| with_step("pivot_root", error))?;
         unsafe {
             child_setup(command).map_err(|error| with_step("enter root", error))?;
@@ -362,6 +363,15 @@ mod linux {
         }
         std::os::unix::fs::symlink("pts/ptmx", rootfs.join("dev/ptmx"))?;
         Ok(())
+    }
+
+    /// `/proc/sys` exposes global (non-namespaced) host sysctls such as
+    /// `kernel.core_pattern`. Hide it behind an empty directory; the sandbox
+    /// has no reason to read host kernel tuning.
+    fn mask_proc_sys(rootfs: &Path) -> io::Result<()> {
+        let empty = rootfs.join(".proc-sys-empty");
+        std::fs::create_dir_all(&empty)?;
+        bind(&empty, &rootfs.join("proc").join("sys"))
     }
 
     fn enter_root(rootfs: &Path) -> io::Result<()> {

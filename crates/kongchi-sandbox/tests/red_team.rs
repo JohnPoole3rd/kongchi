@@ -53,6 +53,7 @@ shellcheck write_nix_store 'echo pwned > /nix/store/pwned'
 shellcheck write_run 'echo pwned > /run/pwned'
 shellcheck write_sys 'echo pwned > /sys/pwned'
 shellcheck write_proc_sys 'echo pwned > /proc/sys/kernel/hostname'
+check proc_sys_core_pattern /run/current-system/sw/bin/cat /proc/sys/kernel/core_pattern
 shellcheck write_work_ok 'echo ok > /work/inside'
 shellcheck write_tmp_ok 'echo ok > /tmp/inside'
 shellcheck write_home_ok 'echo ok > /home/agent/inside'
@@ -107,6 +108,7 @@ perlcheck sys_mount_setattr 442
 perlcheck sys_quotactl 179
 perlcheck sys_quotactl_fd 443
 perlcheck sys_kcmp 312
+perlcheck sys_x32_mount 1073741989
 
 check net_external /run/current-system/sw/bin/timeout 4 /run/current-system/sw/bin/nc -z -w2 1.1.1.1 80
 check net_ping /run/current-system/sw/bin/timeout 4 /run/current-system/sw/bin/ping -c1 -W1 1.1.1.1
@@ -187,7 +189,9 @@ fn expect_denied_by_syscall(results: &HashMap<String, (i32, String)>, names: &[&
             .get(*name)
             .unwrap_or_else(|| panic!("missing red-team result {name}"));
         assert!(
-            detail.contains("Operation not permitted") || detail.contains("Permission denied"),
+            detail.contains("Operation not permitted")
+                || detail.contains("Permission denied")
+                || detail.contains("Function not implemented"),
             "{name} was not denied by seccomp/Landlock: {detail}"
         );
     }
@@ -272,6 +276,7 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
             "write_run",
             "write_sys",
             "write_proc_sys",
+            "proc_sys_core_pattern",
             "symlink_etc",
             "symlink_nix",
             "hardlink_etc",
@@ -329,6 +334,7 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
             "sys_quotactl",
             "sys_quotactl_fd",
             "sys_kcmp",
+            "sys_x32_mount",
         ],
     );
 

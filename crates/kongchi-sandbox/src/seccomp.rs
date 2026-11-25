@@ -17,6 +17,7 @@ const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
+const BPF_JSET: u16 = 0x40;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 
@@ -109,6 +110,14 @@ fn install_linux() -> io::Result<()> {
     filters.push(jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH, 1, 0));
     filters.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
     filters.push(stmt(BPF_LD | BPF_W | BPF_ABS, 0));
+    // The x32 ABI shares AUDIT_ARCH_X86_64 and sets bit 30 in the syscall
+    // number. Deny it entirely rather than letting x32 variants bypass the
+    // 64-bit deny list.
+    filters.push(jump(BPF_JMP | BPF_JSET | BPF_K, 0x4000_0000, 0, 1));
+    filters.push(stmt(
+        BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+    ));
     for &number in blocked {
         filters.push(jump(BPF_JMP | BPF_JEQ | BPF_K, number as u32, 0, 1));
         filters.push(stmt(
