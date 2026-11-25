@@ -118,6 +118,7 @@ struct McpContext {
 }
 
 fn app(state: AppState, mcp: Option<McpContext>) -> Router {
+    let store = state.store.clone();
     let mut router = Router::new()
         .route("/health", get(health))
         .route("/api/v1/info", get(info))
@@ -149,6 +150,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         let workspaces = mcp.workspaces.clone();
         let default_workspace = mcp.default_workspace.clone();
         let sandbox = state.config.sandbox.clone();
+        let messaging_store = store.clone();
         let service = StreamableHttpService::new(
             move || {
                 let server =
@@ -157,7 +159,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
                     Some(binary) => server.with_sandbox(binary.clone(), sandbox.shell_timeout_secs),
                     None => server.with_shell_timeout(sandbox.shell_timeout_secs),
                 };
-                Ok(server)
+                Ok(server.with_messaging(messaging_store.clone()))
             },
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
@@ -166,10 +168,14 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         let mcp_router = Router::new().nest_service("/mcp", service).route_layer(
             middleware::from_fn_with_state(token.clone(), require_bearer),
         );
+        let session_state = McpSessionState {
+            workspaces: mcp.workspaces.clone(),
+            store: store.clone(),
+        };
         let session_router = Router::new()
             .route("/api/v1/mcp/sessions", post(register_mcp_session))
             .route("/api/v1/mcp/sessions/{id}", delete(unregister_mcp_session))
-            .with_state(mcp.workspaces)
+            .with_state(session_state)
             .route_layer(middleware::from_fn_with_state(token, require_bearer));
         router = router.merge(mcp_router).merge(session_router);
     }
@@ -809,14 +815,25 @@ async fn merge_task(
     }
 }
 
+#[derive(Clone)]
+struct McpSessionState {
+    workspaces: McpWorkspaces,
+    store: Arc<Store>,
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct RegisterSessionRequest {
     session_id: String,
     root: String,
+    /// Optional task association for inter-agent messaging.
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
 }
 
 async fn register_mcp_session(
-    State(workspaces): State<McpWorkspaces>,
+    State(state): State<McpSessionState>,
     Json(input): Json<RegisterSessionRequest>,
 ) -> Result<Json<Value>, ApiError> {
     if input.session_id.trim().is_empty() {
@@ -824,20 +841,50 @@ async fn register_mcp_session(
     }
     let workspace = Workspace::open(&input.root)
         .map_err(|error| ApiError::bad_request(format!("opening workspace: {error}")))?;
-    workspaces.insert(input.session_id.clone(), workspace).await;
+    state
+        .workspaces
+        .insert(input.session_id.clone(), workspace)
+        .await;
+
+    let mut agent = None;
+    if let Some(task_id) = &input.task_id {
+        if let Some(existing) = state.store.find_agent_session(&input.session_id)? {
+            if &existing.task_id != task_id {
+                return Err(ApiError::conflict(format!(
+                    "session {} is already bound to task {}",
+                    input.session_id, existing.task_id
+                )));
+            }
+            agent = Some(existing);
+        } else {
+            let role = input
+                .role
+                .clone()
+                .unwrap_or_else(|| "implementer".to_owned());
+            agent = Some(state.store.create_agent_session(
+                task_id,
+                &role,
+                &input.session_id,
+                None,
+            )?);
+        }
+    }
+
     Ok(Json(json!({
         "session_id": input.session_id,
-        "sessions": workspaces.len().await,
+        "sessions": state.workspaces.len().await,
+        "agent": agent,
     })))
 }
 
 async fn unregister_mcp_session(
-    State(workspaces): State<McpWorkspaces>,
+    State(state): State<McpSessionState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if !workspaces.remove(&id).await {
+    if !state.workspaces.remove(&id).await {
         return Err(ApiError::not_found(format!("MCP session {id} not found")));
     }
+    let _ = state.store.finish_agent_session(&id, "completed");
     Ok(Json(json!({ "removed": id })))
 }
 
@@ -972,6 +1019,7 @@ async fn dispatch_inner(
             task.id, task.title
         )
     });
+    let prompt = format!("{prompt}{}", unread_message_prompt(state, &task.id));
 
     if let Err(error) = client.prompt(&session_id, &prompt).await {
         workspaces.remove(&session_id).await;
@@ -1557,6 +1605,25 @@ fn sandbox_launcher(config: &KongchiConfig) -> std::path::PathBuf {
     std::path::PathBuf::from("kongchi-sandbox")
 }
 
+fn unread_message_prompt(state: &AppState, task_id: &str) -> String {
+    let messages = state
+        .store
+        .list_agent_messages(task_id, true, 20)
+        .unwrap_or_default();
+    if messages.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("\n\nUnread messages from other Kongchi agents:\n");
+    for message in messages {
+        text.push_str(&format!(
+            "- id={} from task {} ({}): {}\n",
+            message.id, message.from_task_id, message.kind, message.body
+        ));
+    }
+    text.push_str("Acknowledge each with message_ack after reading it.\n");
+    text
+}
+
 fn tail_text(value: &str, max: usize) -> String {
     if value.len() <= max {
         return value.to_owned();
@@ -1657,6 +1724,7 @@ async fn dispatch_review(
         changeset.files.join(", "),
         diff
     );
+    let prompt = format!("{prompt}{}", unread_message_prompt(state, &task.id));
 
     if let Err(error) = client.prompt(&session_id, &prompt).await {
         let _ = state.store.finish_agent_session(&session_id, "failed");
@@ -2151,6 +2219,52 @@ mod tests {
             &[sample_review("approve", "other")],
             "head"
         ));
+    }
+
+    #[test]
+    fn unread_messages_are_included_and_ack_clears_them() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("message prompt", "/repo"))
+            .unwrap();
+        let task = |title: &str| {
+            state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 50,
+                    budget_usd: 0.25,
+                })
+                .unwrap()
+        };
+        let sender = task("sender");
+        let recipient = task("recipient");
+        let message = state
+            .store
+            .create_agent_message(kongchi_store::NewAgentMessage {
+                run_id: run.id.clone(),
+                from_task_id: sender.id.clone(),
+                from_session_id: "ses_sender".into(),
+                to_task_id: recipient.id.clone(),
+                kind: "question".into(),
+                body: "please check the limiter".into(),
+            })
+            .unwrap();
+
+        let prompt = unread_message_prompt(&state, &recipient.id);
+        assert!(prompt.contains("please check the limiter"));
+        assert!(prompt.contains(&sender.id));
+        assert!(prompt.contains(&message.id));
+
+        assert!(state
+            .store
+            .mark_agent_message_read(&message.id, &recipient.id)
+            .unwrap());
+        assert!(unread_message_prompt(&state, &recipient.id).is_empty());
     }
 
     #[test]

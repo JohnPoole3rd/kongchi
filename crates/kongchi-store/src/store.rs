@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    AgentSession, ChangeSet, Evidence, NewEvidence, NewReview, NewRun, NewTask, Review, Run, Task,
-    Worktree,
+    AgentMessage, AgentSession, ChangeSet, Evidence, NewAgentMessage, NewEvidence, NewReview,
+    NewRun, NewTask, Review, Run, Task, Worktree,
 };
 
 const SCHEMA: &str = r#"
@@ -118,6 +118,21 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
 );
 
 CREATE INDEX IF NOT EXISTS agent_sessions_task_idx ON agent_sessions(task_id, role, state);
+
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    from_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    from_session_id TEXT NOT NULL,
+    to_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    read_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS agent_messages_inbox_idx
+    ON agent_messages(to_task_id, read_at, created_at);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -424,6 +439,104 @@ impl Store {
         let rows = statement.query_map(params![task_id], map_agent)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    pub fn find_agent_session(&self, session_id: &str) -> Result<Option<AgentSession>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, task_id, role, session_id, host, state, created_at, ended_at
+             FROM agent_sessions WHERE session_id = ?1",
+            params![session_id],
+            map_agent,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn create_agent_message(&self, input: NewAgentMessage) -> Result<AgentMessage> {
+        let from = self
+            .get_task(&input.from_task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {}", input.from_task_id)))?;
+        let to = self
+            .get_task(&input.to_task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {}", input.to_task_id)))?;
+        if from.run_id != input.run_id || to.run_id != input.run_id {
+            return Err(StoreError::Conflict(
+                "agent messages must stay inside one run".into(),
+            ));
+        }
+        let id = format!("msg_{}", Uuid::new_v4().simple());
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO agent_messages
+             (id, run_id, from_task_id, from_session_id, to_task_id, kind, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                input.run_id,
+                input.from_task_id,
+                input.from_session_id,
+                input.to_task_id,
+                input.kind,
+                input.body,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.get_agent_message(&id)?
+            .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
+    }
+
+    pub fn get_agent_message(&self, id: &str) -> Result<Option<AgentMessage>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, run_id, from_task_id, from_session_id, to_task_id, kind, body,
+                    created_at, read_at
+             FROM agent_messages WHERE id = ?1",
+            params![id],
+            map_message,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_agent_messages(
+        &self,
+        task_id: &str,
+        unread_only: bool,
+        limit: usize,
+    ) -> Result<Vec<AgentMessage>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let conn = self.lock()?;
+        let sql = if unread_only {
+            "SELECT id, run_id, from_task_id, from_session_id, to_task_id, kind, body,
+                    created_at, read_at
+             FROM agent_messages
+             WHERE to_task_id = ?1 AND read_at IS NULL
+             ORDER BY created_at ASC, id ASC LIMIT ?2"
+        } else {
+            "SELECT id, run_id, from_task_id, from_session_id, to_task_id, kind, body,
+                    created_at, read_at
+             FROM agent_messages
+             WHERE to_task_id = ?1
+             ORDER BY created_at ASC, id ASC LIMIT ?2"
+        };
+        let mut statement = conn.prepare(sql)?;
+        let rows = statement.query_map(params![task_id, limit], map_message)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Mark a message read only when the task is the intended recipient.
+    pub fn mark_agent_message_read(&self, id: &str, task_id: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE agent_messages SET read_at = ?1
+             WHERE id = ?2 AND to_task_id = ?3 AND read_at IS NULL",
+            params![now(), id, task_id],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn create_worktree_record(
@@ -739,6 +852,20 @@ fn map_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
     })
 }
 
+fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessage> {
+    Ok(AgentMessage {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        from_task_id: row.get(2)?,
+        from_session_id: row.get(3)?,
+        to_task_id: row.get(4)?,
+        kind: row.get(5)?,
+        body: row.get(6)?,
+        created_at: row.get(7)?,
+        read_at: row.get(8)?,
+    })
+}
+
 fn map_evidence(row: &rusqlite::Row<'_>) -> rusqlite::Result<Evidence> {
     let attestation_json: String = row.get(11)?;
     Ok(Evidence {
@@ -966,6 +1093,87 @@ mod tests {
         assert_eq!(approved.state, "running");
         assert!(approved.plan_approved_at.is_some());
         assert_eq!(store.ready_tasks(&run.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn agent_messages_stay_in_run_and_are_acknowledged() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("message test", "/repo"))
+            .unwrap();
+        let other_run = store.create_run(NewRun::new("other run", "/repo")).unwrap();
+        let new_task = |run_id: &str, title: &str| {
+            store
+                .create_task(NewTask {
+                    run_id: run_id.to_owned(),
+                    title: title.into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 50,
+                    budget_usd: 0.25,
+                })
+                .unwrap()
+        };
+        let from = new_task(&run.id, "from");
+        let to = new_task(&run.id, "to");
+        let foreign = new_task(&other_run.id, "foreign");
+        store
+            .create_agent_session(&from.id, "implementer", "ses_from", None)
+            .unwrap();
+        store
+            .create_agent_session(&to.id, "implementer", "ses_to", None)
+            .unwrap();
+
+        let message = store
+            .create_agent_message(NewAgentMessage {
+                run_id: run.id.clone(),
+                from_task_id: from.id.clone(),
+                from_session_id: "ses_from".into(),
+                to_task_id: to.id.clone(),
+                kind: "question".into(),
+                body: "did you check the limiter?".into(),
+            })
+            .unwrap();
+        assert!(message.id.starts_with("msg_"));
+        assert_eq!(
+            store.list_agent_messages(&to.id, true, 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store.list_agent_messages(&from.id, true, 10).unwrap().len(),
+            0
+        );
+        assert!(!store
+            .mark_agent_message_read(&message.id, &from.id)
+            .unwrap());
+        assert!(store.mark_agent_message_read(&message.id, &to.id).unwrap());
+        assert!(store
+            .list_agent_messages(&to.id, true, 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.list_agent_messages(&to.id, false, 10).unwrap().len(),
+            1
+        );
+
+        let cross_run = store.create_agent_message(NewAgentMessage {
+            run_id: run.id.clone(),
+            from_task_id: from.id.clone(),
+            from_session_id: "ses_from".into(),
+            to_task_id: foreign.id.clone(),
+            kind: "note".into(),
+            body: "nope".into(),
+        });
+        assert!(cross_run.is_err());
+        assert_eq!(
+            store
+                .find_agent_session("ses_from")
+                .unwrap()
+                .unwrap()
+                .task_id,
+            from.id
+        );
+        assert!(store.find_agent_session("missing").unwrap().is_none());
     }
 
     #[test]

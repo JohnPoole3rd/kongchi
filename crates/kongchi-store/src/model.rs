@@ -99,6 +99,34 @@ pub struct AgentSession {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewAgentMessage {
+    pub run_id: String,
+    pub from_task_id: String,
+    pub from_session_id: String,
+    pub to_task_id: String,
+    #[serde(default = "default_message_kind")]
+    pub kind: String,
+    pub body: String,
+}
+
+fn default_message_kind() -> String {
+    "note".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub id: String,
+    pub run_id: String,
+    pub from_task_id: String,
+    pub from_session_id: String,
+    pub to_task_id: String,
+    pub kind: String,
+    pub body: String,
+    pub created_at: String,
+    pub read_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evidence {
     pub id: String,
     pub task_id: String,

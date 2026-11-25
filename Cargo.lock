@@ -961,6 +961,7 @@ name = "kongchi-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "kongchi-store",
  "kongchi-tools",
  "rmcp",
  "schemars",

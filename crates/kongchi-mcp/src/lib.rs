@@ -4,10 +4,14 @@
 //! registry so the daemon can map an OpenCode session id (sent in MCP `_meta`)
 //! to that session's task workspace.
 
+pub mod messaging;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use kongchi_store::Store;
 use kongchi_tools::Workspace;
+use messaging::Messaging;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::schemars::JsonSchema;
@@ -65,6 +69,7 @@ pub struct KongchiMcp {
     default_workspace: Option<Workspace>,
     sandbox_binary: std::path::PathBuf,
     shell_timeout_secs: u64,
+    messaging: Option<Arc<Messaging>>,
 }
 
 impl KongchiMcp {
@@ -75,6 +80,7 @@ impl KongchiMcp {
             default_workspace: Some(workspace),
             sandbox_binary: default_sandbox_binary(),
             shell_timeout_secs: 300,
+            messaging: None,
         }
     }
 
@@ -85,6 +91,7 @@ impl KongchiMcp {
             default_workspace: None,
             sandbox_binary: default_sandbox_binary(),
             shell_timeout_secs: 300,
+            messaging: None,
         }
     }
 
@@ -96,6 +103,7 @@ impl KongchiMcp {
             default_workspace: Some(workspace),
             sandbox_binary: default_sandbox_binary(),
             shell_timeout_secs: 300,
+            messaging: None,
         }
     }
 
@@ -114,6 +122,33 @@ impl KongchiMcp {
     pub fn with_shell_timeout(mut self, timeout_secs: u64) -> Self {
         self.shell_timeout_secs = timeout_secs.max(1);
         self
+    }
+
+    /// Enable durable inter-agent messaging backed by the state store.
+    pub fn with_messaging(mut self, store: Arc<Store>) -> Self {
+        self.messaging = Some(Arc::new(Messaging::new(store)));
+        self
+    }
+
+    fn session_id(&self, ctx: &RequestContext<RoleServer>) -> Result<String, McpError> {
+        ctx.meta
+            .get(SESSION_META_KEY)
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                McpError::invalid_params("this tool requires a registered OpenCode session", None)
+            })
+    }
+
+    fn messaging_for(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<(Arc<Messaging>, String), McpError> {
+        let messaging = self.messaging.clone().ok_or_else(|| {
+            McpError::invalid_params("inter-agent messaging is not enabled", None)
+        })?;
+        let session_id = self.session_id(ctx)?;
+        Ok((messaging, session_id))
     }
 
     pub fn workspaces(&self) -> McpWorkspaces {
@@ -216,6 +251,34 @@ pub struct ShellArgs {
     pub command: String,
     /// Timeout in seconds (defaults to the configured limit, max 900).
     pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EmptyArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MessageSendArgs {
+    /// Target task id in the same run.
+    pub to_task: String,
+    /// Message body.
+    pub message: String,
+    /// Optional kind: note, question, answer, handoff.
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MessageInboxArgs {
+    /// Only return messages that have not been acknowledged.
+    #[serde(default)]
+    pub unread_only: bool,
+    /// Maximum messages to return (1-100).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MessageAckArgs {
+    /// Message id returned by message_send or message_inbox.
+    pub id: String,
 }
 
 const MAX_SHELL_OUTPUT_BYTES: usize = 100_000;
@@ -426,6 +489,68 @@ impl KongchiMcp {
             }
         }))
     }
+
+    #[tool(description = "Report the calling agent's Kongchi task, run, and role")]
+    async fn agent_whoami(
+        &self,
+        Parameters(_): Parameters<EmptyArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (messaging, session_id) = self.messaging_for(&ctx)?;
+        let identity = messaging.whoami(&session_id).map_err(message_failure)?;
+        ok_json(&identity)
+    }
+
+    #[tool(
+        description = "Send a durable message to another task's agent in the same run. The recipient reads it with message_inbox and confirms with message_ack."
+    )]
+    async fn message_send(
+        &self,
+        Parameters(args): Parameters<MessageSendArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (messaging, session_id) = self.messaging_for(&ctx)?;
+        let message = messaging
+            .send(
+                &session_id,
+                &args.to_task,
+                &args.message,
+                args.kind.as_deref(),
+            )
+            .map_err(message_failure)?;
+        ok_json(&message)
+    }
+
+    #[tool(
+        description = "List messages sent to the calling agent's task. Unread messages are also included in the next dispatch prompt."
+    )]
+    async fn message_inbox(
+        &self,
+        Parameters(args): Parameters<MessageInboxArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (messaging, session_id) = self.messaging_for(&ctx)?;
+        let messages = messaging
+            .inbox(&session_id, args.unread_only, args.limit.unwrap_or(20))
+            .map_err(message_failure)?;
+        ok_json(&json!({
+            "count": messages.len(),
+            "messages": messages,
+        }))
+    }
+
+    #[tool(description = "Acknowledge a message sent to the calling agent's task")]
+    async fn message_ack(
+        &self,
+        Parameters(args): Parameters<MessageAckArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (messaging, session_id) = self.messaging_for(&ctx)?;
+        messaging
+            .ack(&session_id, &args.id)
+            .map_err(message_failure)?;
+        ok_json(&json!({ "acknowledged": args.id }))
+    }
 }
 
 #[tool_handler(
@@ -450,6 +575,10 @@ fn ok_json<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpError> {
 
 fn tool_failure(error: kongchi_tools::ToolError) -> McpError {
     McpError::invalid_params(error.to_string(), None)
+}
+
+fn message_failure(error: String) -> McpError {
+    McpError::invalid_params(error, None)
 }
 
 /// Serve the MCP protocol over stdio for one task workspace.
