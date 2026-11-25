@@ -11,6 +11,7 @@ A working Rust workspace and the first operational slice:
 - `kongchi doctor` — checks the host, sandbox prerequisites, OpenCode service discovery, authentication, and version.
 - `kongchi info` — reads `/api/info` from the running OpenCode service.
 - `kongchi config` — reads the ordered effective OpenCode config documents for a location, with secret redaction in JSON output.
+- `kongchi probe` — creates a disposable OpenCode session, prompts it, waits for completion, reads the reply, and deletes it.
 - `kongchi daemon` — runs the HTTP daemon skeleton (`/health`, `/api/v1/info`, `/api/v1/runs`).
 - `kongchi init` — creates user config and a repository-local `.kongchi/repo.toml`.
 - `kongchi status` — reports local state, the run count, and configuration.
@@ -47,9 +48,12 @@ nix shell nixpkgs#cargo nixpkgs#rustc -c cargo test
 cargo run -- doctor
 cargo run -- info
 cargo run -- config --location .
+cargo run -- probe --yes
 cargo run -- daemon --bind 127.0.0.1:8787
 cargo run -- init --repo .
 ```
+
+`probe --yes` makes a real model call and may incur cost. It uses the read-only `plan` agent, a temporary location, and deletes the session afterward.
 
 `doctor` returns non-zero on a hard failure. `--strict` also treats warnings (such as an OpenCode version below the production policy floor) as failures. `--json` emits machine-readable output.
 

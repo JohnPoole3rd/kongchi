@@ -22,6 +22,8 @@ pub enum Command {
     Info(InfoArgs),
     /// Inspect the effective OpenCode configuration for a location.
     Config(ConfigArgs),
+    /// Run a disposable OpenCode session through create → prompt → wait → cleanup.
+    Probe(ProbeArgs),
     /// Run the Kongchi daemon in the foreground.
     Daemon(DaemonArgs),
     /// Create user config and a repository-local .kongchi/repo.toml.
@@ -58,6 +60,28 @@ pub struct ConfigArgs {
     /// Location to inspect; defaults to the current directory.
     #[arg(long, default_value = ".")]
     pub location: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// OpenCode server URL; otherwise discovery is used.
+    #[arg(long, env = "OPENCODE_SERVER")]
+    pub server: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ProbeArgs {
+    /// Confirm that this will make a real model call and may incur cost.
+    #[arg(long)]
+    pub yes: bool,
+    /// Agent to use. `plan` is read-only.
+    #[arg(long, default_value = "plan")]
+    pub agent: String,
+    /// Model as provider/model (optionally #variant).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Seconds to wait for the agent to stop.
+    #[arg(long, default_value_t = 120)]
+    pub timeout: u64,
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
