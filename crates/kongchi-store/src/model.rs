@@ -118,6 +118,9 @@ pub struct Evidence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewEvidence {
     pub task_id: String,
+    /// Bind evidence to a specific change set. Defaults to the task's latest.
+    #[serde(default)]
+    pub changeset_id: Option<String>,
     #[serde(default = "default_evidence_kind")]
     pub kind: String,
     pub name: String,

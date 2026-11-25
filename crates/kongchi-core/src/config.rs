@@ -119,6 +119,10 @@ pub struct SandboxConfig {
     pub require_landlock: bool,
     pub require_user_namespaces: bool,
     pub require_cgroup_v2: bool,
+    /// Optional path to the `kongchi-sandbox` launcher.
+    pub binary: Option<PathBuf>,
+    /// Default shell command timeout for the MCP `shell_run` tool.
+    pub shell_timeout_secs: u64,
 }
 
 impl Default for SandboxConfig {
@@ -128,6 +132,8 @@ impl Default for SandboxConfig {
             require_landlock: true,
             require_user_namespaces: true,
             require_cgroup_v2: false,
+            binary: None,
+            shell_timeout_secs: 300,
         }
     }
 }

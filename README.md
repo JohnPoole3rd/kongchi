@@ -19,6 +19,7 @@ A working Rust workspace and the first operational slice:
 - `kongchi tasks <run>` / `kongchi task <id>` — inspect task records.
 - `kongchi changeset <task>` — inspect the latest submitted change set.
 - `kongchi packet <task>` — inspect the change set, evidence, and reviews together.
+- `kongchi land <run>` — ask the daemon to land a run's branch on its target branch.
 - `kongchi host config` — generate a strict-mode OpenCode host config and role agents.
 
 The SQLite store holds runs and tasks. The daemon can create and list runs and tasks:
@@ -62,7 +63,7 @@ curl -s -X POST http://127.0.0.1:8787/api/v1/mcp/sessions \
   -d '{"session_id":"ses_...","root":"/path/to/task-worktree"}'
 ```
 
-The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection.
+The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection, plus `shell_run`, which executes a command inside the task sandbox and returns exit code, stdout, stderr, timeout state, and sandbox attestation.
 
 Demo target: `/home/john/kongchi-demo` contains **Orbit Dodge**, a small browser arcade game with Node logic tests, used for Kongchi dogfooding.
 
@@ -121,15 +122,51 @@ architect = "deepseek/deepseek-flash"
 
 The scheduler only dispatches tasks in `ready` state, respects `max_concurrent`, and uses `KONGCHI_OPENCODE_PASSWORD` or `[opencode].password_file`. Default test budgets are $0.25 per task and $2.00 per run.
 
-With `auto_review = true` (the default), a submitted task is reviewed automatically by `kongchi-reviewer`. The reviewer gets the blind change set and must return a JSON verdict; malformed output is retried up to two abstains. Approved tasks can merge into the run branch; final landing is explicit:
+Submitted tasks are verified before review. Kongchi reads `checks` from the repository's `.kongchi/repo.toml` on the base checkout (never from the agent's worktree), runs each command in the task sandbox against a fresh commit, and records `verify` evidence bound to the change set. A failing check moves the task to `changes_requested`; a sandbox setup failure moves it to `blocked`. A task with no configured checks passes trivially.
+
+```toml
+# .kongchi/repo.toml
+base_branch = "main"
+checks = ["npm test", "cargo test"]
+```
+
+Checks are trusted commands from the repository configuration, not agent output.
+
+With `auto_review = true` (the default), a verified task is reviewed automatically by `kongchi-reviewer`. The reviewer gets the blind change set and must return a JSON verdict; malformed output is retried up to two abstains. Approved tasks can merge into the run branch; final landing is explicit:
 
 ```sh
-curl -X POST http://127.0.0.1:8787/api/v1/runs/<run-id>/land
+kongchi land <run-id>
+# or: curl -X POST http://127.0.0.1:8787/api/v1/runs/<run-id>/land
 ```
 
 Landing performs a CAS update of the target branch from the run branch and writes a `0600` landing record under `~/.local/share/kongchi/landing/`.
 
-The shell sandbox is next.
+## Shell sandbox
+
+`kongchi-sandbox` starts a rootless user/mount/PID/network/IPC/UTS namespace, builds a disposable root filesystem, and runs one command under three confinement layers:
+
+- Linux namespaces: no network except a private loopback interface.
+- Landlock: read/execute on the system view; write only below `/work`, `/tmp`, `/home/agent`, and `/dev`. Abstract Unix sockets and signals are scoped to the sandbox.
+- Seccomp: a deny list for mount, namespace, keyring, BPF, ptrace, module, clock, and io_uring surfaces.
+
+The launcher fails closed: if Landlock or seccomp cannot be installed, the command does not run. Worktree `.git` metadata is replaced with a disposable copy so a task cannot corrupt the host repository. `/dev/null` and friends are regular-file stand-ins because this kernel denies device-node creation inside an unprivileged user namespace; device nodes and cgroup-based memory/CPU limits are later hardening items.
+
+The current launcher builds the system view from `/nix/store` and requires a NixOS-style host. Non-NixOS layouts are rejected rather than being copied or bound unsafely.
+
+Probe and run it directly:
+
+```sh
+cargo run -p kongchi-sandbox -- probe
+cargo run -p kongchi-sandbox -- run --root /path/to/task-worktree --timeout 300 -- /bin/sh -lc 'pwd; ls'
+```
+
+Optional configuration:
+
+```toml
+[sandbox]
+binary = "/path/to/kongchi-sandbox"   # default: sibling of the kongchi binary
+shell_timeout_secs = 300
+```
 
 ## Build
 

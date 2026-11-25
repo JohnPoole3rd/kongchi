@@ -37,6 +37,7 @@ struct AppState {
     store: Arc<Store>,
     bind: String,
     mcp_workspaces: Option<McpWorkspaces>,
+    verifying: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
@@ -89,6 +90,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         store: Arc::new(store),
         bind: local.to_string(),
         mcp_workspaces: mcp.as_ref().map(|mcp| mcp.workspaces.clone()),
+        verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
     };
 
     tracing::info!(
@@ -146,12 +148,16 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
     if let Some(mcp) = mcp {
         let workspaces = mcp.workspaces.clone();
         let default_workspace = mcp.default_workspace.clone();
+        let sandbox = state.config.sandbox.clone();
         let service = StreamableHttpService::new(
             move || {
-                Ok(KongchiMcp::shared_with_default(
-                    workspaces.clone(),
-                    default_workspace.clone(),
-                ))
+                let server =
+                    KongchiMcp::shared_with_default(workspaces.clone(), default_workspace.clone());
+                let server = match &sandbox.binary {
+                    Some(binary) => server.with_sandbox(binary.clone(), sandbox.shell_timeout_secs),
+                    None => server.with_shell_timeout(sandbox.shell_timeout_secs),
+                };
+                Ok(server)
             },
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
@@ -622,6 +628,7 @@ async fn create_evidence(
 ) -> Result<(StatusCode, Json<Evidence>), ApiError> {
     let evidence = state.store.create_evidence(NewEvidence {
         task_id: id,
+        changeset_id: None,
         kind: input.kind,
         name: input.name,
         command: input.command,
@@ -999,9 +1006,8 @@ fn spawn_scheduler(state: AppState) {
     }
     if host_settings(&state.config).is_none() {
         tracing::warn!(
-            "scheduler is enabled but no OpenCode host is configured; set [opencode].server and KONGCHI_OPENCODE_PASSWORD"
+            "scheduler is enabled but no OpenCode host is configured; verification still runs, but dispatch and review are paused"
         );
-        return;
     }
     tokio::spawn(async move {
         let interval = Duration::from_secs(state.config.scheduler.interval_secs.max(1));
@@ -1015,10 +1021,35 @@ fn spawn_scheduler(state: AppState) {
     });
 }
 
+fn is_verifying(state: &AppState, task_id: &str) -> bool {
+    state
+        .verifying
+        .lock()
+        .map(|set| set.contains(task_id))
+        .unwrap_or(false)
+}
+
+fn mark_verifying(state: &AppState, task_id: &str) {
+    if let Ok(mut set) = state.verifying.lock() {
+        set.insert(task_id.to_owned());
+    }
+}
+
+struct VerifyGuard {
+    state: AppState,
+    task_id: String,
+}
+
+impl Drop for VerifyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.state.verifying.lock() {
+            set.remove(&self.task_id);
+        }
+    }
+}
+
 async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
-    let Some((server, password)) = host_settings(&state.config) else {
-        return Ok(());
-    };
+    let host = host_settings(&state.config);
     let max = state.config.scheduler.max_concurrent;
     let active = state.store.count_active_agents()?;
     let mut slots = max.saturating_sub(active);
@@ -1027,87 +1058,393 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
     }
 
     for run in state.store.active_runs()? {
-        if run.mode == "plan_approval" && run.plan_approved_at.is_none() {
+        if !run_is_dispatchable(&run) {
             continue;
         }
-        for task in state.store.ready_tasks(&run.id)? {
-            if slots == 0 {
-                break;
-            }
-            let options = DispatchOptions {
-                server: server.clone(),
-                password: password.clone(),
-                agent: "kongchi-implementer".into(),
-                model: Some(state.config.models.implementer.clone()),
-                prompt: None,
-            };
-            match dispatch_inner(state, task.clone(), options).await {
-                Ok(result) => {
-                    slots -= 1;
-                    tracing::info!(
-                        task = %task.id,
-                        session = %result.session_id,
-                        "scheduler dispatched task"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        task = %task.id,
-                        error = %error.message,
-                        "scheduler dispatch failed"
-                    );
-                }
-            }
-        }
 
-        if state.config.scheduler.auto_review {
-            for task in state.store.list_tasks_by_state(&run.id, "submitted")? {
+        if let Some((server, password)) = &host {
+            for task in state.store.ready_tasks(&run.id)? {
                 if slots == 0 {
                     break;
                 }
-                if state.store.has_active_agent(&task.id, "kongchi-reviewer")? {
-                    continue;
-                }
-                let Some(changeset) = state.store.get_changeset(&task.id)? else {
-                    continue;
+                let options = DispatchOptions {
+                    server: server.clone(),
+                    password: password.clone(),
+                    agent: "kongchi-implementer".into(),
+                    model: Some(state.config.models.implementer.clone()),
+                    prompt: None,
                 };
-                let reviews_for_head: Vec<_> = state
-                    .store
-                    .list_reviews(&task.id)?
-                    .into_iter()
-                    .filter(|review| review.head_sha == changeset.head_sha)
-                    .collect();
-                let decisive = reviews_for_head
-                    .iter()
-                    .any(|review| review.verdict != "abstain");
-                let abstains = reviews_for_head
-                    .iter()
-                    .filter(|review| review.verdict == "abstain")
-                    .count();
-                if decisive || abstains >= 2 {
-                    continue;
-                }
-                match dispatch_review(state, &task, &changeset, &server, password.clone()).await {
-                    Ok(session_id) => {
+                match dispatch_inner(state, task.clone(), options).await {
+                    Ok(result) => {
                         slots -= 1;
                         tracing::info!(
                             task = %task.id,
-                            session = %session_id,
-                            "scheduler dispatched reviewer"
+                            session = %result.session_id,
+                            "scheduler dispatched task"
                         );
                     }
                     Err(error) => {
                         tracing::warn!(
                             task = %task.id,
                             error = %error.message,
-                            "scheduler review dispatch failed"
+                            "scheduler dispatch failed"
                         );
+                    }
+                }
+            }
+        }
+
+        run_verification(state, &run, &mut slots).await?;
+
+        if state.config.scheduler.auto_review {
+            if let Some((server, password)) = &host {
+                for task in state.store.list_tasks_by_state(&run.id, "submitted")? {
+                    if slots == 0 {
+                        break;
+                    }
+                    if state.store.has_active_agent(&task.id, "kongchi-reviewer")? {
+                        continue;
+                    }
+                    let Some(changeset) = state.store.get_changeset(&task.id)? else {
+                        continue;
+                    };
+                    if verification_state(&state.store.list_evidence(&task.id)?, &changeset.id)
+                        != VerifyState::Passed
+                    {
+                        continue;
+                    }
+                    if review_is_settled(&state.store.list_reviews(&task.id)?, &changeset.head_sha)
+                    {
+                        continue;
+                    }
+                    match dispatch_review(state, &task, &changeset, server, password.clone()).await
+                    {
+                        Ok(session_id) => {
+                            slots -= 1;
+                            tracing::info!(
+                                task = %task.id,
+                                session = %session_id,
+                                "scheduler dispatched reviewer"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                task = %task.id,
+                                error = %error.message,
+                                "scheduler review dispatch failed"
+                            );
+                        }
                     }
                 }
             }
         }
     }
     Ok(())
+}
+
+async fn run_verification(state: &AppState, run: &Run, slots: &mut u32) -> Result<(), ApiError> {
+    for task in state.store.list_tasks_by_state(&run.id, "submitted")? {
+        if *slots == 0 {
+            break;
+        }
+        let Some(changeset) = state.store.get_changeset(&task.id)? else {
+            continue;
+        };
+        let evidence = state.store.list_evidence(&task.id)?;
+        match verification_state(&evidence, &changeset.id) {
+            VerifyState::Pending => {
+                if is_verifying(state, &task.id) {
+                    continue;
+                }
+                mark_verifying(state, &task.id);
+                *slots -= 1;
+                let state_clone = state.clone();
+                let task_clone = task.clone();
+                let changeset_clone = changeset.clone();
+                let run_clone = run.clone();
+                tokio::spawn(async move {
+                    verify_task(state_clone, run_clone, task_clone, changeset_clone).await;
+                });
+            }
+            VerifyState::Failed => {
+                let task = state
+                    .store
+                    .update_task_state(&task.id, "changes_requested")?;
+                tracing::info!(task = %task.id, "verification failed; task returned to author");
+            }
+            VerifyState::Passed => {}
+        }
+    }
+    Ok(())
+}
+
+fn run_is_dispatchable(run: &Run) -> bool {
+    run.mode != "plan_approval" || run.plan_approved_at.is_some()
+}
+
+fn review_is_settled(reviews: &[Review], head_sha: &str) -> bool {
+    let for_head: Vec<_> = reviews
+        .iter()
+        .filter(|review| review.head_sha == head_sha)
+        .collect();
+    let decisive = for_head.iter().any(|review| review.verdict != "abstain");
+    let abstains = for_head
+        .iter()
+        .filter(|review| review.verdict == "abstain")
+        .count();
+    decisive || abstains >= 2
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyState {
+    Pending,
+    Passed,
+    Failed,
+}
+
+fn verification_state(evidence: &[Evidence], changeset_id: &str) -> VerifyState {
+    let relevant: Vec<_> = evidence
+        .iter()
+        .filter(|item| item.kind == "verify" && item.changeset_id.as_deref() == Some(changeset_id))
+        .collect();
+    if relevant.is_empty() {
+        VerifyState::Pending
+    } else if relevant.iter().any(|item| item.exit_code != Some(0)) {
+        VerifyState::Failed
+    } else {
+        VerifyState::Passed
+    }
+}
+
+async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet) {
+    let _guard = VerifyGuard {
+        state: state.clone(),
+        task_id: task.id.clone(),
+    };
+
+    let repo_config_path = Paths::repo_config(std::path::Path::new(&run.repo));
+    let checks = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
+        Ok((config, _)) => config.checks,
+        Err(error) => {
+            tracing::warn!(task = %task.id, path = %repo_config_path.display(), error = %error, "reading repo checks");
+            let _ = state.store.update_task_state(&task.id, "blocked");
+            let detail = format!("could not read {}: {error}", repo_config_path.display());
+            let _ = record_verify_evidence(
+                &state,
+                VerifyEvidence {
+                    task: &task,
+                    changeset_id: &changeset.id,
+                    name: "repo configuration",
+                    command: None,
+                    exit_code: Some(-1),
+                    duration_ms: None,
+                    output: &detail,
+                },
+            );
+            return;
+        }
+    };
+
+    if checks.is_empty() {
+        let _ = record_verify_evidence(
+            &state,
+            VerifyEvidence {
+                task: &task,
+                changeset_id: &changeset.id,
+                name: "no checks configured",
+                command: None,
+                exit_code: Some(0),
+                duration_ms: None,
+                output: "repository has no [checks] entries; verification is trivially satisfied",
+            },
+        );
+        tracing::info!(task = %task.id, "no repository checks configured");
+        return;
+    }
+
+    let launcher = sandbox_launcher(&state.config);
+    let timeout = state.config.sandbox.shell_timeout_secs.clamp(1, 900);
+    let mut blocked = false;
+
+    for (index, check) in checks.iter().enumerate() {
+        let started = std::time::Instant::now();
+        let mut command = tokio::process::Command::new(&launcher);
+        command
+            .arg("run")
+            .arg("--root")
+            .arg(worktree_path(&state, &task))
+            .arg("--timeout")
+            .arg(timeout.to_string())
+            .arg("--")
+            .arg("/bin/sh")
+            .arg("-lc")
+            .arg(check)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = match command.output().await {
+            Ok(output) => output,
+            Err(error) => {
+                blocking_evidence(
+                    &state,
+                    &task,
+                    &changeset.id,
+                    index,
+                    check,
+                    &format!(
+                        "could not start sandbox launcher {}: {error}",
+                        launcher.display()
+                    ),
+                    started,
+                );
+                blocked = true;
+                break;
+            }
+        };
+
+        let code = output.status.code().unwrap_or(1);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut combined = output.stdout;
+        combined.extend_from_slice(stderr.as_bytes());
+        let tail = tail_text(&String::from_utf8_lossy(&combined), 4000);
+        let name = format!("check {}", index + 1);
+        let _ = record_verify_evidence(
+            &state,
+            VerifyEvidence {
+                task: &task,
+                changeset_id: &changeset.id,
+                name: &name,
+                command: Some(check.clone()),
+                exit_code: Some(code as i64),
+                duration_ms: Some(started.elapsed().as_millis() as i64),
+                output: &tail,
+            },
+        );
+        if code == 126 && stderr.contains("kongchi-sandbox:") {
+            tracing::warn!(task = %task.id, "sandbox setup failed; blocking task");
+            blocked = true;
+            break;
+        }
+        if code != 0 {
+            tracing::info!(task = %task.id, check = %check, code, "verification check failed");
+        }
+    }
+
+    let evidence = state.store.list_evidence(&task.id).unwrap_or_default();
+    let outcome = verification_state(&evidence, &changeset.id);
+    if blocked {
+        let _ = state.store.update_task_state(&task.id, "blocked");
+    } else if outcome == VerifyState::Failed {
+        let _ = state.store.update_task_state(&task.id, "changes_requested");
+    } else {
+        tracing::info!(task = %task.id, "verification passed; eligible for review");
+    }
+}
+
+struct VerifyEvidence<'a> {
+    task: &'a Task,
+    changeset_id: &'a str,
+    name: &'a str,
+    command: Option<String>,
+    exit_code: Option<i64>,
+    duration_ms: Option<i64>,
+    output: &'a str,
+}
+
+fn blocking_evidence(
+    state: &AppState,
+    task: &Task,
+    changeset_id: &str,
+    index: usize,
+    check: &str,
+    detail: &str,
+    started: std::time::Instant,
+) {
+    let name = format!("check {}", index + 1);
+    let _ = record_verify_evidence(
+        state,
+        VerifyEvidence {
+            task,
+            changeset_id,
+            name: &name,
+            command: Some(check.to_owned()),
+            exit_code: Some(-1),
+            duration_ms: Some(started.elapsed().as_millis() as i64),
+            output: detail,
+        },
+    );
+}
+
+fn record_verify_evidence(
+    state: &AppState,
+    input: VerifyEvidence<'_>,
+) -> Result<Evidence, kongchi_store::StoreError> {
+    state.store.create_evidence(NewEvidence {
+        task_id: input.task.id.clone(),
+        changeset_id: Some(input.changeset_id.to_owned()),
+        kind: "verify".into(),
+        name: input.name.to_owned(),
+        command: input.command,
+        cwd: None,
+        exit_code: input.exit_code,
+        duration_ms: input.duration_ms,
+        output_sha256: Some(sha256_hex(input.output.as_bytes())),
+        output_tail: Some(input.output.to_owned()),
+        attestation: json!({
+            "executor": "kongchi-sandbox",
+            "backend": "linux-namespaces+landlock+seccomp",
+            "network": "loopback-only",
+        }),
+    })
+}
+
+fn worktree_path(state: &AppState, task: &Task) -> std::path::PathBuf {
+    state
+        .store
+        .get_worktree(&task.id)
+        .ok()
+        .flatten()
+        .map(|worktree| std::path::PathBuf::from(worktree.path))
+        .unwrap_or_else(|| {
+            state
+                .paths
+                .worktrees_dir()
+                .join(&task.run_id)
+                .join(&task.id)
+        })
+}
+
+fn sandbox_launcher(config: &KongchiConfig) -> std::path::PathBuf {
+    if let Some(binary) = &config.sandbox.binary {
+        return binary.clone();
+    }
+    if let Ok(path) = std::env::var("KONGCHI_SANDBOX_BIN") {
+        if !path.is_empty() {
+            return std::path::PathBuf::from(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("kongchi-sandbox");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from("kongchi-sandbox")
+}
+
+fn tail_text(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_owned();
+    }
+    let mut start = value.len() - max;
+    while !value.is_char_boundary(start) {
+        start += 1;
+    }
+    value[start..].to_owned()
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1461,6 +1798,7 @@ mod tests {
             store: Arc::new(Store::open_in_memory().unwrap()),
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -1607,5 +1945,111 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let value = body_json(response).await;
         assert_eq!(value["error"]["code"], "invalid_request");
+    }
+
+    fn sample_run(mode: &str, approved_at: Option<&str>) -> Run {
+        Run {
+            id: "run_test".into(),
+            goal: "test".into(),
+            repo: "/repo".into(),
+            base_branch: "main".into(),
+            base_sha: None,
+            state: "running".into(),
+            mode: mode.into(),
+            plan_approved_at: approved_at.map(str::to_owned),
+            risk: "low".into(),
+            budget_usd: 1.0,
+            spent_usd: 0.0,
+            created_at: "now".into(),
+            updated_at: "now".into(),
+        }
+    }
+
+    fn sample_review(verdict: &str, head_sha: &str) -> Review {
+        Review {
+            id: "rev_test".into(),
+            task_id: "tsk_test".into(),
+            changeset_id: "chg_test".into(),
+            head_sha: head_sha.into(),
+            reviewer: "kongchi-reviewer".into(),
+            verdict: verdict.into(),
+            confidence: 1.0,
+            notes: None,
+            findings: vec![],
+            created_at: "now".into(),
+        }
+    }
+
+    fn sample_evidence(kind: &str, changeset: Option<&str>, exit_code: Option<i64>) -> Evidence {
+        Evidence {
+            id: "evd_test".into(),
+            task_id: "tsk_test".into(),
+            changeset_id: changeset.map(str::to_owned),
+            kind: kind.into(),
+            name: "check".into(),
+            command: None,
+            cwd: None,
+            exit_code,
+            duration_ms: None,
+            output_sha256: None,
+            output_tail: None,
+            attestation: json!({}),
+            created_at: "now".into(),
+        }
+    }
+
+    #[test]
+    fn plan_approval_runs_need_approval() {
+        assert!(!run_is_dispatchable(&sample_run("plan_approval", None)));
+        assert!(run_is_dispatchable(&sample_run(
+            "plan_approval",
+            Some("2026-01-01T00:00:00Z")
+        )));
+        assert!(run_is_dispatchable(&sample_run("auto", None)));
+    }
+
+    #[test]
+    fn review_retries_two_abstains_then_settles() {
+        assert!(!review_is_settled(&[], "head"));
+        assert!(!review_is_settled(
+            &[sample_review("abstain", "head")],
+            "head"
+        ));
+        assert!(review_is_settled(
+            &[
+                sample_review("abstain", "head"),
+                sample_review("abstain", "head")
+            ],
+            "head"
+        ));
+        assert!(review_is_settled(
+            &[sample_review("approve", "head")],
+            "head"
+        ));
+        assert!(!review_is_settled(
+            &[sample_review("approve", "other")],
+            "head"
+        ));
+    }
+
+    #[test]
+    fn verification_state_tracks_changeset_and_exit_code() {
+        assert_eq!(verification_state(&[], "chg"), VerifyState::Pending);
+        assert_eq!(
+            verification_state(&[sample_evidence("verify", Some("chg"), Some(0))], "chg"),
+            VerifyState::Passed
+        );
+        assert_eq!(
+            verification_state(&[sample_evidence("verify", Some("chg"), Some(1))], "chg"),
+            VerifyState::Failed
+        );
+        assert_eq!(
+            verification_state(&[sample_evidence("verify", Some("other"), Some(1))], "chg"),
+            VerifyState::Pending
+        );
+        assert_eq!(
+            verification_state(&[sample_evidence("check", Some("chg"), Some(1))], "chg"),
+            VerifyState::Pending
+        );
     }
 }

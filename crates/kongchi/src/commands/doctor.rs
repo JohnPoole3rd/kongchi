@@ -142,6 +142,23 @@ fn sandbox_checks(probe: &Probe) -> Vec<Check> {
         hint: None,
     });
 
+    checks.push(Check {
+        name: "nix store".into(),
+        status: if probe.nix_store {
+            Status::Ok
+        } else {
+            Status::Fail
+        },
+        detail: if probe.nix_store {
+            "/nix/store is available for the read-only system view".into()
+        } else {
+            "/nix/store is missing".into()
+        },
+        hint: (!probe.nix_store).then(|| {
+            "the current sandbox launcher requires a NixOS-style /nix/store system view".into()
+        }),
+    });
+
     let landlock_status = if probe.landlock_lsm
         && probe
             .landlock_abi

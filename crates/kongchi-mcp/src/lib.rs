@@ -63,6 +63,8 @@ impl McpWorkspaces {
 pub struct KongchiMcp {
     workspaces: McpWorkspaces,
     default_workspace: Option<Workspace>,
+    sandbox_binary: std::path::PathBuf,
+    shell_timeout_secs: u64,
 }
 
 impl KongchiMcp {
@@ -71,6 +73,8 @@ impl KongchiMcp {
         Self {
             workspaces: McpWorkspaces::new(),
             default_workspace: Some(workspace),
+            sandbox_binary: default_sandbox_binary(),
+            shell_timeout_secs: 300,
         }
     }
 
@@ -79,6 +83,8 @@ impl KongchiMcp {
         Self {
             workspaces,
             default_workspace: None,
+            sandbox_binary: default_sandbox_binary(),
+            shell_timeout_secs: 300,
         }
     }
 
@@ -88,7 +94,26 @@ impl KongchiMcp {
         Self {
             workspaces,
             default_workspace: Some(workspace),
+            sandbox_binary: default_sandbox_binary(),
+            shell_timeout_secs: 300,
         }
+    }
+
+    /// Override the sandbox launcher and default shell timeout.
+    pub fn with_sandbox(
+        mut self,
+        binary: impl Into<std::path::PathBuf>,
+        timeout_secs: u64,
+    ) -> Self {
+        self.sandbox_binary = binary.into();
+        self.shell_timeout_secs = timeout_secs.max(1);
+        self
+    }
+
+    /// Override the default shell timeout while keeping launcher discovery.
+    pub fn with_shell_timeout(mut self, timeout_secs: u64) -> Self {
+        self.shell_timeout_secs = timeout_secs.max(1);
+        self
     }
 
     pub fn workspaces(&self) -> McpWorkspaces {
@@ -183,6 +208,33 @@ pub struct GrepArgs {
     pub include: Option<String>,
     /// Maximum matches.
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ShellArgs {
+    /// Shell command to run with `/bin/sh -lc` inside the sandbox.
+    pub command: String,
+    /// Timeout in seconds (defaults to the configured limit, max 900).
+    pub timeout_secs: Option<u64>,
+}
+
+const MAX_SHELL_OUTPUT_BYTES: usize = 100_000;
+
+fn default_sandbox_binary() -> std::path::PathBuf {
+    if let Ok(path) = std::env::var("KONGCHI_SANDBOX_BIN") {
+        if !path.is_empty() {
+            return std::path::PathBuf::from(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("kongchi-sandbox");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from("kongchi-sandbox")
 }
 
 #[tool_router]
@@ -293,6 +345,87 @@ impl KongchiMcp {
             .map_err(tool_failure)?;
         ok_json(&result)
     }
+
+    #[tool(
+        description = "Run a shell command inside the task's Linux sandbox. The workspace is writable at /work; the network is loopback-only; writes outside /work, /tmp, and the isolated home are denied. Returns exit code, stdout, stderr, and sandbox attestation."
+    )]
+    async fn shell_run(
+        &self,
+        Parameters(args): Parameters<ShellArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = self.workspace(&ctx).await?;
+        let timeout_secs = args
+            .timeout_secs
+            .unwrap_or(self.shell_timeout_secs)
+            .clamp(1, 900);
+
+        let mut command = tokio::process::Command::new(&self.sandbox_binary);
+        command
+            .arg("run")
+            .arg("--root")
+            .arg(workspace.root())
+            .arg("--timeout")
+            .arg(timeout_secs.to_string())
+            .arg("--")
+            .arg("/bin/sh")
+            .arg("-lc")
+            .arg(&args.command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let child = command.spawn().map_err(|error| {
+            McpError::internal_error(
+                format!(
+                    "sandbox launcher {} could not be started: {error}",
+                    self.sandbox_binary.display()
+                ),
+                None,
+            )
+        })?;
+
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs + 15),
+            child.wait_with_output(),
+        )
+        .await;
+
+        let output = match output {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                return Err(McpError::internal_error(
+                    format!("waiting for sandbox command: {error}"),
+                    None,
+                ));
+            }
+            Err(_) => {
+                return Err(McpError::internal_error(
+                    "sandbox command exceeded its timeout",
+                    None,
+                ));
+            }
+        };
+
+        let (stdout, stdout_truncated) = truncate_bytes(&output.stdout, MAX_SHELL_OUTPUT_BYTES);
+        let (stderr, stderr_truncated) = truncate_bytes(&output.stderr, MAX_SHELL_OUTPUT_BYTES);
+        let exit_code = output.status.code().unwrap_or(1);
+        ok_json(&json!({
+            "exit_code": exit_code,
+            "timed_out": exit_code == 124,
+            "stdout": stdout,
+            "stderr": stderr,
+            "stdout_truncated": stdout_truncated,
+            "stderr_truncated": stderr_truncated,
+            "sandbox": {
+                "backend": "linux-namespaces+landlock+seccomp",
+                "network": "loopback-only",
+                "writable": ["/work", "/tmp", "/home/agent", "/dev"],
+                "timeout_secs": timeout_secs,
+            }
+        }))
+    }
 }
 
 #[tool_handler(
@@ -301,6 +434,13 @@ impl KongchiMcp {
     instructions = "Kongchi's task-scoped file tools. All paths are relative to the task workspace root."
 )]
 impl ServerHandler for KongchiMcp {}
+
+fn truncate_bytes(value: &[u8], max: usize) -> (String, bool) {
+    let truncated = value.len() > max;
+    let end = value.len().min(max);
+    let text = String::from_utf8_lossy(&value[..end]).into_owned();
+    (text, truncated)
+}
 
 fn ok_json<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpError> {
     let text = serde_json::to_string_pretty(value)

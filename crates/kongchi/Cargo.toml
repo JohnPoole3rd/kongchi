@@ -21,6 +21,7 @@ kongchi-opencode = { path = "../kongchi-opencode" }
 kongchi-sandbox = { path = "../kongchi-sandbox" }
 kongchi-store = { path = "../kongchi-store" }
 kongchi-tools = { path = "../kongchi-tools" }
+reqwest.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

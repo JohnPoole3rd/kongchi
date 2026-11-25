@@ -1,8 +1,12 @@
-//! Host capability probing for the Kongchi sandbox.
-//!
-//! This is the first slice of `kongchi-sandbox`: it answers whether the kernel
-//! provides the primitives the jail requires. The jail launcher itself lands in
-//! a later milestone.
+//! Host capability probing and the task sandbox launcher.
+
+#[cfg(target_os = "linux")]
+pub mod landlock;
+pub mod run;
+#[cfg(target_os = "linux")]
+pub mod seccomp;
+
+pub use run::run as run_command;
 
 use std::fs;
 use std::path::Path;
@@ -23,6 +27,8 @@ pub struct Probe {
     pub user_namespaces_detail: String,
     pub cgroup_v2: bool,
     pub cgroup_detail: String,
+    /// The current launcher builds its system view from `/nix/store`.
+    pub nix_store: bool,
     pub issues: Vec<String>,
     pub required_ok: bool,
 }
@@ -43,6 +49,7 @@ pub fn probe() -> Probe {
     let landlock_abi = landlock_abi();
     let (user_namespaces, user_namespaces_detail) = user_namespaces();
     let (cgroup_v2, cgroup_detail) = cgroup_v2();
+    let nix_store = Path::new("/nix/store").is_dir();
 
     let mut issues = Vec::new();
     if !landlock_lsm {
@@ -61,9 +68,16 @@ pub fn probe() -> Probe {
     if !cgroup_v2 {
         issues.push("cgroup v2 is unavailable; resource limits degrade to rlimits".to_string());
     }
+    if !nix_store {
+        issues.push(
+            "the launcher currently requires a NixOS-style /nix/store system view".to_string(),
+        );
+    }
 
-    let required_ok =
-        landlock_lsm && landlock_abi.is_some_and(|abi| abi >= MIN_LANDLOCK_ABI) && user_namespaces;
+    let required_ok = landlock_lsm
+        && landlock_abi.is_some_and(|abi| abi >= MIN_LANDLOCK_ABI)
+        && user_namespaces
+        && nix_store;
 
     Probe {
         target_os: std::env::consts::OS,
@@ -74,6 +88,7 @@ pub fn probe() -> Probe {
         user_namespaces_detail,
         cgroup_v2,
         cgroup_detail,
+        nix_store,
         issues,
         required_ok,
     }
@@ -88,24 +103,7 @@ fn read_trim(path: impl AsRef<Path>) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn landlock_abi() -> Option<i32> {
-    // asm-generic syscall number for landlock_create_ruleset(2). Passing a null
-    // attribute block with LANDLOCK_CREATE_RULESET_VERSION returns the ABI.
-    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
-    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
-
-    let rc = unsafe {
-        libc::syscall(
-            SYS_LANDLOCK_CREATE_RULESET,
-            std::ptr::null::<libc::c_void>(),
-            0usize,
-            LANDLOCK_CREATE_RULESET_VERSION,
-        )
-    };
-    if rc >= 0 {
-        Some(rc as i32)
-    } else {
-        None
-    }
+    landlock::abi()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -153,8 +151,6 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let probe = probe();
-            // This host has Landlock; an ABI probe failure is still possible on
-            // kernels with Landlock disabled, so only assert the shape.
             if probe.landlock_lsm {
                 assert!(probe.landlock_abi.is_none() || probe.landlock_abi.unwrap() >= 1);
             }

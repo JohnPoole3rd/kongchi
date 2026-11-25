@@ -10,3 +10,7 @@ serde.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+[[bin]]
+name = "kongchi-sandbox"
+path = "src/main.rs"

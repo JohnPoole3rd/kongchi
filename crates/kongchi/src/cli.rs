@@ -40,6 +40,8 @@ pub enum Command {
     Changeset(ChangesetArgs),
     /// Show a task's change set, evidence, and reviews.
     Packet(PacketArgs),
+    /// Land a run's branch onto its target branch through the daemon.
+    Land(LandArgs),
     /// Manage dedicated OpenCode hosts.
     Host(HostCli),
 }
@@ -170,6 +172,15 @@ pub struct PacketArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LandArgs {
+    /// Run ID to land.
+    pub run: String,
+    /// Kongchi daemon URL; defaults to the configured bind address.
+    #[arg(long)]
+    pub server: Option<String>,
 }
 
 #[derive(Debug, Args)]

@@ -525,9 +525,12 @@ impl Store {
         if self.get_task(&input.task_id)?.is_none() {
             return Err(StoreError::NotFound(format!("task {}", input.task_id)));
         }
-        let changeset_id = self
-            .get_changeset(&input.task_id)?
-            .map(|changeset| changeset.id);
+        let changeset_id = match input.changeset_id.clone() {
+            Some(id) => Some(id),
+            None => self
+                .get_changeset(&input.task_id)?
+                .map(|changeset| changeset.id),
+        };
         let id = format!("evd_{}", Uuid::new_v4().simple());
         let now = now();
         let attestation = serde_json::to_string(&input.attestation).unwrap_or_else(|_| "{}".into());
@@ -890,6 +893,7 @@ mod tests {
         store
             .create_evidence(NewEvidence {
                 task_id: task.id.clone(),
+                changeset_id: None,
                 kind: "check".into(),
                 name: "cargo test".into(),
                 command: Some("cargo test".into()),
@@ -901,7 +905,12 @@ mod tests {
                 attestation: serde_json::json!({ "landlock": "fully_enforced" }),
             })
             .unwrap();
-        assert_eq!(store.list_evidence(&task.id).unwrap().len(), 1);
+        let evidence = store.list_evidence(&task.id).unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(
+            evidence[0].changeset_id.as_deref(),
+            Some(changeset.id.as_str())
+        );
 
         let review = store
             .create_review(NewReview {
