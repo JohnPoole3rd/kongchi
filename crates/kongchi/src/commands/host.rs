@@ -29,8 +29,11 @@ fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
         );
     }
 
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    set_mode(&dir, 0o700)?;
     for path in [&config_dir, &agents_dir, &state_dir, &empty_dir] {
         std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+        set_mode(path, 0o700)?;
     }
 
     let password = Uuid::new_v4().simple().to_string();
@@ -58,6 +61,7 @@ fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     });
     std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)
         .with_context(|| format!("writing {}", config_path.display()))?;
+    set_mode(&config_path, 0o600)?;
 
     let models = Models {
         implementer: args.model_implementer,
@@ -77,6 +81,7 @@ fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
             "---\ndescription: {description}\nmode: primary\nhidden: true\n{model_line}---\n{prompt}\n"
         );
         std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+        set_mode(&path, 0o600)?;
     }
 
     if args.auth_from_default {
@@ -101,6 +106,11 @@ fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
 struct Models {
     implementer: Option<String>,
     reviewer: Option<String>,
+}
+
+fn set_mode(path: &Path, mode: u32) -> anyhow::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("setting permissions on {}", path.display()))
 }
 
 fn import_default_auth(dir: &Path) -> anyhow::Result<()> {
