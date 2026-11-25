@@ -195,6 +195,15 @@ pub struct HostConfigArgs {
     /// Bearer token for the Kongchi MCP endpoint.
     #[arg(long, env = "KONGCHI_MCP_TOKEN")]
     pub mcp_token: String,
+    /// Copy credentials from the default OpenCode profile into this host.
+    #[arg(long)]
+    pub auth_from_default: bool,
+    /// Model for the implementer agent, e.g. deepseek/deepseek-flash.
+    #[arg(long)]
+    pub model_implementer: Option<String>,
+    /// Model for reviewer/architect/verifier/integrator agents.
+    #[arg(long)]
+    pub model_reviewer: Option<String>,
     /// Overwrite an existing config.
     #[arg(long)]
     pub force: bool,

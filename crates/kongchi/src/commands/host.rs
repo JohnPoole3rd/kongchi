@@ -1,5 +1,6 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use anyhow::{bail, Context};
 use serde_json::json;
@@ -58,21 +59,92 @@ fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)
         .with_context(|| format!("writing {}", config_path.display()))?;
 
+    let models = Models {
+        implementer: args.model_implementer,
+        reviewer: args.model_reviewer,
+    };
     for (name, description, prompt) in agents() {
         let path = agents_dir.join(format!("{name}.md"));
+        let model = if name == "kongchi-implementer" {
+            models.implementer.as_deref()
+        } else {
+            models.reviewer.as_deref()
+        };
+        let model_line = model
+            .map(|model| format!("model: {model}\n"))
+            .unwrap_or_default();
         let body = format!(
-            "---\ndescription: {description}\nmode: primary\nhidden: true\n---\n{prompt}\n"
+            "---\ndescription: {description}\nmode: primary\nhidden: true\n{model_line}---\n{prompt}\n"
         );
         std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+    }
+
+    if args.auth_from_default {
+        import_default_auth(&dir)?;
     }
 
     println!("host config: {}", config_path.display());
     println!("agents:      {}", agents_dir.display());
     println!("empty dir:   {}", empty_dir.display());
     println!("state dir:   {}", state_dir.display());
+    if let Some(model) = &models.implementer {
+        println!("implementer: {model}");
+    }
+    if let Some(model) = &models.reviewer {
+        println!("reviewer:    {model}");
+    }
     println!("\nStart the host with:\n");
     print_start(&dir, &password);
     Ok(ExitCode::SUCCESS)
+}
+
+struct Models {
+    implementer: Option<String>,
+    reviewer: Option<String>,
+}
+
+fn import_default_auth(dir: &Path) -> anyhow::Result<()> {
+    let export = Command::new("opencode")
+        .args(["auth", "export"])
+        .output()
+        .context("running `opencode auth export`")?;
+    if !export.status.success() {
+        bail!(
+            "`opencode auth export` failed: {}",
+            String::from_utf8_lossy(&export.stderr).trim()
+        );
+    }
+    let payload = String::from_utf8_lossy(&export.stdout);
+    if payload.trim().is_empty() || payload.trim() == "[]" {
+        bail!("default OpenCode profile has no credentials to import");
+    }
+
+    let auth_file = dir.join("state/auth-export.json");
+    std::fs::write(&auth_file, payload.as_bytes())
+        .with_context(|| format!("writing {}", auth_file.display()))?;
+    std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o600))?;
+
+    let imported = Command::new("opencode")
+        .args(["auth", "import", "--standalone"])
+        .arg(&auth_file)
+        .env("OPENCODE_CONFIG_DIR", dir.join("config"))
+        .env("OPENCODE_DB", dir.join("state/opencode.db"))
+        .env("HOME", dir.join("state"))
+        .output()
+        .context("running `opencode auth import --standalone`")?;
+    let _ = std::fs::remove_file(&auth_file);
+
+    if !imported.status.success() {
+        bail!(
+            "importing credentials failed: {}",
+            String::from_utf8_lossy(&imported.stderr).trim()
+        );
+    }
+    println!(
+        "auth:        imported into host profile ({})",
+        String::from_utf8_lossy(&imported.stdout).trim()
+    );
+    Ok(())
 }
 
 fn print_start(dir: &Path, password: &str) {

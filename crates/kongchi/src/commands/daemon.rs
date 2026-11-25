@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
 use kongchi_mcp::{KongchiMcp, McpWorkspaces};
+use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::{
     ChangeSet, Evidence, Finding, NewEvidence, NewReview, NewRun, NewTask, Review, Run, Store,
     StoreError, Task, Worktree,
@@ -23,6 +24,8 @@ use rmcp::transport::streamable_http_server::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use url::Url;
+use uuid::Uuid;
 
 use crate::cli::DaemonArgs;
 
@@ -32,6 +35,7 @@ struct AppState {
     paths: Paths,
     store: Arc<Store>,
     bind: String,
+    mcp_workspaces: Option<McpWorkspaces>,
 }
 
 pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
@@ -83,6 +87,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         paths: paths.clone(),
         store: Arc::new(store),
         bind: local.to_string(),
+        mcp_workspaces: mcp.as_ref().map(|mcp| mcp.workspaces.clone()),
     };
 
     tracing::info!(
@@ -130,7 +135,8 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             get(list_reviews).post(create_review),
         )
         .route("/api/v1/tasks/{id}/packet", get(get_packet))
-        .route("/api/v1/tasks/{id}/merge", post(merge_task));
+        .route("/api/v1/tasks/{id}/merge", post(merge_task))
+        .route("/api/v1/tasks/{id}/dispatch", post(dispatch_task));
 
     if let Some(mcp) = mcp {
         let workspaces = mcp.workspaces.clone();
@@ -355,11 +361,22 @@ async fn create_worktree(
             "task {id} already has an active worktree"
         )));
     }
-
     let run = state
         .store
         .get_run(&task.run_id)?
         .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    let worktree = ensure_task_worktree(&state, &task, &run).await?;
+    Ok((StatusCode::CREATED, Json(worktree)))
+}
+
+async fn ensure_task_worktree(
+    state: &AppState,
+    task: &Task,
+    run: &Run,
+) -> Result<Worktree, ApiError> {
+    if let Some(worktree) = state.store.get_worktree(&task.id)? {
+        return Ok(worktree);
+    }
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
     let base = run
@@ -372,20 +389,18 @@ async fn create_worktree(
     repo.create_worktree(&branch, &path, &base)
         .map_err(|error| ApiError::internal(format!("creating worktree: {error}")))?;
 
-    let worktree = match state.store.create_worktree_record(
+    match state.store.create_worktree_record(
         &task.id,
         &path.to_string_lossy(),
         &branch,
         Some(&base),
     ) {
-        Ok(worktree) => worktree,
+        Ok(worktree) => Ok(worktree),
         Err(error) => {
             let _ = repo.remove_worktree(&path, true);
-            return Err(ApiError::from(error));
+            Err(ApiError::from(error))
         }
-    };
-
-    Ok((StatusCode::CREATED, Json(worktree)))
+    }
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -720,6 +735,156 @@ async fn unregister_mcp_session(
     Ok(Json(json!({ "removed": id })))
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct DispatchRequest {
+    /// OpenCode server URL, e.g. http://127.0.0.1:4100.
+    server: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    /// Model as provider/model, optionally #variant.
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct DispatchResult {
+    task: Task,
+    session_id: String,
+    worktree: Worktree,
+    agent: String,
+    model: Option<String>,
+}
+
+async fn dispatch_task(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<DispatchRequest>,
+) -> Result<(StatusCode, Json<DispatchResult>), ApiError> {
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    if !matches!(task.state.as_str(), "draft" | "ready" | "assigned") {
+        return Err(ApiError::conflict(format!(
+            "task {id} is {}, expected draft, ready, or assigned",
+            task.state
+        )));
+    }
+    let workspaces = state
+        .mcp_workspaces
+        .clone()
+        .ok_or_else(|| ApiError::conflict("MCP is not enabled on this daemon"))?;
+    let run = state
+        .store
+        .get_run(&task.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    let worktree = ensure_task_worktree(&state, &task, &run).await?;
+
+    let url = Url::parse(&input.server)
+        .map_err(|error| ApiError::bad_request(format!("invalid server URL: {error}")))?;
+    let endpoint = Endpoint::new(url, input.password);
+    let client = OpencodeClient::new(&endpoint)
+        .map_err(|error| ApiError::internal(format!("building OpenCode client: {error}")))?;
+
+    let agent = input
+        .agent
+        .unwrap_or_else(|| "kongchi-implementer".to_string());
+    let empty_dir = state
+        .paths
+        .data_dir
+        .join("agents")
+        .join(format!("empty-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&empty_dir)
+        .map_err(|error| ApiError::internal(format!("creating agent location: {error}")))?;
+
+    let mut body = json!({
+        "title": format!("{} — {}", task.id, task.title),
+        "agent": agent,
+        "location": { "directory": empty_dir.to_string_lossy() },
+        "metadata": {
+            "kongchi": {
+                "run": run.id,
+                "task": task.id,
+                "role": task.role,
+            }
+        }
+    });
+    if let Some(model) = &input.model {
+        body["model"] = parse_model(model)?;
+    }
+
+    let created = match client.create_session(&body).await {
+        Ok(created) => created,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&empty_dir);
+            return Err(ApiError::internal(format!(
+                "creating agent session: {error}"
+            )));
+        }
+    };
+    let Some(session_id) = extract_session_id(&created) else {
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        return Err(ApiError::internal("OpenCode returned no session id"));
+    };
+
+    let workspace = Workspace::open(&worktree.path)
+        .map_err(|error| ApiError::internal(format!("opening worktree: {error}")))?;
+    workspaces.insert(session_id.clone(), workspace).await;
+
+    let prompt = input.prompt.unwrap_or_else(|| {
+        format!(
+            "You are implementing Kongchi task {}: {}.\n\nUse the Kongchi MCP file tools for all reads and edits. Do not use native OpenCode tools. Work only inside the task workspace. When finished, reply with a concise summary of the change and anything the reviewer should check.",
+            task.id, task.title
+        )
+    });
+
+    if let Err(error) = client.prompt(&session_id, &prompt).await {
+        workspaces.remove(&session_id).await;
+        let _ = client.delete_session(&session_id).await;
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        return Err(ApiError::internal(format!("prompting agent: {error}")));
+    }
+
+    let task = state.store.update_task_state(&task.id, "running")?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(DispatchResult {
+            task,
+            session_id,
+            worktree,
+            agent,
+            model: input.model,
+        }),
+    ))
+}
+
+fn extract_session_id(value: &Value) -> Option<String> {
+    let value = value.get("data").unwrap_or(value);
+    value.get("id").and_then(Value::as_str).map(str::to_owned)
+}
+
+fn parse_model(value: &str) -> Result<Value, ApiError> {
+    let (provider, rest) = value
+        .split_once('/')
+        .ok_or_else(|| ApiError::bad_request("model must be provider/model"))?;
+    if provider.is_empty() || rest.is_empty() {
+        return Err(ApiError::bad_request("model must be provider/model"));
+    }
+    let (id, variant) = match rest.split_once('#') {
+        Some((id, variant)) => (id, Some(variant)),
+        None => (rest, None),
+    };
+    let mut model = json!({ "providerID": provider, "id": id });
+    if let Some(variant) = variant {
+        model["variant"] = Value::String(variant.to_owned());
+    }
+    Ok(model)
+}
+
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
@@ -816,6 +981,7 @@ mod tests {
             },
             store: Arc::new(Store::open_in_memory().unwrap()),
             bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
         }
     }
 

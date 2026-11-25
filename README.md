@@ -68,10 +68,29 @@ Generate a dedicated host for strict-mode agents:
 
 ```sh
 cargo run -- host config --dir /tmp/kongchi-host \
-  --mcp-url http://127.0.0.1:8787/mcp --mcp-token secret
+  --mcp-url http://127.0.0.1:8787/mcp --mcp-token secret \
+  --auth-from-default \
+  --model-implementer deepseek/deepseek-flash \
+  --model-reviewer deepseek/deepseek-v4-pro
 ```
 
-That writes an isolated OpenCode config, role agents, an empty location, and a state directory, then prints the exact `opencode serve` command. The scheduler, dispatch loop, and sandbox launcher are next.
+That writes an isolated OpenCode config, role agents, an empty location, and a state directory, imports your existing OpenCode credentials into the host profile, and prints the exact `opencode serve` command.
+
+Dispatch a task to a running host:
+
+```sh
+curl -s -X POST http://127.0.0.1:8787/api/v1/tasks/<task-id>/dispatch \
+  -H 'content-type: application/json' \
+  -d '{
+    "server":"http://127.0.0.1:4100",
+    "password":"<host password>",
+    "model":"deepseek/deepseek-flash"
+  }'
+```
+
+Kongchi creates the worktree if needed, creates the OpenCode session, registers the session's MCP workspace, and prompts the agent. Verified end-to-end: a DeepSeek implementer used `kongchi_file_write` through MCP, created the file in the task worktree, and the change was submitted as a change set.
+
+The scheduler, shell sandbox, and landing handoff are next.
 
 ## Build
 
