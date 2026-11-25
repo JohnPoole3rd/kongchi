@@ -162,6 +162,12 @@ The launcher fails closed: if Landlock or seccomp cannot be installed, the comma
 
 The current launcher builds the system view from `/nix/store` and requires a NixOS-style host. Non-NixOS layouts are rejected rather than being copied or bound unsafely.
 
+The threat model, tested escape attempts, and remaining limitations are in [`docs/SANDBOX.md`](docs/SANDBOX.md). The deterministic red-team suite is:
+
+```sh
+cargo test -p kongchi-sandbox --test red_team -- --nocapture
+```
+
 Probe and run it directly:
 
 ```sh

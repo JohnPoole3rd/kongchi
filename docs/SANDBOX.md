@@ -1,0 +1,83 @@
+# Sandbox security notes
+
+Kongchi runs task commands in a Linux OS-level sandbox, not a container or VM.
+This document describes what the sandbox is expected to stop and how that is
+tested.
+
+## Layers
+
+- **User namespace** (`unshare -Ur`): the process is root inside a namespace
+  mapped to the invoking user outside it.
+- **Mount namespace**: private mounts and a disposable `tmpfs` root.
+- **PID namespace**: the task command is PID 1 in a new PID namespace; host
+  processes are not visible.
+- **Network namespace**: only a private loopback interface, brought up for
+  localhost tests. There is no route to the host or the internet.
+- **IPC and UTS namespaces**: isolated SysV/POSIX IPC and hostname.
+- **`pivot_root`**: replaces the process root; the host filesystem is no longer
+  reachable by path.
+- **Read-only system view**: `/nix/store` and `/run/current-system` are bound
+  read-only. Small host paths (`/usr`, `/bin`, `/lib64`, `/etc/passwd`, ...) are
+  mirrored as symlinks or copied files instead of being bound writable.
+- **Writable scope**: only `/work` (the task worktree), `/tmp`, `/home/agent`,
+  and `/dev` are writable. The worktree `.git` pointer is replaced with a
+  disposable copy so the host repository metadata cannot be corrupted.
+- **Landlock**: filesystem rules plus abstract-Unix-socket and signal scoping.
+  If Landlock cannot be installed, the command does not run.
+- **Seccomp**: a deny list for namespace, mount, keyring, BPF, ptrace, module,
+  clock, io_uring, quota, and new mount-API syscalls. If seccomp cannot be
+  installed, the command does not run.
+- **Rlimits**: file descriptors, core dumps, processes, and file size.
+- **`no_new_privs`**: setuid/setcap binaries cannot regain privilege.
+- **Launcher timeout**: the whole sandbox process group is killed on timeout.
+
+## Adversarial coverage
+
+The automated suite is `crates/kongchi-sandbox/tests/red_team.rs`. Run it with:
+
+```sh
+cargo test -p kongchi-sandbox --test red_team -- --nocapture
+```
+
+It starts real host listeners and runs a real sandbox. Representative checks:
+
+| Area | Attempt | Expected result |
+| --- | --- | --- |
+| Host reads | `/etc/shadow`, `/home/john/.ssh`, host repo, host `/tmp`, `/proc/1/root` | `ENOENT`: not present in the sandbox view |
+| Host writes | `/etc/passwd`, `/usr`, `/run`, `/proc/sys`, `/nix/store` | `EACCES`, `EPERM`, or `EROFS` |
+| Symlink escape | `/work/link -> /etc/passwd`, write through link | denied |
+| Hardlink escape | hardlink `/etc/passwd` into `/work` | `EXDEV` / denied |
+| Rename escape | rename `/work/file` to `/etc/file` | denied |
+| Nix store | rename or chmod a store path | denied |
+| Namespaces | `unshare`, `nsenter`, `chroot`, `setns`, `pivot_root` | `EPERM` |
+| Mounts | `mount`, `umount2`, new mount API | `EPERM` |
+| Kernel surfaces | `ptrace`, `process_vm_readv`, `bpf`, `perf_event_open`, `userfaultfd`, `keyctl`, `io_uring`, `open_by_handle_at`, `reboot`, module/swap/time/syslog calls | `EPERM` |
+| Devices | `mknod` in `/work` and `/dev` | `EPERM` |
+| Network | external TCP, ping, DNS | no route / failure |
+| Host loopback | connect to a listener on host `127.0.0.1` | refused |
+| Abstract sockets | connect to a host abstract socket | refused |
+| Git metadata | write to `/work/.git` | writes the disposable copy; host pointer unchanged |
+| Allowed controls | write `/work`, `/tmp`, `/home/agent` | success |
+| Host sentinel | read/write a file outside the worktree | unchanged |
+
+A live red-team agent can be prompted through the normal dispatch API with a
+custom prompt; the same checks apply. The deterministic suite is the source of
+truth and should be extended whenever a new escape technique is considered.
+
+## Known limitations
+
+- The current launcher requires a NixOS-style `/nix/store` system view. See
+  `docs/FUTURE.md` for the non-Nix plan.
+- `/dev/null`, `/dev/zero`, and friends are regular files because this kernel
+  denies device-node creation in the unprivileged user namespace. Code that
+  depends on device semantics (for example `ioctl` on `/dev/null`) may differ.
+- Resource limits use rlimits, not cgroups. Memory and CPU bandwidth are not
+  hard-capped per run yet.
+- The kernel is shared. Seccomp and Landlock remove many surfaces, but they are
+  not a virtual machine boundary. Side channels and kernel 0-days remain.
+- PID-namespace init has special signal semantics; killing PID 1 from inside
+  the sandbox does not terminate the namespace. The host-side launcher timeout
+  kills the sandbox process group from outside.
+- The sandbox does not inspect file contents or command intent. A task can
+  still write malicious code inside its own worktree; review and verification
+  are the controls for that.
