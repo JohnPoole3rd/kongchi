@@ -15,4 +15,7 @@ pub enum StoreError {
 
     #[error("record not found: {0}")]
     NotFound(String),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
 }

@@ -6,7 +6,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
-use crate::model::{ChangeSet, NewRun, NewTask, Run, Task, Worktree};
+use crate::model::{
+    ChangeSet, Evidence, NewEvidence, NewReview, NewRun, NewTask, Review, Run, Task, Worktree,
+};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -67,6 +69,39 @@ CREATE TABLE IF NOT EXISTS changesets (
 );
 
 CREATE INDEX IF NOT EXISTS changesets_task_idx ON changesets(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS evidence (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    changeset_id TEXT REFERENCES changesets(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    command TEXT,
+    cwd TEXT,
+    exit_code INTEGER,
+    duration_ms INTEGER,
+    output_sha256 TEXT,
+    output_tail TEXT,
+    attestation_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS evidence_task_idx ON evidence(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS reviews (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    changeset_id TEXT NOT NULL REFERENCES changesets(id) ON DELETE CASCADE,
+    head_sha TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    notes TEXT,
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS reviews_task_idx ON reviews(task_id, created_at);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -310,6 +345,130 @@ impl Store {
         .map_err(StoreError::from)
     }
 
+    pub fn create_evidence(&self, input: NewEvidence) -> Result<Evidence> {
+        if self.get_task(&input.task_id)?.is_none() {
+            return Err(StoreError::NotFound(format!("task {}", input.task_id)));
+        }
+        let changeset_id = self
+            .get_changeset(&input.task_id)?
+            .map(|changeset| changeset.id);
+        let id = format!("evd_{}", Uuid::new_v4().simple());
+        let now = now();
+        let attestation = serde_json::to_string(&input.attestation).unwrap_or_else(|_| "{}".into());
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO evidence
+             (id, task_id, changeset_id, kind, name, command, cwd, exit_code, duration_ms,
+              output_sha256, output_tail, attestation_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                id,
+                input.task_id,
+                changeset_id,
+                input.kind,
+                input.name,
+                input.command,
+                input.cwd,
+                input.exit_code,
+                input.duration_ms,
+                input.output_sha256,
+                input.output_tail,
+                attestation,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.list_evidence(&input.task_id)?
+            .into_iter()
+            .find(|evidence| evidence.id == id)
+            .ok_or_else(|| StoreError::NotFound(id.clone()))
+    }
+
+    pub fn list_evidence(&self, task_id: &str) -> Result<Vec<Evidence>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, task_id, changeset_id, kind, name, command, cwd, exit_code,
+                    duration_ms, output_sha256, output_tail, attestation_json, created_at
+             FROM evidence WHERE task_id = ?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map(params![task_id], map_evidence)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn create_review(&self, input: NewReview) -> Result<Review> {
+        let task = self
+            .get_task(&input.task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {}", input.task_id)))?;
+        let changeset = self
+            .get_changeset(&task.id)?
+            .ok_or_else(|| StoreError::Conflict("no submitted change set".into()))?;
+        if changeset.head_sha != input.head_sha {
+            return Err(StoreError::Conflict(format!(
+                "review SHA {} does not match change set {}",
+                input.head_sha, changeset.head_sha
+            )));
+        }
+        if !matches!(
+            input.verdict.as_str(),
+            "approve" | "request_changes" | "block" | "abstain"
+        ) {
+            return Err(StoreError::Conflict(format!(
+                "invalid verdict {}",
+                input.verdict
+            )));
+        }
+        let findings_json = serde_json::to_string(&input.findings).unwrap_or_else(|_| "[]".into());
+        let id = format!("rev_{}", Uuid::new_v4().simple());
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO reviews
+             (id, task_id, changeset_id, head_sha, reviewer, verdict, confidence,
+              notes, findings_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                task.id,
+                changeset.id,
+                input.head_sha,
+                input.reviewer,
+                input.verdict,
+                input.confidence.clamp(0.0, 1.0),
+                input.notes,
+                findings_json,
+                now,
+            ],
+        )?;
+        let next_state = match input.verdict.as_str() {
+            "approve" => "approved",
+            "request_changes" => "changes_requested",
+            "block" => "blocked",
+            _ => "reviewing",
+        };
+        conn.execute(
+            "UPDATE tasks SET state = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next_state, now, task.id],
+        )?;
+        drop(conn);
+        self.list_reviews(&task.id)?
+            .into_iter()
+            .find(|review| review.id == id)
+            .ok_or_else(|| StoreError::NotFound(id.clone()))
+    }
+
+    pub fn list_reviews(&self, task_id: &str) -> Result<Vec<Review>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, task_id, changeset_id, head_sha, reviewer, verdict,
+                    confidence, notes, findings_json, created_at
+             FROM reviews WHERE task_id = ?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map(params![task_id], map_review)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn update_task_state(&self, id: &str, state: &str) -> Result<Task> {
         let now = now();
         let conn = self.lock()?;
@@ -355,6 +514,41 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         spent_usd: row.get(8)?,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
+    })
+}
+
+fn map_evidence(row: &rusqlite::Row<'_>) -> rusqlite::Result<Evidence> {
+    let attestation_json: String = row.get(11)?;
+    Ok(Evidence {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        changeset_id: row.get(2)?,
+        kind: row.get(3)?,
+        name: row.get(4)?,
+        command: row.get(5)?,
+        cwd: row.get(6)?,
+        exit_code: row.get(7)?,
+        duration_ms: row.get(8)?,
+        output_sha256: row.get(9)?,
+        output_tail: row.get(10)?,
+        attestation: serde_json::from_str(&attestation_json).unwrap_or_default(),
+        created_at: row.get(12)?,
+    })
+}
+
+fn map_review(row: &rusqlite::Row<'_>) -> rusqlite::Result<Review> {
+    let findings_json: String = row.get(8)?;
+    Ok(Review {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        changeset_id: row.get(2)?,
+        head_sha: row.get(3)?,
+        reviewer: row.get(4)?,
+        verdict: row.get(5)?,
+        confidence: row.get(6)?,
+        notes: row.get(7)?,
+        findings: serde_json::from_str(&findings_json).unwrap_or_default(),
+        created_at: row.get(9)?,
     })
 }
 
@@ -471,6 +665,37 @@ mod tests {
             store.get_task(&task.id).unwrap().unwrap().state,
             "submitted"
         );
+
+        store
+            .create_evidence(NewEvidence {
+                task_id: task.id.clone(),
+                kind: "check".into(),
+                name: "cargo test".into(),
+                command: Some("cargo test".into()),
+                cwd: Some("/tmp".into()),
+                exit_code: Some(0),
+                duration_ms: Some(10),
+                output_sha256: Some("abc".into()),
+                output_tail: Some("ok".into()),
+                attestation: serde_json::json!({ "landlock": "fully_enforced" }),
+            })
+            .unwrap();
+        assert_eq!(store.list_evidence(&task.id).unwrap().len(), 1);
+
+        let review = store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: "head".into(),
+                reviewer: "reviewer-1".into(),
+                verdict: "approve".into(),
+                confidence: 0.9,
+                notes: Some("looks good".into()),
+                findings: vec![],
+            })
+            .unwrap();
+        assert_eq!(review.verdict, "approve");
+        assert_eq!(store.list_reviews(&task.id).unwrap().len(), 1);
+        assert_eq!(store.get_task(&task.id).unwrap().unwrap().state, "approved");
     }
 
     #[test]

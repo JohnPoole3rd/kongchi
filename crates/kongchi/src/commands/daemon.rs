@@ -12,7 +12,10 @@ use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
 use kongchi_mcp::KongchiMcp;
-use kongchi_store::{ChangeSet, NewRun, NewTask, Run, Store, StoreError, Task, Worktree};
+use kongchi_store::{
+    ChangeSet, Evidence, Finding, NewEvidence, NewReview, NewRun, NewTask, Review, Run, Store,
+    StoreError, Task, Worktree,
+};
 use kongchi_tools::Workspace;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -106,7 +109,16 @@ fn app(state: AppState, mcp: Option<(Workspace, String)>) -> Router {
             get(get_worktree).post(create_worktree),
         )
         .route("/api/v1/tasks/{id}/submit", post(submit_task))
-        .route("/api/v1/tasks/{id}/changeset", get(get_changeset));
+        .route("/api/v1/tasks/{id}/changeset", get(get_changeset))
+        .route(
+            "/api/v1/tasks/{id}/evidence",
+            get(list_evidence).post(create_evidence),
+        )
+        .route(
+            "/api/v1/tasks/{id}/reviews",
+            get(list_reviews).post(create_review),
+        )
+        .route("/api/v1/tasks/{id}/packet", get(get_packet));
 
     if let Some((workspace, token)) = mcp {
         let service = StreamableHttpService::new(
@@ -455,6 +467,134 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct EvidenceRequest {
+    name: String,
+    #[serde(default = "default_evidence_kind")]
+    kind: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    exit_code: Option<i64>,
+    #[serde(default)]
+    duration_ms: Option<i64>,
+    #[serde(default)]
+    output_sha256: Option<String>,
+    #[serde(default)]
+    output_tail: Option<String>,
+    #[serde(default)]
+    attestation: Value,
+}
+
+fn default_evidence_kind() -> String {
+    "check".into()
+}
+
+async fn create_evidence(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<EvidenceRequest>,
+) -> Result<(StatusCode, Json<Evidence>), ApiError> {
+    let evidence = state.store.create_evidence(NewEvidence {
+        task_id: id,
+        kind: input.kind,
+        name: input.name,
+        command: input.command,
+        cwd: input.cwd,
+        exit_code: input.exit_code,
+        duration_ms: input.duration_ms,
+        output_sha256: input.output_sha256,
+        output_tail: input.output_tail,
+        attestation: input.attestation,
+    })?;
+    Ok((StatusCode::CREATED, Json(evidence)))
+}
+
+async fn list_evidence(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<Evidence>>, ApiError> {
+    state
+        .store
+        .list_evidence(&id)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ReviewRequest {
+    head_sha: String,
+    reviewer: String,
+    verdict: String,
+    #[serde(default = "default_review_confidence")]
+    confidence: f64,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    findings: Vec<Finding>,
+}
+
+fn default_review_confidence() -> f64 {
+    1.0
+}
+
+async fn create_review(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<ReviewRequest>,
+) -> Result<(StatusCode, Json<Review>), ApiError> {
+    let review = state.store.create_review(NewReview {
+        task_id: id,
+        head_sha: input.head_sha,
+        reviewer: input.reviewer,
+        verdict: input.verdict,
+        confidence: input.confidence,
+        notes: input.notes,
+        findings: input.findings,
+    })?;
+    Ok((StatusCode::CREATED, Json(review)))
+}
+
+async fn list_reviews(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<Review>>, ApiError> {
+    state
+        .store
+        .list_reviews(&id)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+#[derive(Debug, serde::Serialize)]
+struct Packet {
+    task: Task,
+    changeset: Option<ChangeSet>,
+    evidence: Vec<Evidence>,
+    reviews: Vec<Review>,
+}
+
+async fn get_packet(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Packet>, ApiError> {
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    let changeset = state.store.get_changeset(&id)?;
+    let evidence = state.store.list_evidence(&id)?;
+    let reviews = state.store.list_reviews(&id)?;
+    Ok(Json(Packet {
+        task,
+        changeset,
+        evidence,
+        reviews,
+    }))
+}
+
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
@@ -500,6 +640,7 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::NotFound(message) => Self::not_found(message),
+            StoreError::Conflict(message) => Self::conflict(message),
             other => Self {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "internal",

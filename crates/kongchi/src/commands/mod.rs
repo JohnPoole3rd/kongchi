@@ -5,6 +5,7 @@ pub mod doctor;
 pub mod info;
 pub mod init;
 pub mod mcp;
+pub mod packet;
 pub mod probe;
 pub mod status;
 pub mod task;

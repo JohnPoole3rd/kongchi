@@ -78,6 +78,97 @@ fn default_task_budget() -> f64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Evidence {
+    pub id: String,
+    pub task_id: String,
+    pub changeset_id: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub exit_code: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub output_sha256: Option<String>,
+    pub output_tail: Option<String>,
+    pub attestation: serde_json::Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewEvidence {
+    pub task_id: String,
+    #[serde(default = "default_evidence_kind")]
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub output_sha256: Option<String>,
+    #[serde(default)]
+    pub output_tail: Option<String>,
+    #[serde(default)]
+    pub attestation: serde_json::Value,
+}
+
+fn default_evidence_kind() -> String {
+    "check".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub severity: String,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    pub title: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub suggestion: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Review {
+    pub id: String,
+    pub task_id: String,
+    pub changeset_id: String,
+    pub head_sha: String,
+    pub reviewer: String,
+    pub verdict: String,
+    pub confidence: f64,
+    pub notes: Option<String>,
+    pub findings: Vec<Finding>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewReview {
+    pub task_id: String,
+    pub head_sha: String,
+    pub reviewer: String,
+    pub verdict: String,
+    #[serde(default = "default_confidence")]
+    pub confidence: f64,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub findings: Vec<Finding>,
+}
+
+fn default_confidence() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeSet {
     pub id: String,
     pub task_id: String,
