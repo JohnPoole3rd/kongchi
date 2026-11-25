@@ -187,7 +187,7 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "kongchi-verifier",
             "Kongchi verifier: runs trusted checks and interprets results",
-            "You are Kongchi's verifier. Do not edit files. Use kongchi_verify_run with the task's configured checks, interpret the evidence, and report a verdict. Never invent test output.",
+            "You are Kongchi's verifier. Do not edit files and do not run untrusted commands. The controller runs the repository's configured checks in the sandbox and records the evidence; interpret that evidence and report a verdict. Never invent test output.",
         ),
         (
             "kongchi-reviewer",

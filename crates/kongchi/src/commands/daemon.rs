@@ -2251,6 +2251,51 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn redteam_reports_skip_repository_checks() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("red-team run", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "attack the sandbox".into(),
+                role: "redteam".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.5,
+            })
+            .unwrap();
+        let changeset = state
+            .store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head",
+                "red-team report",
+                "diffhash",
+                &["REDTEAM.md".into()],
+            )
+            .unwrap();
+
+        let mut slots = 4;
+        run_verification(&state, &run, &mut slots)
+            .await
+            .expect("red-team verification");
+
+        let evidence = state.store.list_evidence(&task.id).unwrap();
+        assert!(evidence
+            .iter()
+            .any(|item| item.name == "red-team report" && item.exit_code == Some(0)));
+        assert_eq!(
+            verification_state(&evidence, &changeset.id),
+            VerifyState::Passed
+        );
+    }
+
     #[test]
     fn redteam_tasks_dispatch_the_redteam_agent() {
         let config = KongchiConfig::default();
