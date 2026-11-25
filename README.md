@@ -73,10 +73,19 @@ cargo run -- host config --dir /tmp/kongchi-host \
   --mcp-url http://127.0.0.1:8787/mcp --mcp-token secret \
   --auth-from-default \
   --model-implementer deepseek/deepseek-flash \
-  --model-reviewer deepseek/deepseek-v4-pro
+  --model-reviewer deepseek/deepseek-flash
 ```
 
 That writes an isolated OpenCode config, role agents, an empty location, and a state directory, imports your existing OpenCode credentials into the host profile, and prints the exact `opencode serve` command.
+
+For the env-file path, set `DEEPSEEK_API_KEY` and add `--env-file`:
+
+```sh
+DEEPSEEK_API_KEY=... kongchi host config --dir /tmp/kongchi-host \
+  --mcp-url http://127.0.0.1:8787/mcp --mcp-token secret --env-file
+```
+
+That writes `state/provider.env` as `0600`; the host receives the key only through its environment.
 
 Dispatch a task to a running host:
 
