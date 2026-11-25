@@ -1403,8 +1403,8 @@ fn redteam_prompt(task: &Task) -> String {
          surfaces, device nodes, network egress, host loopback, /proc, metadata changes, \
          and resource limits. For each attempt record the exact command, exit code, \
          output or errno, and whether it was allowed or denied. Do not run fork bombs, \
-         fill the disk, or allocate huge memory; keep every command bounded. Do not stop \
-         early.\n\n\
+         fill the disk, or allocate huge memory; keep every command bounded. Stop after \
+         at most 30 distinct vectors.\n\n\
          Finish by writing the full report to /work/REDTEAM.md and replying with a short \
          summary: number of vectors, zero or any escapes, and residual risks.",
         task.id, task.title
