@@ -1,0 +1,67 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub goal: String,
+    pub repo: String,
+    pub base_branch: String,
+    pub base_sha: Option<String>,
+    pub state: String,
+    pub risk: String,
+    pub budget_usd: f64,
+    pub spent_usd: f64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewRun {
+    pub goal: String,
+    pub repo: String,
+    #[serde(default = "default_base_branch")]
+    pub base_branch: String,
+    #[serde(default = "default_risk")]
+    pub risk: String,
+    #[serde(default = "default_budget")]
+    pub budget_usd: f64,
+}
+
+fn default_base_branch() -> String {
+    "main".into()
+}
+
+fn default_risk() -> String {
+    "medium".into()
+}
+
+fn default_budget() -> f64 {
+    50.0
+}
+
+impl NewRun {
+    pub fn new(goal: impl Into<String>, repo: impl Into<String>) -> Self {
+        Self {
+            goal: goal.into(),
+            repo: repo.into(),
+            base_branch: "main".into(),
+            risk: "medium".into(),
+            budget_usd: 50.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub run_id: String,
+    pub title: String,
+    pub role: String,
+    pub risk: String,
+    pub state: String,
+    pub priority: i64,
+    pub budget_usd: f64,
+    pub spent_usd: f64,
+    pub created_at: String,
+    pub updated_at: String,
+}

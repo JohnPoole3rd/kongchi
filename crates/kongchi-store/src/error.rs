@@ -1,0 +1,18 @@
+use thiserror::Error;
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("state store lock poisoned")]
+    Lock,
+
+    #[error("record not found: {0}")]
+    NotFound(String),
+}

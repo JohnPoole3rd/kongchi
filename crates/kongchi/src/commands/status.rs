@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 use kongchi_core::{KongchiConfig, Paths};
+use kongchi_store::Store;
 use serde::Serialize;
 
 use crate::cli::StatusArgs;
@@ -26,17 +27,22 @@ pub fn run(args: StatusArgs) -> anyhow::Result<ExitCode> {
 
     let config_exists = config_path.exists();
     let (config, _) = KongchiConfig::load_or_default(&config_path)?;
-    let run_count = count_runs(&runs);
+    let database_exists = database.exists();
+    let run_count = if database_exists {
+        Store::open(&database)?.count_runs()?
+    } else {
+        0
+    };
 
     let status = Status {
         config_file: config_path.display().to_string(),
         config_exists,
         data_dir: paths.data_dir.display().to_string(),
         database_file: database.display().to_string(),
-        database_exists: database.exists(),
+        database_exists,
         runs_dir: runs.display().to_string(),
         runs: run_count,
-        daemon: "not implemented in this milestone",
+        daemon: "run-store milestone (scheduler not implemented)",
     };
 
     if args.json {
@@ -58,7 +64,7 @@ pub fn run(args: StatusArgs) -> anyhow::Result<ExitCode> {
                 " (missing)"
             }
         );
-        println!("runs:     {} in {}", status.runs, status.runs_dir);
+        println!("runs:     {} (state store)", status.runs);
         println!("daemon:   {}", status.daemon);
         println!(
             "limits:   {} agents, {} per host, ${:.2}/run",
@@ -69,10 +75,4 @@ pub fn run(args: StatusArgs) -> anyhow::Result<ExitCode> {
     }
 
     Ok(ExitCode::SUCCESS)
-}
-
-fn count_runs(path: &std::path::Path) -> usize {
-    std::fs::read_dir(path)
-        .map(|entries| entries.flatten().count())
-        .unwrap_or(0)
 }

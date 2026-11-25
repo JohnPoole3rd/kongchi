@@ -11,11 +11,19 @@ A working Rust workspace and the first operational slice:
 - `kongchi doctor` — checks the host, sandbox prerequisites, OpenCode service discovery, authentication, and version.
 - `kongchi info` — reads `/api/info` from the running OpenCode service.
 - `kongchi config` — reads the ordered effective OpenCode config documents for a location, with secret redaction in JSON output.
-- `kongchi daemon` — runs the HTTP daemon skeleton (`/health`, `/api/v1/info`).
+- `kongchi daemon` — runs the HTTP daemon skeleton (`/health`, `/api/v1/info`, `/api/v1/runs`).
 - `kongchi init` — creates user config and a repository-local `.kongchi/repo.toml`.
-- `kongchi status` — reports local state and configuration.
+- `kongchi status` — reports local state, the run count, and configuration.
 
-No scheduling, MCP tool execution, state store, or sandbox execution is implemented yet.
+The SQLite store now holds runs and tasks (tasks are empty until the scheduler lands). The daemon can create and list runs:
+
+```sh
+curl -s -X POST http://127.0.0.1:8787/api/v1/runs \
+  -H 'content-type: application/json' \
+  -d '{"goal":"add rate limiting","repo":"/path/to/repo"}'
+```
+
+No scheduling, MCP tool execution, or sandbox execution is implemented yet.
 
 ## Build
 

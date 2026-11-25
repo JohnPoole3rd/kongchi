@@ -16,6 +16,7 @@ clap.workspace = true
 kongchi-core = { path = "../kongchi-core" }
 kongchi-opencode = { path = "../kongchi-opencode" }
 kongchi-sandbox = { path = "../kongchi-sandbox" }
+kongchi-store = { path = "../kongchi-store" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
