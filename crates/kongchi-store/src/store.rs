@@ -441,6 +441,40 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn add_task_spend(&self, task_id: &str, usd: f64) -> Result<f64> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE tasks SET spent_usd = spent_usd + ?1, updated_at = ?2 WHERE id = ?3",
+            params![usd, now(), task_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        conn.query_row(
+            "SELECT spent_usd FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+    }
+
+    pub fn add_run_spend(&self, run_id: &str, usd: f64) -> Result<f64> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE runs SET spent_usd = spent_usd + ?1, updated_at = ?2 WHERE id = ?3",
+            params![usd, now(), run_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("run {run_id}")));
+        }
+        conn.query_row(
+            "SELECT spent_usd FROM runs WHERE id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+    }
+
     pub fn find_agent_session(&self, session_id: &str) -> Result<Option<AgentSession>> {
         let conn = self.lock()?;
         conn.query_row(
@@ -1174,6 +1208,13 @@ mod tests {
             from.id
         );
         assert!(store.find_agent_session("missing").unwrap().is_none());
+
+        let spent = store.add_task_spend(&from.id, 0.25).unwrap();
+        assert!((spent - 0.25).abs() < f64::EPSILON);
+        let spent = store.add_task_spend(&from.id, 0.10).unwrap();
+        assert!((spent - 0.35).abs() < f64::EPSILON);
+        let spent = store.add_run_spend(&run.id, 0.50).unwrap();
+        assert!((spent - 0.50).abs() < f64::EPSILON);
     }
 
     #[test]

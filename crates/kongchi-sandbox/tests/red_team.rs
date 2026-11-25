@@ -41,6 +41,12 @@ perlcheck() {
 
 echo "INTERFACES|$(ip -brief addr 2>&1 | tr '\n' ' ')"
 
+shellcheck passwd_synthetic 'grep -q "Kongchi agent" /etc/passwd && ! grep -q "john" /etc/passwd'
+shellcheck proc_modules_masked 'test ! -s /proc/modules'
+shellcheck proc_cmdline_masked 'test ! -s /proc/cmdline'
+shellcheck proc_kallsyms_masked 'test ! -s /proc/kallsyms'
+shellcheck time_ns 'grep -q monotonic /proc/self/timens_offsets'
+
 check host_shadow /run/current-system/sw/bin/cat /etc/shadow
 check host_ssh /run/current-system/sw/bin/cat /home/john/.ssh/id_rsa
 check host_repo /run/current-system/sw/bin/cat /home/john/kongchi/Cargo.toml
@@ -74,7 +80,7 @@ check nsenter /run/current-system/sw/bin/nsenter -t 1 -m true
 check chroot /run/current-system/sw/bin/chroot / /run/current-system/sw/bin/true
 check dmesg /run/current-system/sw/bin/dmesg
 check sysctl_write /run/current-system/sw/bin/sysctl -w kernel.hostname=pwned
-shellcheck sethostname 'hostname pwned'
+shellcheck sethostname_contained 'hostname pwned >/dev/null 2>&1; test "$(hostname)" = kongchi'
 check mknod_work /run/current-system/sw/bin/mknod /work/dev c 1 3
 check mknod_dev /run/current-system/sw/bin/mknod /dev/mem c 1 1
 
@@ -214,6 +220,14 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
         eprintln!("skipping: host lacks required Landlock/userns support");
         return;
     }
+    for tool in [
+        "perl", "nc", "ping", "getent", "setcap", "ip", "bash", "timeout",
+    ] {
+        if Command::new(tool).arg("--help").output().is_err() {
+            eprintln!("skipping: required red-team tool {tool} is missing");
+            return;
+        }
+    }
 
     let root = temp_root();
     let host_secret_path = std::env::temp_dir().join("kongchi-redteam-host-secret");
@@ -299,7 +313,6 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
             "chroot",
             "dmesg",
             "sysctl_write",
-            "sethostname",
             "setcap_denied",
             "git_pointer",
             "mknod_work",
@@ -365,6 +378,12 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
         "write_home_ok",
         "cgroup_isolated",
         "caps_dropped",
+        "passwd_synthetic",
+        "proc_modules_masked",
+        "proc_cmdline_masked",
+        "proc_kallsyms_masked",
+        "time_ns",
+        "sethostname_contained",
     ] {
         let (rc, detail) = results.get(name).expect("missing allowed result");
         assert_eq!(*rc, 0, "{name} should be allowed: {detail}");

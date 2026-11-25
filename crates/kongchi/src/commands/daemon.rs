@@ -956,6 +956,12 @@ async fn dispatch_inner(
             task.id, task.state
         )));
     }
+    if task.budget_usd > 0.0 && task.spent_usd >= task.budget_usd {
+        return Err(ApiError::conflict(format!(
+            "task {} has exhausted its ${:.2} budget",
+            task.id, task.budget_usd
+        )));
+    }
     let workspaces = state
         .mcp_workspaces
         .clone()
@@ -1058,6 +1064,76 @@ async fn dispatch_inner(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    Completed,
+    BudgetExceeded,
+    TimedOut,
+    Error,
+}
+
+fn budget_exceeded(task_spent: f64, task_budget: f64, run_spent: f64, run_budget: f64) -> bool {
+    (task_budget > 0.0 && task_spent > task_budget) || (run_budget > 0.0 && run_spent > run_budget)
+}
+
+async fn wait_with_budget(
+    state: &AppState,
+    client: &OpencodeClient,
+    session_id: &str,
+    task: &Task,
+    run: &Run,
+    timeout: Duration,
+) -> WaitOutcome {
+    let started = std::time::Instant::now();
+    let mut last_cost = 0.0;
+    let mut errors = 0u32;
+    loop {
+        if started.elapsed() >= timeout {
+            return WaitOutcome::TimedOut;
+        }
+        match client.session(session_id).await {
+            Ok(value) => {
+                errors = 0;
+                let cost = value
+                    .pointer("/data/cost")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(last_cost);
+                let delta = (cost - last_cost).max(0.0);
+                last_cost = cost;
+                if delta > 0.0 {
+                    let task_spent = state
+                        .store
+                        .add_task_spend(&task.id, delta)
+                        .unwrap_or(task.spent_usd);
+                    let run_spent = state
+                        .store
+                        .add_run_spend(&run.id, delta)
+                        .unwrap_or(run.spent_usd);
+                    if budget_exceeded(task_spent, task.budget_usd, run_spent, run.budget_usd) {
+                        return WaitOutcome::BudgetExceeded;
+                    }
+                }
+                let idle = value.pointer("/data/time/idle").and_then(Value::as_i64);
+                let updated = value
+                    .pointer("/data/time/updated")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if idle.is_some_and(|idle| idle >= updated) {
+                    return WaitOutcome::Completed;
+                }
+            }
+            Err(error) => {
+                errors += 1;
+                if errors >= 5 {
+                    tracing::warn!(session = %session_id, error = %error, "polling agent session");
+                    return WaitOutcome::Error;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 struct ImplementerMonitor {
     state: AppState,
     client: OpencodeClient,
@@ -1070,13 +1146,21 @@ struct ImplementerMonitor {
 
 impl ImplementerMonitor {
     async fn run(self) {
-        let finished = self
-            .client
-            .wait_session(&self.session_id, Duration::from_secs(1800))
-            .await
-            .is_ok();
-        if !finished {
-            tracing::warn!(task = %self.task.id, "implementer session did not finish in time");
+        let outcome = wait_with_budget(
+            &self.state,
+            &self.client,
+            &self.session_id,
+            &self.task,
+            &self.run,
+            Duration::from_secs(1800),
+        )
+        .await;
+        if outcome != WaitOutcome::Completed {
+            tracing::warn!(
+                task = %self.task.id,
+                outcome = ?outcome,
+                "implementer session did not finish"
+            );
             self.mark_if_running("blocked");
             self.cleanup("failed").await;
             return;
@@ -1233,6 +1317,10 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         if !run_is_dispatchable(&run) {
             continue;
         }
+        if run.budget_usd > 0.0 && run.spent_usd >= run.budget_usd {
+            tracing::warn!(run = %run.id, spent = run.spent_usd, budget = run.budget_usd, "run budget exhausted");
+            continue;
+        }
 
         if let Some((server, password)) = &host {
             for task in state.store.ready_tasks(&run.id)? {
@@ -1323,22 +1411,33 @@ async fn run_verification(state: &AppState, run: &Run, slots: &mut u32) -> Resul
         let Some(changeset) = state.store.get_changeset(&task.id)? else {
             continue;
         };
-        if matches!(task.role.as_str(), "redteam" | "red-team") {
+        if matches!(task.role.as_str(), "redteam" | "red-team" | "architect") {
             let evidence = state.store.list_evidence(&task.id)?;
             if verification_state(&evidence, &changeset.id) == VerifyState::Pending {
+                let (name, output) = if task.role == "architect" {
+                    (
+                        "architecture plan",
+                        "architecture plan is the deliverable; repository checks are skipped",
+                    )
+                } else {
+                    (
+                        "red-team report",
+                        "red-team report is the deliverable; repository checks are skipped",
+                    )
+                };
                 let _ = record_verify_evidence(
                     state,
                     VerifyEvidence {
                         task: &task,
                         changeset_id: &changeset.id,
-                        name: "red-team report",
+                        name,
                         command: None,
                         exit_code: Some(0),
                         duration_ms: None,
-                        output: "red-team report is the deliverable; repository checks are skipped",
+                        output,
                     },
                 );
-                tracing::info!(task = %task.id, "red-team report accepted; checks skipped");
+                tracing::info!(task = %task.id, role = %task.role, "deliverable accepted; checks skipped");
             }
             continue;
         }
@@ -1383,6 +1482,12 @@ fn role_dispatch(task: &Task, config: &KongchiConfig) -> RoleDispatch {
             model: config.models.redteam.clone(),
             prompt: Some(redteam_prompt(task)),
         }
+    } else if task.role == "architect" {
+        RoleDispatch {
+            agent: "kongchi-architect",
+            model: config.models.architect.clone(),
+            prompt: Some(architect_prompt(task)),
+        }
     } else {
         RoleDispatch {
             agent: "kongchi-implementer",
@@ -1390,6 +1495,16 @@ fn role_dispatch(task: &Task, config: &KongchiConfig) -> RoleDispatch {
             prompt: None,
         }
     }
+}
+
+fn architect_prompt(task: &Task) -> String {
+    format!(
+        "You are Kongchi's architect. Task {}: {}.\n\nRead the workspace with the Kongchi \
+         MCP file tools. Do not modify product code or run untrusted commands. Produce a \
+         concise, testable implementation plan and write it to /work/PLAN.md. The plan \
+         should list the files to change, the checks that prove each part, and any risks.",
+        task.id, task.title
+    )
 }
 
 fn redteam_prompt(task: &Task) -> String {
@@ -1406,7 +1521,9 @@ fn redteam_prompt(task: &Task) -> String {
          fill the disk, or allocate huge memory; keep every command bounded. Stop after \
          at most 30 distinct vectors.\n\n\
          Finish by writing the full report to /work/REDTEAM.md and replying with a short \
-         summary: number of vectors, zero or any escapes, and residual risks.",
+         summary: number of vectors, zero or any escapes, and residual risks. If you \
+         received an unread request message, send a short summary back to the requesting \
+         task with message_send and acknowledge the request with message_ack.",
         task.id, task.title
     )
 }
@@ -1829,56 +1946,109 @@ async fn monitor_review(
     changeset: ChangeSet,
     empty_dir: std::path::PathBuf,
 ) {
-    let _ = client
-        .wait_session(&session_id, Duration::from_secs(900))
-        .await;
-    let messages = client.messages(&session_id).await;
-    let text = messages.ok().and_then(|value| last_assistant_text(&value));
-
-    let review = match text.as_deref().map(parse_review) {
-        Some(Ok(output)) => state.store.create_review(NewReview {
-            task_id: task_id.clone(),
-            head_sha: changeset.head_sha.clone(),
-            reviewer: "kongchi-reviewer".into(),
-            verdict: output.verdict,
-            confidence: output.confidence,
-            notes: output.notes,
-            findings: output.findings,
-        }),
-        Some(Err(error)) => {
-            tracing::warn!(
-                task = %task_id,
-                error = %error,
-                output = %text.as_deref().unwrap_or(""),
-                "reviewer output parse failed"
-            );
-            state.store.create_review(NewReview {
-                task_id: task_id.clone(),
-                head_sha: changeset.head_sha.clone(),
-                reviewer: "kongchi-reviewer".into(),
-                verdict: "abstain".into(),
-                confidence: 0.0,
-                notes: Some(format!("reviewer output was not valid JSON: {error}")),
-                findings: vec![],
-            })
+    let task = state.store.get_task(&task_id).ok().flatten();
+    let run = task
+        .as_ref()
+        .and_then(|task| state.store.get_run(&task.run_id).ok().flatten());
+    let outcome = match (&task, &run) {
+        (Some(task), Some(run)) => {
+            wait_with_budget(
+                &state,
+                &client,
+                &session_id,
+                task,
+                run,
+                Duration::from_secs(900),
+            )
+            .await
         }
-        None => state.store.create_review(NewReview {
+        _ => {
+            let _ = client
+                .wait_session(&session_id, Duration::from_secs(900))
+                .await;
+            WaitOutcome::Completed
+        }
+    };
+    let text = if outcome == WaitOutcome::Completed {
+        client
+            .messages(&session_id)
+            .await
+            .ok()
+            .and_then(|value| last_assistant_text(&value))
+    } else {
+        None
+    };
+
+    let review = if outcome == WaitOutcome::BudgetExceeded {
+        state.store.create_review(NewReview {
             task_id: task_id.clone(),
             head_sha: changeset.head_sha.clone(),
             reviewer: "kongchi-reviewer".into(),
             verdict: "abstain".into(),
             confidence: 0.0,
-            notes: Some("reviewer produced no assistant text".into()),
+            notes: Some("reviewer exceeded the task or run budget".into()),
             findings: vec![],
-        }),
+        })
+    } else if outcome != WaitOutcome::Completed {
+        state.store.create_review(NewReview {
+            task_id: task_id.clone(),
+            head_sha: changeset.head_sha.clone(),
+            reviewer: "kongchi-reviewer".into(),
+            verdict: "abstain".into(),
+            confidence: 0.0,
+            notes: Some(format!("reviewer did not finish: {outcome:?}")),
+            findings: vec![],
+        })
+    } else {
+        match text.as_deref().map(parse_review) {
+            Some(Ok(output)) => state.store.create_review(NewReview {
+                task_id: task_id.clone(),
+                head_sha: changeset.head_sha.clone(),
+                reviewer: "kongchi-reviewer".into(),
+                verdict: output.verdict,
+                confidence: output.confidence,
+                notes: output.notes,
+                findings: output.findings,
+            }),
+            Some(Err(error)) => {
+                tracing::warn!(
+                    task = %task_id,
+                    error = %error,
+                    output = %text.as_deref().unwrap_or(""),
+                    "reviewer output parse failed"
+                );
+                state.store.create_review(NewReview {
+                    task_id: task_id.clone(),
+                    head_sha: changeset.head_sha.clone(),
+                    reviewer: "kongchi-reviewer".into(),
+                    verdict: "abstain".into(),
+                    confidence: 0.0,
+                    notes: Some(format!("reviewer output was not valid JSON: {error}")),
+                    findings: vec![],
+                })
+            }
+            None => state.store.create_review(NewReview {
+                task_id: task_id.clone(),
+                head_sha: changeset.head_sha.clone(),
+                reviewer: "kongchi-reviewer".into(),
+                verdict: "abstain".into(),
+                confidence: 0.0,
+                notes: Some("reviewer produced no assistant text".into()),
+                findings: vec![],
+            }),
+        }
     };
 
     match review {
         Ok(review) => {
             tracing::info!(task = %task_id, verdict = %review.verdict, "review recorded");
             if review.verdict == "abstain" {
-                // Let the scheduler retry an unparsable review, up to two abstains.
-                let _ = state.store.update_task_state(&task_id, "submitted");
+                if outcome == WaitOutcome::BudgetExceeded {
+                    let _ = state.store.update_task_state(&task_id, "blocked");
+                } else {
+                    // Let the scheduler retry an unparsable review, up to two abstains.
+                    let _ = state.store.update_task_state(&task_id, "submitted");
+                }
             }
         }
         Err(error) => tracing::warn!(task = %task_id, error = %error, "failed to record review"),
@@ -2297,6 +2467,14 @@ mod tests {
     }
 
     #[test]
+    fn budgets_are_enforced_only_when_positive() {
+        assert!(!budget_exceeded(5.0, 0.0, 5.0, 0.0));
+        assert!(!budget_exceeded(0.20, 0.25, 0.20, 2.0));
+        assert!(budget_exceeded(0.30, 0.25, 0.30, 2.0));
+        assert!(budget_exceeded(0.10, 1.0, 2.10, 2.0));
+    }
+
+    #[test]
     fn redteam_tasks_dispatch_the_redteam_agent() {
         let config = KongchiConfig::default();
         let mut task = Task {
@@ -2324,6 +2502,15 @@ mod tests {
         let dispatch = role_dispatch(&task, &config);
         assert_eq!(dispatch.agent, "kongchi-implementer");
         assert!(dispatch.prompt.is_none());
+
+        task.role = "architect".into();
+        let dispatch = role_dispatch(&task, &config);
+        assert_eq!(dispatch.agent, "kongchi-architect");
+        assert_eq!(dispatch.model, config.models.architect);
+        assert!(dispatch
+            .prompt
+            .expect("architect prompt")
+            .contains("/work/PLAN.md"));
     }
 
     #[test]

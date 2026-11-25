@@ -85,33 +85,41 @@ Tests:
 
 ## 3. Per-run resource limits
 
-Rlimits cap file descriptors, core dumps, process count, and individual file
-size, but the task worktree is not size-limited. A red-team run showed that a
-cross-device `mv` from `/nix/store` degrades to a copy and can consume worktree
-disk space. A malicious task could also use CPU or memory aggressively within
-the process limit.
+Rlimits now cap file descriptors, core dumps, process count, individual file
+size, and address space (4 GiB). The launcher also creates a child cgroup with
+memory/pids/CPU limits when the host delegates the controllers; on the
+development host it does not, so this falls back to rlimits.
 
-Add cgroup v2 limits for CPU bandwidth, memory, pids, and I/O, and a per-run
-disk budget for the worktree. Keep the sandbox usable for builds with a
-configurable limit and report the limit in the attestation. Test with a
-disk-fill attempt, a memory-pressure attempt, and a bounded fork storm.
+Still missing:
+
+- A per-run disk budget for the worktree. A red-team run showed that a
+  cross-device `mv` from `/nix/store` degrades to a copy and can consume
+  worktree disk space. Add a btrfs qgroup or a quota-aware host-side guard.
+- A portable way to request cgroup delegation (or a systemd scope) so memory,
+  pids, and CPU limits work without host-specific setup.
+- A bounded fork-storm and disk-fill test once the quota path exists.
 
 ## 4. Seccomp allowlist
 
-The current filter is a denylist with a default allow. It covers the known
-namespace, mount, keyring, BPF, ptrace, perf, io_uring, module, clock, and
-resource-control surfaces, but a future kernel syscall would pass through
-untouched. Build an allowlist from the syscalls the task toolchains actually
-need (bash, git, Node, Rust, …), start in audit mode, and keep the denylist as
-a backstop. This is the highest-leverage remaining sandbox hardening item.
+An allowlist mode is implemented with `KONGCHI_SECCOMP_ALLOWLIST=1` and has
+been validated against bash, coreutils, perl, find, sed, and the red-team
+suite. The default remains the denylist.
+
+Remaining work: validate and extend the allowlist for Node, Rust/cargo, git,
+and common build systems; add an audit mode that logs denied syscalls; and
+make the allowlist the default once the toolchain matrix is green. Keep the
+denylist as a backstop during the transition.
 
 ## 5. Landlock metadata gaps and read-only file integrity
 
-Landlock does not mediate `chmod`, `chown`, or timestamp changes. The current
-sandbox only exposes host paths read-only, so these operations hit disposable
-copies and read-only mounts. If a read-write host path is added later, add an
-integrity check or make the read-only copy immutable so metadata changes cannot
-create a write-through channel.
+Landlock does not mediate `chmod`, `chown`, or timestamp changes. The root is
+now remounted read-only and the `.git` guard is a read-only bind, so system
+paths fail with `EROFS`. The worktree itself remains writable by design.
+
+Remaining work: if any additional host path is ever mounted read-write, add an
+integrity check or an immutable copy so metadata changes cannot create a
+write-through channel. Consider a host-side policy that rejects setuid or
+capability-bearing artifacts before they are consumed.
 
 ## 6. Live inter-agent message delivery (optional)
 

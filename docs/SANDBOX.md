@@ -13,13 +13,18 @@ tested.
   processes are not visible.
 - **Network namespace**: only a private loopback interface, brought up for
   localhost tests. There is no route to the host or the internet.
-- **IPC, UTS, and cgroup namespaces**: isolated SysV/POSIX IPC, hostname, and
-  cgroup view (the sandbox sees `0::/`, not the host cgroup path).
+- **IPC, UTS, cgroup, and time namespaces**: isolated SysV/POSIX IPC, hostname,
+  cgroup view (the sandbox sees `0::/`), and clock offsets.
 - **`pivot_root`**: replaces the process root; the host filesystem is no longer
-  reachable by path.
+  reachable by path. The populated root is then remounted read-only, so
+  metadata changes to `/etc`, `/usr`, and the `.git` guard fail with `EROFS`.
 - **Read-only system view**: `/nix/store` and `/run/current-system` are bound
-  read-only. Small host paths (`/usr`, `/bin`, `/lib64`, `/etc/passwd`, ...) are
-  mirrored as symlinks or copied files instead of being bound writable.
+  read-only. Small host paths (`/usr`, `/bin`, `/lib64`) are mirrored as
+  symlinks into the store. `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`,
+  and `/etc/hosts` are synthetic, so the host user list and addresses do not
+  leak. Host-global proc files (`/proc/sys`, `/proc/modules`, `/proc/kallsyms`,
+  `/proc/cmdline`, `/proc/partitions`, `/proc/diskstats`, `/proc/kcore`) are
+  masked.
 - **Writable scope**: only `/work` (the task worktree), `/tmp`, `/home/agent`,
   and `/dev` are writable. The worktree `.git` pointer is replaced with a
   disposable copy so the host repository metadata cannot be corrupted.
@@ -27,8 +32,16 @@ tested.
   If Landlock cannot be installed, the command does not run.
 - **Seccomp**: a deny list for namespace, mount, keyring, BPF, ptrace, module,
   clock, io_uring, quota, and new mount-API syscalls. If seccomp cannot be
-  installed, the command does not run.
-- **Rlimits**: file descriptors, core dumps, processes, and file size.
+  installed, the command does not run. An experimental allowlist mode is
+  available with `KONGCHI_SECCOMP_ALLOWLIST=1`; unknown syscalls return
+  `ENOSYS` so libc and runtimes can fall back to older calls.
+- **Rlimits**: file descriptors, core dumps, processes, file size, and a 4 GiB
+  address-space cap. If the host delegates cgroup v2 controllers, the launcher
+  also creates a child cgroup with memory, pids, and CPU limits; otherwise it
+  falls back to rlimits. The 64 MB `/dev` tmpfs bounds fake-device growth.
+- **Host-side sanitizer**: after every sandbox run, the launcher recursively
+  strips `security.capability` xattrs and setuid/setgid bits from worktree
+  files, so artifacts cannot carry privilege into a host-side consumer.
 - **`no_new_privs`**: setuid/setcap binaries cannot regain privilege.
 - **Capability drop**: after setup, every capability is removed from the
   effective, permitted, inheritable, ambient, and bounding sets before task
@@ -123,15 +136,20 @@ two low-severity gaps that were then fixed:
   sandbox, `/proc/self/status` shows `CapEff: 0`, and the red-team suite
   checks both.
 
-The remaining findings are architectural:
+Remaining gaps:
 
-- Landlock does not mediate `chmod`, `chown`, or timestamp changes. Metadata
-  changes to the disposable root are inert, but would matter if a host path
-  were ever bind-mounted read-write.
+- Landlock does not mediate `chmod`, `chown`, or timestamp changes. The root
+  is now remounted read-only, so system paths fail with `EROFS`; `/work`
+  metadata remains writable by design, but it is the task's own data.
 - `open("/proc/<pid>/mem")` is still possible for processes in the same PID
   namespace. The only such processes are the sandbox's own.
-- Seccomp is a denylist. It blocks all known kernel LPE surfaces, but an
-  allowlist would be materially stronger.
+- The seccomp allowlist is opt-in and has been validated against bash,
+  coreutils, perl, find, sed, and the red-team suite. Larger toolchains may
+  need additional syscalls; the denylist remains the default.
+- Per-run disk quota for `/work` is not implemented. The btrfs worktree can
+  grow until the host filesystem fills; cgroup I/O limits do not cap usage.
+- The development host does not delegate cgroup v2 controllers, so memory/CPU
+  cgroup limits are best-effort and fall back to rlimits here.
 
 ## Red-team role
 
@@ -141,11 +159,11 @@ agent can only use `kongchi_shell_run` and `kongchi_file_write`; it writes the
 report to `/work/REDTEAM.md`. Repository checks are skipped for red-team
 reports, and the report can be inspected with `kongchi packet <task-id>`.
 
-Queue one with:
-
-```sh
-kongchi redteam --repo /path/to/repo
-```
+Reviewing agents request one with the `request_redteam` MCP tool, passing a
+focus and optional reason. The tool creates a `role=redteam` task in the same
+run, marks it ready, and queues a handoff message. The red-team agent replies
+to the requesting task with a summary. Operators can also create a task with
+`role=redteam` through the normal API.
 
 The deterministic suite remains the regression gate. A red-team report should
 turn newly discovered vectors into additional cases in `tests/red_team.rs`.

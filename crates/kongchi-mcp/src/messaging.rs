@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use kongchi_store::{AgentMessage, AgentSession, NewAgentMessage, Store, Task};
+use kongchi_store::{AgentMessage, AgentSession, NewAgentMessage, NewTask, Store, Task};
 use serde::Serialize;
 
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -21,6 +21,12 @@ pub struct AgentIdentity {
     pub task_state: String,
     pub run_id: String,
     pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RedteamRequest {
+    pub task_id: String,
+    pub run_id: String,
 }
 
 #[derive(Clone)]
@@ -86,6 +92,62 @@ impl Messaging {
                 body: body.to_owned(),
             })
             .map_err(|error| error.to_string())
+    }
+
+    /// Ask the orchestrator to run a red-team task in the caller's run. The
+    /// request is also queued as a message so the red-team agent sees the
+    /// focus and can reply to the requesting task.
+    pub fn request_redteam(
+        &self,
+        session_id: &str,
+        focus: &str,
+        reason: Option<&str>,
+    ) -> Result<RedteamRequest, String> {
+        let focus = focus.trim();
+        if focus.is_empty() {
+            return Err("red-team focus must not be empty".into());
+        }
+        let focus: String = focus.chars().take(200).collect();
+        let (agent, caller) = self.resolve(session_id)?;
+        let title = format!("Red-team: {focus}");
+        let task = self
+            .store
+            .create_task(NewTask {
+                run_id: caller.run_id.clone(),
+                title,
+                role: "redteam".into(),
+                risk: "low".into(),
+                priority: 80,
+                budget_usd: 0.5,
+            })
+            .map_err(|error| error.to_string())?;
+        let task = self
+            .store
+            .update_task_state(&task.id, "ready")
+            .map_err(|error| error.to_string())?;
+
+        let mut body = format!(
+            "Red-team request from task {} ({}): {focus}",
+            caller.id, agent.role
+        );
+        if let Some(reason) = reason.map(str::trim).filter(|value| !value.is_empty()) {
+            body.push_str(&format!("\n\nReason: {reason}"));
+        }
+        self.store
+            .create_agent_message(NewAgentMessage {
+                run_id: caller.run_id.clone(),
+                from_task_id: caller.id,
+                from_session_id: agent.session_id,
+                to_task_id: task.id.clone(),
+                kind: "handoff".into(),
+                body,
+            })
+            .map_err(|error| error.to_string())?;
+
+        Ok(RedteamRequest {
+            task_id: task.id,
+            run_id: task.run_id,
+        })
     }
 
     pub fn inbox(
@@ -206,6 +268,33 @@ mod tests {
             .send("ses_alpha", &beta, "second", Some("question"))
             .unwrap();
         assert!(messaging.ack("ses_alpha", &other.id).is_err());
+    }
+
+    #[test]
+    fn requests_create_a_ready_redteam_task_and_handoff_message() {
+        let (store, alpha, _, _, _) = fixtures();
+        let messaging = Messaging::new(store.clone());
+        let request = messaging
+            .request_redteam(
+                "ses_alpha",
+                "probe file capabilities on /work",
+                Some("reviewer wants a second opinion"),
+            )
+            .unwrap();
+        let task = store.get_task(&request.task_id).unwrap().unwrap();
+        assert_eq!(task.role, "redteam");
+        assert_eq!(task.state, "ready");
+        assert_eq!(task.run_id, request.run_id);
+        assert!(task.title.contains("file capabilities"));
+
+        let messages = store
+            .list_agent_messages(&request.task_id, true, 10)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].from_task_id, alpha);
+        assert_eq!(messages[0].kind, "handoff");
+        assert!(messages[0].body.contains("probe file capabilities"));
+        assert!(messages[0].body.contains("reviewer wants a second opinion"));
     }
 
     #[test]

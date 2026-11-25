@@ -281,6 +281,14 @@ pub struct MessageAckArgs {
     pub id: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RequestRedteamArgs {
+    /// What the red-team agent should focus on.
+    pub focus: String,
+    /// Why the request is being made.
+    pub reason: Option<String>,
+}
+
 const MAX_SHELL_OUTPUT_BYTES: usize = 100_000;
 
 fn default_sandbox_binary() -> std::path::PathBuf {
@@ -550,6 +558,21 @@ impl KongchiMcp {
             .ack(&session_id, &args.id)
             .map_err(message_failure)?;
         ok_json(&json!({ "acknowledged": args.id }))
+    }
+
+    #[tool(
+        description = "Ask the orchestrator to run a red-team task in this run. The red-team agent attacks the sandbox, writes /work/REDTEAM.md, and replies to your task with a summary."
+    )]
+    async fn request_redteam(
+        &self,
+        Parameters(args): Parameters<RequestRedteamArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (messaging, session_id) = self.messaging_for(&ctx)?;
+        let request = messaging
+            .request_redteam(&session_id, &args.focus, args.reason.as_deref())
+            .map_err(message_failure)?;
+        ok_json(&request)
     }
 }
 

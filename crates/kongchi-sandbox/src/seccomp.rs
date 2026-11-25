@@ -41,7 +41,8 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
     libc::sock_filter { code, jt, jf, k }
 }
 
-/// Install the deny-list filter on the calling thread.
+/// Install the seccomp filter on the calling thread. The default is a denylist;
+/// set `KONGCHI_SECCOMP_ALLOWLIST=1` for the experimental allowlist mode.
 pub fn install() -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
@@ -52,12 +53,61 @@ pub fn install() -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        install_linux()
+        if allowlist_enabled() {
+            install_allowlist()
+        } else {
+            install_denylist()
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn install_linux() -> io::Result<()> {
+fn allowlist_enabled() -> bool {
+    matches!(
+        std::env::var("KONGCHI_SECCOMP_ALLOWLIST").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn install_program(mut filters: Vec<libc::sock_filter>) -> io::Result<()> {
+    let program = libc::sock_fprog {
+        len: filters.len() as u16,
+        filter: filters.as_mut_ptr(),
+    };
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            SECCOMP_MODE_FILTER,
+            &program as *const libc::sock_fprog,
+            0,
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn header_filters() -> Vec<libc::sock_filter> {
+    vec![
+        // Verify the syscall architecture before looking at the syscall number.
+        stmt(BPF_LD | BPF_W | BPF_ABS, 4),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH, 1, 0),
+        stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        stmt(BPF_LD | BPF_W | BPF_ABS, 0),
+        // The x32 ABI shares AUDIT_ARCH_X86_64 and sets bit 30 in the syscall
+        // number. Deny it entirely rather than letting x32 variants bypass the
+        // 64-bit rules.
+        jump(BPF_JMP | BPF_JSET | BPF_K, 0x4000_0000, 0, 1),
+        stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn install_denylist() -> io::Result<()> {
     let blocked: &[libc::c_long] = &[
         libc::SYS_mount,
         libc::SYS_umount2,
@@ -111,20 +161,8 @@ fn install_linux() -> io::Result<()> {
         libc::SYS_io_uring_register,
     ];
 
-    let mut filters = Vec::with_capacity(blocked.len() * 2 + 4);
-    // Verify the syscall architecture before looking at the syscall number.
-    filters.push(stmt(BPF_LD | BPF_W | BPF_ABS, 4));
-    filters.push(jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH, 1, 0));
-    filters.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
-    filters.push(stmt(BPF_LD | BPF_W | BPF_ABS, 0));
-    // The x32 ABI shares AUDIT_ARCH_X86_64 and sets bit 30 in the syscall
-    // number. Deny it entirely rather than letting x32 variants bypass the
-    // 64-bit deny list.
-    filters.push(jump(BPF_JMP | BPF_JSET | BPF_K, 0x4000_0000, 0, 1));
-    filters.push(stmt(
-        BPF_RET | BPF_K,
-        SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
-    ));
+    let mut filters = header_filters();
+    filters.reserve(blocked.len() * 2 + 1);
     for &number in blocked {
         filters.push(jump(BPF_JMP | BPF_JEQ | BPF_K, number as u32, 0, 1));
         filters.push(stmt(
@@ -133,22 +171,255 @@ fn install_linux() -> io::Result<()> {
         ));
     }
     filters.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-
-    let program = libc::sock_fprog {
-        len: filters.len() as u16,
-        filter: filters.as_mut_ptr(),
-    };
-    let rc = unsafe {
-        libc::prctl(
-            libc::PR_SET_SECCOMP,
-            SECCOMP_MODE_FILTER,
-            &program as *const libc::sock_fprog,
-            0,
-            0,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    install_program(filters)
 }
+
+/// Experimental allowlist. Unknown syscalls fail with ENOSYS so libc and
+/// runtimes can fall back to older syscalls. Enable with
+/// `KONGCHI_SECCOMP_ALLOWLIST=1`.
+#[cfg(target_os = "linux")]
+fn install_allowlist() -> io::Result<()> {
+    let mut filters = header_filters();
+    filters.reserve(ALLOWED.len() * 2 + 1);
+    for &number in ALLOWED {
+        filters.push(jump(BPF_JMP | BPF_JEQ | BPF_K, number as u32, 0, 1));
+        filters.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    }
+    filters.push(stmt(
+        BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+    ));
+    install_program(filters)
+}
+
+#[cfg(target_os = "linux")]
+const ALLOWED: &[libc::c_long] = &[
+    libc::SYS_read,
+    libc::SYS_write,
+    libc::SYS_open,
+    libc::SYS_openat,
+    libc::SYS_openat2,
+    libc::SYS_close,
+    libc::SYS_close_range,
+    libc::SYS_stat,
+    libc::SYS_fstat,
+    libc::SYS_lstat,
+    libc::SYS_newfstatat,
+    libc::SYS_statx,
+    libc::SYS_statfs,
+    libc::SYS_fstatfs,
+    libc::SYS_lseek,
+    libc::SYS_readahead,
+    libc::SYS_fadvise64,
+    libc::SYS_sync_file_range,
+    libc::SYS_pread64,
+    libc::SYS_pwrite64,
+    libc::SYS_readv,
+    libc::SYS_writev,
+    libc::SYS_preadv,
+    libc::SYS_pwritev,
+    libc::SYS_preadv2,
+    libc::SYS_pwritev2,
+    libc::SYS_access,
+    libc::SYS_faccessat,
+    libc::SYS_faccessat2,
+    libc::SYS_pipe,
+    libc::SYS_pipe2,
+    libc::SYS_dup,
+    libc::SYS_dup2,
+    libc::SYS_dup3,
+    libc::SYS_fcntl,
+    libc::SYS_flock,
+    libc::SYS_fsync,
+    libc::SYS_fdatasync,
+    libc::SYS_sync,
+    libc::SYS_syncfs,
+    libc::SYS_truncate,
+    libc::SYS_ftruncate,
+    libc::SYS_fallocate,
+    libc::SYS_getdents,
+    libc::SYS_getdents64,
+    libc::SYS_mkdir,
+    libc::SYS_mkdirat,
+    libc::SYS_rmdir,
+    libc::SYS_unlink,
+    libc::SYS_unlinkat,
+    libc::SYS_rename,
+    libc::SYS_renameat,
+    libc::SYS_renameat2,
+    libc::SYS_link,
+    libc::SYS_linkat,
+    libc::SYS_symlink,
+    libc::SYS_symlinkat,
+    libc::SYS_readlink,
+    libc::SYS_readlinkat,
+    libc::SYS_chmod,
+    libc::SYS_fchmod,
+    libc::SYS_fchmodat,
+    libc::SYS_chown,
+    libc::SYS_fchown,
+    libc::SYS_lchown,
+    libc::SYS_fchownat,
+    libc::SYS_getxattr,
+    libc::SYS_lgetxattr,
+    libc::SYS_fgetxattr,
+    libc::SYS_setxattr,
+    libc::SYS_lsetxattr,
+    libc::SYS_fsetxattr,
+    libc::SYS_listxattr,
+    libc::SYS_llistxattr,
+    libc::SYS_flistxattr,
+    libc::SYS_removexattr,
+    libc::SYS_lremovexattr,
+    libc::SYS_fremovexattr,
+    libc::SYS_utime,
+    libc::SYS_utimes,
+    libc::SYS_utimensat,
+    libc::SYS_futimesat,
+    libc::SYS_mknod,
+    libc::SYS_mknodat,
+    libc::SYS_mmap,
+    libc::SYS_mprotect,
+    libc::SYS_munmap,
+    libc::SYS_mremap,
+    libc::SYS_madvise,
+    libc::SYS_mlock,
+    libc::SYS_munlock,
+    libc::SYS_mlockall,
+    libc::SYS_munlockall,
+    libc::SYS_mincore,
+    libc::SYS_brk,
+    libc::SYS_arch_prctl,
+    libc::SYS_set_tid_address,
+    libc::SYS_set_robust_list,
+    libc::SYS_rseq,
+    libc::SYS_membarrier,
+    libc::SYS_getpid,
+    libc::SYS_getppid,
+    libc::SYS_gettid,
+    libc::SYS_getuid,
+    libc::SYS_geteuid,
+    libc::SYS_getgid,
+    libc::SYS_getegid,
+    libc::SYS_getgroups,
+    libc::SYS_setuid,
+    libc::SYS_setgid,
+    libc::SYS_setresuid,
+    libc::SYS_setresgid,
+    libc::SYS_getresuid,
+    libc::SYS_getresgid,
+    libc::SYS_setpgid,
+    libc::SYS_getpgid,
+    libc::SYS_getpgrp,
+    libc::SYS_getsid,
+    libc::SYS_setsid,
+    libc::SYS_uname,
+    libc::SYS_getrlimit,
+    libc::SYS_setrlimit,
+    libc::SYS_prlimit64,
+    libc::SYS_getrusage,
+    libc::SYS_umask,
+    libc::SYS_chdir,
+    libc::SYS_fchdir,
+    libc::SYS_getcwd,
+    libc::SYS_prctl,
+    libc::SYS_seccomp,
+    libc::SYS_capget,
+    libc::SYS_capset,
+    libc::SYS_rt_sigaction,
+    libc::SYS_rt_sigprocmask,
+    libc::SYS_rt_sigreturn,
+    libc::SYS_sigaltstack,
+    libc::SYS_kill,
+    libc::SYS_tkill,
+    libc::SYS_tgkill,
+    libc::SYS_rt_sigqueueinfo,
+    libc::SYS_rt_tgsigqueueinfo,
+    libc::SYS_rt_sigtimedwait,
+    libc::SYS_rt_sigsuspend,
+    libc::SYS_pause,
+    libc::SYS_alarm,
+    libc::SYS_setitimer,
+    libc::SYS_getitimer,
+    libc::SYS_nanosleep,
+    libc::SYS_clock_nanosleep,
+    libc::SYS_clock_gettime,
+    libc::SYS_clock_getres,
+    libc::SYS_gettimeofday,
+    libc::SYS_time,
+    libc::SYS_timer_create,
+    libc::SYS_timer_settime,
+    libc::SYS_timer_gettime,
+    libc::SYS_timer_getoverrun,
+    libc::SYS_timer_delete,
+    libc::SYS_futex,
+    libc::SYS_sched_yield,
+    libc::SYS_sched_getaffinity,
+    libc::SYS_sched_setaffinity,
+    libc::SYS_sched_getparam,
+    libc::SYS_sched_getscheduler,
+    libc::SYS_sched_setscheduler,
+    libc::SYS_sched_get_priority_max,
+    libc::SYS_sched_get_priority_min,
+    libc::SYS_getpriority,
+    libc::SYS_setpriority,
+    libc::SYS_wait4,
+    libc::SYS_waitid,
+    libc::SYS_clone,
+    libc::SYS_clone3,
+    libc::SYS_fork,
+    libc::SYS_vfork,
+    libc::SYS_execve,
+    libc::SYS_execveat,
+    libc::SYS_exit,
+    libc::SYS_exit_group,
+    libc::SYS_socket,
+    libc::SYS_socketpair,
+    libc::SYS_bind,
+    libc::SYS_connect,
+    libc::SYS_listen,
+    libc::SYS_accept,
+    libc::SYS_accept4,
+    libc::SYS_sendto,
+    libc::SYS_recvfrom,
+    libc::SYS_sendmsg,
+    libc::SYS_recvmsg,
+    libc::SYS_shutdown,
+    libc::SYS_getsockname,
+    libc::SYS_getpeername,
+    libc::SYS_setsockopt,
+    libc::SYS_getsockopt,
+    libc::SYS_sendmmsg,
+    libc::SYS_recvmmsg,
+    libc::SYS_epoll_create1,
+    libc::SYS_epoll_ctl,
+    libc::SYS_epoll_wait,
+    libc::SYS_epoll_pwait,
+    libc::SYS_epoll_pwait2,
+    libc::SYS_poll,
+    libc::SYS_ppoll,
+    libc::SYS_select,
+    libc::SYS_pselect6,
+    libc::SYS_eventfd2,
+    libc::SYS_timerfd_create,
+    libc::SYS_timerfd_settime,
+    libc::SYS_timerfd_gettime,
+    libc::SYS_signalfd4,
+    libc::SYS_inotify_init1,
+    libc::SYS_inotify_add_watch,
+    libc::SYS_inotify_rm_watch,
+    libc::SYS_memfd_create,
+    libc::SYS_getrandom,
+    libc::SYS_sysinfo,
+    libc::SYS_times,
+    libc::SYS_getcpu,
+    libc::SYS_personality,
+    libc::SYS_sendfile,
+    libc::SYS_splice,
+    libc::SYS_tee,
+    libc::SYS_vmsplice,
+    libc::SYS_copy_file_range,
+    libc::SYS_pidfd_open,
+    libc::SYS_pidfd_send_signal,
+    libc::SYS_ioctl,
+];

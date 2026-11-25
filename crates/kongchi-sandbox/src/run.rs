@@ -59,6 +59,10 @@ pub fn enter(rootfs: &Path, worktree: &Path, command: &[String]) -> io::Result<i
 mod linux {
     use super::*;
 
+    const MOUNT_ATTR_RDONLY: u64 = 0x1;
+    const MOUNT_ATTR_NOSUID: u64 = 0x2;
+    const MOUNT_ATTR_NODEV: u64 = 0x4;
+
     pub fn run(root: &Path, command: &[String], timeout_secs: u64) -> io::Result<i32> {
         use std::os::unix::process::CommandExt;
 
@@ -81,9 +85,11 @@ mod linux {
         }
         std::fs::create_dir_all(&rootfs)?;
 
+        sanitize_worktree(&worktree);
+        let cgroup = prepare_cgroup();
         let self_exe = std::env::current_exe()?;
         let mut child = std::process::Command::new("unshare")
-            .args(["-Ur", "-C", "-m", "-p", "-n", "-i", "-u", "-f"])
+            .args(["-Ur", "-C", "-T", "-m", "-p", "-n", "-i", "-u", "-f"])
             .arg(self_exe)
             .arg("__enter")
             .arg("--root")
@@ -101,6 +107,9 @@ mod linux {
                 )
             })?;
 
+        if let Some(cgroup) = &cgroup {
+            let _ = std::fs::write(cgroup.join("cgroup.procs"), child.id().to_string());
+        }
         let pid = child.id() as i32;
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
@@ -114,6 +123,10 @@ mod linux {
                         libc::kill(-pid, libc::SIGKILL);
                     }
                     let _ = child.wait();
+                    sanitize_worktree(&worktree);
+                    if let Some(cgroup) = &cgroup {
+                        let _ = std::fs::remove_dir(cgroup);
+                    }
                     let _ = std::fs::remove_dir_all(&rootfs);
                     return Ok(124);
                 }
@@ -123,17 +136,88 @@ mod linux {
                         libc::kill(-pid, libc::SIGKILL);
                     }
                     let _ = child.wait();
+                    sanitize_worktree(&worktree);
+                    if let Some(cgroup) = &cgroup {
+                        let _ = std::fs::remove_dir(cgroup);
+                    }
                     let _ = std::fs::remove_dir_all(&rootfs);
                     return Err(error);
                 }
             }
         };
 
+        sanitize_worktree(&worktree);
+        if let Some(cgroup) = &cgroup {
+            let _ = std::fs::remove_dir(cgroup);
+        }
         let _ = std::fs::remove_dir_all(&rootfs);
         if let Some(code) = status.code() {
             Ok(code)
         } else {
             Ok(1)
+        }
+    }
+
+    /// Best-effort cgroup v2 limits. The launcher can create a child cgroup in
+    /// its own delegated scope; memory/pids/cpu writes only take effect on
+    /// hosts that delegate those controllers. Failure falls back to rlimits.
+    fn prepare_cgroup() -> Option<std::path::PathBuf> {
+        let current = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let relative = current.lines().find_map(|line| line.strip_prefix("0::"))?;
+        let base = std::path::Path::new("/sys/fs/cgroup")
+            .join(relative.trim_start_matches('/'))
+            .join(format!("kongchi-{}", std::process::id()));
+        std::fs::create_dir(&base).ok()?;
+        let _ = std::fs::write(base.join("memory.max"), "2147483648");
+        let _ = std::fs::write(base.join("pids.max"), "256");
+        let _ = std::fs::write(base.join("cpu.max"), "200000 100000");
+        Some(base)
+    }
+
+    /// Best-effort host-side cleanup: strip file capabilities and setuid/
+    /// setgid bits from worktree artifacts. Capability dropping inside the
+    /// sandbox prevents new ones; this protects against pre-existing or
+    /// imported files.
+    fn sanitize_worktree(root: &Path) {
+        sanitize_entry(root, 0);
+    }
+
+    fn sanitize_entry(path: &Path, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if metadata.file_type().is_symlink() {
+            return;
+        }
+        if metadata.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                sanitize_entry(&entry.path(), depth + 1);
+            }
+            return;
+        }
+        if !metadata.is_file() {
+            return;
+        }
+        if let (Ok(cpath), Ok(name)) = (
+            cstring(path.as_os_str().as_bytes()),
+            cstring(b"security.capability"),
+        ) {
+            unsafe {
+                libc::lremovexattr(cpath.as_ptr(), name.as_ptr());
+            }
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode();
+        if mode & 0o6000 != 0 {
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(mode & !0o6000);
+            let _ = std::fs::set_permissions(path, permissions);
         }
     }
 
@@ -149,7 +233,9 @@ mod linux {
         )
         .map_err(|error| with_step("mount proc before pivot", error))?;
         mask_proc_sys(rootfs).map_err(|error| with_step("mask /proc/sys", error))?;
+        mask_proc_files(rootfs).map_err(|error| with_step("mask /proc files", error))?;
         enter_root(rootfs).map_err(|error| with_step("pivot_root", error))?;
+        remount_root_readonly().map_err(|error| with_step("remount root read-only", error))?;
         unsafe {
             child_setup(command).map_err(|error| with_step("enter root", error))?;
         }
@@ -180,6 +266,11 @@ mod linux {
             rlim_max: 1024 * 1024 * 1024,
         };
         libc::setrlimit(libc::RLIMIT_FSIZE, &fsize);
+        let address_space = libc::rlimit {
+            rlim_cur: 4 * 1024 * 1024 * 1024,
+            rlim_max: 4 * 1024 * 1024 * 1024,
+        };
+        libc::setrlimit(libc::RLIMIT_AS, &address_space);
 
         libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
         // Stay in the launcher's process group so a timeout can kill the whole
@@ -371,20 +462,28 @@ mod linux {
                 mirror_readonly(source, &rootfs.join(path.trim_start_matches('/')))?;
             }
         }
-        for path in [
-            "/etc/passwd",
-            "/etc/group",
-            "/etc/nsswitch.conf",
-            "/etc/localtime",
-            "/etc/hosts",
-        ] {
-            let source = Path::new(path);
-            if source.exists() {
-                copy_file_ro(source, &rootfs.join(path.trim_start_matches('/')))?;
-            }
+        // Synthetic account and name-service files avoid leaking the host user
+        // list and host addresses. The sandbox only needs root and nobody.
+        write_file_ro(
+            &rootfs.join("etc/passwd"),
+            b"root:x:0:0:Kongchi agent:/home/agent:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n",
+        )?;
+        write_file_ro(&rootfs.join("etc/group"), b"root:x:0:\nnogroup:x:65534:\n")?;
+        write_file_ro(
+            &rootfs.join("etc/nsswitch.conf"),
+            b"passwd: files\ngroup: files\nhosts: files\n",
+        )?;
+        write_file_ro(
+            &rootfs.join("etc/hosts"),
+            b"127.0.0.1 localhost\n::1 localhost\n",
+        )?;
+        let localtime = Path::new("/etc/localtime");
+        if localtime.exists() {
+            copy_file_ro(localtime, &rootfs.join("etc/localtime"))?;
         }
 
         bind_rw(worktree, &rootfs.join("work"))?;
+        let _ = set_mount_attrs(&rootfs.join("work"), MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV);
         protect_git_metadata(rootfs)?;
         mount_fs(
             "tmpfs",
@@ -445,7 +544,30 @@ mod linux {
     fn mask_proc_sys(rootfs: &Path) -> io::Result<()> {
         let empty = rootfs.join(".proc-sys-empty");
         std::fs::create_dir_all(&empty)?;
-        bind(&empty, &rootfs.join("proc").join("sys"))
+        bind(&empty, &rootfs.join("proc").join("sys"))?;
+        let _ = std::fs::remove_dir(&empty);
+        Ok(())
+    }
+
+    /// Mask host-global proc files that leak kernel/module/disk information.
+    fn mask_proc_files(rootfs: &Path) -> io::Result<()> {
+        let empty = rootfs.join(".proc-empty");
+        std::fs::write(&empty, [])?;
+        for name in [
+            "modules",
+            "kallsyms",
+            "cmdline",
+            "partitions",
+            "diskstats",
+            "kcore",
+        ] {
+            let target = rootfs.join("proc").join(name);
+            if target.exists() {
+                bind(&empty, &target)?;
+            }
+        }
+        let _ = std::fs::remove_file(&empty);
+        Ok(())
     }
 
     fn enter_root(rootfs: &Path) -> io::Result<()> {
@@ -463,6 +585,39 @@ mod linux {
             let old = cstring("/.oldroot")?;
             libc::umount2(old.as_ptr(), libc::MNT_DETACH);
             libc::rmdir(old.as_ptr());
+        }
+        Ok(())
+    }
+
+    /// The rootfs is fully populated by now. Make the root mount read-only so
+    /// metadata operations on `/etc`, the `.git` guard, and the rest of the
+    /// system view fail with `EROFS`. `/work`, `/tmp`, `/home/agent`, and
+    /// `/dev` are separate writable mounts and are unaffected.
+    fn remount_root_readonly() -> io::Result<()> {
+        let root = cstring("/")?;
+        let bind_remount = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                root.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+                std::ptr::null(),
+            )
+        };
+        if bind_remount == 0 {
+            return Ok(());
+        }
+        let remount = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                root.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REMOUNT | libc::MS_RDONLY,
+                std::ptr::null(),
+            )
+        };
+        if remount != 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }
@@ -573,6 +728,7 @@ mod linux {
             permissions.set_mode(0o444);
             std::fs::set_permissions(&guard, permissions)?;
             bind(&guard, &target)?;
+            let _ = set_mount_attrs(&target, MOUNT_ATTR_RDONLY);
         } else if metadata.is_dir() {
             mount_fs(
                 "tmpfs",
@@ -622,6 +778,17 @@ mod linux {
         Ok(())
     }
 
+    fn write_file_ro(target: &Path, content: &[u8]) -> io::Result<()> {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(target, content)?;
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(target)?.permissions();
+        permissions.set_mode(0o444);
+        std::fs::set_permissions(target, permissions)
+    }
+
     fn copy_file_ro(source: &Path, target: &Path) -> io::Result<()> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
@@ -643,6 +810,41 @@ mod linux {
                 std::ptr::null(),
                 libc::MS_BIND,
                 std::ptr::null(),
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[repr(C)]
+    struct MountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+
+    /// Best-effort mount attribute hardening. The bind mount is created by
+    /// this user namespace, so mount_setattr normally succeeds; if the kernel
+    /// or filesystem refuses, the path-level Landlock rules still apply.
+    fn set_mount_attrs(path: &Path, attr_set: u64) -> io::Result<()> {
+        let path = cstring(path.as_os_str().as_bytes())?;
+        let attr = MountAttr {
+            attr_set,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: 0,
+        };
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_mount_setattr,
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                0u32,
+                &attr as *const MountAttr,
+                std::mem::size_of::<MountAttr>(),
             )
         };
         if result != 0 {

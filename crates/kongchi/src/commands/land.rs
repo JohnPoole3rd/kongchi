@@ -34,7 +34,7 @@ pub async fn run(args: LandArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) fn daemon_url(bind: &str) -> String {
+fn daemon_url(bind: &str) -> String {
     let address = bind
         .strip_prefix("0.0.0.0")
         .or_else(|| bind.strip_prefix("[::]"))
