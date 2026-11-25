@@ -64,6 +64,7 @@ pub struct SchedulerConfig {
     pub enabled: bool,
     pub interval_secs: u64,
     pub max_concurrent: u32,
+    pub auto_review: bool,
 }
 
 impl Default for SchedulerConfig {
@@ -72,6 +73,7 @@ impl Default for SchedulerConfig {
             enabled: false,
             interval_secs: 2,
             max_concurrent: 8,
+            auto_review: true,
         }
     }
 }

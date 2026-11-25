@@ -122,6 +122,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/plan/approve", post(approve_plan))
+        .route("/api/v1/runs/{id}/land", post(land_run))
         .route("/api/v1/runs/{id}/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task).patch(update_task_state))
         .route(
@@ -251,6 +252,69 @@ async fn list_tasks(
         .list_tasks(&id)
         .map(Json)
         .map_err(ApiError::from)
+}
+
+#[derive(Debug, serde::Serialize)]
+struct LandingResult {
+    run: Run,
+    target_branch: String,
+    previous_head: String,
+    landed_head: String,
+    bundle: String,
+}
+
+async fn land_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<LandingResult>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let run_branch = format!("kongchi/run/{}", run.id);
+    let landed_head = repo
+        .branch_head(&run_branch)
+        .map_err(|error| ApiError::conflict(format!("run branch has no commits: {error}")))?;
+    let target_branch = run.base_branch.clone();
+    let previous_head = repo
+        .branch_head(&target_branch)
+        .map_err(|error| ApiError::conflict(format!("target branch is missing: {error}")))?;
+    repo.update_ref(&target_branch, &landed_head, &previous_head)
+        .map_err(|error| ApiError::conflict(format!("target branch moved: {error}")))?;
+
+    let landing_dir = state.paths.data_dir.join("landing");
+    std::fs::create_dir_all(&landing_dir)
+        .map_err(|error| ApiError::internal(format!("creating landing dir: {error}")))?;
+    let bundle_path = landing_dir.join(format!("{}.json", run.id));
+    let bundle = json!({
+        "run": run.id,
+        "repo": run.repo,
+        "target_branch": target_branch,
+        "previous_head": previous_head,
+        "landed_head": landed_head,
+        "landed_at": chrono::Utc::now().to_rfc3339(),
+    });
+    std::fs::write(
+        &bundle_path,
+        serde_json::to_vec_pretty(&bundle).unwrap_or_default(),
+    )
+    .map_err(|error| ApiError::internal(format!("writing landing bundle: {error}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&bundle_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    let run = state.store.update_run_state(&run.id, "done")?;
+    Ok(Json(LandingResult {
+        run,
+        target_branch,
+        previous_head,
+        landed_head,
+        bundle: bundle_path.display().to_string(),
+    }))
 }
 
 async fn approve_plan(
@@ -483,6 +547,10 @@ async fn submit_task(
     let changeset = state
         .store
         .create_changeset(&task.id, &base, &head, &summary, &diff_sha256, &files)
+        .map_err(ApiError::from)?;
+    state
+        .store
+        .finish_task_agents(&task.id, "completed")
         .map_err(ApiError::from)?;
 
     Ok((StatusCode::CREATED, Json(changeset)))
@@ -889,6 +957,9 @@ async fn dispatch_inner(
         return Err(ApiError::internal(format!("prompting agent: {error}")));
     }
 
+    state
+        .store
+        .create_agent_session(&task.id, &agent, &session_id, Some(&options.server))?;
     let task = state.store.update_task_state(&task.id, "running")?;
     Ok(DispatchResult {
         task,
@@ -949,7 +1020,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         return Ok(());
     };
     let max = state.config.scheduler.max_concurrent;
-    let active = state.store.count_active_tasks()?;
+    let active = state.store.count_active_agents()?;
     let mut slots = max.saturating_sub(active);
     if slots == 0 {
         return Ok(());
@@ -988,8 +1059,293 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 }
             }
         }
+
+        if state.config.scheduler.auto_review {
+            for task in state.store.list_tasks_by_state(&run.id, "submitted")? {
+                if slots == 0 {
+                    break;
+                }
+                if state.store.has_active_agent(&task.id, "kongchi-reviewer")? {
+                    continue;
+                }
+                let Some(changeset) = state.store.get_changeset(&task.id)? else {
+                    continue;
+                };
+                let reviews_for_head: Vec<_> = state
+                    .store
+                    .list_reviews(&task.id)?
+                    .into_iter()
+                    .filter(|review| review.head_sha == changeset.head_sha)
+                    .collect();
+                let decisive = reviews_for_head
+                    .iter()
+                    .any(|review| review.verdict != "abstain");
+                let abstains = reviews_for_head
+                    .iter()
+                    .filter(|review| review.verdict == "abstain")
+                    .count();
+                if decisive || abstains >= 2 {
+                    continue;
+                }
+                match dispatch_review(state, &task, &changeset, &server, password.clone()).await {
+                    Ok(session_id) => {
+                        slots -= 1;
+                        tracing::info!(
+                            task = %task.id,
+                            session = %session_id,
+                            "scheduler dispatched reviewer"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            task = %task.id,
+                            error = %error.message,
+                            "scheduler review dispatch failed"
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(())
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ReviewerOutput {
+    verdict: String,
+    #[serde(default)]
+    confidence: f64,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    findings: Vec<Finding>,
+}
+
+async fn dispatch_review(
+    state: &AppState,
+    task: &Task,
+    changeset: &ChangeSet,
+    server: &str,
+    password: Option<String>,
+) -> Result<String, ApiError> {
+    let worktree = state
+        .store
+        .get_worktree(&task.id)?
+        .ok_or_else(|| ApiError::conflict(format!("task {} has no worktree", task.id)))?;
+    let run = state
+        .store
+        .get_run(&task.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let diff = repo
+        .diff(std::path::Path::new(&worktree.path), &changeset.base_sha)
+        .map_err(|error| ApiError::internal(format!("reading review diff: {error}")))?;
+    let diff = truncate_text(&diff, 30_000);
+
+    let url = Url::parse(server)
+        .map_err(|error| ApiError::bad_request(format!("invalid server URL: {error}")))?;
+    let endpoint = Endpoint::new(url, password);
+    let client = OpencodeClient::new(&endpoint)
+        .map_err(|error| ApiError::internal(format!("building OpenCode client: {error}")))?;
+
+    let empty_dir = state
+        .paths
+        .data_dir
+        .join("agents")
+        .join(format!("empty-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&empty_dir)
+        .map_err(|error| ApiError::internal(format!("creating reviewer location: {error}")))?;
+
+    let body = json!({
+        "title": format!("review {} — {}", task.id, task.title),
+        "agent": "kongchi-reviewer",
+        "model": parse_model(&state.config.models.reviewer)?,
+        "location": { "directory": empty_dir.to_string_lossy() },
+        "metadata": {
+            "kongchi": {
+                "run": run.id,
+                "task": task.id,
+                "role": "reviewer",
+            }
+        }
+    });
+
+    let created = client
+        .create_session(&body)
+        .await
+        .map_err(|error| ApiError::internal(format!("creating reviewer session: {error}")))?;
+    let Some(session_id) = extract_session_id(&created) else {
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        return Err(ApiError::internal(
+            "OpenCode returned no reviewer session id",
+        ));
+    };
+
+    let workspace = Workspace::open(&worktree.path)
+        .map_err(|error| ApiError::internal(format!("opening review worktree: {error}")))?;
+    if let Some(workspaces) = &state.mcp_workspaces {
+        workspaces.insert(session_id.clone(), workspace).await;
+    }
+    state
+        .store
+        .create_agent_session(&task.id, "kongchi-reviewer", &session_id, Some(server))?;
+
+    let prompt = format!(
+        "You are Kongchi's reviewer. Review the change below blind: do not assume the author's reasoning is correct.\n\nTask: {}\nChange set: {}\nHead SHA: {}\nFiles: {}\n\nDiff (possibly truncated):\n```diff\n{}\n```\n\nUse the Kongchi MCP file tools if you need more context. Do not edit files. Return exactly one JSON object, with no markdown fence, in this shape:\n{{\"verdict\":\"approve|request_changes|block\",\"confidence\":0.0,\"notes\":\"...\",\"findings\":[{{\"severity\":\"blocker|major|minor|nit\",\"file\":\"...\",\"line\":0,\"title\":\"...\",\"detail\":\"...\",\"suggestion\":\"...\"}}]}}",
+        task.title,
+        changeset.summary,
+        changeset.head_sha,
+        changeset.files.join(", "),
+        diff
+    );
+
+    if let Err(error) = client.prompt(&session_id, &prompt).await {
+        let _ = state.store.finish_agent_session(&session_id, "failed");
+        if let Some(workspaces) = &state.mcp_workspaces {
+            workspaces.remove(&session_id).await;
+        }
+        let _ = client.delete_session(&session_id).await;
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        return Err(ApiError::internal(format!("prompting reviewer: {error}")));
+    }
+
+    state.store.update_task_state(&task.id, "reviewing")?;
+    let state_clone = state.clone();
+    let changeset_clone = changeset.clone();
+    let task_id = task.id.clone();
+    let session_id_clone = session_id.clone();
+    let client_clone = client.clone();
+    tokio::spawn(async move {
+        monitor_review(
+            state_clone,
+            client_clone,
+            session_id_clone,
+            task_id,
+            changeset_clone,
+            empty_dir,
+        )
+        .await;
+    });
+
+    Ok(session_id)
+}
+
+async fn monitor_review(
+    state: AppState,
+    client: OpencodeClient,
+    session_id: String,
+    task_id: String,
+    changeset: ChangeSet,
+    empty_dir: std::path::PathBuf,
+) {
+    let _ = client
+        .wait_session(&session_id, Duration::from_secs(900))
+        .await;
+    let messages = client.messages(&session_id).await;
+    let text = messages.ok().and_then(|value| last_assistant_text(&value));
+
+    let review = match text.as_deref().map(parse_review) {
+        Some(Ok(output)) => state.store.create_review(NewReview {
+            task_id: task_id.clone(),
+            head_sha: changeset.head_sha.clone(),
+            reviewer: "kongchi-reviewer".into(),
+            verdict: output.verdict,
+            confidence: output.confidence,
+            notes: output.notes,
+            findings: output.findings,
+        }),
+        Some(Err(error)) => {
+            tracing::warn!(
+                task = %task_id,
+                error = %error,
+                output = %text.as_deref().unwrap_or(""),
+                "reviewer output parse failed"
+            );
+            state.store.create_review(NewReview {
+                task_id: task_id.clone(),
+                head_sha: changeset.head_sha.clone(),
+                reviewer: "kongchi-reviewer".into(),
+                verdict: "abstain".into(),
+                confidence: 0.0,
+                notes: Some(format!("reviewer output was not valid JSON: {error}")),
+                findings: vec![],
+            })
+        }
+        None => state.store.create_review(NewReview {
+            task_id: task_id.clone(),
+            head_sha: changeset.head_sha.clone(),
+            reviewer: "kongchi-reviewer".into(),
+            verdict: "abstain".into(),
+            confidence: 0.0,
+            notes: Some("reviewer produced no assistant text".into()),
+            findings: vec![],
+        }),
+    };
+
+    match review {
+        Ok(review) => {
+            tracing::info!(task = %task_id, verdict = %review.verdict, "review recorded");
+            if review.verdict == "abstain" {
+                // Let the scheduler retry an unparsable review, up to two abstains.
+                let _ = state.store.update_task_state(&task_id, "submitted");
+            }
+        }
+        Err(error) => tracing::warn!(task = %task_id, error = %error, "failed to record review"),
+    }
+
+    let _ = state.store.finish_agent_session(&session_id, "completed");
+    if let Some(workspaces) = &state.mcp_workspaces {
+        workspaces.remove(&session_id).await;
+    }
+    let _ = client.delete_session(&session_id).await;
+    let _ = std::fs::remove_dir_all(&empty_dir);
+}
+
+fn parse_review(text: &str) -> Result<ReviewerOutput, String> {
+    let start = text.find('{').ok_or("no JSON object found")?;
+    let end = text.rfind('}').ok_or("no closing JSON brace found")?;
+    if end < start {
+        return Err("invalid JSON object bounds".into());
+    }
+    serde_json::from_str(&text[start..=end]).map_err(|error| error.to_string())
+}
+
+fn last_assistant_text(messages: &Value) -> Option<String> {
+    let messages = messages
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| messages.as_array())?;
+    let mut last = None;
+    for message in messages {
+        if message.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(content) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        let text = content
+            .iter()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("");
+        if !text.trim().is_empty() {
+            last = Some(text);
+        }
+    }
+    last
+}
+
+fn truncate_text(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_owned();
+    }
+    let mut end = max;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
 }
 
 fn host_settings(config: &KongchiConfig) -> Option<(String, Option<String>)> {

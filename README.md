@@ -121,7 +121,15 @@ architect = "deepseek/deepseek-flash"
 
 The scheduler only dispatches tasks in `ready` state, respects `max_concurrent`, and uses `KONGCHI_OPENCODE_PASSWORD` or `[opencode].password_file`. Default test budgets are $0.25 per task and $2.00 per run.
 
-The shell sandbox and landing handoff are next.
+With `auto_review = true` (the default), a submitted task is reviewed automatically by `kongchi-reviewer`. The reviewer gets the blind change set and must return a JSON verdict; malformed output is retried up to two abstains. Approved tasks can merge into the run branch; final landing is explicit:
+
+```sh
+curl -X POST http://127.0.0.1:8787/api/v1/runs/<run-id>/land
+```
+
+Landing performs a CAS update of the target branch from the run branch and writes a `0600` landing record under `~/.local/share/kongchi/landing/`.
+
+The shell sandbox is next.
 
 ## Build
 

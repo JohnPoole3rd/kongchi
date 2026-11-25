@@ -58,6 +58,21 @@ impl Repo {
         Ok(self.run(&["rev-parse", "HEAD"])?.trim().to_owned())
     }
 
+    pub fn branch_head(&self, branch: &str) -> Result<String> {
+        let reference = format!("refs/heads/{branch}");
+        Ok(self
+            .run(&["rev-parse", "--verify", &reference])?
+            .trim()
+            .to_owned())
+    }
+
+    /// Compare-and-swap a branch ref. Protects against concurrent target moves.
+    pub fn update_ref(&self, branch: &str, new: &str, old: &str) -> Result<()> {
+        let reference = format!("refs/heads/{branch}");
+        self.run(&["update-ref", &reference, new, old])?;
+        Ok(())
+    }
+
     pub fn head_sha_in(&self, worktree: &Path) -> Result<String> {
         Ok(self
             .run_in(worktree, &["rev-parse", "HEAD"])?

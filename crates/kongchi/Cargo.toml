@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+chrono.workspace = true
 clap.workspace = true
 kongchi-core = { path = "../kongchi-core" }
 kongchi-git = { path = "../kongchi-git" }

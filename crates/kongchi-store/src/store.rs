@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    ChangeSet, Evidence, NewEvidence, NewReview, NewRun, NewTask, Review, Run, Task, Worktree,
+    AgentSession, ChangeSet, Evidence, NewEvidence, NewReview, NewRun, NewTask, Review, Run, Task,
+    Worktree,
 };
 
 const SCHEMA: &str = r#"
@@ -104,6 +105,19 @@ CREATE TABLE IF NOT EXISTS reviews (
 );
 
 CREATE INDEX IF NOT EXISTS reviews_task_idx ON reviews(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    session_id TEXT NOT NULL UNIQUE,
+    host TEXT,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    ended_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS agent_sessions_task_idx ON agent_sessions(task_id, role, state);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -257,6 +271,19 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))
     }
 
+    pub fn list_tasks_by_state(&self, run_id: &str, state: &str) -> Result<Vec<Task>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, run_id, title, role, risk, state, priority,
+                    budget_usd, spent_usd, created_at, updated_at
+             FROM tasks WHERE run_id = ?1 AND state = ?2
+             ORDER BY priority DESC, created_at ASC",
+        )?;
+        let rows = statement.query_map(params![run_id, state], map_task)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn ready_tasks(&self, run_id: &str) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
@@ -320,6 +347,83 @@ impl Store {
         )
         .optional()
         .map_err(StoreError::from)
+    }
+
+    pub fn create_agent_session(
+        &self,
+        task_id: &str,
+        role: &str,
+        session_id: &str,
+        host: Option<&str>,
+    ) -> Result<AgentSession> {
+        if self.get_task(task_id)?.is_none() {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        let id = format!("agt_{}", Uuid::new_v4().simple());
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO agent_sessions
+             (id, task_id, role, session_id, host, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6)",
+            params![id, task_id, role, session_id, host, now],
+        )?;
+        drop(conn);
+        self.list_agents(task_id)?
+            .into_iter()
+            .find(|agent| agent.id == id)
+            .ok_or_else(|| StoreError::NotFound(id))
+    }
+
+    pub fn finish_agent_session(&self, session_id: &str, state: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE agent_sessions SET state = ?1, ended_at = ?2 WHERE session_id = ?3",
+            params![state, now(), session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_task_agents(&self, task_id: &str, state: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE agent_sessions SET state = ?1, ended_at = ?2
+             WHERE task_id = ?3 AND state IN ('starting','running')",
+            params![state, now(), task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_active_agent(&self, task_id: &str, role: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_sessions
+             WHERE task_id = ?1 AND role = ?2 AND state IN ('starting','running')",
+            params![task_id, role],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn count_active_agents(&self) -> Result<u32> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_sessions WHERE state IN ('starting','running')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as u32)
+    }
+
+    pub fn list_agents(&self, task_id: &str) -> Result<Vec<AgentSession>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, task_id, role, session_id, host, state, created_at, ended_at
+             FROM agent_sessions WHERE task_id = ?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map(params![task_id], map_agent)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     pub fn create_worktree_record(
@@ -541,6 +645,21 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn update_run_state(&self, id: &str, state: &str) -> Result<Run> {
+        let now = now();
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE runs SET state = ?1, updated_at = ?2 WHERE id = ?3",
+            params![state, now, id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("run {id}")));
+        }
+        self.get_run(id)?
+            .ok_or_else(|| StoreError::NotFound(format!("run {id}")))
+    }
+
     pub fn update_task_state(&self, id: &str, state: &str) -> Result<Task> {
         let now = now();
         let conn = self.lock()?;
@@ -601,6 +720,19 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         spent_usd: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+    })
+}
+
+fn map_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
+    Ok(AgentSession {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        role: row.get(2)?,
+        session_id: row.get(3)?,
+        host: row.get(4)?,
+        state: row.get(5)?,
+        created_at: row.get(6)?,
+        ended_at: row.get(7)?,
     })
 }
 
@@ -785,6 +917,18 @@ mod tests {
         assert_eq!(review.verdict, "approve");
         assert_eq!(store.list_reviews(&task.id).unwrap().len(), 1);
         assert_eq!(store.get_task(&task.id).unwrap().unwrap().state, "approved");
+
+        let agent = store
+            .create_agent_session(&task.id, "reviewer", "ses_test", Some("w0"))
+            .unwrap();
+        assert!(store.has_active_agent(&task.id, "reviewer").unwrap());
+        assert_eq!(store.count_active_agents().unwrap(), 1);
+        assert_eq!(store.list_agents(&task.id).unwrap().len(), 1);
+        store
+            .finish_agent_session(&agent.session_id, "completed")
+            .unwrap();
+        assert!(!store.has_active_agent(&task.id, "reviewer").unwrap());
+        assert_eq!(store.count_active_agents().unwrap(), 0);
     }
 
     #[test]

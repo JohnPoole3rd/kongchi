@@ -87,6 +87,18 @@ fn default_task_budget() -> f64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSession {
+    pub id: String,
+    pub task_id: String,
+    pub role: String,
+    pub session_id: String,
+    pub host: Option<String>,
+    pub state: String,
+    pub created_at: String,
+    pub ended_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evidence {
     pub id: String,
     pub task_id: String,
