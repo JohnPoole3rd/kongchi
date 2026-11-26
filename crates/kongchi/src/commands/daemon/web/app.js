@@ -208,6 +208,13 @@ async function refresh({ silent = false } = {}) {
     state.overview = overview;
     state.autoMerge = Boolean(state.overview.scheduler?.auto_merge);
     state.repos = state.overview.repos || [];
+    const selectedStillExists = state.repos.some((repo) => repo.path === state.repo);
+    if (!selectedStillExists) {
+      state.repo = state.repos[0]?.path || "";
+      setRepoInUrl(state.repo);
+      renderRepoTabs();
+      if (state.repo) return refresh({ silent: true });
+    }
     renderRepoTabs();
     renderHeader();
     if (state.tab !== tab) return;
@@ -277,12 +284,10 @@ function renderHeader() {
 function renderRepoTabs() {
   const bar = $("repo-tabs");
   bar.replaceChildren();
-  bar.append(h("button", {
-    class: `repo-tab${state.repo ? "" : " active"}`,
-    type: "button",
-    text: "All repositories",
-    onclick: () => selectRepo(""),
-  }));
+  if (!state.repos.length) {
+    bar.append(h("p", { class: "sidebar-empty", text: "No repositories yet." }));
+    return;
+  }
   for (const repo of state.repos) {
     bar.append(h("button", {
       class: `repo-tab${state.repo === repo.path ? " active" : ""}`,
@@ -294,12 +299,16 @@ function renderRepoTabs() {
   }
 }
 
-function selectRepo(path) {
-  state.repo = path;
+function setRepoInUrl(path) {
   const url = new URL(location.href);
   if (path) url.searchParams.set("repo", path);
   else url.searchParams.delete("repo");
   history.replaceState(null, "", url);
+}
+
+function selectRepo(path) {
+  state.repo = path;
+  setRepoInUrl(path);
   renderRepoTabs();
   refresh();
 }

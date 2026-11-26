@@ -33,10 +33,11 @@ layer.
   managed live; Repository edits that repo’s `.kongchi/repo.toml`; Advanced
   holds scheduler timing and sandbox limits; broker networking lives under
   Broker clients.
-- **Repository sidebar** — one entry per repository, plus “All repos”.
-  Selecting a repo filters the inbox and overview, scopes the operator, and
-  pre-selects that repo’s settings. The selection is kept in `?repo=` so a
-  reload stays on the same repository.
+- **Repository sidebar** — one entry per repository. A repository is always
+  selected; the first repository is selected automatically. Selecting a repo
+  filters the inbox and overview, scopes the operator, and pre-selects that
+  repo’s settings. The selection is kept in `?repo=` so a reload stays on the
+  same repository.
 
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
 The header shows whether managed OpenCode is ready (it shows
@@ -54,7 +55,7 @@ to the selected repository, with sender/recipient roles and task titles.
 
 The **Operator** top tab opens the operator for the selected repository.
 Each repository has its own `kongchi-operator` session, chat history, and
-workspace. If **All repos** is selected, the tab asks you to choose one.
+workspace. The operator tab always follows the selected repository.
 
 Chat accepts image attachments when the selected model supports vision; images
 are sent to OpenCode as data URLs. **New chat** clears the repository’s
