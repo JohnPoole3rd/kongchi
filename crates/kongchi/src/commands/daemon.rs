@@ -298,6 +298,18 @@ async fn land_run(
     if state.config.scheduler.require_redteam_for_landing {
         redteam_gate(&state, &run)?;
     }
+    let tasks = state.store.list_tasks(&run.id)?;
+    let unfinished = unfinished_tasks(&tasks);
+    if !unfinished.is_empty() {
+        let states: std::collections::BTreeSet<&str> =
+            unfinished.iter().map(|task| task.state.as_str()).collect();
+        return Err(ApiError::conflict(format!(
+            "run {} has {} task(s) not merged ({}); merge or cancel them before landing",
+            run.id,
+            unfinished.len(),
+            states.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
     let run_branch = format!("kongchi/run/{}", run.id);
@@ -1015,9 +1027,12 @@ async fn dispatch_inner(
     task: Task,
     options: DispatchOptions,
 ) -> Result<DispatchResult, ApiError> {
-    if !matches!(task.state.as_str(), "draft" | "ready" | "assigned") {
+    if !matches!(
+        task.state.as_str(),
+        "draft" | "ready" | "assigned" | "changes_requested"
+    ) {
         return Err(ApiError::conflict(format!(
-            "task {} is {}, expected draft, ready, or assigned",
+            "task {} is {}, expected draft, ready, assigned, or changes_requested",
             task.id, task.state
         )));
     }
@@ -1628,10 +1643,10 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         }
 
         if let Some((server, password)) = &host {
-            for task in state.store.ready_tasks(&run.id)? {
-                if slots == 0 {
-                    break;
-                }
+            let tasks = state.store.ready_tasks(&run.id)?;
+            let batch: Vec<_> = tasks.into_iter().take(slots as usize).collect();
+            let mut dispatching = tokio::task::JoinSet::new();
+            for task in batch {
                 let dispatch = role_dispatch(&task, &state.config);
                 let options = DispatchOptions {
                     server: server.clone(),
@@ -1640,20 +1655,82 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     model: Some(dispatch.model),
                     prompt: dispatch.prompt,
                 };
-                match dispatch_inner(state, task.clone(), options).await {
-                    Ok(result) => {
-                        slots -= 1;
+                let state = state.clone();
+                dispatching.spawn(async move {
+                    let result = dispatch_inner(&state, task.clone(), options).await;
+                    (task, result)
+                });
+            }
+            while let Some(joined) = dispatching.join_next().await {
+                match joined {
+                    Ok((task, Ok(result))) => {
+                        slots = slots.saturating_sub(1);
                         tracing::info!(
                             task = %task.id,
                             session = %result.session_id,
                             "scheduler dispatched task"
                         );
                     }
-                    Err(error) => {
+                    Ok((task, Err(error))) => {
                         tracing::warn!(
                             task = %task.id,
                             error = %error.message,
                             "scheduler dispatch failed"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "scheduler dispatch job failed");
+                    }
+                }
+            }
+
+            // Feed review findings back to the implementer instead of leaving
+            // changes_requested tasks dead. Three implementer sessions total
+            // (the first attempt plus two retries) before blocking.
+            for task in state
+                .store
+                .list_tasks_by_state(&run.id, "changes_requested")?
+            {
+                if slots == 0 {
+                    break;
+                }
+                let attempts = state
+                    .store
+                    .list_agents(&task.id)?
+                    .iter()
+                    .filter(|session| session.role == "kongchi-implementer")
+                    .count();
+                if attempts >= 3 {
+                    tracing::warn!(
+                        task = %task.id,
+                        attempts,
+                        "review retries exhausted; blocking task"
+                    );
+                    let _ = state.store.update_task_state(&task.id, "blocked");
+                    continue;
+                }
+                let feedback = review_feedback(state, &task);
+                let options = DispatchOptions {
+                    server: server.clone(),
+                    password: password.clone(),
+                    agent: "kongchi-implementer".into(),
+                    model: Some(state.config.models.implementer.clone()),
+                    prompt: Some(implementer_retry_prompt(&task, feedback.as_deref())),
+                };
+                match dispatch_inner(state, task.clone(), options).await {
+                    Ok(result) => {
+                        slots = slots.saturating_sub(1);
+                        tracing::info!(
+                            task = %task.id,
+                            session = %result.session_id,
+                            "scheduler retried task with review feedback"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            task = %task.id,
+                            error = %error.message,
+                            "scheduler review retry failed"
                         );
                     }
                 }
@@ -1704,8 +1781,21 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     {
                         continue;
                     }
-                    if review_is_settled(&state.store.list_reviews(&task.id)?, &changeset.head_sha)
-                    {
+                    let reviews = state.store.list_reviews(&task.id)?;
+                    if review_is_settled(&reviews, &changeset.head_sha) {
+                        // Two abstains settle the review, but nothing approved
+                        // the change. Without this the task would sit in
+                        // `submitted` forever and never merge or report a
+                        // problem.
+                        if task.state == "submitted"
+                            && !review_is_decisive(&reviews, &changeset.head_sha)
+                        {
+                            tracing::warn!(
+                                task = %task.id,
+                                "reviewer abstained twice; blocking task"
+                            );
+                            let _ = state.store.update_task_state(&task.id, "blocked");
+                        }
                         continue;
                     }
                     match dispatch_review(state, &task, &changeset, server, password.clone()).await
@@ -1862,6 +1952,47 @@ fn run_is_dispatchable(run: &Run) -> bool {
     run.mode != "plan_approval" || run.plan_approved_at.is_some()
 }
 
+fn unfinished_tasks(tasks: &[Task]) -> Vec<&Task> {
+    tasks
+        .iter()
+        .filter(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
+        .collect()
+}
+
+fn review_feedback(state: &AppState, task: &Task) -> Option<String> {
+    let changeset = state.store.get_changeset(&task.id).ok().flatten()?;
+    let reviews = state.store.list_reviews(&task.id).ok()?;
+    let review = reviews.iter().rev().find(|review| {
+        review.head_sha == changeset.head_sha
+            && matches!(review.verdict.as_str(), "request_changes" | "block")
+    })?;
+    let mut text = format!(
+        "Verdict: {}\nNotes: {}",
+        review.verdict,
+        review.notes.as_deref().unwrap_or("(none)")
+    );
+    if !review.findings.is_empty() {
+        text.push_str("\nFindings:\n");
+        if let Ok(findings) = serde_json::to_string_pretty(&review.findings) {
+            text.push_str(&findings);
+        }
+    }
+    Some(text)
+}
+
+fn implementer_retry_prompt(task: &Task, feedback: Option<&str>) -> String {
+    let base = format!(
+        "You are implementing Kongchi task {}: {}.\n\nThe worktree already contains your previous attempt. Use the Kongchi MCP file tools for all reads and edits. Work only inside the task workspace.",
+        task.id, task.title
+    );
+    match feedback {
+        Some(feedback) => format!(
+            "{base}\n\nA reviewer requested changes:\n{feedback}\n\nAddress every actionable finding, keep the change scoped, and reply with a concise summary."
+        ),
+        None => format!("{base}\n\nReply with a concise summary when finished."),
+    }
+}
+
 fn review_is_settled(reviews: &[Review], head_sha: &str) -> bool {
     let for_head: Vec<_> = reviews
         .iter()
@@ -1873,6 +2004,12 @@ fn review_is_settled(reviews: &[Review], head_sha: &str) -> bool {
         .filter(|review| review.verdict == "abstain")
         .count();
     decisive || abstains >= 2
+}
+
+fn review_is_decisive(reviews: &[Review], head_sha: &str) -> bool {
+    reviews
+        .iter()
+        .any(|review| review.head_sha == head_sha && review.verdict != "abstain")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2231,14 +2368,17 @@ async fn dispatch_review(
         .create_agent_session(&task.id, "kongchi-reviewer", &session_id, Some(server))?;
 
     let prompt = format!(
-        "You are Kongchi's reviewer. Review the change below blind: do not assume the author's reasoning is correct.\n\nTask: {}\nChange set: {}\nHead SHA: {}\nFiles: {}\n\nDiff (possibly truncated):\n```diff\n{}\n```\n\nUse the Kongchi MCP file tools if you need more context. Do not edit files. Return exactly one JSON object, with no markdown fence, in this shape:\n{{\"verdict\":\"approve|request_changes|block\",\"confidence\":0.0,\"notes\":\"...\",\"findings\":[{{\"severity\":\"blocker|major|minor|nit\",\"file\":\"...\",\"line\":0,\"title\":\"...\",\"detail\":\"...\",\"suggestion\":\"...\"}}]}}",
+        "You are Kongchi's reviewer. Review the change below blind: do not assume the author's reasoning is correct.\n\nTask: {}\nChange set: {}\nHead SHA: {}\nFiles: {}\n\nDiff (possibly truncated):\n```diff\n{}\n```\n\nDo not call any tools and do not edit files; the diff above is the complete review input. Verify any claimed bug against the exact code shown before blocking. Use verdict \"block\" only for security issues, data loss, or host escape; use \"request_changes\" for correctness, performance, or scope problems. Reply with exactly one JSON object and nothing else, with no prose and no markdown fence, in this shape:\n{{\"verdict\":\"approve|request_changes|block\",\"confidence\":0.0,\"notes\":\"...\",\"findings\":[{{\"severity\":\"blocker|major|minor|nit\",\"file\":\"...\",\"line\":0,\"title\":\"...\",\"detail\":\"...\",\"suggestion\":\"...\"}}]}}",
         task.title,
         changeset.summary,
         changeset.head_sha,
         changeset.files.join(", "),
         diff
     );
-    let prompt = format!("{prompt}{}", unread_message_prompt(state, &task.id));
+    let prompt = format!(
+        "{prompt}{}\n\nReply now with the JSON object only.",
+        unread_message_prompt(state, &task.id)
+    );
 
     if let Err(error) = client.prompt(&session_id, &prompt).await {
         let _ = state.store.finish_agent_session(&session_id, "failed");
@@ -2285,7 +2425,7 @@ async fn monitor_review(
     let run = task
         .as_ref()
         .and_then(|task| state.store.get_run(&task.run_id).ok().flatten());
-    let outcome = match (&task, &run) {
+    let mut outcome = match (&task, &run) {
         (Some(task), Some(run)) => {
             wait_with_budget(
                 &state,
@@ -2309,7 +2449,7 @@ async fn monitor_review(
             WaitOutcome::Completed
         }
     };
-    let text = if outcome == WaitOutcome::Completed {
+    let mut text = if outcome == WaitOutcome::Completed {
         client
             .messages(&session_id)
             .await
@@ -2318,6 +2458,58 @@ async fn monitor_review(
     } else {
         None
     };
+
+    // One corrective turn is much cheaper than a fresh reviewer session and
+    // recovers the common failure where the model narrates instead of
+    // returning the required JSON.
+    let needs_correction = match text.as_deref() {
+        Some(text) => parse_review(text).is_err(),
+        None => true,
+    };
+    if outcome == WaitOutcome::Completed && needs_correction {
+        let cost = client
+            .session(&session_id)
+            .await
+            .ok()
+            .and_then(|value| value.pointer("/data/cost").and_then(Value::as_f64))
+            .unwrap_or(0.0);
+        let correction = "Your previous reply did not contain the required review JSON. Reply with exactly one JSON object and nothing else. Do not call tools.";
+        if client.prompt(&session_id, correction).await.is_ok() {
+            outcome = match (&task, &run) {
+                (Some(task), Some(run)) => {
+                    wait_with_budget(
+                        &state,
+                        &client,
+                        &session_id,
+                        task,
+                        run,
+                        WaitSpec {
+                            timeout: Duration::from_secs(300),
+                            initial_cost: cost,
+                            worktree: None,
+                            max_worktree_bytes: 0,
+                        },
+                    )
+                    .await
+                }
+                _ => {
+                    let _ = client
+                        .wait_session(&session_id, Duration::from_secs(300))
+                        .await;
+                    WaitOutcome::Completed
+                }
+            };
+            text = if outcome == WaitOutcome::Completed {
+                client
+                    .messages(&session_id)
+                    .await
+                    .ok()
+                    .and_then(|value| last_assistant_text(&value))
+            } else {
+                None
+            };
+        }
+    }
 
     let review = if outcome == WaitOutcome::BudgetExceeded {
         state.store.create_review(NewReview {
@@ -2942,6 +3134,18 @@ mod tests {
             &[sample_review("approve", "other")],
             "head"
         ));
+        assert!(review_is_decisive(
+            &[sample_review("approve", "head")],
+            "head"
+        ));
+        assert!(!review_is_decisive(
+            &[sample_review("abstain", "head")],
+            "head"
+        ));
+        assert!(!review_is_decisive(
+            &[sample_review("approve", "other")],
+            "head"
+        ));
     }
 
     #[test]
@@ -3332,5 +3536,135 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "scheduler tick took {elapsed:?}"
         );
+    }
+
+    fn prepare_changes_requested(state: &AppState, title: &str) -> Task {
+        let run = state
+            .store
+            .create_run(NewRun::new("retry run", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: title.into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("kongchi-retry-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("retry worktree");
+        state
+            .store
+            .create_worktree_record(&task.id, &dir.to_string_lossy(), "branch", Some("base"))
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+        state
+            .store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head",
+                "initial",
+                "hash",
+                &["src/game.js".into()],
+            )
+            .unwrap();
+        state
+            .store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: "head".into(),
+                reviewer: "kongchi-reviewer".into(),
+                verdict: "request_changes".into(),
+                confidence: 1.0,
+                notes: Some("Fix the units".into()),
+                findings: vec![],
+            })
+            .unwrap();
+        task
+    }
+
+    #[tokio::test]
+    async fn scheduler_retries_changes_requested_with_review_feedback() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 1);
+        let task = prepare_changes_requested(&state, "retry me");
+
+        scheduler_tick(&state).await.expect("retry tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "running");
+        assert_eq!(*mock.sessions.lock().unwrap(), 1);
+        let roles: Vec<String> = state
+            .store
+            .list_agents(&task.id)
+            .unwrap()
+            .into_iter()
+            .map(|session| session.role)
+            .collect();
+        assert_eq!(roles, vec!["kongchi-implementer"]);
+    }
+
+    #[tokio::test]
+    async fn scheduler_blocks_after_three_implementer_attempts() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 10);
+        let task = prepare_changes_requested(&state, "no more retries");
+        for session in ["ses_attempt_1", "ses_attempt_2", "ses_attempt_3"] {
+            state
+                .store
+                .create_agent_session(&task.id, "kongchi-implementer", session, Some(&host))
+                .unwrap();
+        }
+
+        scheduler_tick(&state).await.expect("retry tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "blocked");
+        assert_eq!(*mock.sessions.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn landing_requires_merged_or_cancelled_tasks() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("landing guard", "/repo"))
+            .unwrap();
+        let task = |title: &str| {
+            state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 50,
+                    budget_usd: 1.0,
+                })
+                .unwrap()
+        };
+        let merged = task("merged task");
+        state.store.update_task_state(&merged.id, "merged").unwrap();
+        let cancelled = task("cancelled task");
+        state
+            .store
+            .update_task_state(&cancelled.id, "cancelled")
+            .unwrap();
+        let submitted = task("submitted task");
+        state
+            .store
+            .update_task_state(&submitted.id, "submitted")
+            .unwrap();
+
+        let tasks = state.store.list_tasks(&run.id).unwrap();
+        let unfinished = unfinished_tasks(&tasks);
+        assert_eq!(unfinished.len(), 1);
+        assert_eq!(unfinished[0].id, submitted.id);
     }
 }

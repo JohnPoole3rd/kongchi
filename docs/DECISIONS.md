@@ -8,17 +8,18 @@ Status of the product and architecture decisions discussed for Kongchi.
 | --- | --- | --- |
 | 1 | **NixOS-only sandbox** | The launcher keeps the `/nix/store` system view and rejects non-NixOS hosts. The generic-rootfs item is deferred, not abandoned; see `docs/FUTURE.md`. |
 | 2 | **Local credential broker inside Kongchi** | The broker is part of Kongchi, not a separate service. v1 token vending is implemented; an API proxy remains a future option. See below. |
-| 3 | **Auto-merge into the run branch, manual land** | Approved tasks are merged into the run branch by the scheduler. Landing the run branch onto the target branch stays an explicit human/operator action. |
+| 3 | **Auto-merge into the run branch, manual land** | Approved tasks are merged into the run branch by the scheduler. Landing the run branch onto the target branch stays an explicit human/operator action, and is refused while any task is not `merged` or `cancelled`. |
 | 4 | **Budget is a hard block** | A task or run that exceeds its budget is stopped and marked blocked. No automatic override. |
 | 5 | **Red-team cadence** | Reviewing agents can request a red-team run when they see fit; landing also requires a completed red-team task by default, queuing one if missing. |
 | 6 | **Denylist is the seccomp default** | The denylist remains the chosen default. The allowlist stays opt-in/experimental and is not on the path to becoming the default without a new decision. |
 | 7 | **Resource limits** | Best-effort rlimits and cgroups are accepted for now. Cgroup v2 memory/pids/CPU limits, `memory.oom.group`, and `cgroup.kill` are implemented but optional: they degrade to rlimits when controllers are not delegated, and Kongchi never runs as root. Disk quota and cgroup delegation are not blocking. |
 | 8 | **Remove unused verifier/integrator agents** | Verification stays controller-run (the `kongchi` daemon, not an agent); landing stays explicit. The verifier and integrator agents were removed from the generated host config. |
-| 9 | **Concurrency** | The scheduler default stays 8. A 60-task run against the Orbit Dodge clone reached **60 concurrent agent sessions** (held ~50 s), all 60 submitted in 163 s with 0 errors, ~$0.075 model spend, and ~1.45 GB host RSS on a 24 GB machine. Short tasks peak lower (16) because dispatch is sequential (~1.1 s/task). Raise `max_concurrent` per host after measuring that host. See `docs/CONCURRENCY.md`. |
+| 9 | **Concurrency** | The scheduler default stays 8. A 60-task run against the Orbit Dodge clone reached **60 concurrent agent sessions** (held ~50 s), all 60 submitted in 163 s with 0 errors, ~$0.075 model spend, and ~1.45 GB host RSS on a 24 GB machine. That measurement predated parallel dispatch; `ready` tasks are now dispatched in parallel up to `max_concurrent`. Raise `max_concurrent` per host after measuring that host. See `docs/CONCURRENCY.md`. |
 | 10 | **License** | GPL-3.0-or-later. Already set in `Cargo.toml` and `LICENSE`. |
 | 11 | **Data retention** | Keep local run/task/evidence/review/message records and landing records indefinitely by default. Do not auto-delete. Add an explicit `kongchi prune` later if privacy requirements demand it. Secrets are never stored by Kongchi; auth exports are deleted after import. |
 | 12 | **Single machine for now** | No multi-machine deployment is planned. The broker defaults to loopback HTTP; TLS, mTLS, and Unix-socket transport stay built in but unused. Revisiting this needs a new decision. |
 | 13 | **Restart recovery** | On startup the daemon reconciles `starting`/`running` agent sessions: reattach to live implementer and reviewer sessions, stop orphaned sessions for tasks that moved on, and mark tasks blocked when the host session is gone. |
+| 14 | **Review recovery** | A reviewer reply that is not valid JSON gets one corrective turn in the same session. A `request_changes` verdict re-dispatches the implementer with the review notes and findings, up to three implementer sessions total, then blocks. `block` is reserved for security, data loss, or host escape; other defects use `request_changes`. |
 
 ## Landing and controller notes
 

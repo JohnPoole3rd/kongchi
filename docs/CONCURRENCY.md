@@ -34,6 +34,10 @@ Dispatch is sequential at roughly **1.1 s per task** (worktree creation,
 session creation, prompt). These tasks finished in ~15–20 s, so the queue
 drained faster than it filled.
 
+> The scheduler now dispatches up to `max_concurrent` ready tasks in parallel,
+> so this ramp is historical. The numbers below are the pre-change baseline;
+> re-measure on the target host before raising the default.
+
 ### Sustained tasks (append a line + `sleep 100`)
 
 | Metric | Value |
@@ -77,8 +81,7 @@ Total spend for pilot + both runs: about **$0.16** for 122 sessions.
 - The scheduler enforces `max_concurrent` exactly.
 - For short tasks the practical concurrency is limited by the sequential
   dispatch ramp, not by the session limit. Real coding tasks last minutes, so
-  30–60 overlap naturally; if faster ramp-up is needed, dispatch can be
-  parallelized.
+  30–60 overlap naturally; dispatch is now parallel to remove that ramp.
 - The broker handled the concurrent request burst without errors.
 - The default remains 8; raise `max_concurrent` per host after measuring that
   host, keeping task and run budgets in place.
