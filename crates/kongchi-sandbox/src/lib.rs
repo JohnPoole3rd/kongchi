@@ -69,6 +69,68 @@ impl Default for CgroupLimits {
     }
 }
 
+/// Sizes for the writable tmpfs mounts inside the sandbox. These bound how much
+/// RAM-backed scratch space one command can consume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SandboxSizes {
+    pub rootfs_mb: u64,
+    pub tmp_mb: u64,
+    pub home_mb: u64,
+    pub dev_mb: u64,
+    pub shm_mb: u64,
+}
+
+impl Default for SandboxSizes {
+    fn default() -> Self {
+        Self {
+            rootfs_mb: 2048,
+            tmp_mb: 256,
+            home_mb: 256,
+            dev_mb: 64,
+            shm_mb: 64,
+        }
+    }
+}
+
+impl SandboxSizes {
+    pub const ENV_ROOTFS: &'static str = "KONGCHI_SANDBOX_ROOTFS_MB";
+    pub const ENV_TMP: &'static str = "KONGCHI_SANDBOX_TMP_MB";
+    pub const ENV_HOME: &'static str = "KONGCHI_SANDBOX_HOME_MB";
+    pub const ENV_DEV: &'static str = "KONGCHI_SANDBOX_DEV_MB";
+    pub const ENV_SHM: &'static str = "KONGCHI_SANDBOX_SHM_MB";
+
+    /// Read sizes from the launcher environment, clamping to sane bounds. The
+    /// launcher is invoked with these variables by the daemon and MCP server.
+    pub fn from_env() -> Self {
+        fn read(name: &str, default: u64, minimum: u64) -> u64 {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|value| value.clamp(minimum, 65_536))
+                .unwrap_or(default)
+        }
+        let defaults = Self::default();
+        Self {
+            rootfs_mb: read(Self::ENV_ROOTFS, defaults.rootfs_mb, 64),
+            tmp_mb: read(Self::ENV_TMP, defaults.tmp_mb, 8),
+            home_mb: read(Self::ENV_HOME, defaults.home_mb, 8),
+            dev_mb: read(Self::ENV_DEV, defaults.dev_mb, 8),
+            shm_mb: read(Self::ENV_SHM, defaults.shm_mb, 8),
+        }
+    }
+
+    /// Environment pairs for `Command::envs` at every launcher call site.
+    pub fn env_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            (Self::ENV_ROOTFS, self.rootfs_mb.to_string()),
+            (Self::ENV_TMP, self.tmp_mb.to_string()),
+            (Self::ENV_HOME, self.home_mb.to_string()),
+            (Self::ENV_DEV, self.dev_mb.to_string()),
+            (Self::ENV_SHM, self.shm_mb.to_string()),
+        ]
+    }
+}
+
 impl CgroupLimits {
     /// Limits disabled; the launcher uses rlimits only.
     pub fn disabled() -> Self {
@@ -228,6 +290,21 @@ fn cgroup_limit_probe(_limits: &CgroupLimits) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_size_env_pairs_are_complete() {
+        let sizes = SandboxSizes {
+            rootfs_mb: 100,
+            tmp_mb: 9,
+            home_mb: 10,
+            dev_mb: 11,
+            shm_mb: 12,
+        };
+        let pairs = sizes.env_pairs();
+        assert_eq!(pairs.len(), 5);
+        assert!(pairs.contains(&(SandboxSizes::ENV_TMP, "9".to_string())));
+        assert!(pairs.contains(&(SandboxSizes::ENV_DEV, "11".to_string())));
+    }
 
     #[test]
     fn cgroup_limit_args_round_trip() {

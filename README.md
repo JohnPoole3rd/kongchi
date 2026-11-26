@@ -332,6 +332,12 @@ cgroup_memory_max_bytes = 2147483648
 cgroup_pids_max = 256
 cgroup_cpu_quota_us = 200000
 cgroup_cpu_period_us = 100000
+# Writable tmpfs sizes in MiB. Lower these to bound aggregate memory use.
+tmpfs_root_mb = 2048
+tmpfs_tmp_mb = 256
+tmpfs_home_mb = 256
+tmpfs_dev_mb = 64
+tmpfs_shm_mb = 64
 # Only for a dedicated, delegated cgroup: move its members into manager/ so
 # controllers can be enabled. Do not enable this in a shared shell session.
 cgroup_manager = false

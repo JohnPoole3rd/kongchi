@@ -152,6 +152,16 @@ pub struct SandboxConfig {
     pub cgroup_cpu_quota_us: u64,
     /// CPU period in microseconds. `0` disables CPU.
     pub cgroup_cpu_period_us: u64,
+    /// Size of the writable root tmpfs. Most of the root is read-only links.
+    pub tmpfs_root_mb: u64,
+    /// Size of the sandbox `/tmp`.
+    pub tmpfs_tmp_mb: u64,
+    /// Size of the sandbox `/home/agent`.
+    pub tmpfs_home_mb: u64,
+    /// Size of the sandbox `/dev`.
+    pub tmpfs_dev_mb: u64,
+    /// Size of the sandbox `/dev/shm`.
+    pub tmpfs_shm_mb: u64,
 }
 
 impl Default for SandboxConfig {
@@ -169,6 +179,11 @@ impl Default for SandboxConfig {
             cgroup_pids_max: 256,
             cgroup_cpu_quota_us: 200_000,
             cgroup_cpu_period_us: 100_000,
+            tmpfs_root_mb: 2048,
+            tmpfs_tmp_mb: 256,
+            tmpfs_home_mb: 256,
+            tmpfs_dev_mb: 64,
+            tmpfs_shm_mb: 64,
         }
     }
 }

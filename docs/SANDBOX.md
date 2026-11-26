@@ -63,6 +63,11 @@ cgroup_pids_max = 256
 cgroup_cpu_quota_us = 200000
 cgroup_cpu_period_us = 100000
 cgroup_manager = false
+tmpfs_root_mb = 2048
+tmpfs_tmp_mb = 256
+tmpfs_home_mb = 256
+tmpfs_dev_mb = 64
+tmpfs_shm_mb = 64
 ```
 
 - `memory.max` bounds the task's memory (including its tmpfs pages), and
@@ -71,6 +76,9 @@ cgroup_manager = false
 - `pids.max` is the reliable fork-bomb control; `RLIMIT_NPROC` is unreliable
   inside a user namespace.
 - `cpu.max` stops one task from starving the others.
+- `tmpfs_*_mb` set the writable scratch sizes. They are the backstop when
+  cgroups are unavailable: a single sandbox cannot grow scratch beyond their
+  sum, and aggregate use is bounded by `max_concurrent × sum`.
 - On timeout or error the launcher writes `cgroup.kill`, which also reaches a
   double-forked/`setsid` process that left the process group.
 
@@ -218,14 +226,16 @@ turn newly discovered vectors into additional cases in `tests/red_team.rs`.
   denies device-node creation in the unprivileged user namespace. Bind-mounting
   the host devices looks promising but fails in practice: opening a bound
   device with `O_CREAT` (used by shell redirection) is denied on a
-  user-namespace-owned tmpfs. `/dev` is capped at 64 MB, so writes to
-  `/dev/null` consume that tmpfs instead of being discarded.
+  user-namespace-owned tmpfs. `/dev` is capped (`tmpfs_dev_mb`, default 64 MB),
+  so writes to `/dev/null` consume that tmpfs instead of being discarded.
 - Resource limits use rlimits unless cgroup controllers are delegated. Memory
   and CPU are not hard-capped per run on a host without delegation. The
-  writable tmpfs mounts are individually bounded (`/tmp` 256 MB,
-  `/home/agent` 256 MB, `/dev` and `/dev/shm` 64 MB each), so a single
-  sandbox cannot grow them without bound; aggregate use is
-  `max_concurrent × roughly 640 MB` in the worst case.
+  writable tmpfs mounts are individually bounded and configurable
+  (`tmpfs_tmp_mb`, `tmpfs_home_mb`, `tmpfs_dev_mb`, `tmpfs_shm_mb`; defaults
+  256/256/64/64 MB). A single sandbox is therefore bounded at roughly 640 MB
+  of scratch; aggregate use scales with `max_concurrent`, and tmpfs pages live
+  in RAM/swap. The red-team suite asserts that a configured 8 MB cap produces
+  `ENOSPC` rather than unbounded growth.
 - The kernel is shared. Seccomp and Landlock remove many surfaces, but they are
   not a virtual machine boundary. Side channels and kernel 0-days remain.
 - PID-namespace init has special signal semantics; killing PID 1 from inside

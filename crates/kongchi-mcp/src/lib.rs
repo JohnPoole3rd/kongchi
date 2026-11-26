@@ -9,7 +9,7 @@ pub mod messaging;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use kongchi_sandbox::CgroupLimits;
+use kongchi_sandbox::{CgroupLimits, SandboxSizes};
 use kongchi_store::Store;
 use kongchi_tools::Workspace;
 use messaging::Messaging;
@@ -71,6 +71,7 @@ pub struct KongchiMcp {
     sandbox_binary: std::path::PathBuf,
     shell_timeout_secs: u64,
     cgroup_limits: CgroupLimits,
+    sandbox_sizes: SandboxSizes,
     messaging: Option<Arc<Messaging>>,
 }
 
@@ -83,6 +84,7 @@ impl KongchiMcp {
             sandbox_binary: default_sandbox_binary(),
             shell_timeout_secs: 300,
             cgroup_limits: CgroupLimits::default(),
+            sandbox_sizes: SandboxSizes::default(),
             messaging: None,
         }
     }
@@ -95,6 +97,7 @@ impl KongchiMcp {
             sandbox_binary: default_sandbox_binary(),
             shell_timeout_secs: 300,
             cgroup_limits: CgroupLimits::default(),
+            sandbox_sizes: SandboxSizes::default(),
             messaging: None,
         }
     }
@@ -108,6 +111,7 @@ impl KongchiMcp {
             sandbox_binary: default_sandbox_binary(),
             shell_timeout_secs: 300,
             cgroup_limits: CgroupLimits::default(),
+            sandbox_sizes: SandboxSizes::default(),
             messaging: None,
         }
     }
@@ -132,6 +136,12 @@ impl KongchiMcp {
     /// Apply the daemon's cgroup limits to sandboxed commands.
     pub fn with_cgroup_limits(mut self, limits: CgroupLimits) -> Self {
         self.cgroup_limits = limits;
+        self
+    }
+
+    /// Apply the daemon's tmpfs size limits to sandboxed commands.
+    pub fn with_sandbox_sizes(mut self, sizes: SandboxSizes) -> Self {
+        self.sandbox_sizes = sizes;
         self
     }
 
@@ -450,6 +460,7 @@ impl KongchiMcp {
             .arg("--timeout")
             .arg(timeout_secs.to_string())
             .args(self.cgroup_limits.args())
+            .envs(self.sandbox_sizes.env_pairs())
             .arg("--")
             .arg("/bin/sh")
             .arg("-lc")

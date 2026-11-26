@@ -30,3 +30,15 @@ pub(crate) fn sandbox_limits(config: &KongchiConfig) -> CgroupLimits {
         cpu_period_us: sandbox.cgroup_cpu_period_us,
     }
 }
+
+/// Translate the tmpfs size configuration for the sandbox launcher.
+pub(crate) fn sandbox_sizes(config: &KongchiConfig) -> kongchi_sandbox::SandboxSizes {
+    let sandbox = &config.sandbox;
+    kongchi_sandbox::SandboxSizes {
+        rootfs_mb: sandbox.tmpfs_root_mb,
+        tmp_mb: sandbox.tmpfs_tmp_mb,
+        home_mb: sandbox.tmpfs_home_mb,
+        dev_mb: sandbox.tmpfs_dev_mb,
+        shm_mb: sandbox.tmpfs_shm_mb,
+    }
+}

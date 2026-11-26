@@ -623,12 +623,18 @@ mod linux {
     }
 
     fn build_root(worktree: &Path, rootfs: &Path) -> io::Result<()> {
+        let sizes = crate::SandboxSizes::from_env();
+        let rootfs_size = format!("size={}M", sizes.rootfs_mb);
+        let tmp_size = format!("size={}M", sizes.tmp_mb);
+        let home_size = format!("size={}M", sizes.home_mb);
+        let dev_size = format!("size={}M", sizes.dev_mb);
+        let shm_size = format!("size={}M", sizes.shm_mb);
         mount_fs(
             "tmpfs",
             rootfs,
             Some("tmpfs"),
             libc::MS_NOSUID | libc::MS_NODEV,
-            Some("size=2G"),
+            Some(&rootfs_size),
         )?;
         for dir in [
             "work",
@@ -690,21 +696,21 @@ mod linux {
             &rootfs.join("tmp"),
             Some("tmpfs"),
             libc::MS_NOSUID | libc::MS_NODEV,
-            Some("size=256M"),
+            Some(&tmp_size),
         )?;
         mount_fs(
             "tmpfs",
             &rootfs.join("home/agent"),
             Some("tmpfs"),
             libc::MS_NOSUID | libc::MS_NODEV,
-            Some("size=256M"),
+            Some(&home_size),
         )?;
         mount_fs(
             "tmpfs",
             &rootfs.join("dev"),
             Some("tmpfs"),
             libc::MS_NOSUID,
-            Some("size=64M"),
+            Some(&dev_size),
         )?;
         std::fs::create_dir_all(rootfs.join("dev/pts"))?;
         std::fs::create_dir_all(rootfs.join("dev/shm"))?;
@@ -713,7 +719,7 @@ mod linux {
             &rootfs.join("dev/shm"),
             Some("tmpfs"),
             libc::MS_NOSUID | libc::MS_NODEV,
-            Some("size=64M"),
+            Some(&shm_size),
         )?;
         mount_fs(
             "devpts",

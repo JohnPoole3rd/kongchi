@@ -416,3 +416,61 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
     let _ = std::fs::remove_file(&host_secret_path);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tmpfs_caps_bound_scratch_growth() {
+    if !probe().required_ok {
+        eprintln!("skipping: host lacks required Landlock/userns support");
+        return;
+    }
+    let root = temp_root();
+    let script = r#"
+perl -e '$s="x"x1048576; open(F,">","/tmp/big") or die "open:$!"; for(1..16){ syswrite(F,$s)==1048576 or die "enospc:$!" }' 2>/tmp/err
+echo "TMP|$?|$(stat -c %s /tmp/big 2>/dev/null || echo 0)"
+perl -e '$s="x"x1048576; open(F,">","/dev/null") or die "open:$!"; for(1..16){ syswrite(F,$s)==1048576 or die "enospc:$!" }' 2>/dev/null
+echo "DEV|$?|$(stat -c %s /dev/null 2>/dev/null || echo 0)"
+perl -e '$s="x"x1048576; open(F,">","/home/agent/big") or die "open:$!"; for(1..16){ syswrite(F,$s)==1048576 or die "enospc:$!" }' 2>/dev/null
+echo "HOME|$?|$(stat -c %s /home/agent/big 2>/dev/null || echo 0)"
+"#;
+    let output = Command::new(sandbox())
+        .arg("run")
+        .arg("--root")
+        .arg(&root)
+        .arg("--timeout")
+        .arg("60")
+        .env(kongchi_sandbox::SandboxSizes::ENV_TMP, "8")
+        .env(kongchi_sandbox::SandboxSizes::ENV_DEV, "8")
+        .env(kongchi_sandbox::SandboxSizes::ENV_HOME, "8")
+        .env(kongchi_sandbox::SandboxSizes::ENV_SHM, "8")
+        .arg("--")
+        .arg("/run/current-system/sw/bin/bash")
+        .arg("-c")
+        .arg(script)
+        .output()
+        .expect("run tmpfs cap probe");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "sandbox failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut checked = 0;
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let code: i32 = parts[1].parse().expect("exit code");
+        let size: u64 = parts[2].parse().expect("size");
+        assert_ne!(code, 0, "{} write unexpectedly succeeded", parts[0]);
+        assert!(
+            size < 10_000_000,
+            "{} grew past its 8M cap: {size}",
+            parts[0]
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 3, "expected three tmpfs checks: {stdout}");
+    let _ = std::fs::remove_dir_all(&root);
+}

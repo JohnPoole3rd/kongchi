@@ -158,6 +158,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         let default_workspace = mcp.default_workspace.clone();
         let sandbox = state.config.sandbox.clone();
         let cgroup_limits = super::sandbox_limits(&state.config);
+        let sandbox_sizes = super::sandbox_sizes(&state.config);
         let messaging_store = store.clone();
         let service = StreamableHttpService::new(
             move || {
@@ -169,6 +170,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
                 };
                 Ok(server
                     .with_cgroup_limits(cgroup_limits)
+                    .with_sandbox_sizes(sandbox_sizes)
                     .with_messaging(messaging_store.clone()))
             },
             LocalSessionManager::default().into(),
@@ -1955,6 +1957,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             .arg("--timeout")
             .arg(timeout.to_string())
             .args(limits.args())
+            .envs(super::sandbox_sizes(&state.config).env_pairs())
             .arg("--")
             .arg("/bin/sh")
             .arg("-lc")
