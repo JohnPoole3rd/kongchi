@@ -6,12 +6,14 @@
 //! credential or OAuth access token, and forwards the request. Responses,
 //! including SSE streams, are streamed back unchanged.
 //!
-//! Legacy lease endpoints remain for `kongchi host config --broker-lease`.
+//! This is the only supported path for hosts to reach a model provider. There
+//! is no token-vending lease mode; the sole exception is the developer-only
+//! `kongchi host config --auth-from-default` fallback.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{rand_core::RngCore, Aead, OsRng};
@@ -25,7 +27,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use kongchi_core::{BrokerConfig, Paths};
@@ -104,8 +106,23 @@ fn default_true() -> bool {
     true
 }
 
+fn validate_host_name(name: &str) -> anyhow::Result<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 64 {
+        bail!("host name must be 1-64 characters");
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        bail!("host name may only contain letters, digits, '.', '_', and '-'");
+    }
+    Ok(name)
+}
+
 #[derive(Debug, Deserialize)]
 struct HostsFile {
+    #[serde(default)]
     hosts: Vec<HostEntry>,
 }
 
@@ -125,8 +142,9 @@ impl HostTable {
         let mut entries = HashMap::new();
         let mut tokens = HashMap::new();
         for entry in file.hosts {
-            if entry.name.trim().is_empty() || entry.token.trim().is_empty() {
-                bail!("host entries need a non-empty name and token");
+            validate_host_name(&entry.name)?;
+            if entry.token.trim().is_empty() {
+                bail!("host entries need a non-empty token");
             }
             if entries.contains_key(&entry.name) {
                 bail!("duplicate broker host name {}", entry.name);
@@ -136,9 +154,6 @@ impl HostTable {
             }
             tokens.insert(entry.token.clone(), entry.name.clone());
             entries.insert(entry.name.clone(), entry);
-        }
-        if entries.is_empty() {
-            bail!("{} contains no hosts", path.display());
         }
         Ok(Self {
             entries,
@@ -167,42 +182,83 @@ impl HostTable {
             .is_some_and(|host| host.admin)
     }
 
-    fn persist(&self) -> anyhow::Result<()> {
-        let mut entries: Vec<_> = self.entries.values().cloned().collect();
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        write_secret_json(&self.file, &json!({ "hosts": entries }), self.key.as_ref())
+    fn persist_entries(&self, entries: &HashMap<String, HostEntry>) -> anyhow::Result<()> {
+        let mut values: Vec<_> = entries.values().cloned().collect();
+        values.sort_by(|a, b| a.name.cmp(&b.name));
+        write_secret_json(&self.file, &json!({ "hosts": values }), self.key.as_ref())
+    }
+
+    fn commit(&mut self, next: HashMap<String, HostEntry>) -> anyhow::Result<()> {
+        self.persist_entries(&next)?;
+        self.tokens = next
+            .iter()
+            .map(|(name, entry)| (entry.token.clone(), name.clone()))
+            .collect();
+        self.entries = next;
+        Ok(())
     }
 
     fn set_enabled(&mut self, name: &str, enabled: bool) -> anyhow::Result<()> {
-        let entry = self
-            .entries
+        let mut next = self.entries.clone();
+        let entry = next
             .get_mut(name)
             .with_context(|| format!("host {name} not found"))?;
         entry.enabled = enabled;
-        self.persist()
+        self.commit(next)
     }
 
     fn rotate(&mut self, name: &str) -> anyhow::Result<String> {
-        let entry = self
-            .entries
+        let mut next = self.entries.clone();
+        let entry = next
             .get_mut(name)
             .with_context(|| format!("host {name} not found"))?;
-        let old = entry.token.clone();
         let token = Uuid::new_v4().simple().to_string();
         entry.token = token.clone();
-        self.tokens.remove(&old);
-        self.tokens.insert(token.clone(), name.to_owned());
-        self.persist()?;
+        self.commit(next)?;
         Ok(token)
     }
 
     fn set_providers(&mut self, name: &str, providers: Vec<String>) -> anyhow::Result<()> {
-        let entry = self
-            .entries
+        let mut next = self.entries.clone();
+        let entry = next
             .get_mut(name)
             .with_context(|| format!("host {name} not found"))?;
         entry.providers = Some(providers);
-        self.persist()
+        self.commit(next)
+    }
+
+    fn create(
+        &mut self,
+        name: &str,
+        providers: Option<Vec<String>>,
+        models: Option<Vec<String>>,
+    ) -> anyhow::Result<String> {
+        let name = validate_host_name(name)?;
+        if self.entries.contains_key(name) {
+            bail!("host {name} already exists");
+        }
+        let mut next = self.entries.clone();
+        let token = Uuid::new_v4().simple().to_string();
+        next.insert(
+            name.to_owned(),
+            HostEntry {
+                name: name.to_owned(),
+                token: token.clone(),
+                enabled: true,
+                providers,
+                models,
+                admin: false,
+            },
+        );
+        self.commit(next)?;
+        Ok(token)
+    }
+
+    fn remove(&mut self, name: &str) -> anyhow::Result<()> {
+        let mut next = self.entries.clone();
+        next.remove(name)
+            .with_context(|| format!("host {name} not found"))?;
+        self.commit(next)
     }
 
     fn public_hosts(&self) -> Vec<Value> {
@@ -236,54 +292,71 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ProvidersFile {
+    #[serde(default)]
     providers: HashMap<String, ProviderConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct ProviderConfig {
-    upstream: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub upstream: String,
     #[serde(default = "default_auth_style")]
-    auth: String,
+    pub auth: String,
     #[serde(default)]
-    credential: Option<String>,
+    pub credential: Option<String>,
     #[serde(default)]
-    oauth: Option<OAuthConfig>,
+    pub oauth: Option<OAuthConfig>,
     #[serde(default)]
-    models: Option<Vec<String>>,
+    pub models: Option<Vec<String>>,
     /// OpenAI Codex originator header. Defaults to `codex_cli_rs`.
     #[serde(default)]
-    originator: Option<String>,
+    pub originator: Option<String>,
 }
 
 fn default_auth_style() -> String {
     "bearer".into()
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct OAuthConfig {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthConfig {
     #[serde(default)]
-    token_url: String,
+    pub token_url: String,
     #[serde(default)]
-    client_id: String,
+    pub client_id: String,
     #[serde(default)]
-    client_secret: String,
+    pub client_secret: String,
     #[serde(default)]
-    refresh_token: String,
+    pub refresh_token: String,
     #[serde(default)]
-    access_token: Option<String>,
+    pub access_token: Option<String>,
     #[serde(default)]
-    expires_at: Option<i64>,
+    pub expires_at: Option<i64>,
     #[serde(default)]
-    scope: Option<String>,
+    pub scope: Option<String>,
     #[serde(default = "default_oauth_style")]
-    auth_style: String,
+    pub auth_style: String,
     /// Optional account/tenant ID for providers that need it.
     #[serde(default)]
-    account_id: Option<String>,
+    pub account_id: Option<String>,
 }
 
 fn default_oauth_style() -> String {
     "body".into()
+}
+
+impl Default for OAuthConfig {
+    fn default() -> Self {
+        Self {
+            token_url: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            refresh_token: String::new(),
+            access_token: None,
+            expires_at: None,
+            scope: None,
+            auth_style: "body".into(),
+            account_id: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -299,6 +372,9 @@ struct TokenState {
     /// Unix epoch seconds.
     #[serde(default)]
     expires_at: Option<i64>,
+    /// Fingerprint of the provider config this token was refreshed for.
+    #[serde(default)]
+    fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -327,7 +403,9 @@ pub struct BrokerState {
 struct BrokerInner {
     store: Arc<Store>,
     hosts: Mutex<HostTable>,
-    providers: HashMap<String, ProviderConfig>,
+    providers: RwLock<HashMap<String, ProviderConfig>>,
+    providers_file: PathBuf,
+    providers_write: Mutex<()>,
     oauth: Mutex<HashMap<String, TokenState>>,
     oauth_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     oauth_persist: Mutex<()>,
@@ -336,28 +414,9 @@ struct BrokerInner {
     rate_limit: u32,
     provider_limits: HashMap<String, u32>,
     key: Option<SecretKey>,
-    lease_credentials: Option<Value>,
-    lease_secs: u64,
     admin_token: Option<String>,
     public_url: String,
     client: reqwest::Client,
-}
-
-/// Read a broker JSON file, decrypting it when a key file is configured.
-pub(crate) fn read_broker_json(path: &Path, key_file: Option<&Path>) -> anyhow::Result<Value> {
-    let key = key_file.map(load_key).transpose()?;
-    read_secret_json(path, key.as_ref())
-}
-
-/// Write a broker JSON file atomically with `0600` permissions, encrypting it
-/// when a key file is configured.
-pub(crate) fn write_broker_json(
-    path: &Path,
-    key_file: Option<&Path>,
-    value: &Value,
-) -> anyhow::Result<()> {
-    let key = key_file.map(load_key).transpose()?;
-    write_secret_json(path, value, key.as_ref())
 }
 
 /// Encrypt a broker JSON file with a 32-byte key file. The output is mode 0600.
@@ -372,7 +431,7 @@ pub async fn spawn(
     config: &BrokerConfig,
     paths: &Paths,
     store: Arc<Store>,
-) -> anyhow::Result<SocketAddr> {
+) -> anyhow::Result<(SocketAddr, BrokerState)> {
     if let Some(path) = config.bind.strip_prefix("unix:") {
         #[cfg(not(unix))]
         {
@@ -403,12 +462,13 @@ pub async fn spawn(
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                 .with_context(|| format!("setting permissions on {}", path.display()))?;
             tracing::info!(path = %path.display(), "credential broker listening (Unix socket)");
+            let serve_state = state.clone();
             tokio::spawn(async move {
-                if let Err(error) = axum::serve(listener, app(state)).await {
+                if let Err(error) = axum::serve(listener, app(serve_state)).await {
                     tracing::error!(error = %error, "credential broker stopped");
                 }
             });
-            return Ok(SocketAddr::from(([0, 0, 0, 0], 0)));
+            return Ok((SocketAddr::from(([0, 0, 0, 0], 0)), state));
         }
     }
 
@@ -437,15 +497,16 @@ pub async fn spawn(
         (Some(cert), Some(key)) => {
             let tls = build_tls(cert, key, config.tls_client_ca_file.as_deref())?;
             tracing::info!(address = %bind, "credential broker listening (TLS)");
+            let serve_state = state.clone();
             tokio::spawn(async move {
                 if let Err(error) = axum_server::bind_rustls(bind, tls)
-                    .serve(app(state).into_make_service())
+                    .serve(app(serve_state).into_make_service())
                     .await
                 {
                     tracing::error!(error = %error, "credential broker stopped");
                 }
             });
-            Ok(bind)
+            Ok((bind, state))
         }
         (None, None) => {
             let listener = TcpListener::bind(bind)
@@ -453,12 +514,13 @@ pub async fn spawn(
                 .with_context(|| format!("binding broker {bind}"))?;
             let local = listener.local_addr().context("reading broker address")?;
             tracing::info!(address = %local, "credential broker listening");
+            let serve_state = state.clone();
             tokio::spawn(async move {
-                if let Err(error) = axum::serve(listener, app(state)).await {
+                if let Err(error) = axum::serve(listener, app(serve_state)).await {
                     tracing::error!(error = %error, "credential broker stopped");
                 }
             });
-            Ok(local)
+            Ok((local, state))
         }
         _ => bail!("broker tls_cert_file and tls_key_file must be set together"),
     }
@@ -526,34 +588,23 @@ impl BrokerState {
             .hosts_file
             .clone()
             .unwrap_or_else(|| paths.config_dir.join("broker-hosts.json"));
-        ensure_private_file(&hosts_path, "broker hosts")?;
         let key = config
             .encryption_key_file
             .as_ref()
             .map(|path| load_key(path))
             .transpose()?;
+        if !hosts_path.exists() {
+            // The broker is always on; start with an empty host table so a
+            // fresh install can boot and manage hosts from the console.
+            write_secret_json(&hosts_path, &json!({ "hosts": [] }), key.as_ref())?;
+        }
+        ensure_private_file(&hosts_path, "broker hosts")?;
         let hosts = HostTable::load(&hosts_path, key)?;
 
         let providers_path = config
             .providers_file
             .clone()
             .unwrap_or_else(|| paths.config_dir.join("broker-providers.json"));
-        let credentials_path = config
-            .credentials_file
-            .clone()
-            .unwrap_or_else(|| paths.config_dir.join("broker-credentials.json"));
-
-        let lease_credentials = if credentials_path.exists() {
-            ensure_private_file(&credentials_path, "broker credentials")?;
-            let value: Value = serde_json::from_str(
-                &std::fs::read_to_string(&credentials_path)
-                    .with_context(|| format!("reading {}", credentials_path.display()))?,
-            )
-            .with_context(|| format!("parsing {}", credentials_path.display()))?;
-            Some(value)
-        } else {
-            None
-        };
 
         let mut providers = if providers_path.exists() {
             ensure_private_file(&providers_path, "broker providers")?;
@@ -562,52 +613,10 @@ impl BrokerState {
                 .with_context(|| format!("parsing {}", providers_path.display()))?;
             file.providers
         } else {
-            synthesize_providers(lease_credentials.as_ref())?
+            HashMap::new()
         };
-        if providers.is_empty() {
-            bail!(
-                "broker has no providers; configure {}",
-                providers_path.display()
-            );
-        }
         for (name, provider) in providers.iter_mut() {
-            match provider.auth.as_str() {
-                "bearer" | "x-api-key" => {
-                    if provider.credential.as_deref().unwrap_or("").is_empty() {
-                        bail!("provider {name} needs a credential");
-                    }
-                }
-                "oauth" => {
-                    let oauth = provider.oauth.as_mut().with_context(|| {
-                        format!("provider {name} uses auth=oauth but has no oauth block")
-                    })?;
-                    if oauth.token_url.is_empty() || oauth.client_id.is_empty() {
-                        bail!("provider {name} oauth needs token_url and client_id");
-                    }
-                    if oauth.refresh_token.is_empty() && oauth.access_token.is_none() {
-                        bail!("provider {name} oauth needs a refresh_token or access_token");
-                    }
-                }
-                "openai-oauth" => {
-                    let oauth = provider.oauth.as_mut().with_context(|| {
-                        format!("provider {name} uses auth=openai-oauth but has no oauth block")
-                    })?;
-                    if oauth.token_url.is_empty() {
-                        oauth.token_url = "https://auth.openai.com/oauth/token".into();
-                    }
-                    if oauth.client_id.is_empty() {
-                        oauth.client_id = "app_EMoamEEZ73f0CkXaXp7hrann".into();
-                    }
-                    if oauth.scope.is_none() {
-                        oauth.scope = Some("openid profile email".into());
-                    }
-                    if oauth.refresh_token.is_empty() && oauth.access_token.is_none() {
-                        bail!("provider {name} openai-oauth needs a refresh_token or access_token");
-                    }
-                }
-                other => bail!("provider {name} has unknown auth style {other}"),
-            }
-            validate_provider(name, provider)?;
+            normalize_provider(name, provider)?;
         }
 
         let oauth_cache_path = config
@@ -640,7 +649,9 @@ impl BrokerState {
             inner: Arc::new(BrokerInner {
                 store,
                 hosts: Mutex::new(hosts),
-                providers,
+                providers: RwLock::new(providers),
+                providers_file: providers_path.clone(),
+                providers_write: Mutex::new(()),
                 oauth: Mutex::new(oauth_tokens),
                 oauth_locks: Mutex::new(HashMap::new()),
                 oauth_persist: Mutex::new(()),
@@ -649,8 +660,6 @@ impl BrokerState {
                 rate_limit: config.rate_limit_per_minute,
                 provider_limits: config.provider_rate_limits.clone(),
                 key,
-                lease_credentials,
-                lease_secs: config.lease_secs.max(60),
                 admin_token: config.admin_token.clone(),
                 public_url,
                 client,
@@ -661,6 +670,260 @@ impl BrokerState {
     fn inner(&self) -> &BrokerInner {
         &self.inner
     }
+
+    pub fn public_hosts(&self) -> anyhow::Result<Vec<Value>> {
+        let table = self
+            .inner
+            .hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker host lock poisoned"))?;
+        Ok(table.public_hosts())
+    }
+
+    pub fn create_host(
+        &self,
+        name: &str,
+        providers: Option<Vec<String>>,
+        models: Option<Vec<String>>,
+    ) -> anyhow::Result<String> {
+        if let Some(providers) = &providers {
+            let known = self
+                .inner
+                .providers
+                .read()
+                .map_err(|_| anyhow::anyhow!("broker provider lock poisoned"))?;
+            if let Some(unknown) = providers
+                .iter()
+                .find(|provider| !known.contains_key(provider.as_str()))
+            {
+                bail!("unknown provider {unknown}");
+            }
+        }
+        let mut table = self
+            .inner
+            .hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker host lock poisoned"))?;
+        table.create(name, providers, models)
+    }
+
+    pub fn set_host_enabled(&self, name: &str, enabled: bool) -> anyhow::Result<()> {
+        let mut table = self
+            .inner
+            .hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker host lock poisoned"))?;
+        table.set_enabled(name, enabled)
+    }
+
+    pub fn rotate_host(&self, name: &str) -> anyhow::Result<String> {
+        let mut table = self
+            .inner
+            .hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker host lock poisoned"))?;
+        table.rotate(name)
+    }
+
+    pub fn set_host_providers(&self, name: &str, providers: Vec<String>) -> anyhow::Result<()> {
+        let known = self
+            .inner
+            .providers
+            .read()
+            .map_err(|_| anyhow::anyhow!("broker provider lock poisoned"))?;
+        if let Some(unknown) = providers
+            .iter()
+            .find(|provider| !known.contains_key(provider.as_str()))
+        {
+            bail!("unknown provider {unknown}");
+        }
+        drop(known);
+        let mut table = self
+            .inner
+            .hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker host lock poisoned"))?;
+        table.set_providers(name, providers)
+    }
+
+    pub fn delete_host(&self, name: &str) -> anyhow::Result<()> {
+        let mut table = self
+            .inner
+            .hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker host lock poisoned"))?;
+        table.remove(name)
+    }
+
+    pub fn public_providers(&self) -> anyhow::Result<Vec<Value>> {
+        let providers = self
+            .inner
+            .providers
+            .read()
+            .map_err(|_| anyhow::anyhow!("broker provider lock poisoned"))?;
+        let mut items: Vec<Value> = providers
+            .iter()
+            .map(|(name, provider)| {
+                let oauth = provider.oauth.as_ref().map(|oauth| {
+                    json!({
+                        "token_url": oauth.token_url,
+                        "client_id": oauth.client_id,
+                        "has_client_secret": !oauth.client_secret.is_empty(),
+                        "has_refresh_token": !oauth.refresh_token.is_empty(),
+                        "has_access_token": oauth.access_token.as_deref().is_some_and(|v| !v.is_empty()),
+                        "scope": oauth.scope,
+                        "auth_style": oauth.auth_style,
+                        "account_id": oauth.account_id,
+                        "expires_at": oauth.expires_at,
+                    })
+                });
+                json!({
+                    "id": name,
+                    "upstream": provider.upstream,
+                    "auth": provider.auth,
+                    "models": provider.models,
+                    "originator": provider.originator,
+                    "has_credential": provider.credential.as_deref().is_some_and(|v| !v.is_empty()),
+                    "oauth": oauth,
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        Ok(items)
+    }
+
+    pub fn provider(&self, name: &str) -> Option<ProviderConfig> {
+        self.inner
+            .providers
+            .read()
+            .ok()
+            .and_then(|providers| providers.get(name).cloned())
+    }
+
+    pub fn providers_file(&self) -> &Path {
+        &self.inner.providers_file
+    }
+
+    pub fn providers_encrypted(&self) -> bool {
+        self.inner.key.is_some()
+    }
+
+    fn evict_oauth(&self, name: &str) -> anyhow::Result<()> {
+        let removed = self
+            .inner
+            .oauth
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker oauth cache lock poisoned"))?
+            .remove(name)
+            .is_some();
+        if let Ok(mut locks) = self.inner.oauth_locks.lock() {
+            locks.remove(name);
+        }
+        if removed {
+            persist_oauth_cache(self).map_err(|error| anyhow::anyhow!(error.message))?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_provider(&self, name: &str, mut provider: ProviderConfig) -> anyhow::Result<()> {
+        if name.trim().is_empty() || name.contains('/') {
+            bail!("provider name must be a simple identifier");
+        }
+        normalize_provider(name, &mut provider)?;
+        let _guard = self
+            .inner
+            .providers_write
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker provider write lock poisoned"))?;
+        let mut next = self
+            .inner
+            .providers
+            .read()
+            .map_err(|_| anyhow::anyhow!("broker provider lock poisoned"))?
+            .clone();
+        next.insert(name.to_owned(), provider);
+        write_secret_json(
+            &self.inner.providers_file,
+            &json!({ "providers": next }),
+            self.inner.key.as_ref(),
+        )?;
+        *self
+            .inner
+            .providers
+            .write()
+            .map_err(|_| anyhow::anyhow!("broker provider lock poisoned"))? = next;
+        self.evict_oauth(name)?;
+        Ok(())
+    }
+
+    pub fn remove_provider(&self, name: &str) -> anyhow::Result<bool> {
+        let _guard = self
+            .inner
+            .providers_write
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker provider write lock poisoned"))?;
+        let mut next = self
+            .inner
+            .providers
+            .read()
+            .map_err(|_| anyhow::anyhow!("broker provider lock poisoned"))?
+            .clone();
+        let removed = next.remove(name).is_some();
+        if removed {
+            write_secret_json(
+                &self.inner.providers_file,
+                &json!({ "providers": next }),
+                self.inner.key.as_ref(),
+            )?;
+            *self
+                .inner
+                .providers
+                .write()
+                .map_err(|_| anyhow::anyhow!("broker provider lock poisoned"))? = next;
+            self.evict_oauth(name)?;
+        }
+        Ok(removed)
+    }
+}
+
+fn normalize_provider(name: &str, provider: &mut ProviderConfig) -> anyhow::Result<()> {
+    match provider.auth.as_str() {
+        "bearer" | "x-api-key" => {
+            if provider.credential.as_deref().unwrap_or("").is_empty() {
+                bail!("provider {name} needs a credential");
+            }
+        }
+        "oauth" => {
+            let oauth = provider.oauth.as_mut().with_context(|| {
+                format!("provider {name} uses auth=oauth but has no oauth block")
+            })?;
+            if oauth.token_url.is_empty() || oauth.client_id.is_empty() {
+                bail!("provider {name} oauth needs token_url and client_id");
+            }
+            if oauth.refresh_token.is_empty() && oauth.access_token.is_none() {
+                bail!("provider {name} oauth needs a refresh_token or access_token");
+            }
+        }
+        "openai-oauth" => {
+            let oauth = provider.oauth.as_mut().with_context(|| {
+                format!("provider {name} uses auth=openai-oauth but has no oauth block")
+            })?;
+            if oauth.token_url.is_empty() {
+                oauth.token_url = "https://auth.openai.com/oauth/token".into();
+            }
+            if oauth.client_id.is_empty() {
+                oauth.client_id = "app_EMoamEEZ73f0CkXaXp7hrann".into();
+            }
+            if oauth.scope.is_none() {
+                oauth.scope = Some("openid profile email".into());
+            }
+            if oauth.refresh_token.is_empty() && oauth.access_token.is_none() {
+                bail!("provider {name} openai-oauth needs a refresh_token or access_token");
+            }
+        }
+        other => bail!("provider {name} has unknown auth style {other}"),
+    }
+    validate_provider(name, provider)
 }
 
 fn validate_provider(name: &str, provider: &ProviderConfig) -> anyhow::Result<()> {
@@ -710,57 +973,9 @@ fn is_loopback_host(url: &url::Url) -> bool {
     }
 }
 
-fn synthesize_providers(
-    credentials: Option<&Value>,
-) -> anyhow::Result<HashMap<String, ProviderConfig>> {
-    let Some(credentials) = credentials else {
-        bail!("broker needs broker-providers.json or broker-credentials.json");
-    };
-    let entries = credentials
-        .as_array()
-        .context("broker credentials must be an array")?;
-    let mut providers = HashMap::new();
-    for entry in entries {
-        let Some(id) = entry.get("integrationID").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(key) = entry
-            .get("value")
-            .and_then(|value| value.get("key"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let (upstream, auth): (&str, &str) = match id {
-            "deepseek" => ("https://api.deepseek.com", "bearer"),
-            "openai" => ("https://api.openai.com/v1", "bearer"),
-            "anthropic" => ("https://api.anthropic.com/v1", "x-api-key"),
-            _ => continue,
-        };
-        providers.insert(
-            id.to_owned(),
-            ProviderConfig {
-                upstream: upstream.to_owned(),
-                auth: auth.to_owned(),
-                credential: Some(key.to_owned()),
-                oauth: None,
-                models: None,
-                originator: None,
-            },
-        );
-    }
-    if providers.is_empty() {
-        bail!("no known providers in broker credentials; add broker-providers.json");
-    }
-    Ok(providers)
-}
-
 fn app(state: BrokerState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
-        .route("/v1/lease", post(issue_lease))
-        .route("/v1/leases", get(list_leases))
-        .route("/v1/leases/{id}", delete(revoke_lease))
         .route("/v1/host", get(host_config))
         .route("/v1/hosts", get(list_hosts))
         .route("/v1/hosts/{name}/disable", post(disable_host))
@@ -908,111 +1123,6 @@ fn admin(state: &BrokerState, headers: &HeaderMap) -> Result<(), BrokerError> {
     }
 }
 
-async fn issue_lease(
-    State(state): State<BrokerState>,
-    headers: HeaderMap,
-    Json(body): Json<LeaseRequest>,
-) -> Result<Json<Value>, BrokerError> {
-    let host = authenticate(&state, &headers)?;
-    let credentials = state
-        .inner()
-        .lease_credentials
-        .as_ref()
-        .ok_or_else(|| BrokerError::forbidden("lease mode is not configured; use the proxy"))?;
-    let credentials = filter_lease_credentials(credentials, &host)?;
-    let expires_at =
-        (Utc::now() + chrono::Duration::seconds(state.inner().lease_secs as i64)).to_rfc3339();
-    let lease = state
-        .inner()
-        .store
-        .create_broker_lease(
-            &host.name,
-            body.run_id.as_deref(),
-            body.task_id.as_deref(),
-            &expires_at,
-        )
-        .map_err(|error| BrokerError::internal(error.to_string()))?;
-    Ok(Json(json!({
-        "lease_id": lease.id,
-        "host": host.name,
-        "issued_at": lease.issued_at,
-        "expires_at": lease.expires_at,
-        "credentials": credentials,
-    })))
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct LeaseRequest {
-    #[serde(default)]
-    run_id: Option<String>,
-    #[serde(default)]
-    task_id: Option<String>,
-}
-
-/// Restrict legacy lease credentials to the providers this host may use. The
-/// lease format is an OpenCode auth export, so each entry carries the provider
-/// name in `integrationID`.
-fn filter_lease_credentials(credentials: &Value, host: &HostEntry) -> Result<Value, BrokerError> {
-    let Some(allowed) = &host.providers else {
-        return Ok(credentials.clone());
-    };
-    let entries = credentials
-        .as_array()
-        .ok_or_else(|| BrokerError::internal("broker credentials must be an array"))?;
-    let filtered: Vec<Value> = entries
-        .iter()
-        .filter(|entry| {
-            entry
-                .get("integrationID")
-                .and_then(Value::as_str)
-                .is_some_and(|id| allowed.iter().any(|name| name == id))
-        })
-        .cloned()
-        .collect();
-    if filtered.is_empty() {
-        return Err(BrokerError::forbidden(
-            "host is not allowed to use any broker credential",
-        ));
-    }
-    Ok(Value::Array(filtered))
-}
-
-async fn list_leases(
-    State(state): State<BrokerState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, BrokerError> {
-    let host = authenticate(&state, &headers)?;
-    let leases: Vec<_> = state
-        .inner()
-        .store
-        .list_broker_leases(200)
-        .map_err(|error| BrokerError::internal(error.to_string()))?
-        .into_iter()
-        .filter(|lease| lease.host == host.name)
-        .collect();
-    Ok(Json(json!({ "leases": leases })))
-}
-
-async fn revoke_lease(
-    State(state): State<BrokerState>,
-    AxumPath(id): AxumPath<String>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, BrokerError> {
-    let host = authenticate(&state, &headers)?;
-    let changed = state
-        .inner()
-        .store
-        .revoke_broker_lease(&id, &host.name)
-        .map_err(|error| BrokerError::internal(error.to_string()))?;
-    if !changed {
-        return Err(BrokerError::new(
-            StatusCode::NOT_FOUND,
-            "lease not found or already revoked",
-        ));
-    }
-    Ok(Json(json!({ "revoked": id })))
-}
-
 async fn host_config(
     State(state): State<BrokerState>,
     headers: HeaderMap,
@@ -1023,7 +1133,12 @@ async fn host_config(
         .as_ref()
         .map(|providers| providers.iter().map(String::as_str).collect::<HashSet<_>>());
     let mut providers = Vec::new();
-    let mut names: Vec<_> = state.inner().providers.keys().cloned().collect();
+    let provider_map = state
+        .inner()
+        .providers
+        .read()
+        .map_err(|_| BrokerError::internal("broker provider lock poisoned"))?;
+    let mut names: Vec<_> = provider_map.keys().cloned().collect();
     names.sort();
     for name in names {
         if allowed
@@ -1032,7 +1147,7 @@ async fn host_config(
         {
             continue;
         }
-        let provider = &state.inner().providers[&name];
+        let provider = &provider_map[&name];
         let models = match (&provider.models, &host.models) {
             (Some(provider_models), Some(host_models)) => {
                 let allowed: Vec<String> = provider_models
@@ -1131,14 +1246,21 @@ async fn set_host_providers(
     Json(body): Json<ProviderUpdate>,
 ) -> Result<Json<Value>, BrokerError> {
     admin(&state, &headers)?;
-    if let Some(unknown) = body
-        .providers
-        .iter()
-        .find(|provider| !state.inner().providers.contains_key(provider.as_str()))
     {
-        return Err(BrokerError::bad_request(format!(
-            "unknown provider {unknown}"
-        )));
+        let providers = state
+            .inner()
+            .providers
+            .read()
+            .map_err(|_| BrokerError::internal("broker provider lock poisoned"))?;
+        if let Some(unknown) = body
+            .providers
+            .iter()
+            .find(|provider| !providers.contains_key(provider.as_str()))
+        {
+            return Err(BrokerError::bad_request(format!(
+                "unknown provider {unknown}"
+            )));
+        }
     }
     let mut providers = body.providers.clone();
     providers.sort();
@@ -1159,9 +1281,12 @@ async fn list_providers(
     headers: HeaderMap,
 ) -> Result<Json<Value>, BrokerError> {
     admin(&state, &headers)?;
-    let mut providers: Vec<_> = state
+    let provider_map = state
         .inner()
         .providers
+        .read()
+        .map_err(|_| BrokerError::internal("broker provider lock poisoned"))?;
+    let mut providers: Vec<_> = provider_map
         .iter()
         .map(|(name, provider)| {
             json!({
@@ -1217,19 +1342,24 @@ async fn proxy(
         return Err(error);
     }
 
-    let provider = match state.inner().providers.get(provider_name) {
-        Some(provider) => provider,
-        None => {
-            audit(
-                &state,
-                &host.name,
-                provider_name,
-                None,
-                StatusCode::NOT_FOUND,
-                started,
-            );
-            return Err(BrokerError::new(StatusCode::NOT_FOUND, "unknown provider"));
-        }
+    let provider = {
+        let providers = state
+            .inner()
+            .providers
+            .read()
+            .map_err(|_| BrokerError::internal("broker provider lock poisoned"))?;
+        providers.get(provider_name).cloned()
+    };
+    let Some(provider) = provider else {
+        audit(
+            &state,
+            &host.name,
+            provider_name,
+            None,
+            StatusCode::NOT_FOUND,
+            started,
+        );
+        return Err(BrokerError::new(StatusCode::NOT_FOUND, "unknown provider"));
     };
 
     if let Some(allowed) = &host.providers {
@@ -1307,7 +1437,7 @@ async fn proxy(
         }
     };
     let observed = body_model(&body);
-    let model = match check_model_policy(&host, provider, &observed) {
+    let model = match check_model_policy(&host, &provider, &observed) {
         Ok(model) => model,
         Err(error) => {
             audit(
@@ -1349,7 +1479,7 @@ async fn proxy(
         }
         headers.insert(name.clone(), value.clone());
     }
-    if let Err(error) = apply_provider_auth(&mut headers, &state, provider_name, provider).await {
+    if let Err(error) = apply_provider_auth(&mut headers, &state, provider_name, &provider).await {
         audit(
             &state,
             &host.name,
@@ -1701,6 +1831,20 @@ fn insert_header(
     Ok(())
 }
 
+fn provider_fingerprint(provider: &ProviderConfig) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    provider.upstream.hash(&mut hasher);
+    provider.auth.hash(&mut hasher);
+    if let Some(oauth) = &provider.oauth {
+        oauth.token_url.hash(&mut hasher);
+        oauth.client_id.hash(&mut hasher);
+        oauth.refresh_token.hash(&mut hasher);
+        oauth.account_id.hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
 async fn oauth_access_token(
     state: &BrokerState,
     name: &str,
@@ -1711,7 +1855,7 @@ async fn oauth_access_token(
         .as_ref()
         .ok_or_else(|| BrokerError::internal("provider has no oauth block"))?;
 
-    if let Some(token) = cached_oauth_token(state, name, oauth)? {
+    if let Some(token) = cached_oauth_token(state, name, provider)? {
         return Ok(token);
     }
 
@@ -1721,11 +1865,11 @@ async fn oauth_access_token(
     let lock = refresh_lock(state, name)?;
     let _guard = lock.lock().await;
 
-    if let Some(token) = cached_oauth_token(state, name, oauth)? {
+    if let Some(token) = cached_oauth_token(state, name, provider)? {
         return Ok(token);
     }
 
-    let refresh_token = current_refresh_token(state, name, oauth)?
+    let refresh_token = current_refresh_token(state, name, provider)?
         .ok_or_else(|| BrokerError::unavailable("oauth refresh token is not available"))?;
 
     let value = if provider.auth == "openai-oauth" {
@@ -1767,6 +1911,7 @@ async fn oauth_access_token(
         id_token,
         account_id,
         expires_at: Some(Utc::now().timestamp() + expires_in as i64),
+        fingerprint: Some(provider_fingerprint(provider)),
     };
     if let Ok(mut cache) = state.inner().oauth.lock() {
         cache.insert(name.to_owned(), token.clone());
@@ -1779,8 +1924,13 @@ async fn oauth_access_token(
 fn cached_oauth_token(
     state: &BrokerState,
     name: &str,
-    oauth: &OAuthConfig,
+    provider: &ProviderConfig,
 ) -> Result<Option<TokenState>, BrokerError> {
+    let oauth = provider
+        .oauth
+        .as_ref()
+        .ok_or_else(|| BrokerError::internal("provider has no oauth block"))?;
+    let fingerprint = provider_fingerprint(provider);
     let cached = state
         .inner()
         .oauth
@@ -1791,6 +1941,9 @@ fn cached_oauth_token(
     let now = Utc::now().timestamp();
 
     if let Some(token) = &cached {
+        if token.fingerprint.as_deref() != Some(fingerprint.as_str()) {
+            return Ok(None);
+        }
         if token.expires_at.is_some_and(|expires| expires > now + 60) {
             let mut token = token.clone();
             if token.account_id.is_none() {
@@ -1837,14 +1990,20 @@ fn cached_oauth_token(
 fn current_refresh_token(
     state: &BrokerState,
     name: &str,
-    oauth: &OAuthConfig,
+    provider: &ProviderConfig,
 ) -> Result<Option<String>, BrokerError> {
+    let oauth = provider
+        .oauth
+        .as_ref()
+        .ok_or_else(|| BrokerError::internal("provider has no oauth block"))?;
+    let fingerprint = provider_fingerprint(provider);
     let cached = state
         .inner()
         .oauth
         .lock()
         .map_err(|_| BrokerError::internal("oauth cache lock poisoned"))?
         .get(name)
+        .filter(|token| token.fingerprint.as_deref() == Some(fingerprint.as_str()))
         .cloned();
     Ok(cached
         .and_then(|token| token.refresh_token)
@@ -2048,6 +2207,9 @@ fn read_secret_json(path: &Path, key: Option<&SecretKey>) -> anyhow::Result<Valu
     } else {
         bytes
     };
+    if json.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Object(Default::default()));
+    }
     serde_json::from_slice(&json).with_context(|| format!("parsing {}", path.display()))
 }
 
@@ -2066,6 +2228,11 @@ fn write_secret_json(path: &Path, value: &Value, key: Option<&SecretKey>) -> any
     let temp = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     let write_result = (|| -> anyhow::Result<()> {
         let mut file = options
             .open(&temp)
@@ -2219,6 +2386,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosts_and_providers_can_be_managed_live() {
+        let dir = std::env::temp_dir().join(format!("kongchi-broker-live-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            runtime_dir: dir.join("run"),
+        };
+        let config = BrokerConfig {
+            bind: "127.0.0.1:0".into(),
+            providers_file: Some(dir.join("providers.json")),
+            oauth_cache_file: Some(dir.join("oauth.json")),
+            hosts_file: Some(dir.join("hosts.json")),
+            ..BrokerConfig::default()
+        };
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let (_address, broker) = spawn(&config, &paths, store).await.expect("spawn broker");
+
+        assert!(broker.public_hosts().expect("hosts").is_empty());
+        assert!(broker.public_providers().expect("providers").is_empty());
+
+        broker
+            .upsert_provider(
+                "p1",
+                ProviderConfig {
+                    upstream: "https://api.example.com".into(),
+                    auth: "bearer".into(),
+                    credential: Some("secret".into()),
+                    oauth: None,
+                    models: None,
+                    originator: None,
+                },
+            )
+            .expect("upsert provider");
+        let providers = broker.public_providers().expect("providers");
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["has_credential"], true);
+        assert!(providers[0].get("credential").is_none());
+
+        let token = broker
+            .create_host("host-a", Some(vec!["p1".into()]), None)
+            .expect("create host");
+        assert!(!token.is_empty());
+        assert!(broker.create_host("bad/name", None, None).is_err());
+        let hosts = broker.public_hosts().expect("hosts");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["name"], "host-a");
+        assert!(hosts[0].get("token").is_none());
+
+        let rotated = broker.rotate_host("host-a").expect("rotate");
+        assert_ne!(rotated, token);
+        broker.set_host_enabled("host-a", false).expect("disable");
+        assert_eq!(
+            broker.public_hosts().expect("hosts")[0]["enabled"].as_bool(),
+            Some(false)
+        );
+        broker.delete_host("host-a").expect("delete");
+        assert!(broker.public_hosts().expect("hosts").is_empty());
+        assert!(broker.remove_provider("p1").expect("remove"));
+        assert!(broker.public_providers().expect("providers").is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn empty_and_missing_broker_files_are_accepted() {
+        let dir = std::env::temp_dir().join(format!("kongchi-broker-empty-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        for contents in ["", "{}", "{\"hosts\":[]}"] {
+            let path = dir.join("hosts.json");
+            std::fs::write(&path, contents).expect("write hosts");
+            set_private(&path).expect("chmod");
+            let table = HostTable::load(&path, None).expect("load hosts");
+            assert!(table.entries.is_empty(), "contents {contents:?}");
+        }
+
+        for contents in ["", "{}", "{\"providers\":{}}"] {
+            let path = dir.join("providers.json");
+            std::fs::write(&path, contents).expect("write providers");
+            set_private(&path).expect("chmod");
+            let value = read_secret_json(&path, None).expect("read providers");
+            let file: ProvidersFile = serde_json::from_value(value).expect("parse providers");
+            assert!(file.providers.is_empty(), "contents {contents:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn proxy_injects_credentials_openai_oauth_and_enforces_policy() {
         let dir = std::env::temp_dir().join(format!("kongchi-broker-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create dir");
@@ -2297,18 +2555,16 @@ mod tests {
             runtime_dir: dir.join("run"),
         };
         let config = BrokerConfig {
-            enabled: true,
             bind: "127.0.0.1:0".into(),
             providers_file: Some(providers_path),
             oauth_cache_file: Some(oauth_cache_path.clone()),
             hosts_file: Some(hosts_path),
             admin_token: Some("admin-token".into()),
             public_url: Some("http://127.0.0.1".into()),
-            lease_secs: 60,
             ..BrokerConfig::default()
         };
         let store = Arc::new(Store::open_in_memory().expect("store"));
-        let address = spawn(&config, &paths, store).await.expect("spawn broker");
+        let (address, _) = spawn(&config, &paths, store).await.expect("spawn broker");
         let client = reqwest::Client::new();
         let base = format!("http://{address}");
 
@@ -2657,7 +2913,6 @@ mod redteam {
 
     async fn fixture_with(
         hosts: Value,
-        credentials: Option<Value>,
         mock: (u64, u64),
         configure: impl FnOnce(&mut BrokerConfig),
     ) -> Fixture {
@@ -2667,13 +2922,8 @@ mod redteam {
         let hosts_path = dir.join("hosts.json");
         let providers_path = dir.join("providers.json");
         let oauth_cache = dir.join("oauth-cache.json");
-        let credentials_path = dir.join("credentials.json");
         write_private(&hosts_path, &hosts);
         write_private(&providers_path, &providers_for(upstream));
-        let credentials_file = credentials.map(|value| {
-            write_private(&credentials_path, &value);
-            credentials_path.clone()
-        });
         let paths = Paths {
             config_dir: dir.join("config"),
             data_dir: dir.join("data"),
@@ -2681,20 +2931,17 @@ mod redteam {
             runtime_dir: dir.join("run"),
         };
         let mut config = BrokerConfig {
-            enabled: true,
             bind: "127.0.0.1:0".into(),
             providers_file: Some(providers_path),
             oauth_cache_file: Some(oauth_cache.clone()),
             hosts_file: Some(hosts_path),
-            credentials_file,
             admin_token: Some("admin-token".into()),
             public_url: Some("http://127.0.0.1".into()),
-            lease_secs: 60,
             ..BrokerConfig::default()
         };
         configure(&mut config);
         let store = Arc::new(Store::open_in_memory().expect("store"));
-        let address = spawn(&config, &paths, store).await.expect("spawn broker");
+        let (address, _) = spawn(&config, &paths, store).await.expect("spawn broker");
         Fixture {
             dir,
             base: format!("http://{address}"),
@@ -2704,7 +2951,7 @@ mod redteam {
     }
 
     async fn fixture(hosts: Value, mock: (u64, u64)) -> Fixture {
-        fixture_with(hosts, None, mock, |_| {}).await
+        fixture_with(hosts, mock, |_| {}).await
     }
 
     fn chat_url(fixture: &Fixture) -> String {
@@ -2896,7 +3143,7 @@ mod redteam {
 
     #[tokio::test]
     async fn rate_limit_blocks_and_is_audited() {
-        let fixture = fixture_with(default_hosts(), None, (3600, 0), |config| {
+        let fixture = fixture_with(default_hosts(), (3600, 0), |config| {
             config.rate_limit_per_minute = 1;
         })
         .await;
@@ -2939,42 +3186,16 @@ mod redteam {
     }
 
     #[tokio::test]
-    async fn lease_credentials_are_scoped_to_host() {
-        let mut hosts = default_hosts();
-        hosts["hosts"].as_array_mut().expect("hosts").push(json!({
-            "name": "host-d",
-            "token": "host-d-token",
-            "providers": ["anthropic"]
-        }));
-        let credentials = json!([
-            { "integrationID": "deepseek", "type": "api", "value": { "key": "ds" } },
-            { "integrationID": "openai", "type": "oauth", "value": { "refresh": "rt" } }
-        ]);
-        let fixture = fixture_with(hosts, Some(credentials), (3600, 0), |_| {}).await;
-        let client = reqwest::Client::new();
-
-        let scoped: Value = client
+    async fn lease_routes_are_gone() {
+        let fixture = fixture(default_hosts(), (3600, 0)).await;
+        let response = reqwest::Client::new()
             .post(format!("{}/v1/lease", fixture.base))
-            .bearer_auth("host-b-token")
-            .json(&json!({ "run_id": "run-1" }))
-            .send()
-            .await
-            .expect("lease")
-            .json()
-            .await
-            .expect("lease json");
-        let entries = scoped["credentials"].as_array().expect("credentials");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["integrationID"], "deepseek");
-
-        let denied = client
-            .post(format!("{}/v1/lease", fixture.base))
-            .bearer_auth("host-d-token")
+            .bearer_auth("host-token")
             .json(&json!({}))
             .send()
             .await
-            .expect("denied lease");
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            .expect("lease request");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -2992,7 +3213,7 @@ mod redteam {
 
     #[tokio::test]
     async fn concurrent_oauth_refresh_is_single_flight() {
-        let fixture = fixture_with(default_hosts(), None, (3600, 150), |_| {}).await;
+        let fixture = fixture_with(default_hosts(), (3600, 150), |_| {}).await;
         let client = reqwest::Client::new();
         let mut tasks = Vec::new();
         for _ in 0..8 {
@@ -3028,7 +3249,7 @@ mod redteam {
 
     #[tokio::test]
     async fn zero_expiry_is_clamped() {
-        let fixture = fixture_with(default_hosts(), None, (0, 0), |_| {}).await;
+        let fixture = fixture_with(default_hosts(), (0, 0), |_| {}).await;
         let client = reqwest::Client::new();
         for _ in 0..2 {
             let response = client

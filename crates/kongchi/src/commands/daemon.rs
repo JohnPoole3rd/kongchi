@@ -41,6 +41,7 @@ struct AppState {
     mcp_workspaces: Option<McpWorkspaces>,
     verifying: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     chat_lock: Arc<tokio::sync::Mutex<()>>,
+    broker: Option<crate::broker::BrokerState>,
 }
 
 pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
@@ -62,9 +63,8 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
             .with_context(|| format!("opening state store {}", database.display()))?,
     );
 
-    if config.broker.enabled {
+    let (_broker_address, broker) =
         crate::broker::spawn(&config.broker, &paths, store.clone()).await?;
-    }
 
     let mcp = match (args.mcp_root, args.mcp_token) {
         (Some(root), Some(token)) => {
@@ -101,6 +101,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         mcp_workspaces: mcp.as_ref().map(|mcp| mcp.workspaces.clone()),
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+        broker: Some(broker),
     };
 
     tracing::info!(
@@ -939,10 +940,17 @@ async fn register_mcp_session(
     }
     let workspace = Workspace::open(&input.root)
         .map_err(|error| ApiError::bad_request(format!("opening workspace: {error}")))?;
-    state
+    if let Some(existing) = state
         .workspaces
-        .insert(input.session_id.clone(), workspace)
-        .await;
+        .bind(input.session_id.clone(), workspace)
+        .await
+    {
+        return Err(ApiError::conflict(format!(
+            "session {} is already bound to workspace {}",
+            input.session_id,
+            existing.display()
+        )));
+    }
 
     let mut agent = None;
     if let Some(task_id) = &input.task_id {
@@ -2879,6 +2887,7 @@ mod tests {
             mcp_workspaces: None,
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            broker: None,
         }
     }
 
@@ -2908,7 +2917,13 @@ mod tests {
     async fn web_console_serves_index_and_overview() {
         let state = test_state();
         let response = app(state.clone(), None)
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -2919,6 +2934,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/ui/overview")
+                    .header("host", "127.0.0.1:8787")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3440,6 +3456,7 @@ mod tests {
             mcp_workspaces: None,
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            broker: None,
         }
     }
 

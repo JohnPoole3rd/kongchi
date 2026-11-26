@@ -4,6 +4,13 @@ The broker is the only component that should hold long-lived provider
 credentials. OpenCode hosts point their provider `baseURL` at
 `/proxy/<provider>` and authenticate with a host token.
 
+The broker is always on. The daemon starts it unconditionally (there is no
+`enabled` flag), and on first boot it creates an empty `broker-hosts.json` so
+providers and hosts can be added from the console before any host exists. The
+only supported exception is the developer-only `kongchi host config
+--auth-from-default` fallback, which copies credentials into a local host
+profile and is not for production.
+
 ## Trust boundaries
 
 - **Hosts** hold a host token, not provider keys. The token is scoped to a host
@@ -44,9 +51,11 @@ credentials. OpenCode hosts point their provider `baseURL` at
 - Optional AES-256-GCM encryption for providers, hosts, and the OAuth cache.
   Secret files are written through a random `create_new` temp file, so a
   predictable temp path or symlink cannot redirect the write.
-- Legacy lease credentials are filtered to the host's provider allowlist.
 - Optional TLS and client-certificate mTLS; Unix socket mode creates a `0600`
   socket.
+- Providers and hosts can be changed at runtime from the console. Changes are
+  validated, persisted atomically, then applied to the live broker; there is no
+  restart step and no partially-written provider file.
 
 ## Tested adversary cases
 
@@ -69,8 +78,6 @@ credentials. OpenCode hosts point their provider `baseURL` at
 - Headers named by `Connection` and `x-kongchi-*` headers do not reach the
   upstream.
 - `TRACE` is rejected with `405`.
-- Legacy lease credentials are scoped to the host's provider allowlist; a host
-  with no allowed credentials gets `403`.
 - Admin cannot assign an unknown provider name -> `400`.
 - Secret-file writes ignore a predictable temp-path symlink and stay `0600`.
 - Provider URLs with `file:`/`ftp:`, embedded credentials, or plain `http` to a

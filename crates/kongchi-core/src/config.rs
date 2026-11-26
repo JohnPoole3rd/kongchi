@@ -193,13 +193,8 @@ impl Default for SandboxConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrokerConfig {
-    /// Serve the local credential broker alongside the daemon.
-    pub enabled: bool,
     /// Broker listen address. Keep it on loopback or a private socket.
     pub bind: String,
-    /// Credentials in the `opencode auth export` array format, mode 0600.
-    /// Used for legacy lease mode when no providers file is configured.
-    pub credentials_file: Option<PathBuf>,
     /// Proxy providers: upstream URL, auth style, credential/OAuth data.
     pub providers_file: Option<PathBuf>,
     /// Rotated OAuth tokens and account IDs, mode 0600.
@@ -220,8 +215,6 @@ pub struct BrokerConfig {
     pub public_url: Option<String>,
     /// Allow a non-loopback bind. Requires host/admin tokens and TLS in front.
     pub allow_remote: bool,
-    /// Lease lifetime recorded for audit and refresh guidance.
-    pub lease_secs: u64,
     /// Per-host proxy request limit per minute. Zero disables the limit.
     pub rate_limit_per_minute: u32,
     /// Optional per-provider request limits per minute.
@@ -232,9 +225,7 @@ pub struct BrokerConfig {
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
             bind: "127.0.0.1:8788".into(),
-            credentials_file: None,
             providers_file: None,
             oauth_cache_file: None,
             encryption_key_file: None,
@@ -245,7 +236,6 @@ impl Default for BrokerConfig {
             admin_token: None,
             public_url: None,
             allow_remote: false,
-            lease_secs: 3600,
             rate_limit_per_minute: 0,
             provider_rate_limits: std::collections::HashMap::new(),
         }
@@ -309,7 +299,17 @@ impl KongchiConfig {
             std::fs::create_dir_all(parent)?;
         }
         let text = self.to_toml()?;
-        std::fs::write(path, text)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        use std::io::Write;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -396,7 +396,6 @@ mod tests {
         assert_eq!(parsed.models.implementer, "deepseek/deepseek-flash");
         assert_eq!(parsed.models.redteam, "deepseek/deepseek-flash");
         assert!(!parsed.sandbox.allow_degraded);
-        assert!(!parsed.broker.enabled);
     }
 
     #[test]

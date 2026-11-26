@@ -24,11 +24,18 @@ layer.
   host.
 - **Usage** — spend by repository, run counts, and broker request/error
   counts. Kongchi records model spend in USD; token counts are not stored.
-- **Settings** — global `kongchi.toml` values, sandbox/tmpfs limits, broker
-  limits, model selection, providers/API keys/OAuth, and per-repository
+- **Settings** — sub-tabs for **Global**, **Providers & keys**, **Broker hosts**,
+  and **Repo settings**. Global covers `kongchi.toml` values, sandbox/tmpfs
+  limits, broker limits, and model selection; providers/API keys/OAuth and
+  broker hosts are managed live; repo settings edit that repo’s
   `.kongchi/repo.toml`.
 - **Repo tabs** — one tab per repository, plus “All repos”. Selecting a repo
-  filters the inbox and edits that repo’s settings.
+  filters the inbox and pre-selects that repo’s settings.
+
+Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
+The header shows the configured OpenCode host, broker state, a live-refresh
+timestamp, and the inbox count. The console refreshes every five seconds except
+while a modal, an action, or the operator chat is active.
 
 ## Operator bridge
 
@@ -59,20 +66,40 @@ host instead of failing silently.
 
 ## Providers, API keys, and OAuth
 
-The Settings tab writes the broker providers file (`broker-providers.json` by
-default, encrypted when `encryption_key_file` is set). Secret fields are never
-returned to the browser; blank secret inputs keep the existing value. The
-provider form supports `bearer`, `x-api-key`, generic `oauth`, and
-`openai-oauth`.
+The **Providers & keys** settings tab writes the broker providers file
+(`broker-providers.json` by default, encrypted when `encryption_key_file` is
+set). Secret fields are never returned to the browser; blank secret inputs keep
+the existing value. The provider form supports `bearer`, `x-api-key`, generic
+`oauth`, and `openai-oauth`.
 
-Changes to providers and global settings are applied on the next daemon
-restart; the UI states this after saving.
+Saving, editing, or deleting a provider is validated, persisted atomically, and
+applied to the running broker immediately. No daemon restart is needed.
+
+## Broker hosts
+
+The **Broker hosts** tab creates host tokens, shows each host’s enabled state,
+provider/model policy, and admin flag, and supports enable/disable, rotate, and
+delete. A new or rotated token is shown once; copy it into the host
+(`kongchi host config --broker-url ... --broker-token ...`). The tab also shows
+the exact host setup command.
+
+The broker itself is always on; there is no enabled switch. A fresh install
+starts with empty hosts and providers, and the console is the supported way to
+add them.
 
 ## Security notes
 
 - Web routes are mounted only when the daemon’s bound address is loopback.
 - The console uses the same unauthenticated loopback API as the rest of the
   daemon. Do not place it behind a plain reverse proxy without authentication.
+- Console requests must present a loopback `Host` (or `localhost`), a matching
+  loopback `Origin` when one is sent, `Sec-Fetch-Site: same-origin`/`none`, and
+  `content-type: application/json` on mutations. This blocks cross-site simple
+  requests and DNS-rebinding attempts; it is not a substitute for
+  authentication if you expose the console.
+- The provider and host tables are mutable live from the console. Changes are
+  validated and written atomically, and secrets are never returned to the
+  browser.
 - Repository settings can add check commands that run in the sandbox. They are
   trusted local operator input.
 - The operator can create tasks with any budget up to its task defaults. Budget

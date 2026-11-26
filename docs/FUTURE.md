@@ -63,7 +63,7 @@ fail-closed model parsing; enable/disable/rotate host tokens; provider
 allowlist updates; admin CLI; per-request audit; per-host and per-provider rate
 limits; optional AES-256-GCM encryption; built-in TLS, optional client-
 certificate mTLS, and Unix-socket transport; single-flight OAuth refresh;
-header/method/path hardening; provider-scoped legacy leases; streaming; host
+header/method/path hardening; streaming; host
 config writes `baseURL` overrides instead of importing provider keys.
 
 **Still open:** OpenCode host runtime mTLS (the broker supports it; the
@@ -97,7 +97,7 @@ Migration:
 
 Tests:
 
-- Host isolation, policy denial, audit secrecy, lease scoping, OAuth refresh,
+- Host isolation, policy denial, audit secrecy, live host/provider mutation, OAuth refresh,
   path/header/method hardening, and the live host-through-broker path are
   covered in `docs/BROKER.md` and the broker test suite.
 - Audit records carry host, provider, model, status, and latency. Run/task

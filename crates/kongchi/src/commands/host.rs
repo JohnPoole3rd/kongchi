@@ -87,6 +87,17 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     if args.broker_url.is_some() && args.auth_from_default {
         bail!("choose either --broker-url or --auth-from-default, not both");
     }
+    if args.broker_url.is_none() && !args.auth_from_default {
+        bail!(
+            "OpenCode hosts must use the credential broker: pass --broker-url and --broker-token, \
+             or use the developer-only --auth-from-default fallback"
+        );
+    }
+    if args.auth_from_default {
+        eprintln!(
+            "warning: --auth-from-default is a developer fallback; production hosts must use the broker"
+        );
+    }
     if let Some(url) = &args.broker_url {
         let token = args
             .broker_token
@@ -97,13 +108,8 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
             args.broker_client_cert.as_deref(),
             args.broker_client_key.as_deref(),
         )?;
-        if args.broker_lease {
-            let lease = import_broker_auth(&client, &dir, url, token).await?;
-            println!("auth:        imported from broker lease {lease}");
-        } else {
-            configure_broker_proxy(&client, &mut config, url, token).await?;
-            println!("auth:        provider proxy via {url}");
-        }
+        configure_broker_proxy(&client, &mut config, url, token).await?;
+        println!("auth:        provider proxy via {url}");
     } else if args.auth_from_default {
         import_default_auth(&dir)?;
     }
@@ -162,44 +168,6 @@ fn import_default_auth(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn import_broker_auth(
-    client: &reqwest::Client,
-    dir: &Path,
-    url: &str,
-    token: &str,
-) -> anyhow::Result<String> {
-    let endpoint = format!("{}/v1/lease", url.trim_end_matches('/'));
-    let response = client
-        .post(&endpoint)
-        .bearer_auth(token)
-        .json(&json!({ "run_id": null, "task_id": null }))
-        .send()
-        .await
-        .with_context(|| format!("POST {endpoint}"))?;
-    let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
-    if !status.is_success() {
-        bail!("broker lease failed ({status}): {body}");
-    }
-    let credentials = body
-        .get("credentials")
-        .cloned()
-        .context("broker response has no credentials")?;
-    if credentials
-        .as_array()
-        .map(|entries| entries.is_empty())
-        .unwrap_or(true)
-    {
-        bail!("broker returned an empty credential array");
-    }
-    import_auth_payload(dir, &credentials)?;
-    Ok(body
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned())
-}
-
 async fn configure_broker_proxy(
     client: &reqwest::Client,
     config: &mut Value,
@@ -250,7 +218,10 @@ async fn configure_broker_proxy(
         provider_config.insert(id.to_owned(), entry);
     }
     if provider_config.is_empty() {
-        bail!("broker did not return any allowed providers for this host");
+        eprintln!(
+            "warning: the broker returned no allowed providers for this host; \
+             add a provider and grant it to the host in the console, then rerun host config"
+        );
     }
     config["provider"] = Value::Object(provider_config);
     Ok(())

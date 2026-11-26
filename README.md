@@ -97,16 +97,18 @@ cargo run -- host config --dir /tmp/kongchi-host \
   --broker-url http://127.0.0.1:8788 \
   --broker-token "$KONGCHI_BROKER_TOKEN" \
   --model-implementer deepseek/deepseek-flash \
-  --model-reviewer deepseek/deepseek-flash
+  --model-reviewer deepseek/deepseek-flash \
+  --model-operator deepseek/deepseek-flash
 ```
 
-That writes an isolated OpenCode config, role agents, an empty location, and a state directory. It asks the broker for this host's allowed providers, writes `baseURL` overrides pointing at `/proxy/<provider>`, uses the host token as the OpenCode API key, and prints the exact `opencode serve` command. Provider keys stay in the broker.
+That writes an isolated OpenCode config, role agents, an empty location, and a state directory. It asks the broker for this host's allowed providers, writes `baseURL` overrides pointing at `/proxy/<provider>`, uses the host token as the OpenCode API key, and prints the exact `opencode serve` command. Provider keys stay in the broker. Host creation and token rotation are available in **Settings → Broker hosts** in the console.
 
-Enable the broker in the daemon config:
+The broker is the only supported way for OpenCode hosts to reach a model provider. There is no on/off switch and no token-vending lease path: `kongchi host config` requires `--broker-url`/`--broker-token` (or the developer-only `--auth-from-default` fallback). The daemon always starts the broker and creates an empty `broker-hosts.json` on first boot, so a fresh install can add providers and hosts from the console.
+
+Create host tokens in the console, then configure:
 
 ```toml
 [broker]
-enabled = true
 bind = "127.0.0.1:8788"
 providers_file = "/home/john/.config/kongchi/broker-providers.json"
 oauth_cache_file = "/home/john/.config/kongchi/broker-oauth-cache.json"
@@ -164,7 +166,7 @@ Then point `providers_file` at the encrypted output. Broker writes (host policy 
 
 Both files must be mode `0600`. In proxy mode, `kongchi host config --broker-url ... --broker-token ...` writes `provider.<id>.options.baseURL` pointing at `/proxy/<provider>` and uses the host token as the OpenCode API key. The real provider key never enters the host profile.
 
-The proxy checks host enabled state, provider allowlist, and model allowlist on every request, injects the real credential (or a refreshed OAuth2 access token), and streams the response. Model policy is fail-closed: when a host or provider model allowlist is configured, the body must be a JSON object with one unambiguous string `model`; duplicate keys, non-string models, missing models, and trailing JSON are rejected. The proxy also rejects methods outside `GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS`, strips `Connection`-named and `x-kongchi-*` headers, and rejects encoded control characters in the path or query. Provider upstreams must be `https` unless they target loopback, and must not embed credentials. Legacy lease mode filters the returned credentials to the host's provider allowlist. Admin endpoints:
+The proxy checks host enabled state, provider allowlist, and model allowlist on every request, injects the real credential (or a refreshed OAuth2 access token), and streams the response. Model policy is fail-closed: when a host or provider model allowlist is configured, the body must be a JSON object with one unambiguous string `model`; duplicate keys, non-string models, missing models, and trailing JSON are rejected. The proxy also rejects methods outside `GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS`, strips `Connection`-named and `x-kongchi-*` headers, and rejects encoded control characters in the path or query. Provider upstreams must be `https` unless they target loopback, and must not embed credentials. Admin endpoints:
 
 - `GET /v1/hosts`
 - `POST /v1/hosts/{name}/disable`
@@ -207,8 +209,6 @@ host/provider pair. `0` disables a limit. When `tls_client_ca_file` is set, the
 broker requires a client certificate signed by that CA. OpenCode's provider
 transport does not carry client certificates today, so host runtime mTLS needs a
 local TLS-terminating proxy; the broker admin CLI supports mTLS directly.
-
-The old token-vending flow is still available with `--broker-lease` and `credentials_file`. It is kept for compatibility; proxy mode is the default.
 
 The broker refuses a non-loopback bind unless `allow_remote = true` and a public URL are set. For remote use, set `tls_cert_file`/`tls_key_file` and an `https://` public URL. Set `tls_client_ca_file` to require client certificates; the admin CLI supports `--ca-cert`, `--client-cert`, and `--client-key`.
 

@@ -7,7 +7,7 @@ Status of the product and architecture decisions discussed for Kongchi.
 | # | Decision | Notes |
 | --- | --- | --- |
 | 1 | **NixOS-only sandbox** | The launcher keeps the `/nix/store` system view and rejects non-NixOS hosts. The generic-rootfs item is deferred, not abandoned; see `docs/FUTURE.md`. |
-| 2 | **Local credential broker inside Kongchi** | The broker is part of Kongchi, not a separate service. v1 token vending is implemented; an API proxy remains a future option. See below. |
+| 2 | **Local credential broker inside Kongchi is mandatory** | The broker is part of Kongchi, not a separate service. It always runs with the daemon and is a provider API proxy; hosts cannot reach a model provider any other way. The only exception is the developer-only `--auth-from-default` fallback. See below. |
 | 3 | **Auto-merge into the run branch, manual land** | Approved tasks are merged into the run branch by the scheduler. Landing the run branch onto the target branch stays an explicit human/operator action, and is refused while any task is not `merged` or `cancelled`. |
 | 4 | **Budget is a hard block** | A task or run that exceeds its budget is stopped and marked blocked. No automatic override. |
 | 5 | **Red-team cadence** | Reviewing agents can request a red-team run when they see fit; landing also requires a completed red-team task by default, queuing one if missing. |
@@ -22,6 +22,9 @@ Status of the product and architecture decisions discussed for Kongchi.
 | 14 | **Review recovery** | A reviewer reply that is not valid JSON gets one corrective turn in the same session. A `request_changes` verdict re-dispatches the implementer with the review notes and findings, up to three implementer sessions total, then blocks. `block` is reserved for security, data loss, or host escape; other defects use `request_changes`. |
 | 15 | **Operator console is loopback-only** | The daemon serves the web console and its API only when bound to a loopback address. It exposes settings, provider secrets management, and operator chat, so remote exposure requires a separate authenticated proxy and a new decision. |
 | 16 | **Operator bridge** | `kongchi-operator` is an OpenCode agent with a gated MCP toolset (`run_*`, `task_*`, `review_inbox`). It can create runs/tasks and manage task state but cannot edit code. Operator tools are available only to the chat session recorded in `operator_sessions`. |
+| 17 | **Broker is always on** | `BrokerConfig.enabled` was removed. The daemon starts the broker on every boot, creates an empty `broker-hosts.json` on first run, and allows empty hosts/providers. `kongchi host config` requires `--broker-url`/`--broker-token`; `--broker-lease` was removed. |
+| 18 | **Live broker management** | Providers and hosts are mutable at runtime from the console (`Settings → Providers & keys` and `Settings → Broker hosts`). Changes are validated, persisted atomically, and applied to the running broker without a restart. |
+| 19 | **Console request guard** | Console routes require a loopback `Host`, a matching loopback `Origin` when present, same-origin/none fetch metadata, and JSON content type on mutations. This blocks DNS-rebinding and cross-site simple requests on top of the loopback bind. |
 
 ## Landing and controller notes
 
@@ -68,9 +71,11 @@ own the check execution.
 
 ## Broker
 
-The broker is a local part of Kongchi and is a **provider API proxy**. All
-OpenCode providers point at `/proxy/<provider>`; the real provider credentials
-stay in the broker.
+The broker is a local part of Kongchi and is a **provider API proxy**. It always
+runs with the daemon. All OpenCode providers point at `/proxy/<provider>`; the
+real provider credentials stay in the broker. Hosts created through the console
+can be enabled, disabled, rotated, and deleted live; providers can be added,
+edited, and removed live.
 
 **Implemented:**
 
@@ -91,7 +96,6 @@ stay in the broker.
   headers stripped, method allowlist, encoded traversal and control characters
   rejected.
 - Single-flight OAuth refresh per provider with clamped expiry.
-- Legacy lease credentials scoped to the host's provider allowlist.
 - Optional AES-256-GCM encryption for broker JSON, with `kongchi broker
   encrypt` and an `encryption_key_file`; secret writes use a random
   `create_new` temp file.
@@ -101,7 +105,6 @@ stay in the broker.
 - `kongchi host config --broker-url` writes provider `baseURL` overrides and
   model entries; provider keys are not imported.
 - Request/response streaming, including SSE; request bodies capped at 32 MB.
-- Legacy lease endpoints remain for `--broker-lease`.
 - Loopback-only bind by default; `allow_remote` requires a public URL and TLS
   in front.
 
@@ -121,8 +124,9 @@ stay in the broker.
    test; a live ChatGPT login test remains for later.
 3. **Ongoing broker fuzzing.** The adversarial matrix in `docs/BROKER.md` now
    covers policy bypass, header smuggling, method restrictions, encoded paths,
-   lease scoping, OAuth refresh races, and secret-file writes. A continuous
-   fuzz target for request headers and JSON bodies is still useful.
+   live host/provider mutation, OAuth refresh races, and secret-file writes. A
+   continuous fuzz target for request headers and JSON bodies is still useful.
 
-**Decision:** proxy mode is the direction. Use the legacy lease mode only as a
-compatibility fallback.
+**Decision:** the broker proxy is the only supported path. The old token-vending
+lease flow is removed; the developer-only `--auth-from-default` fallback remains
+for local debugging.

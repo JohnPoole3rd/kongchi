@@ -7,6 +7,7 @@
 pub mod messaging;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use kongchi_sandbox::{CgroupLimits, SandboxSizes};
@@ -45,6 +46,24 @@ impl McpWorkspaces {
             .write()
             .await
             .insert(session_id.into(), workspace);
+    }
+
+    /// Bind a session to a workspace, refusing to move an existing session to
+    /// a different root. Returns the conflicting workspace root, if any.
+    pub async fn bind(
+        &self,
+        session_id: impl Into<String>,
+        workspace: Workspace,
+    ) -> Option<PathBuf> {
+        let session_id = session_id.into();
+        let mut sessions = self.sessions.write().await;
+        if let Some(existing) = sessions.get(&session_id) {
+            if existing.root() != workspace.root() {
+                return Some(existing.root().to_path_buf());
+            }
+        }
+        sessions.insert(session_id, workspace);
+        None
     }
 
     pub async fn remove(&self, session_id: &str) -> bool {

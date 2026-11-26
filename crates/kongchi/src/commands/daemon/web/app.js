@@ -1,16 +1,35 @@
+const TABS = ["overview", "inbox", "agents", "usage", "settings"];
+const SETTINGS_TABS = [
+  ["global", "Global"],
+  ["providers", "Providers & keys"],
+  ["hosts", "Broker hosts"],
+  ["repo", "Repo settings"],
+];
+
+const initialHash = location.hash.replace("#", "");
+const [initialTab, initialSettings] = initialHash.split("/");
 const state = {
-  tab: "overview",
+  tab: TABS.includes(initialTab) ? initialTab : "overview",
   repo: "",
   repos: [],
   overview: null,
   autoMerge: true,
+  settingsTab: SETTINGS_TABS.some(([id]) => id === initialSettings) ? initialSettings : "global",
   chatOpen: false,
   chatBusy: false,
-  timer: null,
+  actionBusy: false,
+  loading: true,
+  lastUpdated: 0,
+  hostToken: null,
+  refreshSeq: 0,
+  renderDigest: "",
+  renderedTab: "",
 };
 
 const $ = (id) => document.getElementById(id);
 const view = $("view");
+
+/* ------------------------------------------------------------------ helpers */
 
 function h(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -26,7 +45,7 @@ function h(tag, attrs = {}, ...children) {
     else node.setAttribute(key, value);
   }
   for (const child of children.flat()) {
-    if (child === null || child === undefined) continue;
+    if (child === null || child === undefined || child === false) continue;
     node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
   return node;
@@ -66,6 +85,11 @@ const short = (text, max = 90) => {
   const value = String(text ?? "");
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 };
+const lines = (id) => ($(id)?.value || "").split("\n").map((line) => line.trim()).filter(Boolean);
+const csv = (id) => ($(id)?.value || "").split(",").map((item) => item.trim()).filter(Boolean);
+const val = (id) => $(id)?.value ?? "";
+const num = (id) => Number($(id)?.value || 0);
+const checked = (id) => Boolean($(id)?.checked);
 
 function chip(value) {
   return h("span", { class: `chip ${String(value).toLowerCase()}`, text: value });
@@ -79,48 +103,70 @@ function card(label, value, sub, hot = false) {
   );
 }
 
-function section(title, body, actions = null) {
+function section(title, body, actions = null, extra = null) {
   return h("section", { class: "section" },
-    h("div", { class: "section-head" }, h("h2", { text: title }), actions || h("span")),
+    h("div", { class: "section-head" },
+      h("div", {}, h("h2", { text: title }), extra ? h("div", { class: "section-sub", text: extra }) : null),
+      actions || h("span"),
+    ),
     h("div", { class: "section-body" }, body),
   );
 }
 
-function table(headers, rows) {
-  if (!rows.length) return h("div", { class: "empty", text: "Nothing here." });
-  return h("table", {},
-    h("thead", {}, h("tr", {}, ...headers.map((header) => h("th", { text: header })))),
-    h("tbody", {}, ...rows.map((cells) => h("tr", {}, ...cells.map((cell) => h("td", {}, cell instanceof Node ? cell : String(cell ?? "—")))))),
+function table(headers, rows, empty = "Nothing here yet.") {
+  if (!rows.length) {
+    return h("div", { class: "empty" },
+      h("p", { text: empty }),
+    );
+  }
+  const numeric = new Set(["Spend", "Runs", "Tasks", "Requests", "Errors"]);
+  return h("div", { class: "table-wrap" },
+    h("table", { class: "data" },
+      h("thead", {}, h("tr", {}, ...headers.map((header) =>
+        h("th", { class: numeric.has(header) ? "num" : undefined, text: header })))),
+      h("tbody", {}, ...rows.map((cells) => h("tr", {},
+        ...cells.map((cell) => h("td", {}, cell instanceof Node ? cell : String(cell ?? "—"))),
+      ))),
+    ),
   );
 }
 
-function buildButton(label, fn, cls = "btn small") {
-  return h("button", { class: cls, type: "button", onclick: fn, text: label });
+function button(label, fn, cls = "btn small", disabled = false) {
+  return h("button", { class: cls, type: "button", onclick: fn, text: label, disabled });
 }
 
-/* ------------------------------------------------------------- navigation */
+function copyText(text) {
+  navigator.clipboard?.writeText(text)
+    .then(() => toast("Copied"))
+    .catch(() => toast(text));
+}
 
-const TABS = ["overview", "inbox", "agents", "usage", "settings"];
-const initialTab = location.hash.replace("#", "");
-if (TABS.includes(initialTab)) state.tab = initialTab;
+/* --------------------------------------------------------------- navigation */
 
 document.querySelectorAll("#main-tabs .tab").forEach((tab) => {
   tab.classList.toggle("active", tab.dataset.tab === state.tab);
+  tab.setAttribute("aria-selected", String(tab.dataset.tab === state.tab));
   tab.addEventListener("click", () => {
-    state.tab = tab.dataset.tab;
-    location.hash = state.tab;
-    document.querySelectorAll("#main-tabs .tab").forEach((item) => item.classList.toggle("active", item === tab));
-    refresh();
+    const next = tab.dataset.tab;
+    if (next === state.tab) {
+      refresh();
+      return;
+    }
+    // Let hashchange do the single state update + refresh.
+    location.hash = next;
   });
 });
 
 window.addEventListener("hashchange", () => {
-  const next = location.hash.replace("#", "");
-  if (!TABS.includes(next) || next === state.tab) return;
+  const [next, sub] = location.hash.replace("#", "").split("/");
+  if (!TABS.includes(next)) return;
   state.tab = next;
-  document.querySelectorAll("#main-tabs .tab").forEach((item) =>
-    item.classList.toggle("active", item.dataset.tab === next),
-  );
+  if (sub && SETTINGS_TABS.some(([id]) => id === sub)) state.settingsTab = sub;
+  document.querySelectorAll("#main-tabs .tab").forEach((item) => {
+    const active = item.dataset.tab === next;
+    item.classList.toggle("active", active);
+    item.setAttribute("aria-selected", String(active));
+  });
   refresh();
 });
 
@@ -129,52 +175,89 @@ $("chat-toggle").addEventListener("click", () => toggleOperator(true));
 $("chat-close").addEventListener("click", () => toggleOperator(false));
 $("chat-form").addEventListener("submit", sendChat);
 
-async function toggleOperator(open) {
-  state.chatOpen = open;
-  $("operator").classList.toggle("hidden", !open);
-  if (open) await loadChat();
-}
-
 /* ------------------------------------------------------------------- data */
 
-async function refresh() {
+function unchanged(tab, data) {
+  const digest = JSON.stringify(data);
+  if (state.renderedTab === tab && state.renderDigest === digest) return true;
+  state.renderedTab = tab;
+  state.renderDigest = digest;
+  return false;
+}
+
+async function refresh({ silent = false } = {}) {
+  if (state.actionBusy) return;
+  if (!silent && $("modal").open) return;
+  const seq = ++state.refreshSeq;
+  const tab = state.tab;
+  const scroll = window.scrollY;
+  const focused = document.activeElement?.dataset?.focus;
   try {
-    state.overview = await api("/api/v1/ui/overview");
+    const overview = await api(`/api/v1/ui/overview${repoQuery()}`);
+    if (seq !== state.refreshSeq) return;
+    state.overview = overview;
     state.autoMerge = Boolean(state.overview.scheduler?.auto_merge);
     state.repos = state.overview.repos || [];
     renderRepoTabs();
     renderHeader();
-    if (state.tab === "settings") {
-      if (!document.querySelector("#modal[open]")) await renderSettings();
-      return;
-    }
-    if (state.tab === "overview") renderOverview();
-    else if (state.tab === "inbox") await renderInbox();
-    else if (state.tab === "agents") await renderAgents();
-    else if (state.tab === "usage") await renderUsage();
+    if (state.tab !== tab) return;
+    if (tab === "overview") renderOverview();
+    else if (tab === "inbox") await renderInbox(seq);
+    else if (tab === "agents") await renderAgents(seq);
+    else if (tab === "usage") await renderUsage(seq);
+    else if (tab === "settings" && !$("modal").open) await renderSettings(seq);
+    if (seq !== state.refreshSeq) return;
+    state.loading = false;
+    state.lastUpdated = Date.now();
+    renderRefreshStatus();
+    requestAnimationFrame(() => {
+      window.scrollTo(0, scroll);
+      if (focused) document.querySelector(`[data-focus="${focused}"]`)?.focus({ preventScroll: true });
+    });
   } catch (error) {
-    view.replaceChildren(section("Error", h("div", { class: "empty", text: error.message })));
+    if (seq !== state.refreshSeq) return;
+    if (!state.overview) {
+      view.replaceChildren(section("Connection error", h("div", { class: "empty" },
+        h("p", { text: error.message }),
+        button("Retry", () => refresh(), "btn orange"),
+      )));
+    } else {
+      toast(error.message, true);
+    }
   }
+}
+
+function renderRefreshStatus() {
+  const node = $("refresh-status");
+  if (!node) return;
+  if (!state.lastUpdated) {
+    node.textContent = "connecting";
+    return;
+  }
+  const time = new Date(state.lastUpdated).toLocaleTimeString();
+  node.textContent = `live · ${time}`;
 }
 
 function renderHeader() {
   const overview = state.overview;
   if (!overview) return;
   $("inbox-badge").textContent = String(overview.counts?.inbox ?? 0);
-  $("host-status").textContent = overview.host ? `host: ${overview.host}` : "host: not configured";
-  $("host-status").title = overview.host || "Set [opencode].server in Settings";
+  $("host-status").textContent = overview.host ? `host ${overview.host}` : "host: not configured";
+  $("host-status").title = overview.host || "Set the OpenCode server in Settings";
+  const broker = overview.broker || {};
+  $("broker-status").textContent = broker.running ? "broker on" : "broker off";
+  $("broker-status").className = `pill ${broker.running ? "ok" : "warn"}`;
 }
 
 function renderRepoTabs() {
   const bar = $("repo-tabs");
   bar.replaceChildren();
-  const all = h("button", {
+  bar.append(h("button", {
     class: `repo-tab${state.repo ? "" : " active"}`,
     type: "button",
     text: "All repos",
     onclick: () => selectRepo(""),
-  });
-  bar.append(all);
+  }));
   for (const repo of state.repos) {
     bar.append(h("button", {
       class: `repo-tab${state.repo === repo.path ? " active" : ""}`,
@@ -201,111 +284,230 @@ function repoQuery() {
 function renderOverview() {
   const overview = state.overview;
   if (!overview) return;
+  if (unchanged("overview", overview)) return;
   const scheduler = overview.scheduler || {};
   const counts = overview.counts || {};
-  const body = h("div", { class: "view" },
+  const active = overview.active_agents || [];
+  const children = [
     h("div", { class: "grid cols-4" },
-      card("Active agents", counts.active_agents ?? 0, `max ${scheduler.max_concurrent ?? "—"}`, true),
-      card("Needs human", counts.inbox ?? 0, "reviews, blocks, landings"),
+      card("Active agents", counts.active_agents ?? 0, `limit ${scheduler.max_concurrent ?? "—"}`, true),
+      card("Needs human", counts.inbox ?? 0, "reviews, blocks, merges"),
       card("Tasks", counts.tasks ?? 0, `${counts.runs ?? 0} runs`),
-      card("Spend", fmtUSD(overview.spend_usd), `${overview.broker?.requests ?? 0} broker requests`),
+      card("Spend", fmtUSD(overview.spend_usd), `${overview.broker?.requests ?? 0} recent broker requests`),
     ),
-    section("Recent runs", table(
-      ["Run", "Repo", "State", "Spend", ""],
-      (overview.recent_runs || []).map((run) => [
-        h("span", { class: "mono", text: short(run.id, 22), title: run.id }),
-        short(run.repo, 40),
-        chip(run.state),
-        fmtUSD(run.spent_usd),
-        h("div", { class: "actions" },
-          run.state === "plan_review" ? buildButton("Approve plan", () => runAction(run.id, "approve-plan")) : null,
-          run.state === "done" ? h("span", { class: "dim", text: "landed" }) : buildButton("Land", () => runAction(run.id, "land")),
-        ),
+  ];
+  if (active.length) {
+    children.push(section("Active agents", table(
+      ["Role", "State", "Task", "Host"],
+      active.map((item) => [
+        item.session.role,
+        chip(item.session.state),
+        h("span", { title: item.task?.title || item.session.task_id, text: short(item.task?.title || item.session.task_id, 60) }),
+        h("span", { class: "dim", text: short(item.session.host || "—", 30) }),
       ]),
-    )),
-    section("Recent tasks", table(
-      ["Task", "Role", "State", "Spend", "Run"],
-      (overview.recent_tasks || []).map((task) => [
-        h("span", { title: task.title, text: short(task.title, 70) }),
-        task.role,
-        chip(task.state),
-        fmtUSD(task.spent_usd),
-        h("span", { class: "dim mono", title: task.run_id, text: short(task.run_id, 18) }),
-      ]),
-    )),
-  );
-  view.replaceChildren(body);
+    )));
+  }
+  children.push(section("Recent runs", table(
+    ["Run", "Repo", "State", "Spend", ""],
+    (overview.recent_runs || []).map((run) => [
+      h("span", { class: "mono", text: short(run.id, 20), title: run.id }),
+      h("span", { class: "truncate", title: run.repo, text: short(run.repo, 48) }),
+      chip(run.state),
+      h("span", { class: "num", text: fmtUSD(run.spent_usd) }),
+      h("div", { class: "actions" },
+        run.state === "plan_review" ? button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small", state.actionBusy) : null,
+        run.state === "done"
+          ? h("span", { class: "dim", text: "landed" })
+          : run.can_land
+            ? button("Land", () => runAction(run.id, "land"), "btn orange", state.actionBusy)
+            : h("span", { class: "dim", text: "tasks open" }),
+      ),
+    ]),
+  )));
+  children.push(section("Recent tasks", table(
+    ["Task", "Role", "State", "Spend", "Run"],
+    (overview.recent_tasks || []).map((task) => [
+      h("span", { class: "truncate", title: task.title, text: short(task.title, 66) }),
+      task.role,
+      chip(task.state),
+      h("span", { class: "num", text: fmtUSD(task.spent_usd) }),
+      h("span", { class: "mono dim", title: task.run_id, text: short(task.run_id, 16) }),
+    ]),
+  )));
+  view.replaceChildren(...children);
 }
 
 async function runAction(runId, action) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  state.actionBusy = true;
+  let ok = false;
   try {
     if (action === "land") await api(`/api/v1/runs/${runId}/land`, { method: "POST" });
     if (action === "approve-plan") await api(`/api/v1/runs/${runId}/plan/approve`, { method: "POST" });
     toast("Run updated");
-    refresh();
+    ok = true;
   } catch (error) {
     toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
   }
+  if (ok) await refresh({ silent: true });
 }
 
 /* ------------------------------------------------------------------ inbox */
 
-async function renderInbox() {
+async function renderInbox(seq) {
   const data = await api(`/api/v1/ui/inbox${repoQuery()}`);
+  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "inbox")) return;
+  if (unchanged("inbox", data)) return;
   const items = data.tasks || [];
+  const waiting = items.filter((item) => ["changes_requested", "blocked", "approved"].includes(item.task.state));
+  const groups = new Map();
+  for (const item of items) {
+    const key = item.repo || "unknown repo";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  const priority = {
+    changes_requested: 0,
+    blocked: 1,
+    approved: 2,
+    submitted: 3,
+    reviewing: 4,
+  };
+  const sortedGroups = [...groups.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([repo, group]) => [repo, group.sort((a, b) =>
+      (priority[a.task.state] ?? 9) - (priority[b.task.state] ?? 9)
+      || String(b.task.updated_at || "").localeCompare(String(a.task.updated_at || "")),
+    )]);
   const body = h("div", { class: "view" },
     h("div", { class: "grid cols-4" },
-      card("Waiting on you", items.length, "changes, blocks, reviews", items.length > 0),
-      card("Changes requested", items.filter((item) => item.task.state === "changes_requested").length, "implementer will retry"),
-      card("Blocked", items.filter((item) => item.task.state === "blocked").length, "needs a decision"),
-      card("Awaiting review", items.filter((item) => ["submitted", "reviewing", "approved"].includes(item.task.state)).length, "scheduler is working"),
+      card("Waiting on you", waiting.length, "needs a human decision", waiting.length > 0),
+      card("Changes requested", items.filter((item) => item.task.state === "changes_requested").length, "retry to continue"),
+      card("Blocked", items.filter((item) => item.task.state === "blocked").length, "fix, retry, or cancel"),
+      card("In review pipeline", items.filter((item) => ["submitted", "reviewing"].includes(item.task.state)).length, "automatic"),
     ),
-    section("Needs human", h("div", {}, ...items.map(taskCard))),
+    items.length
+      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, group]) =>
+        h("section", { class: "repo-group" },
+          h("div", { class: "repo-group-head" },
+            h("h3", { text: repo }),
+            h("span", { class: "dim", text: `${group.length} task${group.length === 1 ? "" : "s"}` }),
+          ),
+          h("div", { class: "repo-group-body" }, ...group.map(taskCard)),
+        ),
+      ))
+      : section("Needs human", h("div", { class: "empty" },
+        h("p", { text: "Nothing needs a decision right now." }),
+        h("p", { class: "dim", text: "Blocked tasks, requested changes, and approved tasks waiting to merge will appear here." }),
+      )),
   );
   view.replaceChildren(body);
+}
+
+function nextStep(stateName) {
+  return {
+    changes_requested: "The reviewer requested changes. Retry the implementer, or cancel the task.",
+    blocked: "A decision is needed. Resolve the cause, then retry or cancel.",
+    submitted: "Submitted. Verification and review run automatically.",
+    reviewing: "A reviewer is working on this change.",
+    approved: "Approved. Merge it into the run branch.",
+    merged: "Merged into the run branch.",
+    ready: "Ready for the scheduler.",
+    running: "An agent is working on this task.",
+  }[stateName] || "";
 }
 
 function taskCard(item) {
   const task = item.task;
   const review = item.latest_review;
   const changeset = item.changeset;
+  const approved = review?.verdict === "approve" && review?.head_sha === changeset?.head_sha;
+  const verified = item.verification === "passed";
   const canRetry = ["changes_requested", "blocked"].includes(task.state);
-  const canApprove = Boolean(changeset) && !["merged", "cancelled"].includes(task.state);
-  const actions = h("div", { class: "actions" },
-    canRetry ? buildButton("Retry", () => taskAction(task.id, "retry")) : null,
-    canApprove ? buildButton("Approve", () => taskAction(task.id, "approve", changeset.head_sha)) : null,
-    canApprove ? buildButton("Approve + merge", () => taskAction(task.id, "approve-merge", changeset.head_sha)) : null,
-    task.state === "approved" ? buildButton("Merge", () => taskAction(task.id, "merge")) : null,
-    buildButton("Cancel", () => taskAction(task.id, "cancel"), "btn small danger"),
-  );
+  const canApprove = Boolean(changeset) && verified && !approved && !["merged", "cancelled"].includes(task.state);
+  const canMerge = Boolean(changeset) && (approved || task.state === "approved") && task.state !== "merged";
+  const canCancel = !["merged", "cancelled"].includes(task.state);
+  const busy = state.actionBusy;
+
+  const primary = canRetry
+    ? button("Retry", (event) => taskAction(task.id, "retry", null, event.currentTarget), "btn orange", busy)
+    : canMerge
+      ? button("Merge", (event) => taskAction(task.id, "merge", null, event.currentTarget), "btn orange", busy)
+      : canApprove
+        ? button(
+          state.autoMerge ? "Approve" : "Approve & merge",
+          (event) => taskAction(task.id, state.autoMerge ? "approve" : "approve-merge", changeset.head_sha, event.currentTarget),
+          "btn orange",
+          busy,
+        )
+        : h("span", {
+          class: "dim",
+          text: task.state === "submitted" || task.state === "reviewing"
+            ? (item.verification === "pending" ? "waiting for verification" : "waiting for the reviewer")
+            : "—",
+        });
+
+  const reviewBody = review
+    ? h("details", { class: "review" },
+      h("summary", {}, `Latest review — ${review.verdict}`, review.notes ? h("span", { class: "dim", text: ` · ${short(review.notes, 80)}` }) : null),
+      h("div", { class: "review-note", text: review.notes || "(no notes)" }),
+    )
+    : h("div", { class: "dim", text: "No review yet." });
+
   return h("article", { class: "task-card" },
     h("div", { class: "task-head" },
-      h("div", {},
-        h("div", { class: "task-title", text: task.title }),
+      h("div", { class: "task-main" },
+        h("div", { class: "task-title" }, task.title),
         h("div", { class: "task-meta" },
           chip(task.state),
           h("span", { text: task.role }),
-          h("span", { text: short(item.repo || "—", 48) }),
           h("span", { text: fmtUSD(task.spent_usd) }),
-          h("span", { text: short(task.id, 20) }),
+          changeset ? h("span", { class: "dim", text: `verify ${item.verification || "pending"}` }) : null,
+          h("span", { class: "mono", title: task.id, text: short(task.id, 18) }),
         ),
       ),
-      h("div", { class: "dim nowrap", text: fmtTime(task.updated_at) }),
+      h("div", { class: "task-when dim", text: fmtTime(task.updated_at) }),
     ),
     h("div", { class: "task-body" },
-      review ? h("div", { class: "review-note", text: `[${review.verdict}] ${review.notes || "(no notes)"}` }) : h("div", { class: "dim", text: "No review yet." }),
-      changeset ? h("div", { class: "files", text: `head ${short(changeset.head_sha, 12)} · ${(changeset.files || []).join(", ")}` }) : null,
-      actions,
+      h("div", { class: "next-step", text: nextStep(task.state) }),
+      reviewBody,
+      changeset
+        ? h("div", { class: "files", title: (changeset.files || []).join("\n") },
+          `head ${short(changeset.head_sha, 10)} · ${(changeset.files || []).join(", ")}`)
+        : null,
+      h("div", { class: "actions" },
+        primary,
+        canCancel ? button("Cancel", (event) => taskAction(task.id, "cancel", null, event.currentTarget), "btn small danger", busy) : null,
+      ),
     ),
   );
 }
 
-async function taskAction(taskId, action, head) {
+async function taskAction(taskId, action, head, buttonNode) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  if (action === "cancel" && !confirm("Cancel this task? The scheduler will stop working on it.")) return;
+  const original = buttonNode?.textContent;
+  state.actionBusy = true;
+  let ok = false;
+  if (buttonNode) {
+    buttonNode.disabled = true;
+    buttonNode.textContent = "Working…";
+  }
   try {
     if (action === "retry") {
       await api(`/api/v1/tasks/${taskId}`, { method: "PATCH", body: JSON.stringify({ state: "ready" }) });
+      toast("Task queued for retry");
     } else if (action === "cancel") {
       await api(`/api/v1/tasks/${taskId}`, { method: "PATCH", body: JSON.stringify({ state: "cancelled" }) });
+      toast("Task cancelled");
     } else if (action === "approve" || action === "approve-merge") {
       await api(`/api/v1/tasks/${taskId}/reviews`, {
         method: "POST",
@@ -318,26 +520,37 @@ async function taskAction(taskId, action, head) {
           findings: [],
         }),
       });
-      if (action === "approve-merge" && !state.autoMerge) {
-        await new Promise((resolve) => setTimeout(resolve, 150));
+      if (action === "approve-merge") {
         await api(`/api/v1/tasks/${taskId}/merge`, { method: "POST" });
+        toast("Approved and merged");
+      } else {
+        toast("Approved");
       }
     } else if (action === "merge") {
       await api(`/api/v1/tasks/${taskId}/merge`, { method: "POST" });
+      toast("Merged into the run branch");
     }
-    toast("Task updated");
-    refresh();
+    ok = true;
   } catch (error) {
     toast(error.message, true);
+    if (buttonNode) {
+      buttonNode.disabled = false;
+      buttonNode.textContent = original;
+    }
+  } finally {
+    state.actionBusy = false;
   }
+  if (ok) await refresh({ silent: true });
 }
 
 /* ----------------------------------------------------------------- agents */
 
-async function renderAgents() {
-  const data = await api("/api/v1/ui/agents");
+async function renderAgents(seq) {
+  const data = await api(`/api/v1/ui/agents${repoQuery()}`);
+  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "agents")) return;
+  if (unchanged("agents", data)) return;
   const sessions = data.sessions || [];
-  const body = h("div", { class: "view" },
+  view.replaceChildren(
     h("div", { class: "grid cols-3" },
       card("Active agents", data.active ?? 0, "starting or running", true),
       card("Sessions", sessions.length, "recent activity"),
@@ -348,168 +561,262 @@ async function renderAgents() {
       sessions.map((item) => [
         item.session.role,
         chip(item.session.state),
-        h("span", { title: item.task?.title || item.session.task_id, text: short(item.task?.title || item.session.task_id, 52) }),
-        short(item.session.host || "—", 34),
+        h("span", { class: "truncate", title: item.task?.title || item.session.task_id, text: short(item.task?.title || item.session.task_id, 56) }),
+        h("span", { class: "mono dim", title: item.session.host || "", text: short(item.session.host || "—", 30) }),
         fmtTime(item.session.created_at),
       ]),
     )),
   );
-  view.replaceChildren(body);
 }
 
 /* ------------------------------------------------------------------ usage */
 
-async function renderUsage() {
-  const data = await api("/api/v1/ui/usage");
-  const body = h("div", { class: "view" },
+async function renderUsage(seq) {
+  const data = await api(`/api/v1/ui/usage${repoQuery()}`);
+  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "usage")) return;
+  if (unchanged("usage", data)) return;
+  view.replaceChildren(
     h("div", { class: "grid cols-4" },
-      card("Total spend", fmtUSD(data.total_spend_usd), "all runs", true),
+      card("Total spend", fmtUSD(data.total_spend_usd), state.repo ? "selected repo" : "all runs", true),
       card("Runs", data.runs ?? 0, "recorded"),
-      card("Broker requests", data.broker?.requests ?? 0, `${(data.broker?.providers || []).join(", ") || "no provider traffic"}`),
+      card("Broker requests", data.broker?.requests ?? 0, "recent; " + ((data.broker?.providers || []).join(", ") || "no provider traffic")),
       card("Broker errors", data.broker?.errors ?? 0, "status >= 400"),
     ),
     section("Spend by repo", table(
       ["Repo", "Runs", "Tasks", "Spend"],
       (data.repos || []).map((repo) => [
-        repo.repo,
-        repo.runs,
-        repo.tasks,
+        h("span", { class: "truncate", title: repo.repo, text: repo.repo }),
+        h("span", { class: "num", text: repo.runs }),
+        h("span", { class: "num", text: repo.tasks }),
         h("span", { class: "num", text: fmtUSD(repo.spend_usd) }),
       ]),
     )),
   );
-  view.replaceChildren(body);
 }
 
 /* --------------------------------------------------------------- settings */
 
-async function renderSettings() {
-  const [settingsData, providerData] = await Promise.all([
+async function renderSettings(seq) {
+  const [settingsData, providerData, hostData] = await Promise.all([
     api("/api/v1/ui/settings"),
     api("/api/v1/ui/providers"),
+    api("/api/v1/ui/hosts"),
   ]);
+  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "settings")) return;
   const settings = settingsData.settings || {};
+  const repoSettings = state.repo
+    ? await api(`/api/v1/ui/repos/settings?path=${encodeURIComponent(state.repo)}`)
+    : null;
+  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "settings")) return;
+  if (unchanged(`settings:${state.settingsTab}`, [settingsData, providerData, hostData, repoSettings])) return;
+
+  const nav = h("div", { class: "settings-nav", role: "tablist" },
+    ...SETTINGS_TABS.map(([id, label]) => h("button", {
+      class: `settings-tab${state.settingsTab === id ? " active" : ""}`,
+      type: "button",
+      role: "tab",
+      "aria-selected": String(state.settingsTab === id),
+      text: label,
+      onclick: () => {
+        if (state.settingsTab === id) {
+          renderSettings();
+          return;
+        }
+        location.hash = `settings/${id}`;
+      },
+    })),
+  );
+
+  let panel;
+  if (state.settingsTab === "providers") {
+    panel = providersPanel(providerData);
+  } else if (state.settingsTab === "hosts") {
+    panel = hostsPanel(hostData, settings);
+  } else if (state.settingsTab === "repo") {
+    panel = repoSettingsPanel(repoSettings);
+  } else {
+    panel = globalPanel(settings, settingsData);
+  }
+
+  view.replaceChildren(h("div", { class: "view" }, nav, panel));
+}
+
+function globalPanel(settings, settingsData) {
   const scheduler = settings.scheduler || {};
   const models = settings.models || {};
   const sandbox = settings.sandbox || {};
   const broker = settings.broker || {};
-  const form = h("div", {},
-    h("div", { class: "grid cols-2" },
-      settingsSection("Scheduler", [
-        fieldText("scheduler-enabled", "Enabled", scheduler.enabled, "checkbox"),
-        fieldText("scheduler-interval", "Interval seconds", scheduler.interval_secs, "number"),
-        fieldText("scheduler-max", "Max concurrent", scheduler.max_concurrent, "number"),
-        fieldText("scheduler-auto-review", "Auto review", scheduler.auto_review, "checkbox"),
-        fieldText("scheduler-auto-merge", "Auto merge", scheduler.auto_merge, "checkbox"),
-        fieldText("scheduler-redteam", "Require red-team to land", scheduler.require_redteam_for_landing, "checkbox"),
-        fieldText("scheduler-worktree-bytes", "Worktree byte cap (0 off)", scheduler.max_worktree_bytes, "number"),
-        fieldText("scheduler-worktree-secs", "Worktree check seconds", scheduler.worktree_check_secs, "number"),
-      ]),
-      settingsSection("Models", [
-        fieldText("model-implementer", "Implementer", models.implementer),
-        fieldText("model-reviewer", "Reviewer", models.reviewer),
-        fieldText("model-architect", "Architect", models.architect),
-        fieldText("model-redteam", "Red-team", models.redteam),
-        fieldText("model-operator", "Operator bridge", models.operator),
-      ]),
-      settingsSection("OpenCode host", [
-        fieldText("opencode-server", "Server URL", settings.opencode?.server),
-        fieldText("opencode-password", "Server password (blank keeps existing)", "", "password"),
-      ]),
-      settingsSection("Sandbox", [
-        fieldText("sandbox-timeout", "Shell timeout seconds", sandbox.shell_timeout_secs, "number"),
-        fieldText("sandbox-cgroup", "Cgroup limits", sandbox.cgroup_enabled, "checkbox"),
-        fieldText("sandbox-memory", "Memory max bytes", sandbox.cgroup_memory_max_bytes, "number"),
-        fieldText("sandbox-pids", "Pids max", sandbox.cgroup_pids_max, "number"),
-        fieldText("sandbox-cpu-quota", "CPU quota us", sandbox.cgroup_cpu_quota_us, "number"),
-        fieldText("sandbox-cpu-period", "CPU period us", sandbox.cgroup_cpu_period_us, "number"),
-        fieldText("sandbox-tmp", "Tmpfs /tmp MiB", sandbox.tmpfs_tmp_mb, "number"),
-        fieldText("sandbox-home", "Tmpfs home MiB", sandbox.tmpfs_home_mb, "number"),
-      ]),
-      settingsSection("Broker", [
-        fieldText("broker-enabled", "Enabled", broker.enabled, "checkbox"),
-        fieldText("broker-bind", "Bind", broker.bind),
-        fieldText("broker-public", "Public URL", broker.public_url),
-        fieldText("broker-allow-remote", "Allow remote", broker.allow_remote, "checkbox"),
-        fieldText("broker-rate", "Per-host requests/min", broker.rate_limit_per_minute, "number"),
-        fieldText("broker-provider-rate", "Per-provider limits (name=value per line)", toLines(broker.provider_rate_limits), "textarea"),
-      ]),
+  const opencode = settings.opencode || {};
+  return section("Global settings",
+    h("div", {},
+      h("div", { class: "grid cols-2" },
+        settingsSection("Scheduler", [
+          fieldText("scheduler-enabled", "Enabled", scheduler.enabled, "checkbox"),
+          fieldText("scheduler-interval", "Interval seconds", scheduler.interval_secs, "number"),
+          fieldText("scheduler-max", "Max concurrent", scheduler.max_concurrent, "number"),
+          fieldText("scheduler-auto-review", "Auto review", scheduler.auto_review, "checkbox"),
+          fieldText("scheduler-auto-merge", "Auto merge", scheduler.auto_merge, "checkbox"),
+          fieldText("scheduler-redteam", "Require red-team to land", scheduler.require_redteam_for_landing, "checkbox"),
+          fieldText("scheduler-worktree-bytes", "Worktree byte cap (0 off)", scheduler.max_worktree_bytes, "number"),
+          fieldText("scheduler-worktree-secs", "Worktree check seconds", scheduler.worktree_check_secs, "number"),
+        ]),
+        settingsSection("Models", [
+          fieldText("model-implementer", "Implementer", models.implementer),
+          fieldText("model-reviewer", "Reviewer", models.reviewer),
+          fieldText("model-architect", "Architect", models.architect),
+          fieldText("model-redteam", "Red-team", models.redteam),
+          fieldText("model-operator", "Operator bridge", models.operator),
+        ]),
+        settingsSection("OpenCode host", [
+          fieldText("opencode-server", "Server URL", opencode.server),
+          fieldText("opencode-password", "Server password (blank keeps existing)", "", "password"),
+        ]),
+        settingsSection("Sandbox", [
+          fieldText("sandbox-timeout", "Shell timeout seconds", sandbox.shell_timeout_secs, "number"),
+          fieldText("sandbox-cgroup", "Cgroup limits", sandbox.cgroup_enabled, "checkbox"),
+          fieldText("sandbox-memory", "Memory max bytes", sandbox.cgroup_memory_max_bytes, "number"),
+          fieldText("sandbox-pids", "Pids max", sandbox.cgroup_pids_max, "number"),
+          fieldText("sandbox-cpu-quota", "CPU quota us", sandbox.cgroup_cpu_quota_us, "number"),
+          fieldText("sandbox-cpu-period", "CPU period us", sandbox.cgroup_cpu_period_us, "number"),
+          fieldText("sandbox-tmp", "Tmpfs /tmp MiB", sandbox.tmpfs_tmp_mb, "number"),
+          fieldText("sandbox-home", "Tmpfs home MiB", sandbox.tmpfs_home_mb, "number"),
+        ]),
+        settingsSection("Broker (always on)", [
+          fieldText("broker-bind", "Bind", broker.bind),
+          fieldText("broker-public", "Public URL", broker.public_url),
+          fieldText("broker-allow-remote", "Allow remote", broker.allow_remote, "checkbox"),
+          fieldText("broker-rate", "Per-host requests/min", broker.rate_limit_per_minute, "number"),
+          fieldText("broker-provider-rate", "Per-provider limits (name=value per line)", toLines(broker.provider_rate_limits), "textarea"),
+        ]),
+      ),
+      h("div", { class: "form-actions" },
+        button("Save global settings", saveSettings, "btn orange"),
+        h("span", { class: "hint", text: "Saved to kongchi.toml. Restart the daemon to apply." }),
+      ),
     ),
-    h("div", { class: "form-actions" },
-      buildButton("Save global settings", saveSettings, "btn orange"),
-      h("span", { class: "hint", text: "Saved to kongchi.toml. Restart the daemon to apply." }),
-    ),
+    null,
+    `Config: ${settingsData.config_path}`,
   );
+}
 
-  const providerList = h("div", {},
-    h("div", { class: "actions", style: "margin-bottom:10px" },
-      buildButton("+ Add provider", () => openProvider()),
-    ),
-    table(
-      ["Provider", "Auth", "Upstream", "Models", "Secret"],
-      (providerData.providers || []).map((provider) => [
-        h("strong", { text: provider.id }),
-        provider.auth || "bearer",
-        short(provider.upstream || "—", 42),
-        (provider.models || []).join(", ") || "—",
-        h("div", { class: "actions" },
+function providersPanel(providerData) {
+  return section("Providers, API keys, and OAuth",
+    h("div", {},
+      h("div", { class: "actions", style: "margin-bottom:10px" },
+        button("+ Add provider", () => openProvider()),
+      ),
+      table(
+        ["Provider", "Auth", "Upstream", "Models", "Secret", ""],
+        (providerData.providers || []).map((provider) => [
+          h("strong", { text: provider.id }),
+          provider.auth || "bearer",
+          h("span", { class: "truncate", title: provider.upstream || "", text: short(provider.upstream || "—", 42) }),
+          h("span", { title: (provider.models || []).join(", "), text: short((provider.models || []).join(", ") || "all", 34) }),
           h("span", {
             class: `chip ${provider.has_credential || provider.oauth?.has_refresh_token ? "approved" : "blocked"}`,
             text: provider.has_credential || provider.oauth?.has_refresh_token ? "set" : "missing",
           }),
-          buildButton("Edit", () => openProvider(provider)),
-          buildButton("Delete", () => deleteProvider(provider.id), "btn small danger"),
-        ),
-      ]),
-    ),
-    h("p", { class: "hint", text: `File: ${providerData.file}${providerData.encrypted ? " (encrypted)" : ""}. Changes apply after a daemon restart.` }),
-  );
-
-  const repo = state.repos.find((entry) => entry.path === state.repo);
-  let repoSettings = null;
-  if (repo) {
-    const data = await api(`/api/v1/ui/repos/settings?path=${encodeURIComponent(repo.path)}`);
-    const current = data.settings || {};
-    repoSettings = settingsSection(`Repo settings · ${repo.name}`, [
-      fieldText("repo-base", "Base branch", current.base_branch),
-      fieldText("repo-checks", "Checks (one command per line)", toLines(current.checks), "textarea"),
-      fieldText("repo-paths", "Writable paths (one per line)", toLines(current.paths), "textarea"),
-      fieldText("repo-deny", "Denied paths (one per line)", toLines(current.deny_paths), "textarea"),
-      h("div", { class: "form-actions" },
-        buildButton("Save repo settings", saveRepoSettings, "btn orange"),
-        buildButton("Remove from console", removeRepo, "btn small danger"),
+          h("div", { class: "actions" },
+            button("Edit", () => openProvider(provider), "btn small", state.actionBusy),
+            button("Delete", () => deleteProvider(provider.id), "btn small danger", state.actionBusy),
+          ),
+        ]),
+        "No providers yet. Add one so broker hosts can reach a model.",
       ),
-    ]);
-  } else {
-    repoSettings = section("Repo settings", h("div", { class: "empty", text: "Select a repo tab to edit its .kongchi/repo.toml." }));
-  }
-
-  view.replaceChildren(
-    h("div", { class: "view" },
-      section("Global settings", form),
-      section("Providers, API keys, and OAuth", providerList),
-      repoSettings,
-      section("Files and state", table(["Item", "Path"], [
-        ["Config", settingsData.config_path],
-        ["Config dir", settings.paths?.config_dir],
-        ["Data dir", settings.paths?.data_dir],
-      ])),
+      h("p", { class: "hint", text: `File: ${providerData.file}${providerData.encrypted ? " (encrypted)" : ""}. Changes apply immediately; hosts use them through /proxy/<provider>.` }),
     ),
   );
 }
 
+function hostsPanel(hostData, settings) {
+  const broker = settings.broker || {};
+  const brokerUrl = broker.public_url || (broker.bind ? `http://${broker.bind}` : "http://127.0.0.1:8788");
+  const hosts = hostData.hosts || [];
+  const token = state.hostToken;
+  const setupCommand = `kongchi host config --dir "$HOST_DIR" --mcp-url "$KONGCHI_DAEMON/mcp" --mcp-token "$MCP_TOKEN" --broker-url ${brokerUrl} --broker-token "$HOST_TOKEN"`;
+  return section("Broker hosts",
+    h("div", {},
+      h("div", { class: "actions", style: "margin-bottom:10px" },
+        button("+ Create host", () => openHost()),
+      ),
+      token
+        ? h("div", { class: "token-box" },
+          h("div", { class: "token-head" },
+            h("strong", { text: `${token.name} token` }),
+            h("span", { class: "chip", text: "shown once" }),
+          ),
+          h("code", { text: token.token }),
+          h("div", { class: "actions" },
+            button("Copy token", () => copyText(token.token)),
+            button("Dismiss", () => { state.hostToken = null; state.renderedTab = ""; renderSettings(); }, "btn small ghost"),
+          ),
+          h("p", { class: "hint", text: "Store this token in the host. It cannot be shown again; rotate if lost." }),
+        )
+        : null,
+      table(
+        ["Host", "Status", "Providers", "Models", "Admin", ""],
+        hosts.map((host) => [
+          h("strong", { text: host.name }),
+          h("span", { class: `chip ${host.enabled ? "approved" : "blocked"}`, text: host.enabled ? "enabled" : "disabled" }),
+          h("span", { title: (host.providers || []).join(", "), text: short((host.providers || []).join(", ") || "all", 32) }),
+          h("span", { title: (host.models || []).join(", "), text: short((host.models || []).join(", ") || "all", 32) }),
+          host.admin ? chip("admin") : h("span", { class: "dim", text: "—" }),
+          h("div", { class: "actions" },
+            button(host.enabled ? "Disable" : "Enable", () => hostAction(host.name, host.enabled ? "disable" : "enable"), "btn small", state.actionBusy),
+            button("Rotate", () => hostAction(host.name, "rotate"), "btn small", state.actionBusy),
+            button("Delete", () => hostAction(host.name, "delete"), "btn small danger", state.actionBusy),
+          ),
+        ]),
+        "No broker hosts yet. Create one to issue a host token.",
+      ),
+      h("div", { class: "setup" },
+        h("div", { class: "label", text: "Host setup" }),
+        h("code", { text: setupCommand }),
+        h("div", { class: "actions", style: "margin-top:8px" },
+          button("Copy setup command", () => copyText(setupCommand), "btn small"),
+        ),
+        h("p", { class: "hint", text: "Set HOST_DIR, KONGCHI_DAEMON, MCP_TOKEN, and HOST_TOKEN first. Hosts must use the broker; the developer-only --auth-from-default fallback is not for production." }),
+      ),
+    ),
+  );
+}
+
+function repoSettingsPanel(repoSettings) {
+  if (!state.repo || !repoSettings) {
+    return section("Repo settings", h("div", { class: "empty" },
+      h("p", { text: "Select a repo tab to edit its .kongchi/repo.toml." }),
+      button("Add repo", () => openAddRepo(), "btn orange"),
+    ));
+  }
+  const current = repoSettings.settings || {};
+  return section(`Repo settings · ${state.repos.find((repo) => repo.path === state.repo)?.name || state.repo}`, h("div", {},
+    h("div", { class: "form-grid one" },
+      fieldText("repo-base", "Base branch", current.base_branch),
+      fieldText("repo-checks", "Checks (one command per line)", toLines(current.checks), "textarea"),
+      fieldText("repo-paths", "Writable paths (one per line)", toLines(current.paths), "textarea"),
+      fieldText("repo-deny", "Denied paths (one per line)", toLines(current.deny_paths), "textarea"),
+    ),
+    h("div", { class: "form-actions" },
+      button("Save repo settings", saveRepoSettings, "btn orange"),
+      button("Remove from console", removeRepo, "btn small danger"),
+    ),
+    null,
+    `File: ${repoSettings.settings_path}`,
+  ));
+}
+
 function settingsSection(title, fields) {
-  return h("section", { class: "section" },
-    h("div", { class: "section-head" }, h("h3", { text: title })),
-    h("div", { class: "section-body" }, h("div", { class: "form-grid one" }, ...fields)),
+  return h("section", { class: "settings-group" },
+    h("div", { class: "settings-group-head" }, h("h3", { text: title })),
+    h("div", { class: "settings-group-body" }, ...fields),
   );
 }
 
 function fieldText(id, label, value, type = "text") {
   if (type === "checkbox") {
-    return h("label", { class: "check" },
+    return h("label", { class: "check field check-field" },
       h("input", { id, type: "checkbox", checked: Boolean(value) }),
-      label,
+      h("span", { text: label }),
     );
   }
   if (type === "textarea") {
@@ -531,12 +838,31 @@ const toLines = (value) => {
   }
   return value ?? "";
 };
-const lines = (id) => ($(id)?.value || "").split("\n").map((line) => line.trim()).filter(Boolean);
-const val = (id) => $(id)?.value ?? "";
-const num = (id) => Number($(id)?.value || 0);
-const checked = (id) => Boolean($(id)?.checked);
 
 async function saveSettings() {
+  const numericFields = [
+    ["scheduler-interval", "Interval seconds"],
+    ["scheduler-max", "Max concurrent"],
+    ["scheduler-worktree-bytes", "Worktree byte cap"],
+    ["scheduler-worktree-secs", "Worktree check seconds"],
+    ["sandbox-timeout", "Shell timeout seconds"],
+    ["sandbox-memory", "Memory max bytes"],
+    ["sandbox-pids", "Pids max"],
+    ["sandbox-cpu-quota", "CPU quota"],
+    ["sandbox-cpu-period", "CPU period"],
+    ["sandbox-tmp", "Tmpfs /tmp size"],
+    ["sandbox-home", "Tmpfs home size"],
+    ["broker-rate", "Per-host requests/min"],
+  ];
+  for (const [id, label] of numericFields) {
+    const input = $(id);
+    if (!input) continue;
+    if (!input.value.trim() || !Number.isFinite(Number(input.value))) {
+      toast(`${label} must be a number`, true);
+      input.focus();
+      return;
+    }
+  }
   const providerLimits = {};
   for (const line of lines("broker-provider-rate")) {
     const [name, value] = line.split("=").map((part) => part.trim());
@@ -571,7 +897,6 @@ async function saveSettings() {
       tmpfs_home_mb: num("sandbox-home"),
     },
     broker: {
-      enabled: checked("broker-enabled"),
       bind: val("broker-bind"),
       public_url: val("broker-public"),
       allow_remote: checked("broker-allow-remote"),
@@ -585,7 +910,9 @@ async function saveSettings() {
   };
   try {
     await api("/api/v1/ui/settings", { method: "PUT", body: JSON.stringify(payload) });
-    toast("Settings saved — restart the daemon to apply");
+    toast("Settings saved. Scheduler, sandbox, and broker bind changes need a daemon restart.");
+    state.renderedTab = "";
+    await renderSettings();
   } catch (error) {
     toast(error.message, true);
   }
@@ -610,12 +937,12 @@ async function saveRepoSettings() {
 
 async function removeRepo() {
   if (!state.repo) return;
-  if (!confirm(`Remove ${state.repo} from the console? The files are not touched.`)) return;
+  if (!confirm(`Remove ${state.repo} from the console? Files are not touched.`)) return;
   try {
     await api(`/api/v1/ui/repos?path=${encodeURIComponent(state.repo)}`, { method: "DELETE" });
     state.repo = "";
     toast("Repository removed from the console");
-    await refresh();
+    await refresh({ silent: true });
   } catch (error) {
     toast(error.message, true);
   }
@@ -625,6 +952,19 @@ async function removeRepo() {
 
 function openProvider(provider = null) {
   const oauth = provider?.oauth || {};
+  const oauthFields = h("div", { class: "form-grid one", id: "provider-oauth-fields" },
+    fieldText("provider-token-url", "OAuth token URL", oauth.token_url || ""),
+    fieldText("provider-client-id", "OAuth client id", oauth.client_id || ""),
+    fieldText("provider-client-secret", "OAuth client secret (blank keeps existing)", "", "password"),
+    fieldText("provider-refresh", "Refresh token (blank keeps existing)", "", "password"),
+    fieldText("provider-scope", "OAuth scope", oauth.scope || ""),
+    h("div", { class: "field" },
+      h("label", { text: "OAuth auth style" }),
+      h("select", { id: "provider-oauth-style" },
+        ...["body", "basic"].map((style) => h("option", { value: style, selected: (oauth.auth_style || "body") === style, text: style })),
+      ),
+    ),
+  );
   const fields = [
     fieldText("provider-name", "Provider id (deepseek, openai, …)", provider?.id || ""),
     fieldText("provider-upstream", "Upstream URL", provider?.upstream || ""),
@@ -637,31 +977,20 @@ function openProvider(provider = null) {
       ),
     ),
     fieldText("provider-credential", "API key (blank keeps existing)", "", "password"),
-    fieldText("provider-models", "Models (comma separated)", (provider?.models || []).join(", ")),
-    fieldText("provider-token-url", "OAuth token URL", oauth.token_url || ""),
-    fieldText("provider-client-id", "OAuth client id", oauth.client_id || ""),
-    fieldText("provider-client-secret", "OAuth client secret (blank keeps existing)", "", "password"),
-    fieldText("provider-refresh", "Refresh token (blank keeps existing)", "", "password"),
-    fieldText("provider-scope", "OAuth scope", oauth.scope || ""),
-    h("div", { class: "field" },
-      h("label", { text: "OAuth auth style" }),
-      h("select", { id: "provider-oauth-style" },
-        ...["body", "basic"].map((style) =>
-          h("option", { value: style, selected: (oauth.auth_style || "body") === style, text: style }),
-        ),
-      ),
-    ),
+    fieldText("provider-models", "Models (comma separated, blank means all)", (provider?.models || []).join(", ")),
+    h("div", { class: "divider" }),
+    oauthFields,
   ];
   openModal(provider ? `Edit ${provider.id}` : "Add provider", fields, async () => {
     const name = val("provider-name").trim();
-    const models = val("provider-models").split(",").map((item) => item.trim()).filter(Boolean);
-    const hasOauth = ["oauth", "openai-oauth"].includes(val("provider-auth"));
+    const auth = val("provider-auth");
+    const models = csv("provider-models");
     const payload = {
       upstream: val("provider-upstream").trim(),
-      auth: val("provider-auth"),
+      auth,
       credential: val("provider-credential") || null,
-      models,
-      oauth: hasOauth ? {
+      models: models.length ? models : null,
+      oauth: ["oauth", "openai-oauth"].includes(auth) ? {
         token_url: val("provider-token-url") || null,
         client_id: val("provider-client-id") || null,
         client_secret: val("provider-client-secret") || null,
@@ -671,21 +1000,89 @@ function openProvider(provider = null) {
       } : null,
     };
     await api(`/api/v1/ui/providers/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(payload) });
-    toast("Provider saved — restart the daemon to apply");
+    toast("Provider saved and applied");
+    state.renderedTab = "";
     await renderSettings();
+  }, () => {
+    const update = () => {
+      const auth = val("provider-auth");
+      $("provider-oauth-fields").classList.toggle("hidden", !["oauth", "openai-oauth"].includes(auth));
+    };
+    $("provider-auth").addEventListener("change", update);
+    if (provider) {
+      const nameInput = $("provider-name");
+      nameInput.disabled = true;
+      nameInput.title = "Provider ids cannot be renamed; delete and re-create instead.";
+    }
+    update();
   });
 }
 
 async function deleteProvider(name) {
-  if (!confirm(`Remove provider ${name}?`)) return;
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  if (!confirm(`Remove provider ${name}? Hosts using it will fail.`)) return;
+  state.actionBusy = true;
   try {
     await api(`/api/v1/ui/providers/${encodeURIComponent(name)}`, { method: "DELETE" });
-    toast("Provider removed — restart the daemon to apply");
+    toast("Provider removed and applied");
+    state.renderedTab = "";
     await renderSettings();
   } catch (error) {
     toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
   }
 }
+
+/* ------------------------------------------------------------------ hosts */
+
+function openHost() {
+  openModal("Create broker host", [
+    fieldText("host-name", "Host name", ""),
+    fieldText("host-providers", "Allowed providers (comma separated, blank means all)", ""),
+    fieldText("host-models", "Allowed models (comma separated, blank means all)", ""),
+  ], async () => {
+    const data = await api("/api/v1/ui/hosts", {
+      method: "POST",
+      body: JSON.stringify({
+        name: val("host-name").trim(),
+        providers: csv("host-providers").length ? csv("host-providers") : null,
+        models: csv("host-models").length ? csv("host-models") : null,
+      }),
+    });
+    state.hostToken = { name: data.host.name, token: data.token };
+    toast("Host created");
+    state.renderedTab = "";
+    await renderSettings();
+  });
+}
+
+async function hostAction(name, action) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  if (action === "delete" && !confirm(`Delete broker host ${name}? Its token stops working immediately.`)) return;
+  if (action === "rotate" && !confirm(`Rotate ${name}'s token? The old token stops working immediately.`)) return;
+  state.actionBusy = true;
+  try {
+    const data = await api(`/api/v1/ui/hosts/${encodeURIComponent(name)}/${action}`, { method: "POST" });
+    if (data.token) state.hostToken = { name, token: data.token };
+    if (action === "delete" && state.hostToken?.name === name) state.hostToken = null;
+    toast(`Host ${action === "rotate" ? "rotated" : action + "d"}`);
+    state.renderedTab = "";
+    await renderSettings();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+}
+
+/* -------------------------------------------------------------------- repos */
 
 function openAddRepo() {
   openModal("Add repository", [
@@ -697,11 +1094,13 @@ function openAddRepo() {
     });
     toast("Repository added");
     state.repo = data.repo?.path || "";
-    await refresh();
+    await refresh({ silent: true });
   });
 }
 
-function openModal(title, fields, onSubmit) {
+/* ------------------------------------------------------------------- modal */
+
+function openModal(title, fields, onSubmit, after = null) {
   const form = $("modal-form");
   form.replaceChildren(
     h("h2", { text: title }),
@@ -729,18 +1128,23 @@ function openModal(title, fields, onSubmit) {
     }
   };
   $("modal").showModal();
+  if (after) after(form);
 }
 
 /* -------------------------------------------------------------------- chat */
+
+async function toggleOperator(open) {
+  state.chatOpen = open;
+  $("operator").classList.toggle("hidden", !open);
+  if (open) await loadChat();
+}
 
 async function loadChat() {
   try {
     const data = await api("/api/v1/ui/chat");
     const log = $("chat-log");
     log.replaceChildren();
-    if (data.warning) {
-      log.append(h("div", { class: "msg assistant" }, h("span", { class: "role", text: "system" }), data.warning));
-    }
+    if (data.warning) appendChat("system", data.warning);
     for (const message of data.messages || []) appendChat(message.role, message.text);
     if (!(data.messages || []).length) {
       appendChat("system", "Ask for a status summary, a run plan, or task changes. The operator can create runs and tasks.");
@@ -767,8 +1171,7 @@ function renderInline(parent, text) {
 
 function renderMarkdown(text) {
   const fragment = document.createDocumentFragment();
-  const lines = String(text ?? "").split("\n");
-  for (const line of lines) {
+  for (const line of String(text ?? "").split("\n")) {
     if (!line.trim()) {
       fragment.append(h("div", { class: "md-gap" }));
       continue;
@@ -832,7 +1235,7 @@ async function sendChat(event) {
     const data = await api("/api/v1/ui/chat", { method: "POST", body: JSON.stringify({ message }) });
     pending.remove();
     appendChat("assistant", data.reply || "(no reply)");
-    refresh();
+    refresh({ silent: true });
   } catch (error) {
     pending.remove();
     appendChat("system", error.message);
@@ -845,12 +1248,12 @@ async function sendChat(event) {
 
 /* -------------------------------------------------------------------- boot */
 
+view.replaceChildren(section("Loading", h("div", { class: "empty", text: "Reading local state…" })));
 refresh();
-if (location.hash === "#operator") {
-  toggleOperator(true);
-}
-state.timer = setInterval(() => {
-  if (document.hidden) return;
+if (location.hash === "#operator") toggleOperator(true);
+setInterval(() => {
+  if (document.hidden || state.actionBusy || state.chatBusy) return;
   if (state.tab === "settings") return;
+  if ($("modal").open) return;
   refresh();
 }, 5000);

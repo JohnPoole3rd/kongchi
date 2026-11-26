@@ -1,13 +1,16 @@
 //! Loopback-only operator console: static assets and JSON endpoints.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::header;
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::header::{self, HeaderName};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, RepoConfig};
 use kongchi_opencode::{Endpoint, OpencodeClient};
@@ -44,7 +47,119 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/v1/ui/providers/{name}",
             put(put_provider).delete(delete_provider),
         )
+        .route("/api/v1/ui/hosts", get(list_hosts_ui).post(add_host_ui))
+        .route(
+            "/api/v1/ui/hosts/{name}/providers",
+            put(set_host_providers_ui),
+        )
+        .route("/api/v1/ui/hosts/{name}/{action}", post(host_action_ui))
         .route("/api/v1/ui/chat", get(chat_state).post(chat))
+        .layer(middleware::from_fn(guard_console))
+}
+
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
+async fn guard_console(request: Request, next: Next) -> Response {
+    if let Err(message) = check_console_request(&request) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": { "message": message } })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+fn check_console_request(request: &Request) -> Result<(), String> {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| "missing Host header".to_owned())?;
+    let (host_name, host_port) = parse_loopback_authority(host)
+        .ok_or_else(|| "console requests must target a loopback host".to_owned())?;
+
+    if let Some(origin) = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
+        let url = Url::parse(origin).map_err(|_| "invalid Origin header".to_owned())?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("console Origin scheme must be http or https".into());
+        }
+        let origin_name = url
+            .host_str()
+            .ok_or_else(|| "Origin has no host".to_owned())?;
+        if !is_loopback_host_name(origin_name) {
+            return Err("console Origin must be loopback".into());
+        }
+        let origin_port = url.port();
+        let port_ok = match host_port {
+            Some(port) => origin_port == Some(port),
+            None => {
+                origin_port.is_none()
+                    || origin_port == Some(if url.scheme() == "https" { 443 } else { 80 })
+            }
+        };
+        if !port_ok {
+            return Err("console Origin port does not match Host".into());
+        }
+        if !origin_name.eq_ignore_ascii_case(&host_name) {
+            return Err("console Origin host does not match Host".into());
+        }
+    }
+
+    if let Some(site) = request
+        .headers()
+        .get(SEC_FETCH_SITE)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !matches!(site, "same-origin" | "none") {
+            return Err("cross-site console requests are not allowed".into());
+        }
+    }
+
+    if matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        let content_type = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !content_type
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("application/json")
+        {
+            return Err("console mutations require application/json".into());
+        }
+    }
+    Ok(())
+}
+
+fn parse_loopback_authority(value: &str) -> Option<(String, Option<u16>)> {
+    let authority: axum::http::uri::Authority = value.parse().ok()?;
+    let host = authority.host();
+    if !is_loopback_host_name(host) {
+        return None;
+    }
+    Some((normalize_host(host), authority.port_u16()))
+}
+
+fn is_loopback_host_name(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.parse::<IpAddr>()
+        .map(|address| address.is_loopback())
+        .unwrap_or_else(|_| host.eq_ignore_ascii_case("localhost"))
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
 }
 
 fn asset(content_type: &'static str, body: &'static str) -> Response {
@@ -72,15 +187,63 @@ async fn logo() -> Response {
 
 /* ------------------------------------------------------------------ overview */
 
-async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+#[derive(Debug, Deserialize, Default)]
+struct RepoQuery {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+async fn overview(
+    State(state): State<AppState>,
+    Query(query): Query<RepoQuery>,
+) -> Result<Json<Value>, ApiError> {
     seed_repos(&state)?;
     let repos = repo_stats(&state)?;
-    let runs = state.store.list_runs()?;
-    let tasks = state.store.list_all_tasks(300)?;
-    let active = state.store.count_active_agents()?;
+    let all_runs = state.store.list_runs()?;
+    let runs: Vec<_> = all_runs
+        .into_iter()
+        .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
+        .collect();
+    let allowed_runs: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+    let all_tasks = state.store.list_all_tasks(300)?;
+    let tasks: Vec<_> = all_tasks
+        .into_iter()
+        .filter(|task| allowed_runs.contains(task.run_id.as_str()))
+        .collect();
+    let active_sessions = state.store.list_active_agents()?;
+    let mut active_agents = Vec::new();
+    for session in active_sessions.iter().take(20) {
+        let task = state.store.get_task(&session.task_id)?;
+        if task
+            .as_ref()
+            .is_some_and(|task| allowed_runs.contains(task.run_id.as_str()))
+        {
+            active_agents.push(json!({ "session": session, "task": task }));
+        }
+    }
     let inbox = tasks.iter().filter(|task| needs_human(&task.state)).count();
     let spend: f64 = tasks.iter().map(|task| task.spent_usd).sum();
     let broker: Vec<_> = state.store.list_broker_requests(200)?;
+    let mut landable: HashMap<&str, (bool, usize)> = HashMap::new();
+    for task in &tasks {
+        let entry = landable.entry(task.run_id.as_str()).or_insert((true, 0));
+        entry.1 += 1;
+        if !matches!(task.state.as_str(), "merged" | "cancelled") {
+            entry.0 = false;
+        }
+    }
+    let recent_runs: Vec<Value> = runs
+        .iter()
+        .take(8)
+        .map(|run| {
+            let mut value = json!(run);
+            let can_land = landable
+                .get(run.id.as_str())
+                .is_some_and(|(ready, count)| *ready && *count > 0);
+            value["can_land"] = json!(can_land);
+            value
+        })
+        .collect();
     Ok(Json(json!({
         "scheduler": {
             "enabled": state.config.scheduler.enabled,
@@ -89,17 +252,20 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             "auto_merge": state.config.scheduler.auto_merge,
         },
         "host": state.config.opencode.server,
+        "repo": query.repo,
         "counts": {
             "runs": runs.len(),
             "tasks": tasks.len(),
-            "active_agents": active,
+            "active_agents": active_agents.len(),
             "inbox": inbox,
         },
+        "active_agents": active_agents,
         "spend_usd": spend,
         "repos": repos,
-        "recent_runs": runs.into_iter().take(8).collect::<Vec<_>>(),
+        "recent_runs": recent_runs,
         "recent_tasks": tasks.into_iter().take(12).collect::<Vec<_>>(),
         "broker": {
+            "running": state.broker.is_some(),
             "requests": broker.len(),
             "errors": broker.iter().filter(|request| request.status >= 400).count(),
         },
@@ -359,39 +525,88 @@ fn task_items(
         let run = run_by_id.get(task.run_id.as_str());
         let changeset = state.store.get_changeset(&task.id)?;
         let latest_review = state.store.list_reviews(&task.id)?.into_iter().last();
+        let verification = verification_label(
+            &state.store.list_evidence(&task.id)?,
+            changeset.as_ref().map(|changeset| changeset.id.as_str()),
+        );
         items.push(json!({
             "task": task,
             "repo": run.map(|run| run.repo.clone()),
             "run_goal": run.map(|run| run.goal.clone()),
             "changeset": changeset,
             "latest_review": latest_review,
+            "verification": verification,
         }));
     }
     Ok(items)
 }
 
+fn verification_label(
+    evidence: &[kongchi_store::Evidence],
+    changeset_id: Option<&str>,
+) -> &'static str {
+    let Some(changeset_id) = changeset_id else {
+        return "pending";
+    };
+    let relevant: Vec<_> = evidence
+        .iter()
+        .filter(|item| item.kind == "verify" && item.changeset_id.as_deref() == Some(changeset_id))
+        .collect();
+    if relevant.is_empty() {
+        "pending"
+    } else if relevant.iter().any(|item| item.exit_code != Some(0)) {
+        "failed"
+    } else {
+        "passed"
+    }
+}
+
 /* ------------------------------------------------------------------- agents */
 
-async fn agents(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+async fn agents(
+    State(state): State<AppState>,
+    Query(query): Query<RepoQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let runs = state.store.list_runs()?;
+    let allowed: HashSet<&str> = runs
+        .iter()
+        .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
+        .map(|run| run.id.as_str())
+        .collect();
     let recent = state.store.list_recent_agent_sessions(200)?;
     let mut items = Vec::new();
     for session in recent {
         let task = state.store.get_task(&session.task_id)?;
-        items.push(json!({
-            "session": session,
-            "task": task,
-        }));
+        if task
+            .as_ref()
+            .is_some_and(|task| allowed.contains(task.run_id.as_str()))
+        {
+            items.push(json!({
+                "session": session,
+                "task": task,
+            }));
+        }
     }
     Ok(Json(json!({
-        "active": state.store.count_active_agents()?,
+        "active": items.iter().filter(|item| {
+            item["session"]["state"].as_str().is_some_and(|state| matches!(state, "starting" | "running"))
+        }).count(),
         "sessions": items,
     })))
 }
 
 /* -------------------------------------------------------------------- usage */
 
-async fn usage(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let runs = state.store.list_runs()?;
+async fn usage(
+    State(state): State<AppState>,
+    Query(query): Query<RepoQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let runs: Vec<_> = state
+        .store
+        .list_runs()?
+        .into_iter()
+        .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
+        .collect();
     let mut by_repo: HashMap<String, (f64, usize, usize)> = HashMap::new();
     for run in &runs {
         let tasks = state.store.list_tasks(&run.id)?;
@@ -447,7 +662,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "models": config.models,
             "sandbox": config.sandbox,
             "broker": {
-                "enabled": config.broker.enabled,
+                "always_on": true,
                 "bind": config.broker.bind,
                 "public_url": config.broker.public_url,
                 "allow_remote": config.broker.allow_remote,
@@ -525,7 +740,6 @@ struct SandboxSettings {
 
 #[derive(Deserialize, Default)]
 struct BrokerSettings {
-    enabled: Option<bool>,
     bind: Option<String>,
     public_url: Option<String>,
     allow_remote: Option<bool>,
@@ -620,9 +834,6 @@ async fn put_settings(
         }
     }
     if let Some(broker) = update.broker {
-        if let Some(value) = broker.enabled {
-            config.broker.enabled = value;
-        }
         if let Some(value) = broker.bind.filter(|v| !v.trim().is_empty()) {
             config.broker.bind = value;
         }
@@ -679,78 +890,112 @@ struct ProviderInput {
     auth: Option<String>,
     #[serde(default)]
     credential: Option<String>,
-    #[serde(default)]
-    models: Option<Vec<String>>,
+    /// `None` (field absent) keeps the existing list; `Some(None)` clears it.
+    #[serde(default, deserialize_with = "deserialize_optional")]
+    models: Option<Option<Vec<String>>>,
     #[serde(default)]
     originator: Option<String>,
     #[serde(default)]
     oauth: Option<OAuthInput>,
 }
 
-fn provider_paths(state: &AppState) -> (PathBuf, Option<PathBuf>) {
-    let path = state
-        .config
+fn deserialize_optional<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+fn broker(state: &AppState) -> Result<&crate::broker::BrokerState, ApiError> {
+    state
         .broker
-        .providers_file
-        .clone()
-        .unwrap_or_else(|| state.paths.config_dir.join("broker-providers.json"));
-    (path, state.config.broker.encryption_key_file.clone())
+        .as_ref()
+        .ok_or_else(|| ApiError::conflict("the credential broker is not running"))
+}
+
+fn nonempty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
 }
 
 async fn list_providers(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let (path, key) = provider_paths(&state);
-    if !path.exists() {
-        return Ok(Json(json!({
-            "file": path,
-            "providers": [],
-            "restart_required": false,
-        })));
-    }
-    let value = crate::broker::read_broker_json(&path, key.as_deref())
-        .map_err(|error| ApiError::internal(error.to_string()))?;
-    let providers = value
-        .get("providers")
-        .and_then(Value::as_object)
-        .map(|map| {
-            let mut items: Vec<Value> = map
-                .iter()
-                .map(|(name, provider)| redact_provider(name, provider))
-                .collect();
-            items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-            items
-        })
-        .unwrap_or_default();
+    let broker = broker(&state)?;
     Ok(Json(json!({
-        "file": path,
-        "encrypted": key.is_some(),
-        "providers": providers,
-        "restart_required": true,
+        "file": broker.providers_file(),
+        "encrypted": broker.providers_encrypted(),
+        "providers": broker.public_providers().map_err(|error| ApiError::internal(error.to_string()))?,
+        "restart_required": false,
     })))
 }
 
-fn redact_provider(name: &str, provider: &Value) -> Value {
-    let oauth = provider.get("oauth").map(|oauth| {
-        json!({
-            "token_url": oauth.get("token_url"),
-            "client_id": oauth.get("client_id"),
-            "has_client_secret": oauth.get("client_secret").and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
-            "has_refresh_token": oauth.get("refresh_token").and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
-            "has_access_token": oauth.get("access_token").and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
-            "scope": oauth.get("scope"),
-            "auth_style": oauth.get("auth_style"),
-            "account_id": oauth.get("account_id"),
-            "expires_at": oauth.get("expires_at"),
-        })
+fn provider_from_input(
+    existing: Option<crate::broker::ProviderConfig>,
+    input: ProviderInput,
+) -> Result<crate::broker::ProviderConfig, ApiError> {
+    validate_provider_url(&input.upstream)?;
+    let auth = input
+        .auth
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| existing.as_ref().map(|provider| provider.auth.clone()))
+        .unwrap_or_else(|| "bearer".into());
+    if !matches!(
+        auth.as_str(),
+        "bearer" | "x-api-key" | "oauth" | "openai-oauth"
+    ) {
+        return Err(ApiError::bad_request("unsupported auth style"));
+    }
+
+    let mut provider = existing.unwrap_or_else(|| crate::broker::ProviderConfig {
+        upstream: String::new(),
+        auth: auth.clone(),
+        credential: None,
+        oauth: None,
+        models: None,
+        originator: None,
     });
-    json!({
-        "id": name,
-        "upstream": provider.get("upstream"),
-        "auth": provider.get("auth"),
-        "models": provider.get("models"),
-        "originator": provider.get("originator"),
-        "has_credential": provider.get("credential").and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
-        "oauth": oauth,
-    })
+    provider.upstream = input.upstream;
+    provider.auth = auth.clone();
+    if let Some(credential) = nonempty(input.credential) {
+        provider.credential = Some(credential);
+    }
+    if let Some(models) = input.models {
+        provider.models = models;
+    }
+    if let Some(originator) = nonempty(input.originator) {
+        provider.originator = Some(originator);
+    }
+    if let Some(input_oauth) = input.oauth {
+        let mut oauth = provider.oauth.take().unwrap_or_default();
+        if let Some(value) = nonempty(input_oauth.token_url) {
+            oauth.token_url = value;
+        }
+        if let Some(value) = nonempty(input_oauth.client_id) {
+            oauth.client_id = value;
+        }
+        if let Some(value) = nonempty(input_oauth.client_secret) {
+            oauth.client_secret = value;
+        }
+        if let Some(value) = nonempty(input_oauth.refresh_token) {
+            oauth.refresh_token = value;
+        }
+        if let Some(value) = nonempty(input_oauth.access_token) {
+            oauth.access_token = Some(value);
+        }
+        if let Some(value) = input_oauth.expires_at {
+            oauth.expires_at = Some(value);
+        }
+        if let Some(value) = nonempty(input_oauth.scope) {
+            oauth.scope = Some(value);
+        }
+        if let Some(value) = nonempty(input_oauth.auth_style) {
+            oauth.auth_style = value;
+        }
+        if let Some(value) = nonempty(input_oauth.account_id) {
+            oauth.account_id = Some(value);
+        }
+        provider.oauth = Some(oauth);
+    }
+    Ok(provider)
 }
 
 async fn put_provider(
@@ -763,74 +1008,20 @@ async fn put_provider(
             "provider name must be a simple identifier",
         ));
     }
-    validate_provider_url(&input.upstream)?;
-    let auth = input.auth.unwrap_or_else(|| "bearer".into());
-    if !matches!(
-        auth.as_str(),
-        "bearer" | "x-api-key" | "oauth" | "openai-oauth"
-    ) {
-        return Err(ApiError::bad_request("unsupported auth style"));
-    }
-    let (path, key) = provider_paths(&state);
-    let mut value = if path.exists() {
-        crate::broker::read_broker_json(&path, key.as_deref())
-            .map_err(|error| ApiError::internal(error.to_string()))?
-    } else {
-        json!({ "providers": {} })
-    };
-    let providers = value
-        .get_mut("providers")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| ApiError::internal("providers file is not an object"))?;
-    let mut provider = providers.get(&name).cloned().unwrap_or_else(|| json!({}));
-    provider["upstream"] = Value::String(input.upstream);
-    provider["auth"] = Value::String(auth);
-    if let Some(models) = input.models {
-        provider["models"] = json!(models);
-    }
-    if let Some(originator) = input.originator.filter(|value| !value.trim().is_empty()) {
-        provider["originator"] = Value::String(originator);
-    }
-    if let Some(credential) = input.credential.filter(|value| !value.is_empty()) {
-        provider["credential"] = Value::String(credential);
-    }
-    if let Some(oauth) = input.oauth {
-        let mut existing = provider.get("oauth").cloned().unwrap_or_else(|| json!({}));
-        if let Some(value) = oauth.token_url.filter(|value| !value.trim().is_empty()) {
-            existing["token_url"] = Value::String(value);
-        }
-        if let Some(value) = oauth.client_id.filter(|value| !value.trim().is_empty()) {
-            existing["client_id"] = Value::String(value);
-        }
-        for (field, value) in [
-            ("client_secret", oauth.client_secret),
-            ("refresh_token", oauth.refresh_token),
-            ("access_token", oauth.access_token),
-        ] {
-            if let Some(value) = value.filter(|value| !value.is_empty()) {
-                existing[field] = Value::String(value);
-            }
-        }
-        if let Some(value) = oauth.expires_at {
-            existing["expires_at"] = json!(value);
-        }
-        if let Some(value) = oauth.scope.filter(|value| !value.trim().is_empty()) {
-            existing["scope"] = Value::String(value);
-        }
-        if let Some(value) = oauth.auth_style.filter(|value| !value.trim().is_empty()) {
-            existing["auth_style"] = Value::String(value);
-        }
-        if let Some(value) = oauth.account_id.filter(|value| !value.trim().is_empty()) {
-            existing["account_id"] = Value::String(value);
-        }
-        provider["oauth"] = existing;
-    }
-    providers.insert(name.clone(), provider.clone());
-    crate::broker::write_broker_json(&path, key.as_deref(), &value)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let broker = broker(&state)?;
+    let provider = provider_from_input(broker.provider(&name), input)?;
+    broker
+        .upsert_provider(&name, provider)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let entry = broker
+        .public_providers()
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .into_iter()
+        .find(|provider| provider["id"] == name)
+        .unwrap_or(Value::Null);
     Ok(Json(json!({
-        "provider": redact_provider(&name, &provider),
-        "restart_required": true,
+        "provider": entry,
+        "restart_required": false,
     })))
 }
 
@@ -838,23 +1029,14 @@ async fn delete_provider(
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (path, key) = provider_paths(&state);
-    if !path.exists() {
-        return Err(ApiError::not_found("providers file does not exist"));
-    }
-    let mut value = crate::broker::read_broker_json(&path, key.as_deref())
+    let broker = broker(&state)?;
+    let removed = broker
+        .remove_provider(&name)
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    let removed = value
-        .get_mut("providers")
-        .and_then(Value::as_object_mut)
-        .and_then(|providers| providers.remove(&name))
-        .is_some();
     if !removed {
         return Err(ApiError::not_found(format!("provider {name} not found")));
     }
-    crate::broker::write_broker_json(&path, key.as_deref(), &value)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
-    Ok(Json(json!({ "removed": name, "restart_required": true })))
+    Ok(Json(json!({ "removed": name, "restart_required": false })))
 }
 
 fn validate_provider_url(raw: &str) -> Result<(), ApiError> {
@@ -891,6 +1073,93 @@ fn validate_provider_url(raw: &str) -> Result<(), ApiError> {
     }
 }
 
+/* -------------------------------------------------------------------- hosts */
+
+#[derive(Deserialize)]
+struct AddHostArgs {
+    name: String,
+    #[serde(default)]
+    providers: Option<Vec<String>>,
+    #[serde(default)]
+    models: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct HostProvidersArgs {
+    #[serde(default)]
+    providers: Vec<String>,
+}
+
+async fn list_hosts_ui(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let broker = broker(&state)?;
+    Ok(Json(json!({
+        "hosts": broker.public_hosts().map_err(|error| ApiError::internal(error.to_string()))?,
+        "providers": broker.public_providers().map_err(|error| ApiError::internal(error.to_string()))?,
+    })))
+}
+
+async fn add_host_ui(
+    State(state): State<AppState>,
+    Json(args): Json<AddHostArgs>,
+) -> Result<Json<Value>, ApiError> {
+    let broker = broker(&state)?;
+    let name = args.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("host name must not be empty"));
+    }
+    let token = broker
+        .create_host(name, args.providers, args.models)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(Json(json!({
+        "host": { "name": name, "enabled": true },
+        "token": token,
+        "restart_required": false,
+    })))
+}
+
+async fn host_action_ui(
+    State(state): State<AppState>,
+    AxumPath((name, action)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let broker = broker(&state)?;
+    match action.as_str() {
+        "enable" | "disable" => {
+            let enabled = action == "enable";
+            broker
+                .set_host_enabled(&name, enabled)
+                .map_err(|error| ApiError::not_found(error.to_string()))?;
+            Ok(Json(json!({ "host": name, "enabled": enabled })))
+        }
+        "rotate" => {
+            let token = broker
+                .rotate_host(&name)
+                .map_err(|error| ApiError::not_found(error.to_string()))?;
+            Ok(Json(json!({ "host": name, "token": token })))
+        }
+        "delete" => {
+            broker
+                .delete_host(&name)
+                .map_err(|error| ApiError::not_found(error.to_string()))?;
+            Ok(Json(json!({ "host": name, "deleted": true })))
+        }
+        _ => Err(ApiError::bad_request("unsupported host action")),
+    }
+}
+
+async fn set_host_providers_ui(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    Json(args): Json<HostProvidersArgs>,
+) -> Result<Json<Value>, ApiError> {
+    let broker = broker(&state)?;
+    let mut providers = args.providers;
+    providers.sort();
+    providers.dedup();
+    broker
+        .set_host_providers(&name, providers.clone())
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(Json(json!({ "host": name, "providers": providers })))
+}
 /* -------------------------------------------------------------------- chat */
 
 async fn chat_state(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -981,7 +1250,12 @@ async fn chat(
 
     let workspace = Workspace::open(&operator_dir)
         .map_err(|error| ApiError::internal(format!("opening operator workspace: {error}")))?;
-    workspaces.insert(session_id.clone(), workspace).await;
+    if let Some(existing) = workspaces.bind(session_id.clone(), workspace).await {
+        return Err(ApiError::conflict(format!(
+            "operator session {session_id} is already bound to workspace {}",
+            existing.display()
+        )));
+    }
 
     client
         .prompt(&session_id, message)
@@ -1073,4 +1347,66 @@ fn transcript(value: &Value) -> Vec<Value> {
     }
     items.sort_by_key(|(created, _)| *created);
     items.into_iter().map(|(_, message)| message).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn build_request(method: Method, host: &str) -> axum::http::request::Builder {
+        axum::http::Request::builder()
+            .method(method)
+            .header(header::HOST, host)
+    }
+
+    #[test]
+    fn console_rejects_non_loopback_hosts() {
+        let request = build_request(Method::GET, "evil.example:8787")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_err());
+    }
+
+    #[test]
+    fn console_rejects_cross_origin_requests() {
+        let request = build_request(Method::GET, "127.0.0.1:8787")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_err());
+
+        let request = build_request(Method::GET, "127.0.0.1:8787")
+            .header(header::ORIGIN, "http://127.0.0.1:9999")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_err());
+    }
+
+    #[test]
+    fn console_accepts_same_origin_and_requires_json_mutations() {
+        let request = build_request(Method::POST, "127.0.0.1:8787")
+            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_ok());
+
+        let request = build_request(Method::POST, "127.0.0.1:8787")
+            .header(header::ORIGIN, "http://localhost:8787")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_err());
+    }
+
+    #[test]
+    fn console_accepts_localhost_and_ipv6_loopback() {
+        for host in ["localhost:8787", "[::1]:8787", "127.0.0.1"] {
+            let request = build_request(Method::GET, host)
+                .body(Body::empty())
+                .expect("request");
+            assert!(check_console_request(&request).is_ok(), "host {host}");
+        }
+    }
 }

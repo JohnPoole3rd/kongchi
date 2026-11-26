@@ -9,22 +9,24 @@
   </head>
   <body>
     <header class="topbar">
-      <a class="brand" href="/">
+      <a class="brand" href="#overview">
         <img class="logo" src="/assets/logo.svg" alt="" />
         <span class="brand-text">
           <strong>KONGCHI</strong>
           <small>ORCHESTRATION CONSOLE</small>
         </span>
       </a>
-      <nav class="tabs" id="main-tabs">
-        <button class="tab active" data-tab="overview">Overview</button>
-        <button class="tab" data-tab="inbox">Inbox <span class="badge" id="inbox-badge">0</span></button>
-        <button class="tab" data-tab="agents">Agents</button>
-        <button class="tab" data-tab="usage">Usage</button>
-        <button class="tab" data-tab="settings">Settings</button>
+      <nav class="tabs" id="main-tabs" role="tablist" aria-label="Console sections">
+        <button class="tab active" data-tab="overview" role="tab" aria-selected="true">Overview</button>
+        <button class="tab" data-tab="inbox" role="tab" aria-selected="false">Inbox <span class="badge" id="inbox-badge">0</span></button>
+        <button class="tab" data-tab="agents" role="tab" aria-selected="false">Agents</button>
+        <button class="tab" data-tab="usage" role="tab" aria-selected="false">Usage</button>
+        <button class="tab" data-tab="settings" role="tab" aria-selected="false">Settings</button>
       </nav>
       <div class="top-right">
         <span class="pill" id="host-status">host: —</span>
+        <span class="pill" id="broker-status">broker: —</span>
+        <span class="pill" id="refresh-status">connecting</span>
         <button class="btn orange" id="chat-toggle">Operator</button>
       </div>
     </header>
@@ -45,7 +47,7 @@
           <strong>OPERATOR</strong>
           <small>bridge to runs, tasks, and review</small>
         </div>
-        <button class="btn ghost" id="chat-close">×</button>
+        <button class="btn ghost" id="chat-close" aria-label="Close operator">×</button>
       </header>
       <div class="chat-log" id="chat-log"></div>
       <form class="chat-form" id="chat-form">
@@ -58,7 +60,7 @@
     <dialog class="modal" id="modal">
       <form method="dialog" id="modal-form"></form>
     </dialog>
-    <div class="toast hidden" id="toast"></div>
+    <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
     <script src="/assets/app.js"></script>
   </body>
 </html>
