@@ -292,6 +292,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
     // not only the /ui routes. MCP also passes through it.
     router
         .layer(middleware::from_fn(web::guard_console))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -775,6 +776,18 @@ async fn create_evidence(
     AxumPath(id): AxumPath<String>,
     Json(input): Json<EvidenceRequest>,
 ) -> Result<(StatusCode, Json<Evidence>), ApiError> {
+    if input.kind == "image" {
+        let data = input
+            .output_tail
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("image evidence needs a data URL"))?;
+        if !data.starts_with("data:image/") {
+            return Err(ApiError::bad_request("image evidence must be a data URL"));
+        }
+        if data.len() > 8 * 1024 * 1024 {
+            return Err(ApiError::bad_request("image evidence must be under 8 MiB"));
+        }
+    }
     let evidence = state.store.create_evidence(NewEvidence {
         task_id: id,
         changeset_id: None,

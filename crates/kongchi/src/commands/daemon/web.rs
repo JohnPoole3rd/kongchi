@@ -53,7 +53,10 @@ pub(super) fn routes() -> Router<AppState> {
             put(set_host_providers_ui),
         )
         .route("/api/v1/ui/hosts/{name}/{action}", post(host_action_ui))
-        .route("/api/v1/ui/chat", get(chat_state).post(chat))
+        .route(
+            "/api/v1/ui/chat",
+            get(chat_state).post(chat).delete(reset_chat),
+        )
         .route("/api/v1/ui/opencode/restart", post(restart_opencode))
 }
 
@@ -224,7 +227,8 @@ async fn overview(
             }
         }
     }
-    let inbox = tasks.iter().filter(|task| needs_human(&task.state)).count();
+    let inbox = tasks.iter().filter(|task| needs_human(&task.state)).count()
+        + runs.iter().filter(|run| run.state == "plan_review").count();
     let spend: f64 = tasks.iter().map(|task| task.spent_usd).sum();
     let broker: Vec<_> = state.store.list_broker_requests(200)?;
     let mut landable: HashMap<&str, (bool, usize)> = HashMap::new();
@@ -488,7 +492,18 @@ async fn inbox(
     .into_iter()
     .filter(|item| item["task"]["state"].as_str().is_some_and(needs_human))
     .collect::<Vec<_>>();
-    Ok(Json(json!({ "count": items.len(), "tasks": items })))
+    let runs = state
+        .store
+        .list_runs()?
+        .into_iter()
+        .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
+        .filter(|run| run.state == "plan_review")
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "count": items.len() + runs.len(),
+        "tasks": items,
+        "runs": runs,
+    })))
 }
 
 fn needs_human(state: &str) -> bool {
@@ -532,10 +547,20 @@ fn task_items(
         let run = run_by_id.get(task.run_id.as_str());
         let changeset = state.store.get_changeset(&task.id)?;
         let latest_review = state.store.list_reviews(&task.id)?.into_iter().last();
+        let evidence = state.store.list_evidence(&task.id)?;
         let verification = verification_label(
-            &state.store.list_evidence(&task.id)?,
+            &evidence,
             changeset.as_ref().map(|changeset| changeset.id.as_str()),
         );
+        let attachments: Vec<Value> = evidence
+            .iter()
+            .filter(|item| item.kind == "image")
+            .filter_map(|item| {
+                item.output_tail
+                    .as_ref()
+                    .map(|data| json!({ "name": item.name, "data": data }))
+            })
+            .collect();
         items.push(json!({
             "task": task,
             "repo": run.map(|run| run.repo.clone()),
@@ -543,6 +568,7 @@ fn task_items(
             "changeset": changeset,
             "latest_review": latest_review,
             "verification": verification,
+            "attachments": attachments,
         }));
     }
     Ok(items)
@@ -749,13 +775,27 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     let (config, _) = KongchiConfig::load_or_default(&config_path)
         .unwrap_or_else(|_| ((*state.config).clone(), true));
     let config = &config;
+    let probe = kongchi_sandbox::probe_with_cgroup_limits(&crate::commands::sandbox_limits(config));
+    let mut sandbox = serde_json::to_value(&config.sandbox).unwrap_or(Value::Null);
+    sandbox["cgroup_status"] = json!({
+        "enabled": config.sandbox.cgroup_enabled,
+        "active": config.sandbox.cgroup_enabled && probe.cgroup_limits,
+        "v2": probe.cgroup_v2,
+        "detail": if !config.sandbox.cgroup_enabled {
+            "cgroup limits disabled".to_owned()
+        } else if probe.cgroup_limits {
+            format!("active · {}", probe.cgroup_limits_detail)
+        } else {
+            format!("configured but unavailable · {}", probe.cgroup_limits_detail)
+        },
+    });
     Ok(Json(json!({
         "config_path": config_path,
         "restart_required": false,
         "settings": {
             "scheduler": config.scheduler,
             "models": config.models,
-            "sandbox": config.sandbox,
+            "sandbox": sandbox,
             "broker": {
                 "always_on": true,
                 "bind": config.broker.bind,
@@ -1450,6 +1490,33 @@ struct ChatRequest {
     message: String,
     #[serde(default)]
     repo: Option<String>,
+    /// Data URLs such as `data:image/png;base64,...`.
+    #[serde(default)]
+    images: Vec<String>,
+}
+
+async fn reset_chat(
+    State(state): State<AppState>,
+    Query(query): Query<ChatRepoQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let raw = query
+        .repo
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("repository is required"))?;
+    let repo = validate_repo(raw)?;
+    let repo_key = repo.to_string_lossy().to_string();
+    if let Some(session_id) = state.store.get_operator_session(&repo_key)? {
+        if let Some((server, password)) = host_settings(&state) {
+            if let Ok(client) = opencode_client(&server, password) {
+                let _ = client.delete_session(&session_id).await;
+            }
+        }
+        if let Some(workspaces) = state.mcp_workspaces.as_ref() {
+            let _ = workspaces.remove(&session_id).await;
+        }
+        state.store.clear_operator_session(&repo_key)?;
+    }
+    Ok(Json(json!({ "repo": repo_key, "cleared": true })))
 }
 
 async fn chat(
@@ -1464,6 +1531,17 @@ async fn chat(
         .repo
         .as_deref()
         .ok_or_else(|| ApiError::bad_request("select a repository for this operator"))?;
+    if request.images.len() > 4 {
+        return Err(ApiError::bad_request("at most four images per message"));
+    }
+    for image in &request.images {
+        if !image.starts_with("data:image/") {
+            return Err(ApiError::bad_request("images must be data URLs"));
+        }
+        if image.len() > 8 * 1024 * 1024 {
+            return Err(ApiError::bad_request("each image must be under 8 MiB"));
+        }
+    }
     let repo = validate_repo(raw_repo)?;
     let repo_key = repo.to_string_lossy().to_string();
     let _guard = state.chat_lock.lock().await;
@@ -1544,7 +1622,7 @@ async fn chat(
 
     let scoped = format!("Repository scope: {repo_key}\n\n{message}");
     client
-        .prompt(&session_id, &scoped)
+        .prompt_with_images(&session_id, &scoped, &request.images)
         .await
         .map_err(|error| ApiError::internal(format!("operator prompt failed: {error}")))?;
 
@@ -1642,6 +1720,30 @@ fn session_error(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn message_images(message: &Value) -> Vec<String> {
+    let files = message
+        .pointer("/payload/files")
+        .or_else(|| message.get("files"))
+        .and_then(Value::as_array);
+    let Some(files) = files else {
+        return Vec::new();
+    };
+    files
+        .iter()
+        .filter_map(|file| {
+            let data = file.get("data").and_then(Value::as_str)?;
+            let mime = file
+                .get("mime")
+                .and_then(Value::as_str)
+                .unwrap_or("image/png");
+            if data.len() > 8 * 1024 * 1024 {
+                return None;
+            }
+            Some(format!("data:{mime};base64,{data}"))
+        })
+        .collect()
+}
+
 fn transcript(value: &Value) -> Vec<Value> {
     let Some(messages) = value
         .get("data")
@@ -1691,7 +1793,14 @@ fn transcript(value: &Value) -> Vec<Value> {
                 .and_then(Value::as_i64)
                 .or_else(|| message.get("created").and_then(Value::as_i64))
                 .unwrap_or(-(index as i64));
-            items.push((created, json!({ "role": role, "text": text })));
+            items.push((
+                created,
+                json!({
+                    "role": role,
+                    "text": text,
+                    "images": message_images(message),
+                }),
+            ));
         }
     }
     items.sort_by_key(|(created, _)| *created);

@@ -81,14 +81,33 @@ impl OpencodeClient {
     }
 
     pub async fn prompt(&self, session_id: &str, text: &str) -> Result<Value, ClientError> {
+        self.prompt_with_images(session_id, text, &[]).await
+    }
+
+    /// Send a prompt with image attachments. Each entry must be a data URL.
+    pub async fn prompt_with_images(
+        &self,
+        session_id: &str,
+        text: &str,
+        images: &[String],
+    ) -> Result<Value, ClientError> {
         let url = self
             .base
             .join(&format!("/api/session/{session_id}/prompt"))?;
+        let mut body = serde_json::json!({ "text": text, "delivery": "queue" });
+        if !images.is_empty() {
+            body["files"] = serde_json::Value::Array(
+                images
+                    .iter()
+                    .map(|uri| serde_json::json!({ "uri": uri }))
+                    .collect(),
+            );
+        }
         self.send_json(
             self.with_auth(
                 self.http
                     .post(url)
-                    .json(&serde_json::json!({ "text": text, "delivery": "queue" }))
+                    .json(&body)
                     // A burst of fresh sessions can take longer than the
                     // client's default timeout before the host acknowledges.
                     .timeout(Duration::from_secs(120)),

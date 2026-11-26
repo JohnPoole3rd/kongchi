@@ -17,11 +17,12 @@ layer.
 
 - **Overview** — active agents, tasks needing attention, recent runs and
   tasks, spend, and broker activity. Runs can be approved and landed here.
-- **Inbox** — changes requested, blocked, submitted/reviewing, and approved
-  tasks. Each card shows the latest review, the change-set head and files, and
+- **Inbox** — plan-approval runs and changes requested, blocked,
+  submitted/reviewing, and approved tasks. Each card shows the latest review,
+  the change-set head and files, image attachments added by humans, and
   actions: retry, approve, approve + merge, merge, cancel.
-- **Agents** — active and recent OpenCode sessions, task pipeline counts, and
-  a feed of inter-agent messages.
+- **Agents** — a live network graph of active agents and inter-agent message
+  links, with a pulse when a new message is sent, plus recent sessions.
 - **Usage** — spend by repository, run counts, and broker request/error
   counts. Kongchi records model spend in USD; token counts are not stored.
 - **Operator** — the repo-scoped operator chat.
@@ -55,6 +56,10 @@ The **Operator** top tab opens the operator for the selected repository.
 Each repository has its own `kongchi-operator` session, chat history, and
 workspace. If **All repos** is selected, the tab asks you to choose one.
 
+Chat accepts image attachments when the selected model supports vision; images
+are sent to OpenCode as data URLs. **New chat** clears the repository’s
+operator session and history.
+
 The operator has a restricted MCP toolset, scoped to its repository:
 
 - `operator_context` — confirm the bound repository and its counts
@@ -84,8 +89,9 @@ port with a dedicated broker-backed profile under
 keeps the real credentials out of OpenCode.
 
 The General settings tab shows the mode, current endpoint, last error, and a
-**Restart OpenCode** button. Set **Parallel agent sessions** there to cap
-concurrent OpenCode sessions; that limit applies immediately. Adding, editing, or deleting a provider restarts the
+**Restart OpenCode** button. Set **Parallel agents** there to cap concurrent
+OpenCode sessions; that limit applies immediately. Advanced → Sandbox shows
+whether cgroup limits are active, disabled, or configured but unavailable. Adding, editing, or deleting a provider restarts the
 host automatically when no task agents or operator turn are active; otherwise
 the host is marked stale so a restart does not kill in-flight work.
 

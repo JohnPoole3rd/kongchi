@@ -20,6 +20,7 @@ const state = {
   autoMerge: true,
   settingsTab: SETTINGS_TABS.some(([id]) => id === initialSettings) ? initialSettings : "general",
   chatBusy: false,
+  chatImages: [],
   actionBusy: false,
   loading: true,
   lastUpdated: 0,
@@ -135,7 +136,15 @@ function table(headers, rows, empty = "Nothing here yet.") {
 }
 
 function button(label, fn, cls = "btn small", disabled = false) {
-  return h("button", { class: cls, type: "button", onclick: fn, text: label, disabled });
+  const text = String(label ?? "").replace(/…$/, "");
+  return h("button", {
+    class: cls,
+    type: "button",
+    onclick: fn,
+    text: label,
+    disabled,
+    title: text,
+  });
 }
 
 function copyText(text) {
@@ -396,6 +405,7 @@ async function renderInbox(seq) {
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "inbox")) return;
   if (unchanged("inbox", data)) return;
   const items = data.tasks || [];
+  const decisions = data.runs || [];
   const waiting = items.filter((item) => ["changes_requested", "blocked", "approved"].includes(item.task.state));
   const groups = new Map();
   for (const item of items) {
@@ -418,11 +428,26 @@ async function renderInbox(seq) {
     )]);
   const body = h("div", { class: "view" },
     h("div", { class: "grid cols-4" },
-      card("Needs action", waiting.length, "human decision required", waiting.length > 0),
+      card("Needs action", waiting.length + decisions.length, "human decision required", waiting.length + decisions.length > 0),
       card("Changes requested", items.filter((item) => item.task.state === "changes_requested").length, "retry to continue"),
       card("Blocked", items.filter((item) => item.task.state === "blocked").length, "fix, retry, or cancel"),
       card("In review pipeline", items.filter((item) => ["submitted", "reviewing"].includes(item.task.state)).length, "automatic"),
     ),
+    decisions.length
+      ? section("Run decisions", table(
+        ["Goal", "Repository", "Action"],
+        decisions.map((run) => [
+          h("div", { class: "cell-stack" },
+            h("span", { class: "truncate", title: run.goal, text: short(run.goal, 56) }),
+            h("span", { class: "mono dim", title: run.id, text: short(run.id, 18) }),
+          ),
+          h("span", { class: "truncate", title: run.repo, text: short(repoName(run.repo), 28) }),
+          h("div", { class: "actions" },
+            button("Approve plan", () => runAction(run.id, "approve-plan"), "btn orange", state.actionBusy),
+          ),
+        ]),
+      ), null, "Plan-approval runs waiting to start")
+      : null,
     items.length
       ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, group]) =>
         h("section", { class: "repo-group" },
@@ -433,10 +458,10 @@ async function renderInbox(seq) {
           h("div", { class: "repo-group-body" }, ...group.map(taskCard)),
         ),
       ))
-      : section("Needs human", h("div", { class: "empty" },
+      : (decisions.length ? null : section("Needs human", h("div", { class: "empty" },
         h("p", { text: "Nothing needs a decision right now." }),
-        h("p", { class: "dim", text: "Blocked tasks, requested changes, and approved tasks waiting to merge will appear here." }),
-      )),
+        h("p", { class: "dim", text: "Plan approvals, blocked tasks, requested changes, and approved tasks waiting to merge will appear here." }),
+      ))),
   );
   view.replaceChildren(body);
 }
@@ -458,6 +483,7 @@ function taskCard(item) {
   const task = item.task;
   const review = item.latest_review;
   const changeset = item.changeset;
+  const attachments = item.attachments || [];
   const approved = review?.verdict === "approve" && review?.head_sha === changeset?.head_sha;
   const verified = item.verification === "passed";
   const canRetry = ["changes_requested", "blocked"].includes(task.state);
@@ -511,6 +537,26 @@ function taskCard(item) {
       changeset
         ? h("div", { class: "files", title: (changeset.files || []).join("\n") },
           `head ${short(changeset.head_sha, 10)} · ${(changeset.files || []).join(", ")}`)
+        : null,
+      attachments.length
+        ? h("div", { class: "task-images" },
+          ...attachments.map((attachment) => h("a", { href: attachment.data, target: "_blank", rel: "noreferrer" },
+            h("img", { src: attachment.data, alt: attachment.name, title: attachment.name }),
+          )),
+        )
+        : null,
+      canCancel
+        ? h("div", { class: "task-attach" },
+          h("label", { class: "btn small ghost", for: `task-image-${task.id}` }, "Attach image"),
+          h("input", {
+            id: `task-image-${task.id}`,
+            type: "file",
+            accept: "image/*",
+            class: "hidden-file",
+            onchange: (event) => attachTaskImage(task.id, event),
+          }),
+          h("span", { class: "dim", text: "Visible in the console; not sent to reviewer models." }),
+        )
         : null,
       h("div", { class: "actions" },
         primary,
@@ -575,7 +621,189 @@ async function taskAction(taskId, action, head, buttonNode) {
   if (ok) await refresh({ silent: true });
 }
 
+function attachTaskImage(taskId, event) {
+  const file = event.target.files?.[0];
+  event.target.value = "";
+  if (!file) return;
+  if (!file.type.startsWith("image/")) {
+    toast("Choose an image file", true);
+    return;
+  }
+  if (file.size > 2 * 1024 * 1024) {
+    toast("Image must be under 2 MiB", true);
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = async () => {
+    if (typeof reader.result !== "string") return;
+    try {
+      await api(`/api/v1/tasks/${taskId}/evidence`, {
+        method: "POST",
+        body: JSON.stringify({
+          name: file.name,
+          kind: "image",
+          exit_code: 0,
+          output_tail: reader.result,
+        }),
+      });
+      toast("Image attached");
+      await refresh({ silent: true });
+    } catch (error) {
+      toast(error.message, true);
+    }
+  };
+  reader.onerror = () => toast("Could not read image", true);
+  reader.readAsDataURL(file);
+}
+
 /* ----------------------------------------------------------------- agents */
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function svgEl(tag, attrs = {}, text = null) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === undefined || value === null || value === false) continue;
+    node.setAttribute(key, value);
+  }
+  if (text !== null) node.textContent = text;
+  return node;
+}
+
+function renderAgentGraph(sessions, messages) {
+  const nodes = new Map();
+  const ensure = (taskId, role, title, taskState, active = false) => {
+    if (!taskId) return null;
+    let node = nodes.get(taskId);
+    if (!node) {
+      node = { id: taskId, role, title, state: taskState, active: false };
+      nodes.set(taskId, node);
+    }
+    node.active = node.active || active;
+    if (taskState) node.state = taskState;
+    if (role) node.role = role;
+    if (title) node.title = title;
+    return node;
+  };
+
+  for (const item of sessions) {
+    if (!["starting", "running"].includes(item.session.state)) continue;
+    const task = item.task;
+    ensure(
+      item.session.task_id,
+      task?.role || item.session.role,
+      task?.title || item.session.task_id,
+      task?.state,
+      true,
+    );
+  }
+
+  const edges = new Map();
+  for (const message of messages) {
+    ensure(message.from?.task_id, message.from?.role, message.from?.title);
+    ensure(message.to?.task_id, message.to?.role, message.to?.title);
+    if (!message.from?.task_id || !message.to?.task_id || message.from.task_id === message.to.task_id) {
+      continue;
+    }
+    const key = `${message.from.task_id}->${message.to.task_id}`;
+    let edge = edges.get(key);
+    if (!edge) {
+      edge = { from: message.from.task_id, to: message.to.task_id, count: 0, kinds: new Set(), ids: [], latest: message.created_at };
+      edges.set(key, edge);
+    }
+    edge.count += 1;
+    edge.kinds.add(message.kind);
+    edge.ids.push(message.id);
+    if (String(message.created_at) > String(edge.latest)) edge.latest = message.created_at;
+  }
+
+  const scope = state.repo || "*";
+  const previous = state.graphSeen;
+  const baseline = previous && previous.scope === scope ? previous.ids : null;
+  const seenNow = new Set(messages.map((message) => message.id));
+  state.graphSeen = { scope, ids: seenNow };
+
+  const list = [...nodes.values()];
+  const width = 920;
+  const height = 360;
+  const cx = width / 2;
+  const cy = height / 2;
+  const rx = Math.max(150, Math.min(330, 80 + list.length * 40));
+  const ry = Math.max(100, Math.min(135, 50 + list.length * 16));
+  list.forEach((node, index) => {
+    if (list.length === 1) {
+      node.x = cx;
+      node.y = cy;
+    } else if (list.length === 2) {
+      node.x = cx + (index === 0 ? -220 : 220);
+      node.y = cy;
+    } else {
+      const angle = -Math.PI / 2 + (index * Math.PI * 2) / list.length;
+      node.x = cx + rx * Math.cos(angle);
+      node.y = cy + ry * Math.sin(angle);
+    }
+  });
+
+  const graph = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": "Agent communication graph" });
+  const defs = svgEl("defs");
+  const marker = svgEl("marker", {
+    id: "agent-arrow",
+    viewBox: "0 0 10 10",
+    refX: "9",
+    refY: "5",
+    markerWidth: "6",
+    markerHeight: "6",
+    orient: "auto-start-reverse",
+  });
+  marker.append(svgEl("path", { d: "M 0 0 L 10 5 L 0 10 z", fill: "#7a3200" }));
+  defs.append(marker);
+  graph.append(defs);
+
+  for (const edge of edges.values()) {
+    const from = nodes.get(edge.from);
+    const to = nodes.get(edge.to);
+    if (!from || !to) continue;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const length = Math.hypot(dx, dy) || 1;
+    const mx = (from.x + to.x) / 2 - (dy / length) * 22;
+    const my = (from.y + to.y) / 2 + (dx / length) * 22;
+    const pulse = baseline !== null && edge.ids.some((id) => !baseline.has(id));
+    const line = svgEl("path", {
+      d: `M ${from.x} ${from.y} Q ${mx} ${my} ${to.x} ${to.y}`,
+      class: `graph-edge${pulse ? " pulse" : ""}`,
+      "marker-end": "url(#agent-arrow)",
+      "stroke-width": Math.min(4, 1 + edge.count * 0.5),
+      "data-count": edge.count,
+    });
+    line.append(svgEl("title", {}, `${from.role} → ${to.role} · ${edge.count} message${edge.count === 1 ? "" : "s"} · ${[...edge.kinds].join(", ")}`));
+    graph.append(line);
+    graph.append(svgEl("text", {
+      x: mx,
+      y: my - 5,
+      class: "graph-edge-label",
+    }, String(edge.count)));
+  }
+
+  for (const node of list) {
+    const group = svgEl("g", { class: `graph-node${node.active ? " active" : ""}` });
+    group.append(svgEl("circle", { cx: node.x, cy: node.y, r: node.active ? 14 : 10 }));
+    const role = svgEl("text", { x: node.x, y: node.y + 26, class: "graph-role" }, node.role || "agent");
+    const label = svgEl("text", { x: node.x, y: node.y + 40, class: "graph-label" }, short(node.title || node.id, 24));
+    group.append(role, label, svgEl("title", {}, `${node.role || "agent"} · ${node.title || node.id} · ${node.state || "unknown"}`));
+    graph.append(group);
+  }
+
+  return h("div", { class: "agent-graph-wrap" },
+    graph,
+    h("div", { class: "graph-legend" },
+      h("span", { class: "graph-legend-item" }, h("span", { class: "graph-dot active" }), "active agent"),
+      h("span", { class: "graph-legend-item" }, h("span", { class: "graph-dot" }), "recent agent"),
+      h("span", { class: "graph-legend-item" }, h("span", { class: "graph-line" }), "message link"),
+      h("span", { class: "dim", text: `${list.length} agents · ${edges.size} links` }),
+    ),
+  );
+}
 
 async function renderAgents(seq) {
   const data = await api(`/api/v1/ui/agents${repoQuery()}`);
@@ -584,17 +812,10 @@ async function renderAgents(seq) {
   const sessions = data.sessions || [];
   const messages = data.messages || [];
   const pipeline = data.pipeline || [];
+  const hasGraph = sessions.some((item) => ["starting", "running"].includes(item.session.state)) || messages.length > 0;
   const inReview = pipeline
     .filter((item) => ["submitted", "reviewing"].includes(item.state))
     .reduce((sum, item) => sum + (item.count || 0), 0);
-  const pipelineNodes = [];
-  for (const [index, item] of pipeline.entries()) {
-    if (index) pipelineNodes.push(h("span", { class: "pipeline-arrow", text: "→" }));
-    pipelineNodes.push(h("div", { class: `pipeline-step${item.count ? "" : " dim"}` },
-      chip(item.state),
-      h("span", { class: "pipeline-count", text: item.count }),
-    ));
-  }
   view.replaceChildren(
     h("div", { class: "grid cols-4" },
       card("Active agents", data.active ?? 0, "starting or running", true),
@@ -602,12 +823,15 @@ async function renderAgents(seq) {
       card("Tasks", data.task_count ?? 0, "in selected scope"),
       card("In review", inReview, "submitted or reviewing"),
     ),
-    section("Pipeline",
-      pipeline.length
-        ? h("div", { class: "pipeline" }, ...pipelineNodes)
-        : h("div", { class: "empty" }, h("p", { text: "No tasks in this scope." })),
+    section("Agent network",
+      hasGraph
+        ? renderAgentGraph(sessions, messages)
+        : h("div", { class: "empty" },
+          h("p", { text: "No agent activity in this scope." }),
+          h("p", { class: "dim", text: "Agents appear here when sessions start or when they message each other." }),
+        ),
       null,
-      state.repo ? repoName(state.repo) : "All repositories",
+      "Lines pulse when a message is sent",
     ),
     section("Agent sessions", table(
       ["Role", "Session state", "Task", "Task state", "Started"],
@@ -619,43 +843,6 @@ async function renderAgents(seq) {
         fmtTime(item.session.created_at),
       ]),
     ), null, `${sessions.length} recent session${sessions.length === 1 ? "" : "s"}`),
-    section("Agent communication",
-      messages.length
-        ? h("div", { class: "comm-feed" }, ...messages.map((message) =>
-          h("article", { class: "comm" },
-            h("div", { class: "comm-head" },
-              h("span", { class: "comm-party" },
-                h("strong", { text: message.from?.role || "agent" }),
-                h("span", {
-                  class: "dim",
-                  title: message.from?.title || message.from?.task_id || "unknown task",
-                  text: `#${short(message.from?.task_id || "unknown", 10)} · ${short(message.from?.title || "unknown task", 36)}`,
-                }),
-              ),
-              h("span", { class: "comm-arrow", text: "→" }),
-              h("span", { class: "comm-party" },
-                h("strong", { text: message.to?.role || "agent" }),
-                h("span", {
-                  class: "dim",
-                  title: message.to?.title || message.to?.task_id || "unknown task",
-                  text: `#${short(message.to?.task_id || "unknown", 10)} · ${short(message.to?.title || "unknown task", 36)}`,
-                }),
-              ),
-              h("span", { class: "comm-meta" },
-                chip(message.kind),
-                h("span", { class: "dim", text: fmtTime(message.created_at) }),
-              ),
-            ),
-            h("div", { class: "comm-body" },
-              message.run_goal ? h("div", { class: "comm-run", text: `Run: ${message.run_goal}` }) : null,
-              h("div", { text: message.body }),
-            ),
-          )))
-        : h("div", { class: "empty" },
-          h("p", { text: "No inter-agent messages in this scope." }),
-          h("p", { class: "dim", text: "Agents exchange messages with message_send; recent requests, findings, and handoffs appear here." }),
-        ),
-    ),
   );
 }
 
@@ -812,6 +999,7 @@ function modelsPanel(settings) {
 function advancedPanel(settings, settingsData) {
   const scheduler = settings.scheduler || {};
   const sandbox = settings.sandbox || {};
+  const cgroup = sandbox.cgroup_status || {};
   return section("Advanced",
     h("div", {},
       h("div", { class: "grid cols-2" },
@@ -823,6 +1011,16 @@ function advancedPanel(settings, settingsData) {
         settingsSection("Sandbox limits", [
           fieldText("sandbox-timeout", "Shell timeout seconds", sandbox.shell_timeout_secs, "number"),
           fieldText("sandbox-cgroup", "Cgroup limits", sandbox.cgroup_enabled, "checkbox"),
+          h("div", { class: "field" },
+            h("label", { text: "Cgroup status" }),
+            h("div", { class: "status-row" },
+              h("span", {
+                class: `chip ${cgroup.active ? "approved" : "blocked"}`,
+                text: cgroup.active ? "active" : cgroup.enabled ? "inactive" : "disabled",
+              }),
+              h("span", { class: "dim", text: cgroup.detail || "status unavailable" }),
+            ),
+          ),
           fieldText("sandbox-memory", "Memory max bytes", sandbox.cgroup_memory_max_bytes, "number"),
           fieldText("sandbox-pids", "Pids max", sandbox.cgroup_pids_max, "number"),
           fieldText("sandbox-cpu-quota", "CPU quota us", sandbox.cgroup_cpu_quota_us, "number"),
@@ -1337,11 +1535,27 @@ async function renderOperator(seq) {
         h("strong", { text: "OPERATOR" }),
         h("small", { id: "chat-scope", text: state.repo ? `Repository: ${repoName(state.repo)}` : "Select a repository" }),
       ),
-      state.repo ? h("span", { class: "dim", text: "Scoped to this repository" }) : null,
+      h("div", { class: "actions" },
+        state.repo ? h("span", { class: "dim", text: "Scoped to this repository" }) : null,
+        button("New chat", resetOperatorChat, "btn small ghost", state.chatBusy || !state.repo),
+      ),
     ),
     h("div", { class: "chat-log", id: "chat-log" }),
     h("form", { class: "chat-form", id: "chat-form", onsubmit: sendChat },
       h("textarea", { id: "chat-input", rows: "3", placeholder: "Ask the operator to plan a run, create tasks, or report status…" }),
+      h("div", { class: "chat-attach" },
+        h("label", { class: "btn small ghost", for: "chat-image" }, "Attach images"),
+        h("input", {
+          id: "chat-image",
+          type: "file",
+          accept: "image/*",
+          multiple: true,
+          class: "hidden-file",
+          onchange: readChatImages,
+        }),
+        h("span", { class: "dim", text: "PNG, JPEG, GIF, or WebP; vision depends on the selected model." }),
+      ),
+      h("div", { class: "attach-previews", id: "chat-previews" }),
       h("button", { class: "btn orange", type: "submit", id: "chat-send", text: "Send" }),
     ),
   );
@@ -1350,6 +1564,59 @@ async function renderOperator(seq) {
 }
 
 const repoName = (path) => path.split("/").filter(Boolean).pop() || path;
+
+function renderChatPreviews() {
+  const host = $("chat-previews");
+  if (!host) return;
+  host.replaceChildren(...state.chatImages.map((src, index) =>
+    h("div", { class: "attach-preview" },
+      h("img", { src, alt: "Pending image attachment" }),
+      button("Remove", () => {
+        state.chatImages.splice(index, 1);
+        renderChatPreviews();
+      }, "btn small ghost"),
+    )));
+}
+
+function readChatImages(event) {
+  const files = [...(event.target.files || [])];
+  event.target.value = "";
+  if (state.chatImages.length + files.length > 4) {
+    toast("At most four images per message", true);
+    return;
+  }
+  for (const file of files) {
+    if (!file.type.startsWith("image/")) {
+      toast(`${file.name} is not an image`, true);
+      continue;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      toast(`${file.name} is over 2 MiB`, true);
+      continue;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        state.chatImages.push(reader.result);
+        renderChatPreviews();
+      }
+    };
+    reader.onerror = () => toast(`Could not read ${file.name}`, true);
+    reader.readAsDataURL(file);
+  }
+}
+
+async function resetOperatorChat() {
+  if (!state.repo || state.chatBusy) return;
+  if (!confirm(`Start a new operator chat for ${repoName(state.repo)}?`)) return;
+  try {
+    await api(`/api/v1/ui/chat?repo=${encodeURIComponent(state.repo)}`, { method: "DELETE" });
+    toast("Operator chat cleared");
+    await loadChat();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
 
 function showChatRepoPicker(log, message) {
   log.replaceChildren();
@@ -1386,12 +1653,14 @@ async function loadChat() {
   send.disabled = state.chatBusy;
   const log = $("chat-log");
   const requested = state.repo;
+  state.chatImages = [];
+  renderChatPreviews();
   try {
     const data = await api(`/api/v1/ui/chat?repo=${encodeURIComponent(requested)}`);
     if (requested !== state.repo) return;
     log.replaceChildren();
     if (data.warning) appendChat("system", data.warning);
-    for (const message of data.messages || []) appendChat(message.role, message.text);
+    for (const message of data.messages || []) appendChat(message.role, message.text, message.images || []);
     if (!(data.messages || []).length) {
       appendChat("system", `Operator for ${repoName(requested)}. Ask for a status summary, a run plan, or task changes. It can only see and change this repository.`);
     }
@@ -1452,11 +1721,16 @@ function renderMarkdown(text) {
   return fragment;
 }
 
-function appendChat(role, text) {
+function appendChat(role, text, images = []) {
   const log = $("chat-log");
   const body = h("div", { class: "msg-body" });
   if (role === "user") body.append(text);
   else body.append(renderMarkdown(text));
+  if (images.length) {
+    body.append(h("div", { class: "msg-images" },
+      ...images.map((src) => h("img", { src, alt: "Attached image", loading: "lazy" })),
+    ));
+  }
   const label = { user: "Request", assistant: "Operator", system: "Notice" }[role] || role;
   log.append(h("div", { class: `msg ${role}` },
     h("span", { class: "role", text: label }),
@@ -1476,8 +1750,11 @@ async function sendChat(event) {
   const message = input.value.trim();
   if (!message) return;
   const requested = state.repo;
+  const images = state.chatImages.slice();
   input.value = "";
-  appendChat("user", message);
+  appendChat("user", message, images);
+  state.chatImages = [];
+  renderChatPreviews();
   state.chatBusy = true;
   $("chat-send").disabled = true;
   const pending = h("div", { class: "msg assistant" }, h("span", { class: "role", text: "operator" }), "working…");
@@ -1486,7 +1763,7 @@ async function sendChat(event) {
   try {
     const data = await api("/api/v1/ui/chat", {
       method: "POST",
-      body: JSON.stringify({ message, repo: requested }),
+      body: JSON.stringify({ message, repo: requested, images }),
     });
     pending.remove();
     if (requested === state.repo) {
