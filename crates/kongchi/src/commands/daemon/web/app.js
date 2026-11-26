@@ -1,4 +1,4 @@
-const TABS = ["overview", "inbox", "agents", "usage", "settings"];
+const TABS = ["overview", "inbox", "agents", "usage", "operator", "settings"];
 const SETTINGS_TABS = [
   ["global", "Global"],
   ["providers", "Providers & keys"],
@@ -15,7 +15,6 @@ const state = {
   overview: null,
   autoMerge: true,
   settingsTab: SETTINGS_TABS.some(([id]) => id === initialSettings) ? initialSettings : "global",
-  chatOpen: false,
   chatBusy: false,
   actionBusy: false,
   loading: true,
@@ -171,9 +170,6 @@ window.addEventListener("hashchange", () => {
 });
 
 $("add-repo").addEventListener("click", () => openAddRepo());
-$("chat-toggle").addEventListener("click", () => toggleOperator(true));
-$("chat-close").addEventListener("click", () => toggleOperator(false));
-$("chat-form").addEventListener("submit", sendChat);
 
 /* ------------------------------------------------------------------- data */
 
@@ -199,13 +195,13 @@ async function refresh({ silent = false } = {}) {
     state.autoMerge = Boolean(state.overview.scheduler?.auto_merge);
     state.repos = state.overview.repos || [];
     renderRepoTabs();
-    if (state.chatOpen && !state.repo) await loadChat();
     renderHeader();
     if (state.tab !== tab) return;
     if (tab === "overview") renderOverview();
     else if (tab === "inbox") await renderInbox(seq);
     else if (tab === "agents") await renderAgents(seq);
     else if (tab === "usage") await renderUsage(seq);
+    else if (tab === "operator") await renderOperator(seq);
     else if (tab === "settings" && !$("modal").open) await renderSettings(seq);
     if (seq !== state.refreshSeq) return;
     state.loading = false;
@@ -291,7 +287,6 @@ function selectRepo(path) {
   else url.searchParams.delete("repo");
   history.replaceState(null, "", url);
   renderRepoTabs();
-  if (state.chatOpen && !state.chatBusy) loadChat();
   refresh();
 }
 
@@ -1187,10 +1182,25 @@ function openModal(title, fields, onSubmit, after = null) {
 
 /* -------------------------------------------------------------------- chat */
 
-async function toggleOperator(open) {
-  state.chatOpen = open;
-  $("operator").classList.toggle("hidden", !open);
-  if (open) await loadChat();
+async function renderOperator(seq) {
+  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "operator")) return;
+  const page = h("div", { class: "operator-page" },
+    h("div", { class: "operator-head" },
+      h("div", {},
+        h("strong", { text: "OPERATOR" }),
+        h("small", { id: "chat-scope", text: state.repo ? `repo · ${repoName(state.repo)}` : "select a repository" }),
+      ),
+      h("span", { class: "dim", text: "one operator per repo" }),
+    ),
+    h("div", { class: "chat-log", id: "chat-log" }),
+    h("form", { class: "chat-form", id: "chat-form", onsubmit: sendChat },
+      h("textarea", { id: "chat-input", rows: "3", placeholder: "Ask the operator to plan a run, create tasks, or report status…" }),
+      h("button", { class: "btn orange", type: "submit", id: "chat-send", text: "Send" }),
+    ),
+    h("p", { class: "hint", text: "This operator only sees and changes the selected repository. It writes tasks and manages runs through MCP; check its plan before spending." }),
+  );
+  view.replaceChildren(page);
+  await loadChat();
 }
 
 const repoName = (path) => path.split("/").filter(Boolean).pop() || path;
@@ -1345,19 +1355,17 @@ async function sendChat(event) {
   } finally {
     state.chatBusy = false;
     $("chat-send").disabled = false;
-    input.focus();
+    $("chat-input")?.focus();
   }
 }
 
 /* -------------------------------------------------------------------- boot */
 
 view.replaceChildren(section("Loading", h("div", { class: "empty", text: "Reading local state…" })));
-refresh().then(() => {
-  if (location.hash === "#operator") toggleOperator(true);
-});
+refresh();
 setInterval(() => {
   if (document.hidden || state.actionBusy || state.chatBusy) return;
-  if (state.tab === "settings") return;
+  if (state.tab === "settings" || state.tab === "operator") return;
   if ($("modal").open) return;
   refresh();
 }, 5000);

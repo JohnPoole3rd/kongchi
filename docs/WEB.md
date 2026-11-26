@@ -24,13 +24,16 @@ layer.
   host.
 - **Usage** — spend by repository, run counts, and broker request/error
   counts. Kongchi records model spend in USD; token counts are not stored.
+- **Operator** — the repo-scoped operator chat.
 - **Settings** — sub-tabs for **Global**, **Providers & keys**, **Broker hosts**,
   and **Repo settings**. Global covers `kongchi.toml` values, sandbox/tmpfs
   limits, broker limits, model selection, and managed OpenCode host status;
   providers/API keys/OAuth and broker hosts are managed live; repo settings
   edit that repo’s `.kongchi/repo.toml`.
-- **Repo tabs** — one tab per repository, plus “All repos”. Selecting a repo
-  filters the inbox and pre-selects that repo’s settings.
+- **Repository sidebar** — one entry per repository, plus “All repos”.
+  Selecting a repo filters the inbox and overview, scopes the operator, and
+  pre-selects that repo’s settings. The selection is kept in `?repo=` so a
+  reload stays on the same repository.
 
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
 The header shows whether the managed OpenCode host is ready (it shows
@@ -40,9 +43,9 @@ while a modal, an action, or the operator chat is active.
 
 ## Operator bridge
 
-The **Operator** button opens the operator for the selected repository tab.
+The **Operator** top tab opens the operator for the selected repository.
 Each repository has its own `kongchi-operator` session, chat history, and
-workspace. If **All repos** is selected, the panel asks you to choose one.
+workspace. If **All repos** is selected, the tab asks you to choose one.
 
 The operator has a restricted MCP toolset, scoped to its repository:
 

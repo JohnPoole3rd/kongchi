@@ -21,6 +21,7 @@
         <button class="tab" data-tab="inbox" role="tab" aria-selected="false">Inbox <span class="badge" id="inbox-badge">0</span></button>
         <button class="tab" data-tab="agents" role="tab" aria-selected="false">Agents</button>
         <button class="tab" data-tab="usage" role="tab" aria-selected="false">Usage</button>
+        <button class="tab" data-tab="operator" role="tab" aria-selected="false">Operator</button>
         <button class="tab" data-tab="settings" role="tab" aria-selected="false">Settings</button>
       </nav>
       <div class="top-right">
@@ -28,35 +29,23 @@
         <span class="pill" id="broker-status">broker: —</span>
         <span class="pill" id="mcp-status">mcp: —</span>
         <span class="pill" id="refresh-status">connecting</span>
-        <button class="btn orange" id="chat-toggle">Operator</button>
       </div>
     </header>
 
-    <div class="repobar">
-      <span class="repobar-label">REPOS</span>
-      <div class="repo-tabs" id="repo-tabs"></div>
-      <button class="btn ghost" id="add-repo">+ Add repo</button>
-    </div>
-
-    <main class="layout">
-      <section class="view" id="view"></section>
-    </main>
-
-    <aside class="operator hidden" id="operator">
-      <header class="operator-head">
-        <div>
-          <strong>OPERATOR</strong>
-          <small id="chat-scope">select a repository</small>
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <span class="sidebar-label">Repositories</span>
+          <button class="btn ghost" id="add-repo" title="Add repository">+ Add</button>
         </div>
-        <button class="btn ghost" id="chat-close" aria-label="Close operator">×</button>
-      </header>
-      <div class="chat-log" id="chat-log"></div>
-      <form class="chat-form" id="chat-form">
-        <textarea id="chat-input" rows="3" placeholder="Ask the operator to plan a run, create tasks, or report status…"></textarea>
-        <button class="btn orange" type="submit" id="chat-send">Send</button>
-      </form>
-      <p class="hint">The operator writes tasks and manages runs through MCP. Check its plan before spending.</p>
-    </aside>
+        <div class="repo-list" id="repo-tabs"></div>
+        <p class="sidebar-hint">Select a repo to scope the inbox, operators, and settings.</p>
+      </aside>
+
+      <main class="layout">
+        <section class="view" id="view"></section>
+      </main>
+    </div>
 
     <dialog class="modal" id="modal">
       <form method="dialog" id="modal-form"></form>
