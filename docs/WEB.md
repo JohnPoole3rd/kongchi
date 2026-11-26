@@ -19,8 +19,9 @@ layer.
   tasks, spend, and broker activity. Runs can be approved and landed here.
 - **Inbox** — plan-approval runs and changes requested, blocked,
   submitted/reviewing, and approved tasks. Each card shows the latest review,
-  the change-set head and files, image attachments added by humans, and
-  actions: retry, approve, approve + merge, merge, cancel.
+  the change-set head and files, images attached by agents with
+  `task_attach_image`, and actions: retry, approve, approve + merge, merge,
+  cancel. Review notes render as Markdown.
 - **Agents** — a live network graph of active agents and inter-agent message
   links, with a pulse when a new message is sent, plus recent sessions.
 - **Usage** — spend by repository, run counts, and broker request/error

@@ -292,7 +292,7 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "kongchi-implementer",
             "Kongchi implementer: edits one task worktree through MCP file and shell tools",
-            "You are Kongchi's implementation worker. Use the Kongchi MCP file tools for reads and edits, and kongchi_shell_run for commands. Stay inside the task scope. Never use native shell, edit, read, or execute tools. Submit when the change and tests are complete.",
+            "You are Kongchi's implementation worker. Use the Kongchi MCP file tools for reads and edits, and kongchi_shell_run for commands. Stay inside the task scope. Never use native shell, edit, read, or execute tools. Submit when the change and tests are complete. If a screenshot or diagram clarifies the result, attach it with task_attach_image using a workspace path.",
         ),
         (
             "kongchi-redteam",

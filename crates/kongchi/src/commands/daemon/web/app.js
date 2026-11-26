@@ -525,7 +525,7 @@ function taskCard(item) {
   const reviewBody = review
     ? h("details", { class: "review" },
       h("summary", {}, `Latest review — ${review.verdict}`, review.notes ? h("span", { class: "dim", text: ` · ${short(review.notes, 80)}` }) : null),
-      h("div", { class: "review-note", text: review.notes || "(no notes)" }),
+      h("div", { class: "review-note markdown" }, renderMarkdown(review.notes || "(no notes)")),
     )
     : h("div", { class: "dim", text: "No review yet." });
 
@@ -555,19 +555,6 @@ function taskCard(item) {
           ...attachments.map((attachment) => h("a", { href: attachment.data, target: "_blank", rel: "noreferrer" },
             h("img", { src: attachment.data, alt: attachment.name, title: attachment.name }),
           )),
-        )
-        : null,
-      canCancel
-        ? h("div", { class: "task-attach" },
-          h("label", { class: "btn small ghost", for: `task-image-${task.id}` }, "Attach image"),
-          h("input", {
-            id: `task-image-${task.id}`,
-            type: "file",
-            accept: "image/*",
-            class: "hidden-file",
-            onchange: (event) => attachTaskImage(task.id, event),
-          }),
-          h("span", { class: "dim", text: "Visible in the console; not sent to reviewer models." }),
         )
         : null,
       h("div", { class: "actions" },
@@ -631,41 +618,6 @@ async function taskAction(taskId, action, head, buttonNode) {
     state.actionBusy = false;
   }
   if (ok) await refresh({ silent: true });
-}
-
-function attachTaskImage(taskId, event) {
-  const file = event.target.files?.[0];
-  event.target.value = "";
-  if (!file) return;
-  if (!file.type.startsWith("image/")) {
-    toast("Choose an image file", true);
-    return;
-  }
-  if (file.size > 2 * 1024 * 1024) {
-    toast("Image must be under 2 MiB", true);
-    return;
-  }
-  const reader = new FileReader();
-  reader.onload = async () => {
-    if (typeof reader.result !== "string") return;
-    try {
-      await api(`/api/v1/tasks/${taskId}/evidence`, {
-        method: "POST",
-        body: JSON.stringify({
-          name: file.name,
-          kind: "image",
-          exit_code: 0,
-          output_tail: reader.result,
-        }),
-      });
-      toast("Image attached");
-      await refresh({ silent: true });
-    } catch (error) {
-      toast(error.message, true);
-    }
-  };
-  reader.onerror = () => toast("Could not read image", true);
-  reader.readAsDataURL(file);
 }
 
 /* ----------------------------------------------------------------- agents */
@@ -1704,9 +1656,63 @@ function renderInline(parent, text) {
   if (last < text.length) parent.append(text.slice(last));
 }
 
+function tableCells(line) {
+  let text = line.trim();
+  if (text.startsWith("|")) text = text.slice(1);
+  if (text.endsWith("|")) text = text.slice(0, -1);
+  return text.split("|").map((cell) => cell.trim());
+}
+
+function isTableSeparator(line) {
+  const cells = tableCells(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
+function inlineNode(tag, text) {
+  const node = h(tag);
+  renderInline(node, text);
+  return node;
+}
+
 function renderMarkdown(text) {
   const fragment = document.createDocumentFragment();
-  for (const line of String(text ?? "").split("\n")) {
+  const lines = String(text ?? "").split("\n");
+  let fence = null;
+  let code = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trimStart().startsWith("```")) {
+      if (fence) {
+        fragment.append(h("pre", { class: "md-code" }, h("code", { text: code.join("\n") })));
+        fence = null;
+        code = [];
+      } else {
+        fence = line.trim().slice(3) || "code";
+      }
+      continue;
+    }
+    if (fence) {
+      code.push(line);
+      continue;
+    }
+    if (line.includes("|") && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
+      const headers = tableCells(line);
+      const rows = [];
+      let row = index + 2;
+      while (row < lines.length && lines[row].includes("|") && lines[row].trim()) {
+        rows.push(tableCells(lines[row]));
+        row += 1;
+      }
+      const table = h("table", { class: "md-table" },
+        h("thead", {}, h("tr", {}, ...headers.map((header) => inlineNode("th", header)))),
+        h("tbody", {}, ...rows.map((cells) => h("tr", {},
+          ...headers.map((_, column) => inlineNode("td", cells[column] || "")),
+        ))),
+      );
+      fragment.append(h("div", { class: "md-table-wrap" }, table));
+      index = row - 1;
+      continue;
+    }
     if (!line.trim()) {
       fragment.append(h("div", { class: "md-gap" }));
       continue;

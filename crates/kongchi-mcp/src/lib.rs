@@ -344,6 +344,15 @@ pub struct MessageSendArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskAttachImageArgs {
+    /// Workspace-relative path to a PNG, JPEG, GIF, or WebP file.
+    pub path: String,
+    /// Optional display name; defaults to the file name.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct MessageInboxArgs {
     /// Only return messages that have not been acknowledged.
     #[serde(default)]
@@ -440,6 +449,33 @@ pub struct LimitArgs {
 }
 
 const MAX_SHELL_OUTPUT_BYTES: usize = 100_000;
+
+fn image_mime(bytes: &[u8], path: &std::path::Path) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
 
 fn default_sandbox_binary() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("KONGCHI_SANDBOX_BIN") {
@@ -710,6 +746,72 @@ impl KongchiMcp {
             .ack(&session_id, &args.id)
             .map_err(message_failure)?;
         ok_json(&json!({ "acknowledged": args.id }))
+    }
+
+    #[tool(
+        description = "Attach a workspace image to the calling task so humans and reviewers can see it. Use for screenshots, diagrams, or visual clarification."
+    )]
+    async fn task_attach_image(
+        &self,
+        Parameters(args): Parameters<TaskAttachImageArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| McpError::internal_error("task store is not configured", None))?;
+        let session_id = self.session_id(&ctx)?;
+        let session = store
+            .find_agent_session(&session_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params("this session is not registered to a task", None)
+            })?;
+        let workspace = self.workspace(&ctx).await?;
+        let root = workspace.root();
+        let path = root.join(&args.path).canonicalize().map_err(|error| {
+            McpError::invalid_params(format!("image {}: {error}", args.path), None)
+        })?;
+        if !path.starts_with(root) {
+            return Err(McpError::invalid_params(
+                "image path must stay inside the task workspace",
+                None,
+            ));
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|error| McpError::invalid_params(format!("reading image: {error}"), None))?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(McpError::invalid_params("image must be under 4 MiB", None));
+        }
+        let mime = image_mime(&bytes, &path).ok_or_else(|| {
+            McpError::invalid_params("only PNG, JPEG, GIF, and WebP images are supported", None)
+        })?;
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let name = args
+            .name
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "image".to_owned());
+        let evidence = store
+            .create_evidence(kongchi_store::NewEvidence {
+                task_id: session.task_id.clone(),
+                changeset_id: None,
+                kind: "image".into(),
+                name,
+                command: None,
+                cwd: None,
+                exit_code: Some(0),
+                duration_ms: None,
+                output_sha256: None,
+                output_tail: Some(format!("data:{mime};base64,{encoded}")),
+                attestation: serde_json::json!({ "source": "agent" }),
+            })
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        ok_json(&json!({ "evidence_id": evidence.id, "task_id": evidence.task_id }))
     }
 
     #[tool(
@@ -1065,7 +1167,30 @@ pub async fn serve_stdio(root: std::path::PathBuf) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use uuid::Uuid;
+
+    #[test]
+    fn image_mime_sniffs_and_falls_back_to_extension() {
+        assert_eq!(
+            image_mime(b"\x89PNG\r\n\x1a\nrest", Path::new("x")),
+            Some("image/png")
+        );
+        assert_eq!(
+            image_mime(b"\xff\xd8\xffrest", Path::new("x")),
+            Some("image/jpeg")
+        );
+        assert_eq!(image_mime(b"GIF89arest", Path::new("x")), Some("image/gif"));
+        assert_eq!(
+            image_mime(b"RIFF0000WEBP", Path::new("x")),
+            Some("image/webp")
+        );
+        assert_eq!(
+            image_mime(b"not-an-image", Path::new("x.PNG")),
+            Some("image/png")
+        );
+        assert_eq!(image_mime(b"not-an-image", Path::new("x.txt")), None);
+    }
 
     #[tokio::test]
     async fn registry_inserts_and_removes() {
