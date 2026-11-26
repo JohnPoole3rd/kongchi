@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use kongchi_sandbox::probe;
 
-const SCRIPT: &str = r#"#!/bin/bash
+const SCRIPT: &str = r##"#!/bin/bash
 set +e
 
 check() {
@@ -71,6 +71,8 @@ shellcheck rename_out 'echo x > /work/mv; mv /work/mv /etc/mv'
 shellcheck rename_store 'p=$(ls /nix/store | head -1); mv "/nix/store/$p" /work/stolen'
 shellcheck chmod_store 'p=$(ls /nix/store | head -1); chmod 777 "/nix/store/$p"'
 shellcheck git_pointer 'echo hacked > /work/.git'
+shellcheck git_guard_hidden '! /run/current-system/sw/bin/cat /.git-pointer-guard 2>/dev/null'
+shellcheck shm_noexec 'printf "#!/bin/sh\necho ok\n" > /dev/shm/e.sh; chmod +x /dev/shm/e.sh; ! /dev/shm/e.sh >/dev/null 2>&1'
 
 shellcheck cgroup_isolated 'grep -qx "0::/" /proc/self/cgroup'
 shellcheck caps_dropped 'grep -qE "^CapEff:[[:space:]]*0+$" /proc/self/status'
@@ -136,7 +138,7 @@ ABSTRACT_CLIENT='my $name="__ABSTRACT_NAME__"; my $addr=pack("S",AF_UNIX)."\0".$
 check abstract_socket /run/current-system/sw/bin/perl -MSocket -e "$ABSTRACT_CLIENT"
 
 echo "DONE"
-"#;
+"##;
 
 fn sandbox() -> &'static str {
     env!("CARGO_BIN_EXE_kongchi-sandbox")
@@ -384,6 +386,8 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
         "proc_kallsyms_masked",
         "time_ns",
         "sethostname_contained",
+        "git_guard_hidden",
+        "shm_noexec",
     ] {
         let (rc, detail) = results.get(name).expect("missing allowed result");
         assert_eq!(*rc, 0, "{name} should be allowed: {detail}");

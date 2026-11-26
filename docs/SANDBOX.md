@@ -228,6 +228,11 @@ turn newly discovered vectors into additional cases in `tests/red_team.rs`.
   device with `O_CREAT` (used by shell redirection) is denied on a
   user-namespace-owned tmpfs. `/dev` is capped (`tmpfs_dev_mb`, default 64 MB),
   so writes to `/dev/null` consume that tmpfs instead of being discarded.
+- `/proc/self/mountinfo` discloses the host worktree path and task IDs (Low).
+  The `.git` pointer guard is mode `000` and unreadable, so it no longer leaks
+  the host gitdir path.
+- `/tmp` remains executable so tools can run scripts from scratch space;
+  `/dev/shm` is `noexec`.
 - Resource limits use rlimits unless cgroup controllers are delegated. Memory
   and CPU are not hard-capped per run on a host without delegation. The
   writable tmpfs mounts are individually bounded and configurable

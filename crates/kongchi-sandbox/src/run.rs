@@ -718,7 +718,7 @@ mod linux {
             "tmpfs",
             &rootfs.join("dev/shm"),
             Some("tmpfs"),
-            libc::MS_NOSUID | libc::MS_NODEV,
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
             Some(&shm_size),
         )?;
         mount_fs(
@@ -933,7 +933,9 @@ mod linux {
             std::fs::write(&guard, content)?;
             use std::os::unix::fs::PermissionsExt;
             let mut permissions = std::fs::metadata(&guard)?.permissions();
-            permissions.set_mode(0o444);
+            // The guard is only a bind source. Keep the original pointer
+            // content unreadable so it cannot disclose the host gitdir path.
+            permissions.set_mode(0o000);
             std::fs::set_permissions(&guard, permissions)?;
             bind(&guard, &target)?;
             let _ = set_mount_attrs(&target, MOUNT_ATTR_RDONLY);
