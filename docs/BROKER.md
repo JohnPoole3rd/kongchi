@@ -14,7 +14,8 @@ profile and is not for production.
 ## Trust boundaries
 
 - **Hosts** hold a host token, not provider keys. The token is scoped to a host
-  name, provider allowlist, model allowlist, and rate limits.
+  name, provider allowlist, model allowlist, and rate limits. The daemon's
+  managed host uses a broker host named `kongchi-managed`.
 - **Provider credentials and OAuth refresh tokens** stay in the broker's
   `0600` providers file (optionally AES-256-GCM encrypted).
 - **Admin token** (or a host marked `admin: true`) can disable/rotate hosts and

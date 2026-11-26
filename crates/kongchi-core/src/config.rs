@@ -39,22 +39,31 @@ impl Default for ServerConfig {
 pub struct OpenCodeConfig {
     /// Production policy floor. Below this, policies may be ignored.
     pub min_version: String,
-    /// Optional explicit OpenCode URL; otherwise discovery is used.
+    /// Attach to an externally managed OpenCode server. When false, the
+    /// daemon starts and supervises a broker-backed host itself.
+    pub external: bool,
+    /// Optional explicit OpenCode URL for external mode.
     pub server: Option<String>,
-    /// Optional password file for a dedicated host.
+    /// Optional password file for an external host.
     pub password_file: Option<PathBuf>,
-    /// Development-only inline password. Prefer `KONGCHI_OPENCODE_PASSWORD`
-    /// or a password file.
+    /// Development-only inline password for an external host.
     pub password: Option<String>,
+    /// Managed host port. `0` chooses a free loopback port.
+    pub port: u16,
+    /// OpenCode binary to run in managed mode. Defaults to `opencode`.
+    pub binary: Option<PathBuf>,
 }
 
 impl Default for OpenCodeConfig {
     fn default() -> Self {
         Self {
             min_version: "2.2.6".into(),
+            external: false,
             server: None,
             password_file: None,
             password: None,
+            port: 0,
+            binary: None,
         }
     }
 }

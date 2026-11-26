@@ -25,6 +25,7 @@ Status of the product and architecture decisions discussed for Kongchi.
 | 17 | **Broker is always on** | `BrokerConfig.enabled` was removed. The daemon starts the broker on every boot, creates an empty `broker-hosts.json` on first run, and allows empty hosts/providers. `kongchi host config` requires `--broker-url`/`--broker-token`; `--broker-lease` was removed. |
 | 18 | **Live broker management** | Providers and hosts are mutable at runtime from the console (`Settings → Providers & keys` and `Settings → Broker hosts`). Changes are validated, persisted atomically, and applied to the running broker without a restart. |
 | 19 | **Console request guard** | Console routes require a loopback `Host`, a matching loopback `Origin` when present, same-origin/none fetch metadata, and JSON content type on mutations. This blocks DNS-rebinding and cross-site simple requests on top of the loopback bind. |
+| 20 | **Managed OpenCode host** | The daemon starts and supervises a dedicated `opencode serve` process by default, with a broker-backed profile and an automatically enabled MCP server. The console exposes status and restart, not a server URL/password. External hosts remain available with `[opencode] external = true`. |
 
 ## Landing and controller notes
 

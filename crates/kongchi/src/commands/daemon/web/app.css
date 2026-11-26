@@ -250,6 +250,7 @@ tr:hover td { background: #111315; }
   color: var(--text);
   width: 100%;
 }
+.field input:disabled { color: var(--muted); background: #0d0e10; cursor: default; }
 .field input:focus, .field select:focus, .field textarea:focus {
   outline: none;
   border-color: var(--orange);

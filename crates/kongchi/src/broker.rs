@@ -707,6 +707,20 @@ impl BrokerState {
         table.create(name, providers, models)
     }
 
+    /// Return the token for a host, creating an unrestricted host if missing.
+    /// Used by the daemon's managed OpenCode host.
+    pub fn ensure_host(&self, name: &str) -> anyhow::Result<String> {
+        let mut table = self
+            .inner
+            .hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker host lock poisoned"))?;
+        if let Some(entry) = table.entries.get(name) {
+            return Ok(entry.token.clone());
+        }
+        table.create(name, None, None)
+    }
+
     pub fn set_host_enabled(&self, name: &str, enabled: bool) -> anyhow::Result<()> {
         let mut table = self
             .inner
@@ -806,6 +820,67 @@ impl BrokerState {
 
     pub fn providers_encrypted(&self) -> bool {
         self.inner.key.is_some()
+    }
+
+    pub fn host_config_json(&self, name: &str) -> anyhow::Result<Value> {
+        let table = self
+            .inner
+            .hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker host lock poisoned"))?;
+        let host = table
+            .entries
+            .get(name)
+            .with_context(|| format!("host {name} not found"))?;
+        self.host_config_value(host)
+    }
+
+    fn host_config_value(&self, host: &HostEntry) -> anyhow::Result<Value> {
+        let allowed = host
+            .providers
+            .as_ref()
+            .map(|providers| providers.iter().map(String::as_str).collect::<HashSet<_>>());
+        let mut providers = Vec::new();
+        let provider_map = self
+            .inner
+            .providers
+            .read()
+            .map_err(|_| anyhow::anyhow!("broker provider lock poisoned"))?;
+        let mut names: Vec<_> = provider_map.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            if allowed
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(name.as_str()))
+            {
+                continue;
+            }
+            let provider = &provider_map[&name];
+            let models = match (&provider.models, &host.models) {
+                (Some(provider_models), Some(host_models)) => {
+                    let allowed: Vec<String> = provider_models
+                        .iter()
+                        .filter(|model| host_models.contains(model))
+                        .cloned()
+                        .collect();
+                    if allowed.is_empty() {
+                        continue;
+                    }
+                    Some(allowed)
+                }
+                (provider_models, _) => provider_models.clone(),
+            };
+            providers.push(json!({
+                "id": name,
+                "base_url": format!("{}/proxy/{}", self.inner.public_url, name),
+                "models": models,
+            }));
+        }
+        Ok(json!({
+            "host": host.name,
+            "proxy_base": self.inner.public_url,
+            "providers": providers,
+        }))
     }
 
     fn evict_oauth(&self, name: &str) -> anyhow::Result<()> {
@@ -1128,51 +1203,10 @@ async fn host_config(
     headers: HeaderMap,
 ) -> Result<Json<Value>, BrokerError> {
     let host = authenticate(&state, &headers)?;
-    let allowed = host
-        .providers
-        .as_ref()
-        .map(|providers| providers.iter().map(String::as_str).collect::<HashSet<_>>());
-    let mut providers = Vec::new();
-    let provider_map = state
-        .inner()
-        .providers
-        .read()
-        .map_err(|_| BrokerError::internal("broker provider lock poisoned"))?;
-    let mut names: Vec<_> = provider_map.keys().cloned().collect();
-    names.sort();
-    for name in names {
-        if allowed
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(name.as_str()))
-        {
-            continue;
-        }
-        let provider = &provider_map[&name];
-        let models = match (&provider.models, &host.models) {
-            (Some(provider_models), Some(host_models)) => {
-                let allowed: Vec<String> = provider_models
-                    .iter()
-                    .filter(|model| host_models.contains(model))
-                    .cloned()
-                    .collect();
-                if allowed.is_empty() {
-                    continue;
-                }
-                Some(allowed)
-            }
-            (provider_models, _) => provider_models.clone(),
-        };
-        providers.push(json!({
-            "id": name,
-            "base_url": format!("{}/proxy/{}", state.inner().public_url, name),
-            "models": models,
-        }));
-    }
-    Ok(Json(json!({
-        "host": host.name,
-        "proxy_base": state.inner().public_url,
-        "providers": providers,
-    })))
+    let value = state
+        .host_config_value(&host)
+        .map_err(|error| BrokerError::internal(error.to_string()))?;
+    Ok(Json(value))
 }
 
 async fn list_hosts(

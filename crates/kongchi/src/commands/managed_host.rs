@@ -1,0 +1,282 @@
+//! Supervised local OpenCode host.
+//!
+//! In managed mode Kongchi owns the `opencode serve` process: it writes a
+//! broker-backed host profile, starts the process on loopback, waits for the
+//! API, and restarts it when providers or the managed broker host change.
+
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context};
+use kongchi_core::KongchiConfig;
+use kongchi_opencode::{Endpoint, OpencodeClient};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use url::Url;
+use uuid::Uuid;
+
+use super::host::{apply_providers, base_config, write_agents, Models};
+use crate::broker::BrokerState;
+
+pub const HOST_NAME: &str = "kongchi-managed";
+
+pub struct ManagedHost {
+    pub dir: PathBuf,
+    pub endpoint: Endpoint,
+    pub password: String,
+    pub host_name: String,
+    log_path: PathBuf,
+    binary: PathBuf,
+    port: u16,
+    mcp_url: String,
+    mcp_token: String,
+    models: Models,
+    child: Mutex<Option<Child>>,
+    restart_lock: Mutex<()>,
+    stale: AtomicBool,
+    last_error: StdMutex<Option<String>>,
+}
+
+impl ManagedHost {
+    pub async fn start(
+        broker: &BrokerState,
+        paths: &kongchi_core::Paths,
+        config: &KongchiConfig,
+        mcp_url: String,
+        mcp_token: String,
+    ) -> anyhow::Result<Arc<Self>> {
+        let dir = paths.data_dir.join("opencode-host");
+        let port = if config.opencode.port == 0 {
+            free_port()?
+        } else {
+            config.opencode.port
+        };
+        let password = Uuid::new_v4().simple().to_string();
+        let endpoint = Endpoint::new(
+            Url::parse(&format!("http://127.0.0.1:{port}"))?,
+            Some(password.clone()),
+        );
+        let host = Arc::new(Self {
+            dir: dir.clone(),
+            endpoint,
+            password,
+            host_name: HOST_NAME.to_owned(),
+            log_path: dir.join("opencode.log"),
+            binary: config
+                .opencode
+                .binary
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("opencode")),
+            port,
+            mcp_url,
+            mcp_token,
+            models: Models {
+                implementer: Some(config.models.implementer.clone()),
+                reviewer: Some(config.models.reviewer.clone()),
+                operator: Some(config.models.operator.clone()),
+            },
+            child: Mutex::new(None),
+            restart_lock: Mutex::new(()),
+            stale: AtomicBool::new(false),
+            last_error: StdMutex::new(None),
+        });
+        host.prepare(broker)?;
+        host.spawn_and_wait().await?;
+        Ok(host)
+    }
+
+    pub fn url(&self) -> String {
+        self.endpoint.url.to_string()
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.stale.load(Ordering::Relaxed)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|error| error.clone())
+    }
+
+    pub fn mark_stale(&self) {
+        self.stale.store(true, Ordering::Relaxed);
+    }
+
+    pub async fn restart(&self, broker: &BrokerState) -> anyhow::Result<()> {
+        let _guard = self.restart_lock.lock().await;
+        self.prepare(broker)?;
+        let mut child = self.child.lock().await;
+        if let Some(mut current) = child.take() {
+            let _ = current.kill().await;
+            let _ = current.wait().await;
+        }
+        match self.spawn_child() {
+            Ok(next) => {
+                *child = Some(next);
+            }
+            Err(error) => {
+                self.set_error(Some(error.to_string()));
+                return Err(error);
+            }
+        }
+        drop(child);
+        if let Err(error) = self.wait_ready().await {
+            self.set_error(Some(error.to_string()));
+            self.stop().await;
+            return Err(error);
+        }
+        self.stale.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub async fn stop(&self) {
+        if let Some(mut child) = self.child.lock().await.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+
+    fn prepare(&self, broker: &BrokerState) -> anyhow::Result<()> {
+        let config_dir = self.dir.join("config");
+        let agents_dir = config_dir.join("agents");
+        let state_dir = self.dir.join("state");
+        let empty_dir = self.dir.join("empty");
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating {}", self.dir.display()))?;
+        set_private(&self.dir, 0o700)?;
+        for path in [&config_dir, &agents_dir, &state_dir, &empty_dir] {
+            std::fs::create_dir_all(path)
+                .with_context(|| format!("creating {}", path.display()))?;
+            set_private(path, 0o700)?;
+        }
+        write_agents(&agents_dir, &self.models)?;
+
+        let token = broker.ensure_host(&self.host_name)?;
+        let host_config = broker.host_config_json(&self.host_name)?;
+        let providers = host_config
+            .get("providers")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut config = base_config(&self.mcp_url, &self.mcp_token);
+        apply_providers(&mut config, &providers, &token)?;
+        let config_path = config_dir.join("opencode.jsonc");
+        std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)
+            .with_context(|| format!("writing {}", config_path.display()))?;
+        set_private(&config_path, 0o600)?;
+        Ok(())
+    }
+
+    fn spawn_child(&self) -> anyhow::Result<Child> {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+            .with_context(|| format!("opening {}", self.log_path.display()))?;
+        set_private(&self.log_path, 0o600)?;
+        let log_err = log.try_clone().context("cloning host log handle")?;
+        let mut command = Command::new(&self.binary);
+        command
+            .arg("serve")
+            .arg("--hostname")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(self.port.to_string())
+            .env("OPENCODE_CONFIG_DIR", self.dir.join("config"))
+            .env("OPENCODE_DB", self.dir.join("state/opencode.db"))
+            .env("OPENCODE_SERVER_PASSWORD", &self.password)
+            .env("HOME", self.dir.join("state"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err))
+            .kill_on_drop(true);
+        command
+            .spawn()
+            .with_context(|| format!("starting {}", self.binary.display()))
+    }
+
+    async fn spawn_and_wait(&self) -> anyhow::Result<()> {
+        {
+            let mut child = self.child.lock().await;
+            match self.spawn_child() {
+                Ok(next) => *child = Some(next),
+                Err(error) => {
+                    self.set_error(Some(error.to_string()));
+                    return Err(error);
+                }
+            }
+        }
+        if let Err(error) = self.wait_ready().await {
+            self.set_error(Some(error.to_string()));
+            self.stop().await;
+            return Err(error);
+        }
+        self.stale.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn wait_ready(&self) -> anyhow::Result<()> {
+        let client = OpencodeClient::new(&self.endpoint)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            {
+                let mut child = self.child.lock().await;
+                if let Some(process) = child.as_mut() {
+                    if let Some(status) = process.try_wait()? {
+                        let tail = tail_log(&self.log_path);
+                        bail!("OpenCode host exited ({status}): {tail}");
+                    }
+                }
+            }
+            if client.info().await.is_ok() {
+                if let Ok(mut error) = self.last_error.lock() {
+                    *error = None;
+                }
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "OpenCode host did not become ready on {}: {}",
+                    self.url(),
+                    tail_log(&self.log_path)
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    fn set_error(&self, message: Option<String>) {
+        if let Ok(mut error) = self.last_error.lock() {
+            *error = message;
+        }
+    }
+}
+
+fn free_port() -> anyhow::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").context("choosing a host port")?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn set_private(path: &Path, mode: u32) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("setting permissions on {}", path.display()))
+}
+
+fn tail_log(path: &Path) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return "no host log".into();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let start = text.len().saturating_sub(2000);
+    let start = text
+        .char_indices()
+        .find(|(index, _)| *index >= start)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    text[start..].trim().to_owned()
+}

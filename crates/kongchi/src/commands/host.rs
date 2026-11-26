@@ -14,6 +14,89 @@ pub async fn run(cli: HostCli) -> anyhow::Result<ExitCode> {
     }
 }
 
+pub(crate) fn base_config(mcp_url: &str, mcp_token: &str) -> Value {
+    json!({
+        "$schema": "https://opencode.ai/config.json",
+        "shell": "/bin/false",
+        "plugins": [],
+        "formatter": false,
+        "snapshots": false,
+        "permissions": [
+            { "action": "*", "resource": "*", "effect": "deny" },
+            { "action": "kongchi_*", "resource": "*", "effect": "allow" }
+        ],
+        "mcp": {
+            "servers": {
+                "kongchi": {
+                    "type": "remote",
+                    "url": mcp_url,
+                    "oauth": false,
+                    "headers": { "Authorization": format!("Bearer {mcp_token}") },
+                    "codemode": false
+                }
+            }
+        }
+    })
+}
+
+pub(crate) fn write_agents(agents_dir: &Path, models: &Models) -> anyhow::Result<()> {
+    for (name, description, prompt) in agents() {
+        let path = agents_dir.join(format!("{name}.md"));
+        let model = if name == "kongchi-implementer" {
+            models.implementer.as_deref()
+        } else if name == "kongchi-operator" {
+            models.operator.as_deref()
+        } else {
+            models.reviewer.as_deref()
+        };
+        let model_line = model
+            .map(|model| format!("model: {model}\n"))
+            .unwrap_or_default();
+        let body = format!(
+            "---\ndescription: {description}\nmode: primary\nhidden: true\n{model_line}---\n{prompt}\n"
+        );
+        std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+        set_mode(&path, 0o600)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_providers(
+    config: &mut Value,
+    providers: &[Value],
+    token: &str,
+) -> anyhow::Result<()> {
+    let mut provider_config = serde_json::Map::new();
+    for provider in providers {
+        let Some(id) = provider.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(base_url) = provider.get("base_url").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut entry = json!({
+            "options": {
+                "baseURL": base_url,
+                "apiKey": token,
+            }
+        });
+        if let Some(models) = provider.get("models").and_then(Value::as_array) {
+            let mut model_map = serde_json::Map::new();
+            for model in models {
+                if let Some(id) = model.as_str() {
+                    model_map.insert(id.to_owned(), json!({ "name": id }));
+                }
+            }
+            if !model_map.is_empty() {
+                entry["models"] = Value::Object(model_map);
+            }
+        }
+        provider_config.insert(id.to_owned(), entry);
+    }
+    config["provider"] = Value::Object(provider_config);
+    Ok(())
+}
+
 async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     let dir = args.dir;
     let config_dir = dir.join("config");
@@ -37,52 +120,14 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     }
 
     let password = Uuid::new_v4().simple().to_string();
-    let mut config = json!({
-        "$schema": "https://opencode.ai/config.json",
-        "shell": "/bin/false",
-        "plugins": [],
-        "formatter": false,
-        "snapshots": false,
-        "permissions": [
-            { "action": "*", "resource": "*", "effect": "deny" },
-            { "action": "kongchi_*", "resource": "*", "effect": "allow" }
-        ],
-        "mcp": {
-            "servers": {
-                "kongchi": {
-                    "type": "remote",
-                    "url": args.mcp_url,
-                    "oauth": false,
-                    "headers": { "Authorization": format!("Bearer {}", args.mcp_token) },
-                    "codemode": false
-                }
-            }
-        }
-    });
+    let mut config = base_config(&args.mcp_url, &args.mcp_token);
 
     let models = Models {
         implementer: args.model_implementer,
         reviewer: args.model_reviewer,
         operator: args.model_operator,
     };
-    for (name, description, prompt) in agents() {
-        let path = agents_dir.join(format!("{name}.md"));
-        let model = if name == "kongchi-implementer" {
-            models.implementer.as_deref()
-        } else if name == "kongchi-operator" {
-            models.operator.as_deref()
-        } else {
-            models.reviewer.as_deref()
-        };
-        let model_line = model
-            .map(|model| format!("model: {model}\n"))
-            .unwrap_or_default();
-        let body = format!(
-            "---\ndescription: {description}\nmode: primary\nhidden: true\n{model_line}---\n{prompt}\n"
-        );
-        std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
-        set_mode(&path, 0o600)?;
-    }
+    write_agents(&agents_dir, &models)?;
 
     if args.broker_url.is_some() && args.auth_from_default {
         bail!("choose either --broker-url or --auth-from-default, not both");
@@ -132,10 +177,11 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-struct Models {
-    implementer: Option<String>,
-    reviewer: Option<String>,
-    operator: Option<String>,
+#[derive(Clone, Default)]
+pub(crate) struct Models {
+    pub(crate) implementer: Option<String>,
+    pub(crate) reviewer: Option<String>,
+    pub(crate) operator: Option<String>,
 }
 
 fn set_mode(path: &Path, mode: u32) -> anyhow::Result<()> {
@@ -190,41 +236,14 @@ async fn configure_broker_proxy(
         .get("providers")
         .and_then(Value::as_array)
         .context("broker response has no providers")?;
-    let mut provider_config = serde_json::Map::new();
-    for provider in providers {
-        let Some(id) = provider.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(base_url) = provider.get("base_url").and_then(Value::as_str) else {
-            continue;
-        };
-        let mut entry = json!({
-            "options": {
-                "baseURL": base_url,
-                "apiKey": token,
-            }
-        });
-        if let Some(models) = provider.get("models").and_then(Value::as_array) {
-            let mut model_map = serde_json::Map::new();
-            for model in models {
-                if let Some(id) = model.as_str() {
-                    model_map.insert(id.to_owned(), json!({ "name": id }));
-                }
-            }
-            if !model_map.is_empty() {
-                entry["models"] = Value::Object(model_map);
-            }
-        }
-        provider_config.insert(id.to_owned(), entry);
-    }
-    if provider_config.is_empty() {
+    let providers = providers.to_vec();
+    if providers.is_empty() {
         eprintln!(
             "warning: the broker returned no allowed providers for this host; \
              add a provider and grant it to the host in the console, then rerun host config"
         );
     }
-    config["provider"] = Value::Object(provider_config);
-    Ok(())
+    apply_providers(config, &providers, token)
 }
 
 fn import_auth_payload(dir: &Path, payload: &Value) -> anyhow::Result<()> {

@@ -242,8 +242,19 @@ function renderHeader() {
   const overview = state.overview;
   if (!overview) return;
   $("inbox-badge").textContent = String(overview.counts?.inbox ?? 0);
-  $("host-status").textContent = overview.host ? `host ${overview.host}` : "host: not configured";
-  $("host-status").title = overview.host || "Set the OpenCode server in Settings";
+  const opencode = overview.opencode || {};
+  const host = $("host-status");
+  if (opencode.stale) {
+    host.textContent = "host restart needed";
+    host.className = "pill warn";
+  } else if (overview.host) {
+    host.textContent = opencode.managed ? "managed host ready" : `host ${short(overview.host, 28)}`;
+    host.className = "pill ok";
+  } else {
+    host.textContent = "host not ready";
+    host.className = "pill warn";
+  }
+  host.title = opencode.last_error || overview.host || "Kongchi starts and supervises its OpenCode host";
   const broker = overview.broker || {};
   $("broker-status").textContent = broker.running ? "broker on" : "broker off";
   $("broker-status").className = `pill ${broker.running ? "ok" : "warn"}`;
@@ -668,8 +679,24 @@ function globalPanel(settings, settingsData) {
           fieldText("model-operator", "Operator bridge", models.operator),
         ]),
         settingsSection("OpenCode host", [
-          fieldText("opencode-server", "Server URL", opencode.server),
-          fieldText("opencode-password", "Server password (blank keeps existing)", "", "password"),
+          h("div", { class: "field" },
+            h("label", { text: "Mode" }),
+            h("input", { value: opencode.managed ? "Managed by Kongchi" : "External", disabled: true }),
+          ),
+          h("div", { class: "field" },
+            h("label", { text: "Endpoint" }),
+            h("input", { value: opencode.url || "not running", disabled: true }),
+          ),
+          h("div", { class: "actions" },
+            button("Restart host", restartOpencode, "btn small", state.actionBusy || !opencode.managed),
+          ),
+          opencode.stale
+            ? h("p", { class: "hint", text: "Provider or host changes are waiting for a restart. Active agents are not interrupted automatically." })
+            : null,
+          opencode.last_error
+            ? h("p", { class: "hint", text: `Last host error: ${opencode.last_error}` })
+            : null,
+          h("p", { class: "hint", text: "Kongchi starts and supervises this host. You do not need to enter a server address or password." }),
         ]),
         settingsSection("Sandbox", [
           fieldText("sandbox-timeout", "Shell timeout seconds", sandbox.shell_timeout_secs, "number"),
@@ -723,7 +750,7 @@ function providersPanel(providerData) {
         ]),
         "No providers yet. Add one so broker hosts can reach a model.",
       ),
-      h("p", { class: "hint", text: `File: ${providerData.file}${providerData.encrypted ? " (encrypted)" : ""}. Changes apply immediately; hosts use them through /proxy/<provider>.` }),
+      h("p", { class: "hint", text: `File: ${providerData.file}${providerData.encrypted ? " (encrypted)" : ""}. Changes apply immediately; the managed host restarts when no agents or operator turn are active.` }),
     ),
   );
 }
@@ -775,7 +802,7 @@ function hostsPanel(hostData, settings) {
         h("div", { class: "actions", style: "margin-top:8px" },
           button("Copy setup command", () => copyText(setupCommand), "btn small"),
         ),
-        h("p", { class: "hint", text: "Set HOST_DIR, KONGCHI_DAEMON, MCP_TOKEN, and HOST_TOKEN first. Hosts must use the broker; the developer-only --auth-from-default fallback is not for production." }),
+        h("p", { class: "hint", text: "The daemon's managed host is created automatically; use this command only for an external host. Set HOST_DIR, KONGCHI_DAEMON, MCP_TOKEN, and HOST_TOKEN first. Hosts must use the broker; the developer-only --auth-from-default fallback is not for production." }),
       ),
     ),
   );
@@ -838,6 +865,25 @@ const toLines = (value) => {
   }
   return value ?? "";
 };
+
+async function restartOpencode() {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  state.actionBusy = true;
+  try {
+    const data = await api("/api/v1/ui/opencode/restart", { method: "POST" });
+    toast("OpenCode host restarted");
+    if (data.opencode?.last_error) toast(data.opencode.last_error, true);
+    state.renderedTab = "";
+    await refresh({ silent: true });
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+}
 
 async function saveSettings() {
   const numericFields = [
@@ -902,10 +948,6 @@ async function saveSettings() {
       allow_remote: checked("broker-allow-remote"),
       rate_limit_per_minute: num("broker-rate"),
       provider_rate_limits: providerLimits,
-    },
-    opencode: {
-      server: val("opencode-server"),
-      password: val("opencode-password"),
     },
   };
   try {
@@ -999,8 +1041,9 @@ function openProvider(provider = null) {
         auth_style: val("provider-oauth-style"),
       } : null,
     };
-    await api(`/api/v1/ui/providers/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(payload) });
+    const data = await api(`/api/v1/ui/providers/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(payload) });
     toast("Provider saved and applied");
+    if (data.host_warning) toast(data.host_warning, true);
     state.renderedTab = "";
     await renderSettings();
   }, () => {
@@ -1026,8 +1069,9 @@ async function deleteProvider(name) {
   if (!confirm(`Remove provider ${name}? Hosts using it will fail.`)) return;
   state.actionBusy = true;
   try {
-    await api(`/api/v1/ui/providers/${encodeURIComponent(name)}`, { method: "DELETE" });
+    const data = await api(`/api/v1/ui/providers/${encodeURIComponent(name)}`, { method: "DELETE" });
     toast("Provider removed and applied");
+    if (data.host_warning) toast(data.host_warning, true);
     state.renderedTab = "";
     await renderSettings();
   } catch (error) {
@@ -1072,6 +1116,7 @@ async function hostAction(name, action) {
     const data = await api(`/api/v1/ui/hosts/${encodeURIComponent(name)}/${action}`, { method: "POST" });
     if (data.token) state.hostToken = { name, token: data.token };
     if (action === "delete" && state.hostToken?.name === name) state.hostToken = null;
+    if (data.host_warning) toast(data.host_warning, true);
     toast(`Host ${action === "rotate" ? "rotated" : action + "d"}`);
     state.renderedTab = "";
     await renderSettings();

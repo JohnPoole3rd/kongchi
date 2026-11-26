@@ -26,15 +26,16 @@ layer.
   counts. Kongchi records model spend in USD; token counts are not stored.
 - **Settings** — sub-tabs for **Global**, **Providers & keys**, **Broker hosts**,
   and **Repo settings**. Global covers `kongchi.toml` values, sandbox/tmpfs
-  limits, broker limits, and model selection; providers/API keys/OAuth and
-  broker hosts are managed live; repo settings edit that repo’s
-  `.kongchi/repo.toml`.
+  limits, broker limits, model selection, and managed OpenCode host status;
+  providers/API keys/OAuth and broker hosts are managed live; repo settings
+  edit that repo’s `.kongchi/repo.toml`.
 - **Repo tabs** — one tab per repository, plus “All repos”. Selecting a repo
   filters the inbox and pre-selects that repo’s settings.
 
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
-The header shows the configured OpenCode host, broker state, a live-refresh
-timestamp, and the inbox count. The console refreshes every five seconds except
+The header shows whether the managed OpenCode host is ready (it shows
+“host restart needed” when provider changes are waiting), broker state, a
+live-refresh timestamp, and the inbox count. The console refreshes every five seconds except
 while a modal, an action, or the operator chat is active.
 
 ## Operator bridge
@@ -51,18 +52,29 @@ retry or hold work. It cannot edit code. Operator tools are only enabled for
 the chat session recorded in `operator_sessions`; other agent sessions receive
 an error if they try to call them.
 
-Generate or regenerate a host so it includes the operator agent:
+The managed host profile includes the operator agent. Kongchi also enables its
+internal MCP server automatically for managed hosts, so chat works without
+`--mcp-root`/`--mcp-token`. For an external host, regenerate its profile with
+`kongchi host config ... --model-operator <model>` and run the daemon with MCP
+enabled. If no host is running, the chat panel reports it instead of failing
+silently.
 
-```sh
-kongchi host config --dir <host> ... \
-  --model-implementer deepseek/deepseek-flash \
-  --model-reviewer deepseek/deepseek-flash \
-  --model-operator deepseek/deepseek-flash
-```
+## Managed OpenCode host
 
-The daemon must run with MCP enabled (`--mcp-root` and `--mcp-token`) for chat
-to work. If no OpenCode host is configured, the chat panel reports the missing
-host instead of failing silently.
+By default the daemon starts and supervises `opencode serve` on a free loopback
+port with a dedicated broker-backed profile under
+`<data_dir>/opencode-host`. The profile uses a broker host named
+`kongchi-managed`, gets its provider `baseURL` overrides from the broker, and
+keeps the real credentials out of OpenCode.
+
+The Global settings tab shows the mode, current endpoint, last error, and a
+**Restart host** button. Adding, editing, or deleting a provider restarts the
+host automatically when no task agents or operator turn are active; otherwise
+the host is marked stale so a restart does not kill in-flight work.
+
+To attach to an external host instead, set `[opencode] external = true` and
+configure `server`/`password_file`. That path still requires the host profile to
+use the broker.
 
 ## Providers, API keys, and OAuth
 

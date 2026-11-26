@@ -29,6 +29,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::cli::DaemonArgs;
+use crate::commands::managed_host::ManagedHost;
 
 mod web;
 
@@ -39,9 +40,11 @@ struct AppState {
     store: Arc<Store>,
     bind: String,
     mcp_workspaces: Option<McpWorkspaces>,
+    mcp_token: Option<String>,
     verifying: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     chat_lock: Arc<tokio::sync::Mutex<()>>,
     broker: Option<crate::broker::BrokerState>,
+    managed_host: Arc<std::sync::RwLock<Option<Arc<ManagedHost>>>>,
 }
 
 pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
@@ -66,7 +69,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     let (_broker_address, broker) =
         crate::broker::spawn(&config.broker, &paths, store.clone()).await?;
 
-    let mcp = match (args.mcp_root, args.mcp_token) {
+    let mut mcp = match (args.mcp_root, args.mcp_token) {
         (Some(root), Some(token)) => {
             let workspace = Workspace::open(&root)
                 .with_context(|| format!("opening MCP workspace {}", root.display()))?;
@@ -85,7 +88,6 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         }
         (None, None) => None,
     };
-    let mcp_enabled = mcp.is_some();
 
     let bind = args.bind.unwrap_or_else(|| config.server.bind.clone());
     let listener = TcpListener::bind(&bind)
@@ -93,15 +95,31 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         .with_context(|| format!("binding {bind}"))?;
     let local = listener.local_addr().context("reading local address")?;
 
+    if !config.opencode.external && mcp.is_none() {
+        // A managed host needs the Kongchi MCP tools. Generate an internal
+        // token and workspace; no CLI flags and no user-managed server URL.
+        let workspace = Workspace::open(&paths.data_dir)
+            .with_context(|| format!("opening MCP workspace {}", paths.data_dir.display()))?;
+        mcp = Some(McpContext {
+            workspaces: McpWorkspaces::new(),
+            default_workspace: workspace,
+            token: Uuid::new_v4().simple().to_string(),
+        });
+    }
+    let mcp_enabled = mcp.is_some();
+
+    let managed_host = Arc::new(std::sync::RwLock::new(None));
     let state = AppState {
         config: Arc::new(config),
         paths: paths.clone(),
         store,
         bind: local.to_string(),
         mcp_workspaces: mcp.as_ref().map(|mcp| mcp.workspaces.clone()),
+        mcp_token: mcp.as_ref().map(|mcp| mcp.token.clone()),
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         chat_lock: Arc::new(tokio::sync::Mutex::new(())),
         broker: Some(broker),
+        managed_host: managed_host.clone(),
     };
 
     tracing::info!(
@@ -111,13 +129,41 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         scheduler = state.config.scheduler.enabled,
         "kongchi daemon listening"
     );
+
+    let serve_state = state.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app(serve_state, mcp))
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    });
+
+    if !state.config.opencode.external {
+        if let (Some(broker), Some(mcp)) = (state.broker.as_ref(), state.mcp_token.clone()) {
+            let url = format!("http://{local}/mcp");
+            match ManagedHost::start(broker, &state.paths, &state.config, url, mcp).await {
+                Ok(host) => {
+                    tracing::info!(url = %host.url(), dir = %host.dir.display(), "managed OpenCode host ready");
+                    if let Ok(mut slot) = managed_host.write() {
+                        *slot = Some(host);
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(error = %error, "managed OpenCode host failed to start");
+                }
+            }
+        }
+    }
+
     recover_sessions(state.clone()).await;
     spawn_scheduler(state.clone());
-    axum::serve(listener, app(state, mcp))
-        .with_graceful_shutdown(shutdown_signal())
+    server
         .await
+        .context("joining HTTP server task")?
         .context("serving HTTP API")?;
 
+    if let Some(host) = managed_host.read().ok().and_then(|slot| slot.clone()) {
+        host.stop().await;
+    }
     tracing::info!("kongchi daemon stopped");
     Ok(ExitCode::SUCCESS)
 }
@@ -1524,8 +1570,8 @@ async fn recover_session(state: AppState, session: AgentSession) {
     let server = session
         .host
         .clone()
-        .or_else(|| host_settings(&state.config).map(|(server, _)| server));
-    let password = host_settings(&state.config).and_then(|(_, password)| password);
+        .or_else(|| host_settings(&state).map(|(server, _)| server));
+    let password = host_settings(&state).and_then(|(_, password)| password);
     let client = server
         .as_deref()
         .and_then(|server| Url::parse(server).ok())
@@ -1652,7 +1698,7 @@ fn spawn_scheduler(state: AppState) {
     if !state.config.scheduler.enabled {
         return;
     }
-    if host_settings(&state.config).is_none() {
+    if host_settings(&state).is_none() {
         tracing::warn!(
             "scheduler is enabled but no OpenCode host is configured; verification still runs, but dispatch and review are paused"
         );
@@ -1697,7 +1743,7 @@ impl Drop for VerifyGuard {
 }
 
 async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
-    let host = host_settings(&state.config);
+    let host = host_settings(state);
     let max = state.config.scheduler.max_concurrent;
     let active = state.store.count_active_agents()?;
     let mut slots = max.saturating_sub(active);
@@ -2772,7 +2818,11 @@ fn truncate_text(value: &str, max: usize) -> String {
     format!("{}…", &value[..end])
 }
 
-fn host_settings(config: &KongchiConfig) -> Option<(String, Option<String>)> {
+fn host_settings(state: &AppState) -> Option<(String, Option<String>)> {
+    if let Some(host) = state.managed_host.read().ok().and_then(|slot| slot.clone()) {
+        return Some((host.url(), Some(host.password.clone())));
+    }
+    let config = &state.config;
     let server = config.opencode.server.clone()?;
     let password = std::env::var("KONGCHI_OPENCODE_PASSWORD")
         .ok()
@@ -2859,8 +2909,27 @@ impl IntoResponse for ApiError {
 }
 
 async fn shutdown_signal() {
-    if tokio::signal::ctrl_c().await.is_ok() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(terminate) = &mut terminate {
+                    terminate.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
         tracing::info!("shutdown signal received");
+    }
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            tracing::info!("shutdown signal received");
+        }
     }
 }
 
@@ -2885,9 +2954,11 @@ mod tests {
             store: Arc::new(Store::open_in_memory().unwrap()),
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
+            mcp_token: None,
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -3454,9 +3525,11 @@ mod tests {
             store: Arc::new(Store::open_in_memory().unwrap()),
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
+            mcp_token: None,
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 

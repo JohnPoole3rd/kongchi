@@ -54,6 +54,7 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/api/v1/ui/hosts/{name}/{action}", post(host_action_ui))
         .route("/api/v1/ui/chat", get(chat_state).post(chat))
+        .route("/api/v1/ui/opencode/restart", post(restart_opencode))
         .layer(middleware::from_fn(guard_console))
 }
 
@@ -251,7 +252,8 @@ async fn overview(
             "auto_review": state.config.scheduler.auto_review,
             "auto_merge": state.config.scheduler.auto_merge,
         },
-        "host": state.config.opencode.server,
+        "host": super::host_settings(&state).map(|(server, _)| server),
+        "opencode": opencode_status(&state),
         "repo": query.repo,
         "counts": {
             "runs": runs.len(),
@@ -670,10 +672,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
                 "provider_rate_limits": config.broker.provider_rate_limits,
                 "admin_token_set": config.broker.admin_token.as_deref().is_some_and(|token| !token.is_empty()),
             },
-            "opencode": {
-                "server": config.opencode.server,
-                "password_set": config.opencode.password.is_some() || std::env::var_os("KONGCHI_OPENCODE_PASSWORD").is_some(),
-            },
+            "opencode": opencode_status(&state),
             "paths": {
                 "config_dir": state.paths.config_dir,
                 "data_dir": state.paths.data_dir,
@@ -850,12 +849,14 @@ async fn put_settings(
             config.broker.provider_rate_limits = value;
         }
     }
-    if let Some(opencode) = update.opencode {
-        if let Some(value) = opencode.server.filter(|v| !v.trim().is_empty()) {
-            config.opencode.server = Some(value);
-        }
-        if let Some(value) = opencode.password.filter(|v| !v.is_empty()) {
-            config.opencode.password = Some(value);
+    if managed_host(&state).is_none() {
+        if let Some(opencode) = update.opencode {
+            if let Some(value) = opencode.server.filter(|v| !v.trim().is_empty()) {
+                config.opencode.server = Some(value);
+            }
+            if let Some(value) = opencode.password.filter(|v| !v.is_empty()) {
+                config.opencode.password = Some(value);
+            }
         }
     }
     config
@@ -916,6 +917,45 @@ fn broker(state: &AppState) -> Result<&crate::broker::BrokerState, ApiError> {
 
 fn nonempty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
+}
+
+fn managed_host(
+    state: &AppState,
+) -> Option<std::sync::Arc<crate::commands::managed_host::ManagedHost>> {
+    state.managed_host.read().ok().and_then(|slot| slot.clone())
+}
+
+fn opencode_status(state: &AppState) -> Value {
+    let host = managed_host(state);
+    json!({
+        "managed": host.is_some(),
+        "external": state.config.opencode.external,
+        "url": host.as_ref().map(|host| host.url()).or_else(|| state.config.opencode.server.clone()),
+        "stale": host.as_ref().is_some_and(|host| host.is_stale()),
+        "last_error": host.as_ref().and_then(|host| host.last_error()),
+    })
+}
+
+async fn reload_managed_host(state: &AppState) -> Option<String> {
+    let host = managed_host(state)?;
+    let chat_busy = state.chat_lock.try_lock().is_err();
+    if chat_busy || state.store.count_active_agents().unwrap_or(0) > 0 {
+        host.mark_stale();
+        return Some(
+            "provider/host changes are saved; restart the OpenCode host after active work finishes"
+                .to_owned(),
+        );
+    }
+    let Some(broker) = state.broker.as_ref() else {
+        return Some("broker is not running".to_owned());
+    };
+    match host.restart(broker).await {
+        Ok(()) => None,
+        Err(error) => {
+            host.mark_stale();
+            Some(format!("OpenCode host restart failed: {error}"))
+        }
+    }
 }
 
 async fn list_providers(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -1019,9 +1059,12 @@ async fn put_provider(
         .into_iter()
         .find(|provider| provider["id"] == name)
         .unwrap_or(Value::Null);
+    let host_warning = reload_managed_host(&state).await;
     Ok(Json(json!({
         "provider": entry,
         "restart_required": false,
+        "host_warning": host_warning,
+        "opencode": opencode_status(&state),
     })))
 }
 
@@ -1036,7 +1079,13 @@ async fn delete_provider(
     if !removed {
         return Err(ApiError::not_found(format!("provider {name} not found")));
     }
-    Ok(Json(json!({ "removed": name, "restart_required": false })))
+    let host_warning = reload_managed_host(&state).await;
+    Ok(Json(json!({
+        "removed": name,
+        "restart_required": false,
+        "host_warning": host_warning,
+        "opencode": opencode_status(&state),
+    })))
 }
 
 fn validate_provider_url(raw: &str) -> Result<(), ApiError> {
@@ -1122,28 +1171,38 @@ async fn host_action_ui(
     AxumPath((name, action)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let broker = broker(&state)?;
-    match action.as_str() {
+    let affected = managed_host(&state).is_some_and(|host| host.host_name == name);
+    let value = match action.as_str() {
         "enable" | "disable" => {
             let enabled = action == "enable";
             broker
                 .set_host_enabled(&name, enabled)
                 .map_err(|error| ApiError::not_found(error.to_string()))?;
-            Ok(Json(json!({ "host": name, "enabled": enabled })))
+            json!({ "host": name, "enabled": enabled })
         }
         "rotate" => {
             let token = broker
                 .rotate_host(&name)
                 .map_err(|error| ApiError::not_found(error.to_string()))?;
-            Ok(Json(json!({ "host": name, "token": token })))
+            json!({ "host": name, "token": token })
         }
         "delete" => {
             broker
                 .delete_host(&name)
                 .map_err(|error| ApiError::not_found(error.to_string()))?;
-            Ok(Json(json!({ "host": name, "deleted": true })))
+            json!({ "host": name, "deleted": true })
         }
-        _ => Err(ApiError::bad_request("unsupported host action")),
-    }
+        _ => return Err(ApiError::bad_request("unsupported host action")),
+    };
+    let host_warning = if affected {
+        reload_managed_host(&state).await
+    } else {
+        None
+    };
+    let mut value = value;
+    value["host_warning"] = json!(host_warning);
+    value["opencode"] = opencode_status(&state);
+    Ok(Json(value))
 }
 
 async fn set_host_providers_ui(
@@ -1158,15 +1217,42 @@ async fn set_host_providers_ui(
     broker
         .set_host_providers(&name, providers.clone())
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    Ok(Json(json!({ "host": name, "providers": providers })))
+    let host_warning = if managed_host(&state).is_some_and(|host| host.host_name == name) {
+        reload_managed_host(&state).await
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "host": name,
+        "providers": providers,
+        "host_warning": host_warning,
+        "opencode": opencode_status(&state),
+    })))
 }
+
+async fn restart_opencode(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let Some(host) = managed_host(&state) else {
+        return Err(ApiError::conflict(
+            "this daemon is using an external OpenCode host",
+        ));
+    };
+    let broker = broker(&state)?;
+    host.restart(broker)
+        .await
+        .map_err(|error| ApiError::internal(format!("restarting OpenCode host: {error}")))?;
+    Ok(Json(json!({
+        "restarted": true,
+        "opencode": opencode_status(&state),
+    })))
+}
+
 /* -------------------------------------------------------------------- chat */
 
 async fn chat_state(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let Some(session_id) = state.store.get_operator_session()? else {
         return Ok(Json(json!({ "session_id": null, "messages": [] })));
     };
-    let Some((server, password)) = host_settings(&state.config) else {
+    let Some((server, password)) = host_settings(&state) else {
         return Ok(Json(json!({
             "session_id": session_id,
             "messages": [],
@@ -1200,7 +1286,7 @@ async fn chat(
     }
     let _guard = state.chat_lock.lock().await;
 
-    let (server, password) = host_settings(&state.config)
+    let (server, password) = host_settings(&state)
         .ok_or_else(|| ApiError::conflict("no OpenCode host configured; set [opencode].server"))?;
     let workspaces = state.mcp_workspaces.clone().ok_or_else(|| {
         ApiError::conflict("MCP is disabled; start the daemon with --mcp-root and --mcp-token")
