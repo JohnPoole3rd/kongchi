@@ -1125,7 +1125,6 @@ function clientsPanel(hostData, settings) {
         ),
         h("p", { class: "hint", text: "The managed OpenCode client is created automatically; use this command only for an external client. Set CLIENT_DIR, KONGCHI_DAEMON, MCP_TOKEN, and CLIENT_TOKEN first. Broker use is mandatory; the developer-only --auth-from-default fallback is not for production." }),
       ),
-      h("div", { class: "divider" }),
       settingsSection("Broker networking", [
         fieldText("broker-bind", "Bind", broker.bind),
         fieldText("broker-public", "Public URL", broker.public_url),
