@@ -598,6 +598,67 @@ fn verification_label(
 
 /* ------------------------------------------------------------------- agents */
 
+async fn session_activity(client: &OpencodeClient, session_id: &str) -> Option<Value> {
+    let messages = client.messages(session_id).await.ok()?;
+    let messages = messages
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| messages.as_array())?;
+    for message in messages {
+        let parts = message
+            .get("content")
+            .or_else(|| message.get("parts"))
+            .and_then(Value::as_array);
+        let Some(parts) = parts else {
+            continue;
+        };
+        for part in parts.iter().rev() {
+            match part.get("type").and_then(Value::as_str) {
+                Some("tool") => {
+                    let name = part.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    let state = part.get("state");
+                    let status = state
+                        .and_then(|state| state.get("status"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let input = state
+                        .and_then(|state| state.get("input"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let detail = input
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .or_else(|| input.get("path").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            serde_json::to_string(&input).unwrap_or_else(|_| String::new())
+                        });
+                    let detail: String = detail.chars().take(240).collect();
+                    return Some(json!({
+                        "kind": "tool",
+                        "name": name,
+                        "status": status,
+                        "detail": detail,
+                    }));
+                }
+                Some("text") => {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        let text: String = text.chars().take(240).collect();
+                        if !text.trim().is_empty() {
+                            return Some(json!({
+                                "kind": "text",
+                                "text": text,
+                            }));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 async fn agents(
     State(state): State<AppState>,
     Query(query): Query<RepoQuery>,
@@ -616,14 +677,25 @@ async fn agents(
         .filter(|task| runs.contains_key(&task.run_id))
         .map(|task| (task.id.clone(), task))
         .collect();
+    let activity_client = host_settings(&state)
+        .and_then(|(server, password)| opencode_client(&server, password).ok());
     let recent = state.store.list_recent_agent_sessions(1000)?;
     let mut items = Vec::new();
     for session in recent {
         if let Some(task) = tasks.get(&session.task_id) {
+            let activity = if matches!(session.state.as_str(), "starting" | "running") {
+                match activity_client.as_ref() {
+                    Some(client) => session_activity(client, &session.session_id).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
             items.push(json!({
                 "session": session,
                 "task": task,
                 "run": runs.get(&task.run_id),
+                "activity": activity,
             }));
         }
     }

@@ -666,17 +666,18 @@ function svgEl(tag, attrs = {}, text = null) {
 
 function renderAgentGraph(sessions, messages) {
   const nodes = new Map();
-  const ensure = (taskId, role, title, taskState, active = false) => {
+  const ensure = (taskId, role, title, taskState, active = false, sessionItem = null) => {
     if (!taskId) return null;
     let node = nodes.get(taskId);
     if (!node) {
-      node = { id: taskId, role, title, state: taskState, active: false };
+      node = { id: taskId, role, title, state: taskState, active: false, sessionItem: null };
       nodes.set(taskId, node);
     }
     node.active = node.active || active;
     if (taskState) node.state = taskState;
     if (role) node.role = role;
     if (title) node.title = title;
+    if (sessionItem && sessionItem.session.state === "running") node.sessionItem = sessionItem;
     return node;
   };
 
@@ -685,10 +686,11 @@ function renderAgentGraph(sessions, messages) {
     const task = item.task;
     ensure(
       item.session.task_id,
-      task?.role || item.session.role,
+      item.session.role || task?.role,
       task?.title || item.session.task_id,
       task?.state,
       true,
+      item,
     );
   }
 
@@ -780,11 +782,28 @@ function renderAgentGraph(sessions, messages) {
   }
 
   for (const node of list) {
-    const group = svgEl("g", { class: `graph-node${node.active ? " active" : ""}` });
+    const group = svgEl("g", {
+      class: `graph-node${node.active ? " active" : ""}`,
+      tabindex: "0",
+      role: "button",
+      "aria-label": `${node.role || "agent"} ${node.title || node.id}`,
+    });
     group.append(svgEl("circle", { cx: node.x, cy: node.y, r: node.active ? 14 : 10 }));
     const role = svgEl("text", { x: node.x, y: node.y + 26, class: "graph-role" }, node.role || "agent");
     const label = svgEl("text", { x: node.x, y: node.y + 40, class: "graph-label" }, short(node.title || node.id, 24));
     group.append(role, label, svgEl("title", {}, `${node.role || "agent"} · ${node.title || node.id} · ${node.state || "unknown"}`));
+    const open = (event) => {
+      event.stopPropagation();
+      showAgentCard(event.clientX ?? 200, event.clientY ?? 200, node);
+    };
+    group.addEventListener("click", open);
+    group.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        const rect = group.getBoundingClientRect();
+        showAgentCard(rect.left, rect.bottom, node);
+      }
+    });
     graph.append(group);
   }
 
@@ -796,6 +815,77 @@ function renderAgentGraph(sessions, messages) {
       h("span", { class: "graph-legend-item" }, h("span", { class: "graph-line" }), "message link"),
       h("span", { class: "dim", text: `${list.length} agents · ${edges.size} links` }),
     ),
+  );
+}
+
+function showAgentCard(x, y, node) {
+  document.querySelector(".agent-popover")?.remove();
+  const item = node.sessionItem;
+  const session = item?.session;
+  const task = item?.task;
+  const run = item?.run;
+  const activity = item?.activity;
+  const close = () => document.querySelector(".agent-popover")?.remove();
+  const action = !session
+    ? h("div", { class: "dim", text: "No active session." })
+    : activity?.kind === "tool"
+      ? h("div", {},
+        h("div", { class: "popover-action-head" },
+          h("strong", { text: activity.name || "tool" }),
+          chip(activity.status || "unknown"),
+        ),
+        activity.detail ? h("pre", { class: "popover-command", text: activity.detail }) : null,
+      )
+      : activity?.kind === "text"
+        ? h("div", { class: "popover-text", text: activity.text })
+        : h("div", { class: "dim", text: "Waiting for the next action." });
+
+  const card = h("aside", { class: "agent-popover" },
+    h("div", { class: "popover-head" },
+      h("div", {},
+        h("strong", { text: node.role || "agent" }),
+        h("div", { class: "dim", text: node.title || node.id }),
+      ),
+      button("Close", close, "btn small ghost"),
+    ),
+    h("div", { class: "popover-badges" },
+      chip(task?.state || node.state || "unknown"),
+      session ? chip(session.state) : h("span", { class: "dim", text: "no active session" }),
+    ),
+    h("div", { class: "popover-section" },
+      h("div", { class: "popover-label", text: "Current action" }),
+      action,
+    ),
+    h("div", { class: "popover-grid" },
+      popoverField("Task", task?.title || node.title || "—"),
+      popoverField("Repository", run?.repo ? repoName(run.repo) : "—"),
+      popoverField("Run goal", run?.goal || "—"),
+      popoverField("Started", session ? fmtTime(session.created_at) : "—"),
+      popoverField("Spend", task ? fmtUSD(task.spent_usd) : "—"),
+      popoverField("Task ID", task?.id || node.id),
+    ),
+  );
+  document.body.append(card);
+  const width = 380;
+  const left = Math.max(10, Math.min(x + 12, window.innerWidth - width - 12));
+  const top = Math.max(10, Math.min(y + 12, window.innerHeight - card.offsetHeight - 12));
+  card.style.left = `${left}px`;
+  card.style.top = `${top}px`;
+  const outside = (event) => {
+    if (card.contains(event.target)) return;
+    close();
+    document.removeEventListener("click", outside, true);
+  };
+  setTimeout(() => document.addEventListener("click", outside, true), 0);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") close();
+  }, { once: true });
+}
+
+function popoverField(label, value) {
+  return h("div", { class: "popover-field" },
+    h("span", { class: "popover-label", text: label }),
+    h("span", { text: value }),
   );
 }
 
