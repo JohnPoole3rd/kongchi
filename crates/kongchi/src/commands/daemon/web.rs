@@ -1621,10 +1621,20 @@ async fn chat(
     }
 
     let scoped = format!("Repository scope: {repo_key}\n\n{message}");
-    client
+    if let Err(error) = client
         .prompt_with_images(&session_id, &scoped, &request.images)
         .await
-        .map_err(|error| ApiError::internal(format!("operator prompt failed: {error}")))?;
+    {
+        // A daemon or managed-host restart can leave the browser with a stale
+        // session id. Drop the mapping so the next attempt starts cleanly.
+        let _ = state.store.clear_operator_session(&repo_key);
+        if let Some(workspaces) = state.mcp_workspaces.as_ref() {
+            let _ = workspaces.remove(&session_id).await;
+        }
+        return Err(ApiError::conflict(format!(
+            "OpenCode did not accept the message ({error}). The managed process may have restarted; retry or use New chat."
+        )));
+    }
 
     // Wait for the operator turn to finish. The agent may create runs/tasks
     // through MCP while it works.
