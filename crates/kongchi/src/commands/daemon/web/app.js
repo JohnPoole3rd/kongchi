@@ -203,6 +203,7 @@ async function refresh({ silent = false } = {}) {
   if (!silent && $("modal").open) return;
   const seq = ++state.refreshSeq;
   const tab = state.tab;
+  document.body.classList.toggle("operator-mode", tab === "operator");
   const scroll = window.scrollY;
   const focused = document.activeElement?.dataset?.focus;
   try {
@@ -1636,7 +1637,9 @@ async function loadChat() {
     if (!(data.messages || []).length) {
       appendChat("system", `Operator for ${repoName(requested)}. Ask for a status summary, a run plan, or task changes. It can only see and change this repository.`);
     }
-    log.scrollTop = log.scrollHeight;
+    const bottom = () => { log.scrollTop = log.scrollHeight; };
+    bottom();
+    requestAnimationFrame(bottom);
   } catch (error) {
     if (requested === state.repo) appendChat("system", error.message);
   }

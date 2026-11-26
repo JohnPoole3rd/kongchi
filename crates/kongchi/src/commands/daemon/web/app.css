@@ -587,3 +587,44 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
 }
 .md-table td { padding: 6px 8px; border-bottom: 1px solid #1c1e21; vertical-align: top; }
 .md-table tr:last-child td { border-bottom: 0; }
+
+/* operator is a fixed-height workspace with its own scroll area */
+body.operator-mode {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+body.operator-mode .shell {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+body.operator-mode .sidebar {
+  height: 100%;
+  max-height: 100%;
+}
+body.operator-mode .layout {
+  height: 100%;
+  padding-top: 18px;
+  padding-bottom: 18px;
+  overflow: hidden;
+}
+body.operator-mode .view {
+  height: 100%;
+  gap: 0;
+}
+body.operator-mode .operator-page {
+  height: 100%;
+  min-height: 0;
+}
+body.operator-mode .chat-log {
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+
+@media (max-width: 1100px) {
+  body.operator-mode .shell { display: flex; flex-direction: column; }
+  body.operator-mode .sidebar { flex: 0 0 auto; height: auto; max-height: none; }
+  body.operator-mode .layout { flex: 1; min-height: 0; }
+}
