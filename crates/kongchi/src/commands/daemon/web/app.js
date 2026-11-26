@@ -10,7 +10,7 @@ const initialHash = location.hash.replace("#", "");
 const [initialTab, initialSettings] = initialHash.split("/");
 const state = {
   tab: TABS.includes(initialTab) ? initialTab : "overview",
-  repo: "",
+  repo: new URLSearchParams(location.search).get("repo") || "",
   repos: [],
   overview: null,
   autoMerge: true,
@@ -199,6 +199,7 @@ async function refresh({ silent = false } = {}) {
     state.autoMerge = Boolean(state.overview.scheduler?.auto_merge);
     state.repos = state.overview.repos || [];
     renderRepoTabs();
+    if (state.chatOpen && !state.repo) await loadChat();
     renderHeader();
     if (state.tab !== tab) return;
     if (tab === "overview") renderOverview();
@@ -258,6 +259,9 @@ function renderHeader() {
   const broker = overview.broker || {};
   $("broker-status").textContent = broker.running ? "broker on" : "broker off";
   $("broker-status").className = `pill ${broker.running ? "ok" : "warn"}`;
+  const mcp = overview.mcp || {};
+  $("mcp-status").textContent = mcp.enabled ? "mcp on" : "mcp off";
+  $("mcp-status").className = `pill ${mcp.enabled ? "ok" : "warn"}`;
 }
 
 function renderRepoTabs() {
@@ -282,7 +286,12 @@ function renderRepoTabs() {
 
 function selectRepo(path) {
   state.repo = path;
+  const url = new URL(location.href);
+  if (path) url.searchParams.set("repo", path);
+  else url.searchParams.delete("repo");
+  history.replaceState(null, "", url);
   renderRepoTabs();
+  if (state.chatOpen && !state.chatBusy) loadChat();
   refresh();
 }
 
@@ -1184,19 +1193,55 @@ async function toggleOperator(open) {
   if (open) await loadChat();
 }
 
+const repoName = (path) => path.split("/").filter(Boolean).pop() || path;
+
+function showChatRepoPicker(log, message) {
+  log.replaceChildren();
+  appendChat("system", message);
+  if (!state.repos.length) {
+    appendChat("system", "Loading repositories…");
+    return;
+  }
+  const chooser = h("div", { class: "chat-repos" },
+    ...state.repos.map((repo) => h("button", {
+      class: "btn small",
+      type: "button",
+      text: repo.name,
+      title: repo.path,
+      onclick: () => selectRepo(repo.path),
+    })),
+  );
+  log.append(chooser);
+  log.scrollTop = log.scrollHeight;
+}
+
 async function loadChat() {
+  const scope = $("chat-scope");
+  const input = $("chat-input");
+  const send = $("chat-send");
+  scope.textContent = state.repo ? `repo · ${repoName(state.repo)}` : "select a repository";
+  if (!state.repo) {
+    input.disabled = true;
+    send.disabled = true;
+    showChatRepoPicker($("chat-log"), "Each repository has its own operator and chat history. Choose one:");
+    return;
+  }
+  input.disabled = false;
+  send.disabled = state.chatBusy;
+  const log = $("chat-log");
+  const requested = state.repo;
   try {
-    const data = await api("/api/v1/ui/chat");
-    const log = $("chat-log");
+    const data = await api(`/api/v1/ui/chat?repo=${encodeURIComponent(requested)}`);
+    if (requested !== state.repo) return;
     log.replaceChildren();
     if (data.warning) appendChat("system", data.warning);
     for (const message of data.messages || []) appendChat(message.role, message.text);
     if (!(data.messages || []).length) {
-      appendChat("system", "Ask for a status summary, a run plan, or task changes. The operator can create runs and tasks.");
+      appendChat("system", `Operator for ${repoName(requested)}. Ask for a status summary, a run plan, or task changes. It can only see and change this repository.`);
     }
     log.scrollTop = log.scrollHeight;
   } catch (error) {
-    appendChat("system", error.message);
+    if (requested === state.repo) appendChat("system", error.message);
   }
 }
 
@@ -1266,9 +1311,14 @@ function appendChat(role, text) {
 async function sendChat(event) {
   event.preventDefault();
   if (state.chatBusy) return;
+  if (!state.repo) {
+    toast("Select a repository for the operator", true);
+    return;
+  }
   const input = $("chat-input");
   const message = input.value.trim();
   if (!message) return;
+  const requested = state.repo;
   input.value = "";
   appendChat("user", message);
   state.chatBusy = true;
@@ -1277,13 +1327,21 @@ async function sendChat(event) {
   $("chat-log").append(pending);
   $("chat-log").scrollTop = $("chat-log").scrollHeight;
   try {
-    const data = await api("/api/v1/ui/chat", { method: "POST", body: JSON.stringify({ message }) });
+    const data = await api("/api/v1/ui/chat", {
+      method: "POST",
+      body: JSON.stringify({ message, repo: requested }),
+    });
     pending.remove();
-    appendChat("assistant", data.reply || "(no reply)");
-    refresh({ silent: true });
+    if (requested === state.repo) {
+      appendChat("assistant", data.reply || "(no reply)");
+      refresh({ silent: true });
+    } else {
+      await loadChat();
+    }
   } catch (error) {
     pending.remove();
-    appendChat("system", error.message);
+    if (requested === state.repo) appendChat("system", error.message);
+    else await loadChat();
   } finally {
     state.chatBusy = false;
     $("chat-send").disabled = false;
@@ -1294,8 +1352,9 @@ async function sendChat(event) {
 /* -------------------------------------------------------------------- boot */
 
 view.replaceChildren(section("Loading", h("div", { class: "empty", text: "Reading local state…" })));
-refresh();
-if (location.hash === "#operator") toggleOperator(true);
+refresh().then(() => {
+  if (location.hash === "#operator") toggleOperator(true);
+});
 setInterval(() => {
   if (document.hidden || state.actionBusy || state.chatBusy) return;
   if (state.tab === "settings") return;

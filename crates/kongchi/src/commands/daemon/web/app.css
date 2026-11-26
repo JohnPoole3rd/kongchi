@@ -300,6 +300,7 @@ tr:hover td { background: #111315; }
 .msg.user { border-color: var(--orange-dim); background: #120c07; }
 .msg.assistant { background: var(--panel); }
 .msg .role { color: var(--dim); font-size: 9px; text-transform: uppercase; letter-spacing: 0.12em; display: block; margin-bottom: 4px; }
+.chat-repos { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .msg-body strong { color: var(--orange-soft); font-weight: 600; }
 .msg-body code { background: #1a1c1f; color: var(--orange-soft); padding: 1px 4px; border: 1px solid var(--line); }
 .msg-body .md-h { color: var(--orange-soft); font-size: 13px; margin: 7px 0 2px; }
@@ -307,6 +308,8 @@ tr:hover td { background: #111315; }
 .msg-body .md-gap { height: 5px; }
 .chat-form { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-top: 1px solid var(--line); background: var(--panel); }
 .chat-form textarea { background: #08090a; border: 1px solid var(--line); color: var(--text); padding: 8px; resize: vertical; }
+.chat-form textarea:disabled { opacity: 0.55; cursor: not-allowed; }
+.chat-form button:disabled { opacity: 0.45; cursor: not-allowed; }
 .hint { color: var(--dim); font-size: 10px; padding: 0 12px 12px; }
 
 /* modal */

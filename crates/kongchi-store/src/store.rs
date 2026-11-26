@@ -1045,33 +1045,45 @@ impl Store {
         Ok(changed > 0)
     }
 
-    pub fn get_operator_session(&self) -> Result<Option<String>> {
+    pub fn get_operator_session(&self, repo: &str) -> Result<Option<String>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT session_id FROM operator_sessions WHERE id = 'operator'",
-            [],
+            "SELECT session_id FROM operator_sessions WHERE id = ?1",
+            params![repo],
             |row| row.get(0),
         )
         .optional()
         .map_err(StoreError::from)
     }
 
-    pub fn set_operator_session(&self, session_id: &str) -> Result<()> {
+    pub fn set_operator_session(&self, repo: &str, session_id: &str) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO operator_sessions (id, session_id, created_at)
-             VALUES ('operator', ?1, ?2)
+             VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id,
                                           created_at = excluded.created_at",
-            params![session_id, now()],
+            params![repo, session_id, now()],
         )?;
         Ok(())
     }
 
-    pub fn clear_operator_session(&self) -> Result<()> {
+    pub fn clear_operator_session(&self, repo: &str) -> Result<()> {
         let conn = self.lock()?;
-        conn.execute("DELETE FROM operator_sessions WHERE id = 'operator'", [])?;
+        conn.execute("DELETE FROM operator_sessions WHERE id = ?1", params![repo])?;
         Ok(())
+    }
+
+    /// Return the repository an operator session is bound to.
+    pub fn operator_repo_for_session(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id FROM operator_sessions WHERE session_id = ?1 AND id != 'operator' LIMIT 1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)
     }
 
     pub fn is_operator_session(&self, session_id: &str) -> Result<bool> {
@@ -1501,6 +1513,31 @@ mod tests {
         assert_eq!(request.status, 200);
         assert_eq!(request.provider, "deepseek");
         assert_eq!(store.list_broker_requests(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn operator_sessions_are_scoped_per_repo() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_operator_session("/repo/a", "ses_a").unwrap();
+        store.set_operator_session("/repo/b", "ses_b").unwrap();
+
+        assert_eq!(
+            store.get_operator_session("/repo/a").unwrap().as_deref(),
+            Some("ses_a")
+        );
+        assert_eq!(
+            store.operator_repo_for_session("ses_b").unwrap().as_deref(),
+            Some("/repo/b")
+        );
+        assert!(store.is_operator_session("ses_a").unwrap());
+        assert!(store
+            .operator_repo_for_session("missing")
+            .unwrap()
+            .is_none());
+
+        store.clear_operator_session("/repo/a").unwrap();
+        assert!(store.get_operator_session("/repo/a").unwrap().is_none());
+        assert!(!store.is_operator_session("ses_a").unwrap());
     }
 
     #[test]

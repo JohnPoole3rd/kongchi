@@ -40,24 +40,29 @@ while a modal, an action, or the operator chat is active.
 
 ## Operator bridge
 
-The **Operator** button opens a chat with the `kongchi-operator` agent. It is a
-normal OpenCode session with a restricted MCP toolset:
+The **Operator** button opens the operator for the selected repository tab.
+Each repository has its own `kongchi-operator` session, chat history, and
+workspace. If **All repos** is selected, the panel asks you to choose one.
 
+The operator has a restricted MCP toolset, scoped to its repository:
+
+- `operator_context` — confirm the bound repository and its counts
 - `run_list`, `run_get`, `run_create`
 - `task_list`, `task_create`, `task_update_state`
 - `review_inbox`
 
-The operator can turn a conversation into runs and tasks, inspect status, and
-retry or hold work. It cannot edit code. Operator tools are only enabled for
-the chat session recorded in `operator_sessions`; other agent sessions receive
-an error if they try to call them.
+`run_create` defaults to the bound repo, and every tool rejects runs or tasks
+from another repository. The operator can turn a conversation into runs and
+tasks, inspect status, and retry or hold work. It cannot edit code. Operator
+tools are only enabled for the session recorded in `operator_sessions`; other
+agent sessions receive an error if they try to call them.
 
-The managed host profile includes the operator agent. Kongchi also enables its
-internal MCP server automatically for managed hosts, so chat works without
-`--mcp-root`/`--mcp-token`. For an external host, regenerate its profile with
-`kongchi host config ... --model-operator <model>` and run the daemon with MCP
-enabled. If no host is running, the chat panel reports it instead of failing
-silently.
+The managed host profile includes the operator agent. Kongchi starts its MCP
+server automatically, like the broker, and gives managed hosts a generated
+token, so chat works without `--mcp-root`/`--mcp-token`. External hosts can be
+given a fixed token with `--mcp-token` and regenerated with
+`kongchi host config ... --model-operator <model>`. If no host is running, the
+chat panel reports it instead of failing silently.
 
 ## Managed OpenCode host
 

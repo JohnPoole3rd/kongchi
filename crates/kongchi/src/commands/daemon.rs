@@ -95,9 +95,10 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         .with_context(|| format!("binding {bind}"))?;
     let local = listener.local_addr().context("reading local address")?;
 
-    if !config.opencode.external && mcp.is_none() {
-        // A managed host needs the Kongchi MCP tools. Generate an internal
-        // token and workspace; no CLI flags and no user-managed server URL.
+    if mcp.is_none() {
+        // The MCP server is always on, like the broker. Managed hosts get the
+        // generated token in their profile; external hosts can be configured
+        // with --mcp-token when they need to match a fixed value.
         let workspace = Workspace::open(&paths.data_dir)
             .with_context(|| format!("opening MCP workspace {}", paths.data_dir.display()))?;
         mcp = Some(McpContext {
@@ -130,10 +131,14 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         "kongchi daemon listening"
     );
 
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let server_shutdown = shutdown.clone();
     let serve_state = state.clone();
-    let server = tokio::spawn(async move {
+    let mut server = tokio::spawn(async move {
         axum::serve(listener, app(serve_state, mcp))
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(async move {
+                server_shutdown.notified().await;
+            })
             .await
     });
 
@@ -156,13 +161,34 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
 
     recover_sessions(state.clone()).await;
     spawn_scheduler(state.clone());
-    server
-        .await
-        .context("joining HTTP server task")?
-        .context("serving HTTP API")?;
 
+    // Stop the host before asking the HTTP server to drain: the host keeps an
+    // MCP connection open, and graceful shutdown would otherwise wait forever.
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        result = &mut server => {
+            result.context("joining HTTP server task")?.context("serving HTTP API")?;
+            if let Some(host) = managed_host.read().ok().and_then(|slot| slot.clone()) {
+                host.stop().await;
+            }
+            tracing::info!("kongchi daemon stopped");
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
     if let Some(host) = managed_host.read().ok().and_then(|slot| slot.clone()) {
         host.stop().await;
+    }
+    shutdown.notify_waiters();
+    match tokio::time::timeout(Duration::from_secs(8), &mut server).await {
+        Ok(result) => {
+            result
+                .context("joining HTTP server task")?
+                .context("serving HTTP API")?;
+        }
+        Err(_) => {
+            tracing::warn!("HTTP server did not drain; aborting");
+            server.abort();
+        }
     }
     tracing::info!("kongchi daemon stopped");
     Ok(ExitCode::SUCCESS)

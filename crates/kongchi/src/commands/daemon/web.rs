@@ -271,6 +271,9 @@ async fn overview(
             "requests": broker.len(),
             "errors": broker.iter().filter(|request| request.status >= 400).count(),
         },
+        "mcp": {
+            "enabled": state.mcp_workspaces.is_some(),
+        },
     })))
 }
 
@@ -1248,32 +1251,69 @@ async fn restart_opencode(State(state): State<AppState>) -> Result<Json<Value>, 
 
 /* -------------------------------------------------------------------- chat */
 
-async fn chat_state(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let Some(session_id) = state.store.get_operator_session()? else {
-        return Ok(Json(json!({ "session_id": null, "messages": [] })));
+#[derive(Deserialize, Default)]
+struct ChatRepoQuery {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+async fn chat_state(
+    State(state): State<AppState>,
+    Query(query): Query<ChatRepoQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(raw) = query.repo.as_deref().filter(|repo| !repo.trim().is_empty()) else {
+        return Ok(Json(json!({
+            "repo": null,
+            "session_id": null,
+            "messages": [],
+            "warning": "select a repository to open its operator",
+        })));
+    };
+    let repo = validate_repo(raw)?;
+    let repo_key = repo.to_string_lossy().to_string();
+    let provider_warning = operator_provider_warning(&state);
+    let Some(session_id) = state.store.get_operator_session(&repo_key)? else {
+        return Ok(Json(json!({
+            "repo": repo_key,
+            "session_id": null,
+            "messages": [],
+            "warning": provider_warning,
+        })));
     };
     let Some((server, password)) = host_settings(&state) else {
         return Ok(Json(json!({
+            "repo": repo_key,
             "session_id": session_id,
             "messages": [],
-            "warning": "no OpenCode host configured",
+            "warning": "the managed OpenCode host is not ready",
         })));
     };
     let client = opencode_client(&server, password)?;
-    let messages = client
-        .messages(&session_id)
-        .await
-        .ok()
-        .map(|value| transcript(&value))
-        .unwrap_or_default();
-    Ok(Json(
-        json!({ "session_id": session_id, "messages": messages }),
-    ))
+    if client.session(&session_id).await.is_err() {
+        state.store.clear_operator_session(&repo_key)?;
+        return Ok(Json(json!({
+            "repo": repo_key,
+            "session_id": null,
+            "messages": [],
+            "warning": provider_warning,
+        })));
+    }
+    let raw = client.messages(&session_id).await.ok();
+    let warning = provider_warning.or_else(|| raw.as_ref().and_then(session_error));
+    let messages = raw.as_ref().map(transcript).unwrap_or_default();
+    Ok(Json(json!({
+        "repo": repo_key,
+        "session_id": session_id,
+        "messages": messages,
+        "warning": warning,
+    })))
 }
 
 #[derive(Deserialize)]
 struct ChatRequest {
     message: String,
+    #[serde(default)]
+    repo: Option<String>,
 }
 
 async fn chat(
@@ -1284,29 +1324,44 @@ async fn chat(
     if message.is_empty() {
         return Err(ApiError::bad_request("message must not be empty"));
     }
+    let raw_repo = request
+        .repo
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("select a repository for this operator"))?;
+    let repo = validate_repo(raw_repo)?;
+    let repo_key = repo.to_string_lossy().to_string();
     let _guard = state.chat_lock.lock().await;
 
     let (server, password) = host_settings(&state)
-        .ok_or_else(|| ApiError::conflict("no OpenCode host configured; set [opencode].server"))?;
-    let workspaces = state.mcp_workspaces.clone().ok_or_else(|| {
-        ApiError::conflict("MCP is disabled; start the daemon with --mcp-root and --mcp-token")
-    })?;
+        .ok_or_else(|| ApiError::conflict("the managed OpenCode host is not ready"))?;
+    let workspaces = state
+        .mcp_workspaces
+        .clone()
+        .ok_or_else(|| ApiError::conflict("MCP is not available in this daemon"))?;
     let client = opencode_client(&server, password)?;
 
-    let operator_dir = state.paths.data_dir.join("operator");
+    if let Some(warning) = operator_provider_warning(&state) {
+        return Err(ApiError::conflict(warning));
+    }
+
+    let operator_dir = operator_workspace(&state, &repo);
     std::fs::create_dir_all(&operator_dir)
         .map_err(|error| ApiError::internal(format!("creating operator workspace: {error}")))?;
 
-    let mut session_id = state.store.get_operator_session()?;
+    let mut session_id = state.store.get_operator_session(&repo_key)?;
     if let Some(existing) = &session_id {
         if client.session(existing).await.is_err() {
-            let _ = state.store.clear_operator_session();
+            let _ = state.store.clear_operator_session(&repo_key);
             session_id = None;
         }
     }
+    let repo_name = repo
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo");
     if session_id.is_none() {
         let body = json!({
-            "title": format!("Kongchi operator — {}", chrono::Utc::now().to_rfc3339()),
+            "title": format!("Kongchi operator — {repo_name} — {}", chrono::Utc::now().to_rfc3339()),
             "agent": "kongchi-operator",
             "model": parse_model(&state.config.models.operator)?,
             "location": { "directory": operator_dir.to_string_lossy() },
@@ -1328,7 +1383,7 @@ async fn chat(
         };
         state
             .store
-            .set_operator_session(&id)
+            .set_operator_session(&repo_key, &id)
             .map_err(|error| ApiError::internal(error.to_string()))?;
         session_id = Some(id);
     }
@@ -1343,8 +1398,9 @@ async fn chat(
         )));
     }
 
+    let scoped = format!("Repository scope: {repo_key}\n\n{message}");
     client
-        .prompt(&session_id, message)
+        .prompt(&session_id, &scoped)
         .await
         .map_err(|error| ApiError::internal(format!("operator prompt failed: {error}")))?;
 
@@ -1371,12 +1427,51 @@ async fn chat(
         .messages(&session_id)
         .await
         .map_err(|error| ApiError::internal(format!("reading operator reply: {error}")))?;
+    if let Some(error) = session_error(&messages) {
+        return Err(ApiError::conflict(error));
+    }
     let reply = last_assistant_text(&messages).unwrap_or_else(|| "(no reply)".to_owned());
     Ok(Json(json!({
+        "repo": repo_key,
         "session_id": session_id,
         "reply": reply,
         "messages": transcript(&messages),
     })))
+}
+
+fn operator_provider_warning(state: &AppState) -> Option<String> {
+    let model = &state.config.models.operator;
+    let provider = model.split_once('/').map(|(provider, _)| provider)?;
+    let broker = state.broker.as_ref()?;
+    let providers = broker.public_providers().ok()?;
+    if providers
+        .iter()
+        .any(|item| item.get("id").and_then(Value::as_str) == Some(provider))
+    {
+        return None;
+    }
+    Some(format!(
+        "Operator model {model} needs provider '{provider}'. Add it in Settings -> Providers & keys."
+    ))
+}
+
+fn operator_workspace(state: &AppState, repo: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(repo.to_string_lossy().as_bytes());
+    let hash: String = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let hash: String = hash.chars().take(12).collect();
+    let name = repo
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo");
+    state
+        .paths
+        .data_dir
+        .join("operator")
+        .join(format!("{name}-{hash}"))
 }
 
 fn opencode_client(server: &str, password: Option<String>) -> Result<OpencodeClient, ApiError> {
@@ -1384,6 +1479,23 @@ fn opencode_client(server: &str, password: Option<String>) -> Result<OpencodeCli
         .map_err(|error| ApiError::bad_request(format!("invalid OpenCode server URL: {error}")))?;
     OpencodeClient::new(&Endpoint::new(url, password))
         .map_err(|error| ApiError::internal(format!("building OpenCode client: {error}")))
+}
+
+fn session_error(value: &Value) -> Option<String> {
+    let messages = value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())?;
+    let latest = messages
+        .iter()
+        .find(|message| message.get("type").and_then(Value::as_str) == Some("idle"))?;
+    if latest.get("outcome").and_then(Value::as_str) != Some("failed") {
+        return None;
+    }
+    latest
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 fn transcript(value: &Value) -> Vec<Value> {
@@ -1422,7 +1534,14 @@ fn transcript(value: &Value) -> Vec<Value> {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             });
-        if let Some(text) = text {
+        if let Some(mut text) = text {
+            if role == "user" {
+                if let Some(rest) = text.strip_prefix("Repository scope: ") {
+                    if let Some((_, message)) = rest.split_once("\n\n") {
+                        text = message.to_owned();
+                    }
+                }
+            }
             let created = message
                 .pointer("/time/created")
                 .and_then(Value::as_i64)

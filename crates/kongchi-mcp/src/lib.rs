@@ -6,7 +6,7 @@
 
 pub mod messaging;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -180,7 +180,10 @@ impl KongchiMcp {
         self
     }
 
-    fn operator_store(&self, ctx: &RequestContext<RoleServer>) -> Result<Arc<Store>, McpError> {
+    fn operator_scope(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<(Arc<Store>, String), McpError> {
         let store = self
             .store
             .clone()
@@ -191,11 +194,17 @@ impl KongchiMcp {
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
         if !allowed {
             return Err(McpError::invalid_params(
-                "operator tools are only available to the operator bridge session",
+                "operator tools are only available to a repo operator session",
                 None,
             ));
         }
-        Ok(store)
+        let repo = store
+            .operator_repo_for_session(&session)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params("this operator session is not bound to a repository", None)
+            })?;
+        Ok((store, repo))
     }
 
     fn session_id(&self, ctx: &RequestContext<RoleServer>) -> Result<String, McpError> {
@@ -361,8 +370,9 @@ pub struct RequestRedteamArgs {
 pub struct RunCreateArgs {
     /// Goal for the new run.
     pub goal: String,
-    /// Absolute path to the git repository.
-    pub repo: String,
+    /// Optional repository path; must match the operator's bound repository.
+    #[serde(default)]
+    pub repo: Option<String>,
     /// Target branch; defaults to main.
     #[serde(default)]
     pub base_branch: Option<String>,
@@ -717,17 +727,50 @@ impl KongchiMcp {
         ok_json(&request)
     }
 
+    #[tool(
+        description = "Return the repository this operator is bound to, plus its run/task counts."
+    )]
+    async fn operator_context(
+        &self,
+        Parameters(_): Parameters<EmptyArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let runs = store
+            .list_runs()
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .into_iter()
+            .filter(|run| run.repo == repo)
+            .collect::<Vec<_>>();
+        let tasks = store
+            .list_all_tasks(500)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let run_ids: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+        let task_count = tasks
+            .iter()
+            .filter(|task| run_ids.contains(task.run_id.as_str()))
+            .count();
+        ok_json(&json!({
+            "repo": repo,
+            "run_count": runs.len(),
+            "task_count": task_count,
+        }))
+    }
+
     #[tool(description = "List runs. Operator bridge only.")]
     async fn run_list(
         &self,
         Parameters(args): Parameters<LimitArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.operator_store(&ctx)?;
+        let (store, repo) = self.operator_scope(&ctx)?;
         let limit = args.limit.unwrap_or(50).min(200);
-        let runs = store
+        let runs: Vec<_> = store
             .list_runs()
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .into_iter()
+            .filter(|run| run.repo == repo)
+            .collect();
         ok_json(
             &json!({ "count": runs.len().min(limit), "runs": runs.into_iter().take(limit).collect::<Vec<_>>() }),
         )
@@ -739,13 +782,19 @@ impl KongchiMcp {
         Parameters(args): Parameters<RunGetArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.operator_store(&ctx)?;
+        let (store, repo) = self.operator_scope(&ctx)?;
         let run = store
             .get_run(&args.run_id)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?
             .ok_or_else(|| {
                 McpError::invalid_params(format!("run {} not found", args.run_id), None)
             })?;
+        if run.repo != repo {
+            return Err(McpError::invalid_params(
+                "run belongs to a different repository",
+                None,
+            ));
+        }
         ok_json(&run)
     }
 
@@ -757,17 +806,19 @@ impl KongchiMcp {
         Parameters(args): Parameters<RunCreateArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.operator_store(&ctx)?;
-        let repo = std::path::Path::new(&args.repo)
-            .canonicalize()
-            .map_err(|error| {
-                McpError::invalid_params(format!("repo {}: {error}", args.repo), None)
-            })?;
-        if !repo.join(".git").exists() {
-            return Err(McpError::invalid_params(
-                "repo must be a git repository root",
-                None,
-            ));
+        let (store, repo) = self.operator_scope(&ctx)?;
+        if let Some(requested) = args.repo.as_deref() {
+            let requested = std::path::Path::new(requested)
+                .canonicalize()
+                .map_err(|error| {
+                    McpError::invalid_params(format!("repo {requested}: {error}"), None)
+                })?;
+            if requested.to_string_lossy() != repo {
+                return Err(McpError::invalid_params(
+                    "operator sessions are scoped to one repository",
+                    None,
+                ));
+            }
         }
         let mode = args.mode.unwrap_or_else(|| "auto".into());
         if !matches!(mode.as_str(), "auto" | "plan_approval") {
@@ -783,7 +834,7 @@ impl KongchiMcp {
                 None,
             ));
         }
-        let mut input = NewRun::new(args.goal, repo.to_string_lossy());
+        let mut input = NewRun::new(args.goal, repo.clone());
         input.mode = mode;
         input.risk = risk;
         if let Some(branch) = args.base_branch {
@@ -806,13 +857,19 @@ impl KongchiMcp {
         Parameters(args): Parameters<TaskCreateArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.operator_store(&ctx)?;
-        store
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let run = store
             .get_run(&args.run_id)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?
             .ok_or_else(|| {
                 McpError::invalid_params(format!("run {} not found", args.run_id), None)
             })?;
+        if run.repo != repo {
+            return Err(McpError::invalid_params(
+                "run belongs to a different repository",
+                None,
+            ));
+        }
         let role = args.role.unwrap_or_else(|| "implementer".into());
         if !matches!(
             role.as_str(),
@@ -845,15 +902,33 @@ impl KongchiMcp {
         Parameters(args): Parameters<TaskListArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.operator_store(&ctx)?;
+        let (store, repo) = self.operator_scope(&ctx)?;
         let limit = args.limit.unwrap_or(50).min(200);
+        let runs: HashMap<String, String> = store
+            .list_runs()
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .into_iter()
+            .filter(|run| run.repo == repo)
+            .map(|run| (run.id, run.repo))
+            .collect();
         let mut tasks = match &args.run_id {
-            Some(run_id) => store
-                .list_tasks(run_id)
-                .map_err(|error| McpError::invalid_params(error.to_string(), None))?,
+            Some(run_id) => {
+                if !runs.contains_key(run_id) {
+                    return Err(McpError::invalid_params(
+                        "run belongs to a different repository",
+                        None,
+                    ));
+                }
+                store
+                    .list_tasks(run_id)
+                    .map_err(|error| McpError::invalid_params(error.to_string(), None))?
+            }
             None => store
                 .list_all_tasks(limit.min(200))
-                .map_err(|error| McpError::internal_error(error.to_string(), None))?,
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?
+                .into_iter()
+                .filter(|task| runs.contains_key(&task.run_id))
+                .collect(),
         };
         if let Some(state) = &args.state {
             tasks.retain(|task| &task.state == state);
@@ -871,7 +946,23 @@ impl KongchiMcp {
         Parameters(args): Parameters<TaskUpdateArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.operator_store(&ctx)?;
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let task = store
+            .get_task(&args.task_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("task {} not found", args.task_id), None)
+            })?;
+        let run = store
+            .get_run(&task.run_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| McpError::invalid_params("task has no run", None))?;
+        if run.repo != repo {
+            return Err(McpError::invalid_params(
+                "task belongs to a different repository",
+                None,
+            ));
+        }
         if !matches!(
             args.state.as_str(),
             "draft" | "ready" | "blocked" | "cancelled"
@@ -895,8 +986,15 @@ impl KongchiMcp {
         Parameters(args): Parameters<LimitArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.operator_store(&ctx)?;
+        let (store, repo) = self.operator_scope(&ctx)?;
         let limit = args.limit.unwrap_or(50).min(200);
+        let runs: HashSet<String> = store
+            .list_runs()
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .into_iter()
+            .filter(|run| run.repo == repo)
+            .map(|run| run.id)
+            .collect();
         let tasks = store
             .list_all_tasks(200)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
@@ -909,6 +1007,9 @@ impl KongchiMcp {
         ];
         let mut items = Vec::new();
         for task in tasks {
+            if !runs.contains(&task.run_id) {
+                continue;
+            }
             if !needs_human.contains(&task.state.as_str()) {
                 continue;
             }
