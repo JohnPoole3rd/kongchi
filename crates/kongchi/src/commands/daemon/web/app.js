@@ -1550,7 +1550,17 @@ async function renderOperator(seq) {
     ),
     h("div", { class: "chat-log", id: "chat-log" }),
     h("form", { class: "chat-form", id: "chat-form", onsubmit: sendChat },
-      h("textarea", { id: "chat-input", rows: "3", placeholder: "Ask the operator to plan a run, create tasks, or report status…" }),
+      h("textarea", {
+        id: "chat-input",
+        rows: "3",
+        placeholder: "Ask the operator to plan a run, create tasks, or report status…",
+        onkeydown: (event) => {
+          if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+            event.preventDefault();
+            $("chat-form")?.requestSubmit();
+          }
+        },
+      }),
       h("div", { class: "chat-attach" },
         h("label", { class: "btn small ghost", for: "chat-image" }, "Attach images"),
         h("input", {
@@ -1561,7 +1571,7 @@ async function renderOperator(seq) {
           class: "hidden-file",
           onchange: readChatImages,
         }),
-        h("span", { class: "dim", text: "PNG, JPEG, GIF, or WebP; vision depends on the selected model." }),
+        h("span", { class: "dim", text: "Enter sends · Shift+Enter adds a line · PNG, JPEG, GIF, or WebP; vision depends on the selected model." }),
       ),
       h("div", { class: "attach-previews", id: "chat-previews" }),
       h("button", { class: "btn orange", type: "submit", id: "chat-send", text: "Send" }),
