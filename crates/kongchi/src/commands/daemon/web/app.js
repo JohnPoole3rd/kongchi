@@ -26,6 +26,7 @@ const state = {
   lastUpdated: 0,
   hostToken: null,
   refreshSeq: 0,
+  agentsBusy: false,
   renderDigest: "",
   renderedTab: "",
 };
@@ -807,6 +808,7 @@ function renderAgentGraph(sessions, messages) {
     graph.append(group);
   }
 
+  state.graphNodes = nodes;
   return h("div", { class: "agent-graph-wrap" },
     graph,
     h("div", { class: "graph-legend" },
@@ -818,14 +820,17 @@ function renderAgentGraph(sessions, messages) {
   );
 }
 
-function showAgentCard(x, y, node) {
-  document.querySelector(".agent-popover")?.remove();
+function closeAgentCard() {
+  state.agentPopover?.card?.remove();
+  state.agentPopover = null;
+}
+
+function agentCardChildren(node) {
   const item = node.sessionItem;
   const session = item?.session;
   const task = item?.task;
   const run = item?.run;
   const activity = item?.activity;
-  const close = () => document.querySelector(".agent-popover")?.remove();
   const action = !session
     ? h("div", { class: "dim", text: "No active session." })
     : activity?.kind === "tool"
@@ -840,20 +845,19 @@ function showAgentCard(x, y, node) {
         ? h("div", { class: "popover-text", text: activity.text })
         : h("div", { class: "dim", text: "Waiting for the next action." });
 
-  const card = h("aside", { class: "agent-popover" },
+  return [
     h("div", { class: "popover-head" },
       h("div", {},
         h("strong", { text: node.role || "agent" }),
         h("div", { class: "dim", text: node.title || node.id }),
       ),
-      button("Close", close, "btn small ghost"),
     ),
     h("div", { class: "popover-badges" },
       chip(task?.state || node.state || "unknown"),
       session ? chip(session.state) : h("span", { class: "dim", text: "no active session" }),
     ),
     h("div", { class: "popover-section" },
-      h("div", { class: "popover-label", text: "Current action" }),
+      h("div", { class: "popover-label", text: "Current action · live" }),
       action,
     ),
     h("div", { class: "popover-grid" },
@@ -864,22 +868,43 @@ function showAgentCard(x, y, node) {
       popoverField("Spend", task ? fmtUSD(task.spent_usd) : "—"),
       popoverField("Task ID", task?.id || node.id),
     ),
-  );
+  ];
+}
+
+function showAgentCard(x, y, node) {
+  if (state.agentPopover?.taskId === node.id) {
+    closeAgentCard();
+    return;
+  }
+  closeAgentCard();
+  const card = h("aside", { class: "agent-popover" }, ...agentCardChildren(node));
   document.body.append(card);
   const width = 380;
   const left = Math.max(10, Math.min(x + 12, window.innerWidth - width - 12));
   const top = Math.max(10, Math.min(y + 12, window.innerHeight - card.offsetHeight - 12));
   card.style.left = `${left}px`;
   card.style.top = `${top}px`;
+  state.agentPopover = { taskId: node.id, card };
   const outside = (event) => {
     if (card.contains(event.target)) return;
-    close();
+    closeAgentCard();
     document.removeEventListener("click", outside, true);
   };
   setTimeout(() => document.addEventListener("click", outside, true), 0);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") close();
+    if (event.key === "Escape") closeAgentCard();
   }, { once: true });
+}
+
+function updateOpenAgentCard() {
+  const open = state.agentPopover;
+  if (!open) return;
+  const node = state.graphNodes?.get(open.taskId);
+  if (!node) {
+    closeAgentCard();
+    return;
+  }
+  open.card.replaceChildren(...agentCardChildren(node));
 }
 
 function popoverField(label, value) {
@@ -892,6 +917,10 @@ function popoverField(label, value) {
 async function renderAgents(seq) {
   const data = await api(`/api/v1/ui/agents${repoQuery()}`);
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "agents")) return;
+  renderAgentsData(data);
+}
+
+function renderAgentsData(data) {
   const sessions = data.sessions || [];
   const messages = data.messages || [];
   const pipeline = data.pipeline || [];
@@ -899,6 +928,7 @@ async function renderAgents(seq) {
   const inReview = pipeline
     .filter((item) => ["submitted", "reviewing"].includes(item.state))
     .reduce((sum, item) => sum + (item.count || 0), 0);
+  if (!hasGraph) state.graphNodes = new Map();
   view.replaceChildren(
     h("div", { class: "grid cols-4" },
       card("Active agents", data.active ?? 0, "starting or running", true),
@@ -914,7 +944,7 @@ async function renderAgents(seq) {
           h("p", { class: "dim", text: "Agents appear here when sessions start or when they message each other." }),
         ),
       null,
-      "Lines pulse when a message is sent",
+      "Updates every second · lines pulse when a message is sent",
     ),
     section("Agent sessions", table(
       ["Role", "Session state", "Task", "Task state", "Started"],
@@ -927,6 +957,24 @@ async function renderAgents(seq) {
       ]),
     ), null, `${sessions.length} recent session${sessions.length === 1 ? "" : "s"}`),
   );
+  updateOpenAgentCard();
+}
+
+async function refreshAgentsLive() {
+  if (state.agentsBusy) return;
+  state.agentsBusy = true;
+  try {
+    const data = await api(`/api/v1/ui/agents${repoQuery()}`);
+    if (state.tab === "agents") {
+      renderAgentsData(data);
+      state.lastUpdated = Date.now();
+      renderRefreshStatus();
+    }
+  } catch {
+    // The normal refresh path surfaces connection errors.
+  } finally {
+    state.agentsBusy = false;
+  }
 }
 
 /* ------------------------------------------------------------------ usage */
@@ -1937,7 +1985,12 @@ view.replaceChildren(section("Loading", h("div", { class: "empty", text: "Readin
 refresh();
 setInterval(() => {
   if (document.hidden || state.actionBusy || state.chatBusy) return;
-  if (state.tab === "settings" || state.tab === "operator") return;
+  if (state.tab === "settings" || state.tab === "operator" || state.tab === "agents") return;
   if ($("modal").open) return;
   refresh();
 }, 5000);
+setInterval(() => {
+  if (document.hidden || state.actionBusy || state.chatBusy || state.tab !== "agents") return;
+  if ($("modal").open) return;
+  refreshAgentsLive();
+}, 1000);
