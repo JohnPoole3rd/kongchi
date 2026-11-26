@@ -45,6 +45,7 @@ struct AppState {
     chat_lock: Arc<tokio::sync::Mutex<()>>,
     broker: Option<crate::broker::BrokerState>,
     managed_host: Arc<std::sync::RwLock<Option<Arc<ManagedHost>>>>,
+    max_concurrent: Arc<std::sync::atomic::AtomicU32>,
 }
 
 pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
@@ -110,6 +111,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     let mcp_enabled = mcp.is_some();
 
     let managed_host = Arc::new(std::sync::RwLock::new(None));
+    let max_concurrent = config.scheduler.max_concurrent.max(1);
     let state = AppState {
         config: Arc::new(config),
         paths: paths.clone(),
@@ -121,6 +123,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         chat_lock: Arc::new(tokio::sync::Mutex::new(())),
         broker: Some(broker),
         managed_host: managed_host.clone(),
+        max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(max_concurrent)),
     };
 
     tracing::info!(
@@ -261,6 +264,8 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         let session_state = McpSessionState {
             workspaces: mcp.workspaces.clone(),
             store: store.clone(),
+            worktrees_root: state.paths.worktrees_dir(),
+            operator_root: state.paths.data_dir.join("operator"),
         };
         let session_router = Router::new()
             .route("/api/v1/mcp/sessions", post(register_mcp_session))
@@ -283,7 +288,11 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             "operator console disabled: bind the daemon to loopback to enable the web UI"
         );
     }
-    router.with_state(state)
+    // The console guard is a loopback boundary for the whole control plane,
+    // not only the /ui routes. MCP also passes through it.
+    router
+        .layer(middleware::from_fn(web::guard_console))
+        .with_state(state)
 }
 
 async fn require_bearer(State(token): State<String>, request: Request, next: Next) -> Response {
@@ -990,6 +999,8 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
 struct McpSessionState {
     workspaces: McpWorkspaces,
     store: Arc<Store>,
+    worktrees_root: std::path::PathBuf,
+    operator_root: std::path::PathBuf,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1012,6 +1023,29 @@ async fn register_mcp_session(
     }
     let workspace = Workspace::open(&input.root)
         .map_err(|error| ApiError::bad_request(format!("opening workspace: {error}")))?;
+    if let Some(task_id) = &input.task_id {
+        let task = state
+            .store
+            .get_task(task_id)?
+            .ok_or_else(|| ApiError::not_found(format!("task {task_id} not found")))?;
+        let expected = state.worktrees_root.join(&task.run_id).join(task_id);
+        let expected = expected.canonicalize().unwrap_or(expected);
+        if workspace.root() != expected {
+            return Err(ApiError::bad_request(
+                "task MCP workspace does not match the task worktree",
+            ));
+        }
+    } else {
+        let operator_root = state
+            .operator_root
+            .canonicalize()
+            .unwrap_or_else(|_| state.operator_root.clone());
+        if !workspace.root().starts_with(&operator_root) {
+            return Err(ApiError::bad_request(
+                "MCP workspaces must use a task worktree or the operator workspace",
+            ));
+        }
+    }
     if let Some(existing) = state
         .workspaces
         .bind(input.session_id.clone(), workspace)
@@ -1770,7 +1804,10 @@ impl Drop for VerifyGuard {
 
 async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
     let host = host_settings(state);
-    let max = state.config.scheduler.max_concurrent;
+    let max = state
+        .max_concurrent
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(1);
     let active = state.store.count_active_agents()?;
     let mut slots = max.saturating_sub(active);
     if slots == 0 {
@@ -2985,6 +3022,9 @@ mod tests {
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(
+                KongchiConfig::default().scheduler.max_concurrent,
+            )),
         }
     }
 
@@ -2998,6 +3038,7 @@ mod tests {
         let response = app(test_state(), None)
             .oneshot(
                 Request::builder()
+                    .header("host", "127.0.0.1:8787")
                     .uri("/health")
                     .body(Body::empty())
                     .unwrap(),
@@ -3048,16 +3089,38 @@ mod tests {
         let mut state = test_state();
         state.bind = "0.0.0.0:8787".into();
         let response = app(state, None)
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
+    async fn control_api_rejects_a_hostile_host() {
+        let response = app(test_state(), None)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs")
+                    .header("host", "evil.example:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn creates_lists_and_reads_runs() {
         let state = test_state();
         let create = Request::builder()
+            .header("host", "127.0.0.1:8787")
             .method("POST")
             .uri("/api/v1/runs")
             .header("content-type", "application/json")
@@ -3072,6 +3135,7 @@ mod tests {
         let response = app(state.clone(), None)
             .oneshot(
                 Request::builder()
+                    .header("host", "127.0.0.1:8787")
                     .uri("/api/v1/runs")
                     .body(Body::empty())
                     .unwrap(),
@@ -3085,6 +3149,7 @@ mod tests {
         let response = app(state, None)
             .oneshot(
                 Request::builder()
+                    .header("host", "127.0.0.1:8787")
                     .uri(format!("/api/v1/runs/{id}"))
                     .body(Body::empty())
                     .unwrap(),
@@ -3102,6 +3167,7 @@ mod tests {
         let response = app(state.clone(), None)
             .oneshot(
                 Request::builder()
+                    .header("host", "127.0.0.1:8787")
                     .method("POST")
                     .uri("/api/v1/runs")
                     .header("content-type", "application/json")
@@ -3116,6 +3182,7 @@ mod tests {
         let response = app(state.clone(), None)
             .oneshot(
                 Request::builder()
+                    .header("host", "127.0.0.1:8787")
                     .method("POST")
                     .uri(format!("/api/v1/runs/{run_id}/tasks"))
                     .header("content-type", "application/json")
@@ -3133,6 +3200,7 @@ mod tests {
         let response = app(state.clone(), None)
             .oneshot(
                 Request::builder()
+                    .header("host", "127.0.0.1:8787")
                     .uri(format!("/api/v1/runs/{run_id}/tasks"))
                     .body(Body::empty())
                     .unwrap(),
@@ -3146,6 +3214,7 @@ mod tests {
         let response = app(state.clone(), None)
             .oneshot(
                 Request::builder()
+                    .header("host", "127.0.0.1:8787")
                     .method("PATCH")
                     .uri(format!("/api/v1/tasks/{task_id}"))
                     .header("content-type", "application/json")
@@ -3164,6 +3233,7 @@ mod tests {
         let response = app(test_state(), None)
             .oneshot(
                 Request::builder()
+                    .header("host", "127.0.0.1:8787")
                     .method("POST")
                     .uri("/api/v1/runs")
                     .header("content-type", "application/json")
@@ -3556,6 +3626,9 @@ mod tests {
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(
+                KongchiConfig::default().scheduler.max_concurrent,
+            )),
         }
     }
 
@@ -3745,6 +3818,9 @@ mod tests {
         config.scheduler.enabled = true;
         config.scheduler.max_concurrent = max_concurrent;
         AppState {
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(
+                config.scheduler.max_concurrent.max(1),
+            )),
             config: Arc::new(config),
             mcp_workspaces: Some(McpWorkspaces::new()),
             ..state

@@ -57,6 +57,9 @@ profile and is not for production.
 - Providers and hosts can be changed at runtime from the console. Changes are
   validated, persisted atomically, then applied to the live broker; there is no
   restart step and no partially-written provider file.
+- The managed OpenCode child runs with a cleared environment plus an explicit
+  allowlist (`PATH`, locale, `HOME`, `OPENCODE_*`). Its config and log are
+  created `0600`; the host directory is `0700`.
 
 ## Tested adversary cases
 
@@ -81,6 +84,10 @@ profile and is not for production.
 - `TRACE` is rejected with `405`.
 - Admin cannot assign an unknown provider name -> `400`.
 - Secret-file writes ignore a predictable temp-path symlink and stay `0600`.
+- The daemon control plane rejects a non-loopback `Host` before routing, so
+  DNS rebinding cannot reach `/api/v1/*` or MCP.
+- Managed OpenCode starts with a cleared environment and only the required
+  allowlisted variables.
 - Provider URLs with `file:`/`ftp:`, embedded credentials, or plain `http` to a
   non-loopback host are rejected at startup.
 - Audit records are written and visible to admin, and do not contain

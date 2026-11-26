@@ -183,6 +183,7 @@ small { font-size: 11px; }
   .grid.cols-4, .grid.cols-3 { grid-template-columns: 1fr; }
   .brand-text small { display: none; }
   .top-right .pill { display: none; }
+  .top-right #host-status { display: inline-block; max-width: 150px; }
 }
 
 /* cards */
@@ -535,3 +536,8 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
   .comm-party span { max-width: 150px; }
   .comm-meta { width: 100%; margin-left: 0; }
 }
+
+.cell-stack { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.pipeline-arrow { color: var(--dim); }
+.comm-run { color: var(--dim); font-size: 10px; margin-bottom: 4px; }
+.pipeline-step.dim { opacity: 0.5; }

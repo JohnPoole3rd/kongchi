@@ -4,6 +4,7 @@
 //! broker-backed host profile, starts the process on loopback, waits for the
 //! API, and restarts it when providers or the managed broker host change.
 
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -35,7 +36,7 @@ pub struct ManagedHost {
     port: u16,
     mcp_url: String,
     mcp_token: String,
-    models: Models,
+    config_path: PathBuf,
     child: Mutex<Option<Child>>,
     restart_lock: Mutex<()>,
     stale: AtomicBool,
@@ -75,11 +76,7 @@ impl ManagedHost {
             port,
             mcp_url,
             mcp_token,
-            models: Models {
-                implementer: Some(config.models.implementer.clone()),
-                reviewer: Some(config.models.reviewer.clone()),
-                operator: Some(config.models.operator.clone()),
-            },
+            config_path: paths.config_file(),
             child: Mutex::new(None),
             restart_lock: Mutex::new(()),
             stale: AtomicBool::new(false),
@@ -153,7 +150,13 @@ impl ManagedHost {
                 .with_context(|| format!("creating {}", path.display()))?;
             set_private(path, 0o700)?;
         }
-        write_agents(&agents_dir, &self.models)?;
+        let (config_file, _) = KongchiConfig::load_or_default(&self.config_path)?;
+        let models = Models {
+            implementer: Some(config_file.models.implementer.clone()),
+            reviewer: Some(config_file.models.reviewer.clone()),
+            operator: Some(config_file.models.operator.clone()),
+        };
+        write_agents(&agents_dir, &models)?;
 
         let token = broker.ensure_host(&self.host_name)?;
         let host_config = broker.host_config_json(&self.host_name)?;
@@ -165,22 +168,23 @@ impl ManagedHost {
         let mut config = base_config(&self.mcp_url, &self.mcp_token);
         apply_providers(&mut config, &providers, &token)?;
         let config_path = config_dir.join("opencode.jsonc");
-        std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)
-            .with_context(|| format!("writing {}", config_path.display()))?;
-        set_private(&config_path, 0o600)?;
+        write_private(
+            &config_path,
+            serde_json::to_string_pretty(&config)?.as_bytes(),
+        )?;
         Ok(())
     }
 
     fn spawn_child(&self) -> anyhow::Result<Child> {
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-            .with_context(|| format!("opening {}", self.log_path.display()))?;
-        set_private(&self.log_path, 0o600)?;
+        let log = open_private_append(&self.log_path)?;
         let log_err = log.try_clone().context("cloning host log handle")?;
         let mut command = Command::new(&self.binary);
         command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("LANG", std::env::var_os("LANG").unwrap_or_default())
+            .env("LC_ALL", std::env::var_os("LC_ALL").unwrap_or_default())
+            .env("TERM", std::env::var_os("TERM").unwrap_or_default())
             .arg("serve")
             .arg("--hostname")
             .arg("127.0.0.1")
@@ -254,6 +258,35 @@ impl ManagedHost {
             *error = message;
         }
     }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    set_private(path, 0o600)
+}
+
+fn open_private_append(path: &Path) -> anyhow::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))
 }
 
 fn free_port() -> anyhow::Result<u16> {

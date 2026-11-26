@@ -25,19 +25,20 @@ layer.
 - **Usage** — spend by repository, run counts, and broker request/error
   counts. Kongchi records model spend in USD; token counts are not stored.
 - **Operator** — the repo-scoped operator chat.
-- **Settings** — sub-tabs for **General**, **Models**, **Providers & keys**,
+- **Settings** — sub-tabs for **General**, **Models**, **Providers**,
   **Broker clients**, **Repository**, and **Advanced**. General covers the
   managed OpenCode status, automation toggles, and parallel agent sessions;
   Models sets role models; providers/API keys/OAuth and broker clients are
   managed live; Repository edits that repo’s `.kongchi/repo.toml`; Advanced
-  holds scheduler timing, sandbox limits, and broker networking.
+  holds scheduler timing and sandbox limits; broker networking lives under
+  Broker clients.
 - **Repository sidebar** — one entry per repository, plus “All repos”.
   Selecting a repo filters the inbox and overview, scopes the operator, and
   pre-selects that repo’s settings. The selection is kept in `?repo=` so a
   reload stays on the same repository.
 
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
-The header shows whether the managed OpenCode host is ready (it shows
+The header shows whether managed OpenCode is ready (it shows
 “host restart needed” when provider changes are waiting), broker state, a
 live-refresh timestamp, and the inbox count. The console refreshes every five seconds except
 while a modal, an action, or the operator chat is active.
@@ -67,8 +68,8 @@ tasks, inspect status, and retry or hold work. It cannot edit code. Operator
 tools are only enabled for the session recorded in `operator_sessions`; other
 agent sessions receive an error if they try to call them.
 
-The managed host profile includes the operator agent. Kongchi starts its MCP
-server automatically, like the broker, and gives managed hosts a generated
+The managed OpenCode profile includes the operator agent. Kongchi starts its MCP
+server automatically, like the broker, and gives managed OpenCode a generated
 token, so chat works without `--mcp-root`/`--mcp-token`. External hosts can be
 given a fixed token with `--mcp-token` and regenerated with
 `kongchi host config ... --model-operator <model>`. If no host is running, the
@@ -82,8 +83,9 @@ port with a dedicated broker-backed profile under
 `kongchi-managed`, gets its provider `baseURL` overrides from the broker, and
 keeps the real credentials out of OpenCode.
 
-The Global settings tab shows the mode, current endpoint, last error, and a
-**Restart host** button. Adding, editing, or deleting a provider restarts the
+The General settings tab shows the mode, current endpoint, last error, and a
+**Restart OpenCode** button. Set **Parallel agent sessions** there to cap
+concurrent OpenCode sessions; that limit applies immediately. Adding, editing, or deleting a provider restarts the
 host automatically when no task agents or operator turn are active; otherwise
 the host is marked stale so a restart does not kill in-flight work.
 
@@ -93,7 +95,7 @@ use the broker.
 
 ## Providers, API keys, and OAuth
 
-The **Providers & keys** settings tab writes the broker providers file
+The **Providers** settings tab writes the broker providers file
 (`broker-providers.json` by default, encrypted when `encryption_key_file` is
 set). Secret fields are never returned to the browser; blank secret inputs keep
 the existing value. The provider form supports `bearer`, `x-api-key`, generic
@@ -120,11 +122,14 @@ automatically.
 - Web routes are mounted only when the daemon’s bound address is loopback.
 - The console uses the same unauthenticated loopback API as the rest of the
   daemon. Do not place it behind a plain reverse proxy without authentication.
-- Console requests must present a loopback `Host` (or `localhost`), a matching
-  loopback `Origin` when one is sent, `Sec-Fetch-Site: same-origin`/`none`, and
+- The loopback request guard applies to the whole daemon API, not only the
+  console routes: a loopback `Host` (or `localhost`), a matching loopback
+  `Origin` when one is sent, `Sec-Fetch-Site: same-origin`/`none`, and
   `content-type: application/json` on mutations. This blocks cross-site simple
   requests and DNS-rebinding attempts; it is not a substitute for
-  authentication if you expose the console.
+  authentication if the daemon is exposed.
+- MCP session registration only accepts a task's own worktree or an operator
+  workspace. Other paths are rejected.
 - The provider and host tables are mutable live from the console. Changes are
   validated and written atomically, and secrets are never returned to the
   browser.

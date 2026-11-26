@@ -21,8 +21,8 @@ A working Rust workspace and the first operational slice:
 - `kongchi changeset <task>` — inspect the latest submitted change set.
 - `kongchi packet <task>` — inspect the change set, evidence, reviews, and agent messages together.
 - `kongchi land <run>` — ask the daemon to land a run's branch on its target branch.
-- `kongchi host config` — generate an external strict-mode OpenCode host config (managed hosts are created by the daemon).
-- **Web console** — with the daemon running, open `http://127.0.0.1:<server.bind>/` for live runs, agents, usage, inbox, repo/global settings, provider/API-key/OAuth setup, and a repo-scoped operator chat. Loopback only; see [`docs/WEB.md`](docs/WEB.md).
+- `kongchi host config` — generate an external strict-mode OpenCode host config (managed OpenCode is created by the daemon).
+- **Web console** — with the daemon running, open `http://127.0.0.1:<server.bind>/` for live runs, agents, usage, inbox, repository/system settings, provider/API-key/OAuth setup, and a repository-scoped operator chat. Loopback only; see [`docs/WEB.md`](docs/WEB.md).
 
 The SQLite store holds runs and tasks. The shortest terminal workflow is:
 
@@ -63,7 +63,7 @@ MCP file tools are available over stdio and Streamable HTTP:
 ```sh
 cargo run -- mcp --root /path/to/task-worktree
 
-# HTTP (bearer auth); managed hosts get an internal MCP server automatically
+# HTTP (bearer auth); managed OpenCode gets an internal MCP server automatically
 cargo run -- daemon
 # external host:
 cargo run -- daemon --mcp-root /path/to/default-worktree --mcp-token secret
@@ -103,7 +103,7 @@ cargo run -- host config --dir /tmp/kongchi-host \
   --model-operator deepseek/deepseek-flash
 ```
 
-That writes an isolated OpenCode config, role agents, an empty location, and a state directory. It asks the broker for this host's allowed providers, writes `baseURL` overrides pointing at `/proxy/<provider>`, uses the host token as the OpenCode API key, and prints the exact `opencode serve` command. Provider keys stay in the broker. Managed hosts use the same profile automatically; host creation and token rotation are available in **Settings → Broker clients** in the console.
+That writes an isolated OpenCode config, role agents, an empty location, and a state directory. It asks the broker for this host's allowed providers, writes `baseURL` overrides pointing at `/proxy/<provider>`, uses the host token as the OpenCode API key, and prints the exact `opencode serve` command. Provider keys stay in the broker. Managed OpenCode uses the same profile automatically; host creation and token rotation are available in **Settings → Broker clients** in the console.
 
 The broker is the only supported way for OpenCode hosts to reach a model provider. There is no on/off switch and no token-vending lease path: `kongchi host config` requires `--broker-url`/`--broker-token` (or the developer-only `--auth-from-default` fallback). The daemon always starts the broker and creates an empty `broker-hosts.json` on first boot, so a fresh install can add providers and hosts from the console.
 
@@ -277,9 +277,9 @@ redteam = "deepseek/deepseek-flash"
 operator = "deepseek/deepseek-flash"
 ```
 
-The operator console is served by the daemon on loopback. It monitors agents, usage, and the human-review inbox; edits repo and global settings; manages provider keys and OAuth; and hosts one `kongchi-operator` chat bridge per repository; each can create runs and tasks only in its own repo through MCP. When the bind address is not loopback, the console routes are disabled. See [`docs/WEB.md`](docs/WEB.md).
+The operator console is served by the daemon on loopback. It monitors agents, usage, and the human-review inbox; edits repository and system settings; manages provider keys and OAuth; and hosts one `kongchi-operator` chat bridge per repository; each can create runs and tasks only in its own repo through MCP. When the bind address is not loopback, the console routes are disabled. See [`docs/WEB.md`](docs/WEB.md).
 
-The scheduler dispatches `ready` tasks in parallel up to `max_concurrent` and uses the managed host, or an external `[opencode].server` when `external = true`. The default is 8 concurrent agents. A measured 60-task run on the Orbit Dodge clone reached **60 concurrent agent sessions** (held ~50 s), all 60 submitted in 163 s with zero errors, ~$0.075 model spend, and ~1.45 GB host RSS. After parallel dispatch, a fresh 60-task burst peaked at **59 concurrent** and submitted all 60 in 105 s. The default stays 8 — raise `max_concurrent` per host after measuring that host. Details are in [`docs/CONCURRENCY.md`](docs/CONCURRENCY.md). Default test budgets are $0.25 per task and $2.00 per run.
+The scheduler dispatches `ready` tasks in parallel up to `max_concurrent` and uses managed OpenCode, or an external `[opencode].server` when `external = true`. The default is 8 concurrent agents. A measured 60-task run on the Orbit Dodge clone reached **60 concurrent agent sessions** (held ~50 s), all 60 submitted in 163 s with zero errors, ~$0.075 model spend, and ~1.45 GB host RSS. After parallel dispatch, a fresh 60-task burst peaked at **59 concurrent** and submitted all 60 in 105 s. The default stays 8 — raise `max_concurrent` after measuring the OpenCode process. Details are in [`docs/CONCURRENCY.md`](docs/CONCURRENCY.md). Default test budgets are $0.25 per task and $2.00 per run.
 
 A task whose reviewer requests changes is re-dispatched automatically with the review notes and findings in the implementer prompt, up to three implementer sessions total; after that it is blocked. Reviewers get one corrective turn if their reply is not valid JSON, and `block` is reserved for security issues, data loss, or host escape; correctness and scope issues use `request_changes`. Landing refuses a run while any task is not `merged` or `cancelled`.
 

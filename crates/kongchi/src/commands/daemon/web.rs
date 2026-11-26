@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::header::{self, HeaderName};
 use axum::http::{Method, StatusCode};
-use axum::middleware::{self, Next};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -55,12 +55,11 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/ui/hosts/{name}/{action}", post(host_action_ui))
         .route("/api/v1/ui/chat", get(chat_state).post(chat))
         .route("/api/v1/ui/opencode/restart", post(restart_opencode))
-        .layer(middleware::from_fn(guard_console))
 }
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
-async fn guard_console(request: Request, next: Next) -> Response {
+pub(super) async fn guard_console(request: Request, next: Next) -> Response {
     if let Err(message) = check_console_request(&request) {
         return (
             StatusCode::FORBIDDEN,
@@ -206,20 +205,23 @@ async fn overview(
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
         .collect();
     let allowed_runs: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
-    let all_tasks = state.store.list_all_tasks(300)?;
+    let all_tasks = state.store.list_all_tasks(1000)?;
     let tasks: Vec<_> = all_tasks
         .into_iter()
         .filter(|task| allowed_runs.contains(task.run_id.as_str()))
         .collect();
     let active_sessions = state.store.list_active_agents()?;
     let mut active_agents = Vec::new();
-    for session in active_sessions.iter().take(20) {
+    for session in &active_sessions {
         let task = state.store.get_task(&session.task_id)?;
         if task
             .as_ref()
             .is_some_and(|task| allowed_runs.contains(task.run_id.as_str()))
         {
             active_agents.push(json!({ "session": session, "task": task }));
+            if active_agents.len() >= 20 {
+                break;
+            }
         }
     }
     let inbox = tasks.iter().filter(|task| needs_human(&task.state)).count();
@@ -248,7 +250,7 @@ async fn overview(
     Ok(Json(json!({
         "scheduler": {
             "enabled": state.config.scheduler.enabled,
-            "max_concurrent": state.config.scheduler.max_concurrent,
+            "max_concurrent": state.max_concurrent.load(std::sync::atomic::Ordering::Relaxed),
             "auto_review": state.config.scheduler.auto_review,
             "auto_merge": state.config.scheduler.auto_merge,
         },
@@ -586,7 +588,7 @@ async fn agents(
         .filter(|task| runs.contains_key(&task.run_id))
         .map(|task| (task.id.clone(), task))
         .collect();
-    let recent = state.store.list_recent_agent_sessions(200)?;
+    let recent = state.store.list_recent_agent_sessions(1000)?;
     let mut items = Vec::new();
     for session in recent {
         if let Some(task) = tasks.get(&session.task_id) {
@@ -599,7 +601,7 @@ async fn agents(
     }
     let messages: Vec<Value> = state
         .store
-        .list_recent_agent_messages(200)?
+        .list_recent_agent_messages(1000)?
         .into_iter()
         .filter(|message| runs.contains_key(&message.run_id))
         .take(100)
@@ -611,6 +613,7 @@ async fn agents(
                 "run_id": message.run_id,
                 "kind": message.kind,
                 "body": message.body,
+                "run_goal": runs.get(&message.run_id).map(|run| run.goal.clone()),
                 "created_at": message.created_at,
                 "read_at": message.read_at,
                 "from": {
@@ -853,6 +856,9 @@ async fn put_settings(
         }
         if let Some(value) = scheduler.max_concurrent {
             config.scheduler.max_concurrent = value.max(1);
+            state
+                .max_concurrent
+                .store(value.max(1), std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(value) = scheduler.auto_review {
             config.scheduler.auto_review = value;
@@ -937,6 +943,18 @@ async fn put_settings(
         }
         if let Some(value) = broker.provider_rate_limits {
             config.broker.provider_rate_limits = value;
+        }
+    }
+    if !config.broker.bind.starts_with("unix:") {
+        let address = config
+            .broker
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .map_err(|error| ApiError::bad_request(format!("broker bind: {error}")))?;
+        if !address.ip().is_loopback() && !config.broker.allow_remote {
+            return Err(ApiError::bad_request(
+                "non-loopback broker bind requires allow_remote",
+            ));
         }
     }
     if managed_host(&state).is_none() {
@@ -1028,11 +1046,17 @@ fn opencode_status(state: &AppState) -> Value {
 
 async fn reload_managed_host(state: &AppState) -> Option<String> {
     let host = managed_host(state)?;
-    let chat_busy = state.chat_lock.try_lock().is_err();
-    if chat_busy || state.store.count_active_agents().unwrap_or(0) > 0 {
+    let Ok(_chat_guard) = state.chat_lock.try_lock() else {
         host.mark_stale();
         return Some(
-            "provider/host changes are saved; restart the OpenCode host after active work finishes"
+            "provider or client changes are saved; restart OpenCode after the operator turn finishes"
+                .to_owned(),
+        );
+    };
+    if state.store.count_active_agents().unwrap_or(0) > 0 {
+        host.mark_stale();
+        return Some(
+            "provider or client changes are saved; restart OpenCode after active agents finish"
                 .to_owned(),
         );
     }
@@ -1262,6 +1286,15 @@ async fn host_action_ui(
 ) -> Result<Json<Value>, ApiError> {
     let broker = broker(&state)?;
     let affected = managed_host(&state).is_some_and(|host| host.host_name == name);
+    if affected
+        && action != "enable"
+        && (state.store.count_active_agents().unwrap_or(0) > 0
+            || state.chat_lock.try_lock().is_err())
+    {
+        return Err(ApiError::conflict(
+            "the managed client is in use; wait for agents and the operator to finish",
+        ));
+    }
     let value = match action.as_str() {
         "enable" | "disable" => {
             let enabled = action == "enable";
@@ -1301,6 +1334,14 @@ async fn set_host_providers_ui(
     Json(args): Json<HostProvidersArgs>,
 ) -> Result<Json<Value>, ApiError> {
     let broker = broker(&state)?;
+    if managed_host(&state).is_some_and(|host| host.host_name == name)
+        && (state.store.count_active_agents().unwrap_or(0) > 0
+            || state.chat_lock.try_lock().is_err())
+    {
+        return Err(ApiError::conflict(
+            "the managed client is in use; wait for agents and the operator to finish",
+        ));
+    }
     let mut providers = args.providers;
     providers.sort();
     providers.dedup();
@@ -1323,13 +1364,21 @@ async fn set_host_providers_ui(
 async fn restart_opencode(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let Some(host) = managed_host(&state) else {
         return Err(ApiError::conflict(
-            "this daemon is using an external OpenCode host",
+            "this daemon is using an external OpenCode process",
         ));
     };
+    let _chat_guard = state.chat_lock.try_lock().map_err(|_| {
+        ApiError::conflict("an operator turn is running; restart OpenCode after it finishes")
+    })?;
+    if state.store.count_active_agents().unwrap_or(0) > 0 {
+        return Err(ApiError::conflict(
+            "agents are running; restart OpenCode after they finish",
+        ));
+    }
     let broker = broker(&state)?;
     host.restart(broker)
         .await
-        .map_err(|error| ApiError::internal(format!("restarting OpenCode host: {error}")))?;
+        .map_err(|error| ApiError::internal(format!("restarting OpenCode: {error}")))?;
     Ok(Json(json!({
         "restarted": true,
         "opencode": opencode_status(&state),
@@ -1434,6 +1483,14 @@ async fn chat(
     let operator_dir = operator_workspace(&state, &repo);
     std::fs::create_dir_all(&operator_dir)
         .map_err(|error| ApiError::internal(format!("creating operator workspace: {error}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&operator_dir, std::fs::Permissions::from_mode(0o700));
+        if let Some(parent) = operator_dir.parent() {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
 
     let mut session_id = state.store.get_operator_session(&repo_key)?;
     if let Some(existing) = &session_id {
@@ -1538,7 +1595,7 @@ fn operator_provider_warning(state: &AppState) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Operator model {model} needs provider '{provider}'. Add it in Settings -> Providers & keys."
+        "Operator model {model} needs provider '{provider}'. Add it under Settings → Providers."
     ))
 }
 

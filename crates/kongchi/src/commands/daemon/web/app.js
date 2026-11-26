@@ -2,7 +2,7 @@ const TABS = ["overview", "inbox", "agents", "usage", "operator", "settings"];
 const SETTINGS_TABS = [
   ["general", "General"],
   ["models", "Models"],
-  ["providers", "Providers & keys"],
+  ["providers", "Providers"],
   ["clients", "Broker clients"],
   ["repo", "Repository"],
   ["advanced", "Advanced"],
@@ -271,7 +271,7 @@ function renderRepoTabs() {
   bar.append(h("button", {
     class: `repo-tab${state.repo ? "" : " active"}`,
     type: "button",
-    text: "All repos",
+    text: "All repositories",
     onclick: () => selectRepo(""),
   }));
   for (const repo of state.repos) {
@@ -311,7 +311,7 @@ function renderOverview() {
   const children = [
     h("div", { class: "grid cols-4" },
       card("Active agents", counts.active_agents ?? 0, `OpenCode sessions · limit ${scheduler.max_concurrent ?? "—"}`, true),
-      card("Needs action", counts.inbox ?? 0, "review queue"),
+      card("Inbox", counts.inbox ?? 0, "review pipeline + decisions"),
       card("Tasks", counts.tasks ?? 0, `${counts.runs ?? 0} runs in scope`),
       card("Spend", fmtUSD(overview.spend_usd), `${overview.broker?.requests ?? 0} broker requests`),
     ),
@@ -328,22 +328,33 @@ function renderOverview() {
     )));
   }
   children.push(section("Recent runs", table(
-    ["Run", "Goal", "Repo", "State", "Spend", ""],
-    (overview.recent_runs || []).map((run) => [
-      h("span", { class: "mono", text: short(run.id, 20), title: run.id }),
-      h("span", { class: "truncate", title: run.goal, text: short(run.goal, 48) }),
-      h("span", { class: "truncate", title: run.repo, text: short(run.repo, 34) }),
-      chip(run.state),
-      h("span", { class: "num", text: fmtUSD(run.spent_usd) }),
-      h("div", { class: "actions" },
-        run.state === "plan_review" ? button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small", state.actionBusy) : null,
-        run.state === "done"
-          ? h("span", { class: "dim", text: "landed" })
+    ["Goal", "Repository", "Status", "Spend", "Action"],
+    (overview.recent_runs || []).map((run) => {
+      const status = run.state === "done"
+        ? "landed"
+        : run.state === "plan_review"
+          ? "plan review"
           : run.can_land
-            ? button("Land run", () => runAction(run.id, "land"), "btn orange", state.actionBusy)
-            : h("span", { class: "dim", text: "unresolved tasks" }),
-      ),
-    ]),
+            ? "ready to land"
+            : "in progress";
+      return [
+        h("div", { class: "cell-stack" },
+          h("span", { class: "truncate", title: run.goal, text: short(run.goal, 52) }),
+          h("span", { class: "mono dim", title: run.id, text: short(run.id, 18) }),
+        ),
+        h("span", { class: "truncate", title: run.repo, text: short(repoName(run.repo), 28) }),
+        chip(status),
+        h("span", { class: "num", text: fmtUSD(run.spent_usd) }),
+        h("div", { class: "actions" },
+          run.state === "plan_review" ? button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small", state.actionBusy) : null,
+          run.state === "done"
+            ? h("span", { class: "dim", text: "landed" })
+            : run.can_land
+              ? button("Land run", () => runAction(run.id, "land"), "btn orange", state.actionBusy)
+              : h("span", { class: "dim", text: "open tasks" }),
+        ),
+      ];
+    }),
   )));
   children.push(section("Recent tasks", table(
     ["Task", "Role", "State", "Spend", "Run"],
@@ -416,7 +427,7 @@ async function renderInbox(seq) {
       ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, group]) =>
         h("section", { class: "repo-group" },
           h("div", { class: "repo-group-head" },
-            h("h3", { text: repo }),
+            h("h3", { title: repo, text: repoName(repo) }),
             h("span", { class: "dim", text: `${group.length} task${group.length === 1 ? "" : "s"}` }),
           ),
           h("div", { class: "repo-group-body" }, ...group.map(taskCard)),
@@ -572,32 +583,39 @@ async function renderAgents(seq) {
   if (unchanged("agents", data)) return;
   const sessions = data.sessions || [];
   const messages = data.messages || [];
-  const pipeline = (data.pipeline || []).filter((item) => item.count > 0);
+  const pipeline = data.pipeline || [];
+  const inReview = pipeline
+    .filter((item) => ["submitted", "reviewing"].includes(item.state))
+    .reduce((sum, item) => sum + (item.count || 0), 0);
+  const pipelineNodes = [];
+  for (const [index, item] of pipeline.entries()) {
+    if (index) pipelineNodes.push(h("span", { class: "pipeline-arrow", text: "→" }));
+    pipelineNodes.push(h("div", { class: `pipeline-step${item.count ? "" : " dim"}` },
+      chip(item.state),
+      h("span", { class: "pipeline-count", text: item.count }),
+    ));
+  }
   view.replaceChildren(
     h("div", { class: "grid cols-4" },
       card("Active agents", data.active ?? 0, "starting or running", true),
       card("Agent messages", messages.length, "recent exchanges"),
       card("Tasks", data.task_count ?? 0, "in selected scope"),
-      card("Reviewers", sessions.filter((item) => item.session.role === "kongchi-reviewer").length, "recent sessions"),
+      card("In review", inReview, "submitted or reviewing"),
     ),
     section("Pipeline",
       pipeline.length
-        ? h("div", { class: "pipeline" }, ...pipeline.map((item) =>
-          h("div", { class: "pipeline-step" },
-            chip(item.state),
-            h("span", { class: "pipeline-count", text: item.count }),
-          )))
+        ? h("div", { class: "pipeline" }, ...pipelineNodes)
         : h("div", { class: "empty" }, h("p", { text: "No tasks in this scope." })),
       null,
       state.repo ? repoName(state.repo) : "All repositories",
     ),
     section("Agent sessions", table(
-      ["Role", "State", "Task", "Endpoint", "Started"],
+      ["Role", "Session state", "Task", "Task state", "Started"],
       sessions.map((item) => [
-        h("span", { class: "truncate", title: item.session.role, text: item.session.role }),
+        h("span", { class: "nowrap", title: item.session.role, text: item.session.role }),
         chip(item.session.state),
-        h("span", { class: "truncate", title: item.task?.title || item.session.task_id, text: short(item.task?.title || item.session.task_id, 56) }),
-        h("span", { class: "mono dim", title: item.session.host || "", text: short(item.session.host || "—", 30) }),
+        h("span", { class: "truncate", title: item.task?.title || item.session.task_id, text: short(item.task?.title || item.session.task_id, 52) }),
+        item.task ? chip(item.task.state) : h("span", { class: "dim", text: "—" }),
         fmtTime(item.session.created_at),
       ]),
     ), null, `${sessions.length} recent session${sessions.length === 1 ? "" : "s"}`),
@@ -608,19 +626,30 @@ async function renderAgents(seq) {
             h("div", { class: "comm-head" },
               h("span", { class: "comm-party" },
                 h("strong", { text: message.from?.role || "agent" }),
-                h("span", { class: "dim", text: short(message.from?.title || message.from?.task_id || "unknown task", 42) }),
+                h("span", {
+                  class: "dim",
+                  title: message.from?.title || message.from?.task_id || "unknown task",
+                  text: `#${short(message.from?.task_id || "unknown", 10)} · ${short(message.from?.title || "unknown task", 36)}`,
+                }),
               ),
               h("span", { class: "comm-arrow", text: "→" }),
               h("span", { class: "comm-party" },
                 h("strong", { text: message.to?.role || "agent" }),
-                h("span", { class: "dim", text: short(message.to?.title || message.to?.task_id || "unknown task", 42) }),
+                h("span", {
+                  class: "dim",
+                  title: message.to?.title || message.to?.task_id || "unknown task",
+                  text: `#${short(message.to?.task_id || "unknown", 10)} · ${short(message.to?.title || "unknown task", 36)}`,
+                }),
               ),
               h("span", { class: "comm-meta" },
                 chip(message.kind),
                 h("span", { class: "dim", text: fmtTime(message.created_at) }),
               ),
             ),
-            h("div", { class: "comm-body", text: message.body }),
+            h("div", { class: "comm-body" },
+              message.run_goal ? h("div", { class: "comm-run", text: `Run: ${message.run_goal}` }) : null,
+              h("div", { text: message.body }),
+            ),
           )))
         : h("div", { class: "empty" },
           h("p", { text: "No inter-agent messages in this scope." }),
@@ -744,8 +773,8 @@ function generalPanel(settings, settingsData) {
         ]),
         settingsSection("Automation", [
           fieldText("scheduler-enabled", "Scheduler active", scheduler.enabled, "checkbox"),
-          fieldText("scheduler-max", "Parallel agent sessions", scheduler.max_concurrent, "number"),
-          h("p", { class: "hint", text: "Maximum OpenCode sessions running at once. Default 8; raise only after measuring the OpenCode process." }),
+          fieldText("scheduler-max", "Parallel agents", scheduler.max_concurrent, "number"),
+          h("p", { class: "hint", text: "Maximum agents working at once. Default 8; applies immediately. Raise only after measuring the OpenCode process." }),
           fieldText("scheduler-auto-review", "Automatic review", scheduler.auto_review, "checkbox"),
           fieldText("scheduler-auto-merge", "Automatic merge into run branch", scheduler.auto_merge, "checkbox"),
           fieldText("scheduler-redteam", "Require red-team before landing", scheduler.require_redteam_for_landing, "checkbox"),
@@ -753,7 +782,7 @@ function generalPanel(settings, settingsData) {
       ),
       h("div", { class: "form-actions" },
         button("Save general settings", saveGeneralSettings, "btn orange"),
-        h("span", { class: "hint", text: "Scheduler and concurrency changes apply on the next daemon restart." }),
+        h("span", { class: "hint", text: "Parallel agent limit applies immediately. Other scheduler changes apply on the next daemon restart." }),
       ),
     ),
     null,
@@ -774,7 +803,7 @@ function modelsPanel(settings) {
       ),
       h("div", { class: "form-actions" },
         button("Save models", saveModelSettings, "btn orange"),
-        h("span", { class: "hint", text: "Use provider/model IDs. The provider must exist under Providers & keys." }),
+        h("span", { class: "hint", text: "Use provider/model IDs; the provider must exist under Settings → Providers. Changes apply on the next daemon restart." }),
       ),
     ),
   );
@@ -783,7 +812,6 @@ function modelsPanel(settings) {
 function advancedPanel(settings, settingsData) {
   const scheduler = settings.scheduler || {};
   const sandbox = settings.sandbox || {};
-  const broker = settings.broker || {};
   return section("Advanced",
     h("div", {},
       h("div", { class: "grid cols-2" },
@@ -802,13 +830,6 @@ function advancedPanel(settings, settingsData) {
           fieldText("sandbox-tmp", "Tmpfs /tmp MiB", sandbox.tmpfs_tmp_mb, "number"),
           fieldText("sandbox-home", "Tmpfs home MiB", sandbox.tmpfs_home_mb, "number"),
         ]),
-        settingsSection("Broker networking", [
-          fieldText("broker-bind", "Bind", broker.bind),
-          fieldText("broker-public", "Public URL", broker.public_url),
-          fieldText("broker-allow-remote", "Allow remote", broker.allow_remote, "checkbox"),
-          fieldText("broker-rate", "Per-client requests/min", broker.rate_limit_per_minute, "number"),
-          fieldText("broker-provider-rate", "Per-provider limits (name=value per line)", toLines(broker.provider_rate_limits), "textarea"),
-        ], true),
       ),
       h("div", { class: "form-actions" },
         button("Save advanced settings", saveAdvancedSettings, "btn orange"),
@@ -821,7 +842,7 @@ function advancedPanel(settings, settingsData) {
 }
 
 function providersPanel(providerData) {
-  return section("Providers, API keys, and OAuth",
+  return section("Providers",
     h("div", {},
       h("div", { class: "actions", style: "margin-bottom:10px" },
         button("+ Add provider", () => openProvider()),
@@ -875,13 +896,12 @@ function clientsPanel(hostData, settings) {
         )
         : null,
       table(
-        ["Client", "Status", "Providers", "Models", "Admin", ""],
+        ["Client", "Status", "Providers", "Models", ""],
         hosts.map((host) => [
           h("strong", { text: host.name }),
           h("span", { class: `chip ${host.enabled ? "approved" : "blocked"}`, text: host.enabled ? "enabled" : "disabled" }),
           h("span", { title: (host.providers || []).join(", "), text: short((host.providers || []).join(", ") || "all", 32) }),
           h("span", { title: (host.models || []).join(", "), text: short((host.models || []).join(", ") || "all", 32) }),
-          host.admin ? chip("admin") : h("span", { class: "dim", text: "—" }),
           h("div", { class: "actions" },
             button(host.enabled ? "Disable" : "Enable", () => hostAction(host.name, host.enabled ? "disable" : "enable"), "btn small", state.actionBusy),
             button("Rotate", () => hostAction(host.name, "rotate"), "btn small", state.actionBusy),
@@ -898,6 +918,18 @@ function clientsPanel(hostData, settings) {
         ),
         h("p", { class: "hint", text: "The managed OpenCode client is created automatically; use this command only for an external client. Set CLIENT_DIR, KONGCHI_DAEMON, MCP_TOKEN, and CLIENT_TOKEN first. Broker use is mandatory; the developer-only --auth-from-default fallback is not for production." }),
       ),
+      h("div", { class: "divider" }),
+      settingsSection("Broker networking", [
+        fieldText("broker-bind", "Bind", broker.bind),
+        fieldText("broker-public", "Public URL", broker.public_url),
+        fieldText("broker-allow-remote", "Allow remote", broker.allow_remote, "checkbox"),
+        fieldText("broker-rate", "Per-client requests/min", broker.rate_limit_per_minute, "number"),
+        fieldText("broker-provider-rate", "Per-provider limits (name=value per line)", toLines(broker.provider_rate_limits), "textarea"),
+        h("div", { class: "form-actions" },
+          button("Save broker networking", saveBrokerNetworking, "btn orange"),
+          h("span", { class: "hint", text: "Bind and public URL changes apply on the next daemon restart." }),
+        ),
+      ]),
     ),
   );
 }
@@ -948,7 +980,7 @@ function fieldText(id, label, value, type = "text") {
   }
   return h("div", { class: "field" },
     h("label", { for: id, text: label }),
-    h("input", { id, type, value: value ?? "" }),
+    h("input", { id, type, value: value ?? "", min: type === "number" ? "0" : undefined, step: type === "number" ? "1" : undefined }),
   );
 }
 
@@ -994,8 +1026,9 @@ function requireNumbers(fields) {
 
 async function persistSettings(payload, message) {
   try {
-    await api("/api/v1/ui/settings", { method: "PUT", body: JSON.stringify(payload) });
+    const data = await api("/api/v1/ui/settings", { method: "PUT", body: JSON.stringify(payload) });
     toast(message);
+    if (data.host_warning) toast(data.host_warning, true);
     state.renderedTab = "";
     await renderSettings();
   } catch (error) {
@@ -1004,7 +1037,7 @@ async function persistSettings(payload, message) {
 }
 
 async function saveGeneralSettings() {
-  if (!requireNumbers([["scheduler-max", "Parallel agent sessions"]])) return;
+  if (!requireNumbers([["scheduler-max", "Parallel agents"]])) return;
   await persistSettings({
     scheduler: {
       enabled: checked("scheduler-enabled"),
@@ -1013,7 +1046,7 @@ async function saveGeneralSettings() {
       auto_merge: checked("scheduler-auto-merge"),
       require_redteam_for_landing: checked("scheduler-redteam"),
     },
-  }, "General settings saved. Concurrency changes apply on the next daemon restart.");
+  }, "General settings saved. Parallel agent limit applies immediately; other scheduler changes apply on restart.");
 }
 
 async function saveModelSettings() {
@@ -1025,7 +1058,7 @@ async function saveModelSettings() {
       redteam: val("model-redteam"),
       operator: val("model-operator"),
     },
-  }, "Models saved.");
+  }, "Models saved. Restart the daemon to apply.");
 }
 
 async function saveAdvancedSettings() {
@@ -1040,13 +1073,7 @@ async function saveAdvancedSettings() {
     ["sandbox-cpu-period", "CPU period"],
     ["sandbox-tmp", "Tmpfs /tmp size"],
     ["sandbox-home", "Tmpfs home size"],
-    ["broker-rate", "Per-client requests/min"],
   ])) return;
-  const providerLimits = {};
-  for (const line of lines("broker-provider-rate")) {
-    const [name, value] = line.split("=").map((part) => part.trim());
-    if (name && value && Number.isFinite(Number(value))) providerLimits[name] = Number(value);
-  }
   await persistSettings({
     scheduler: {
       interval_secs: num("scheduler-interval"),
@@ -1063,6 +1090,17 @@ async function saveAdvancedSettings() {
       tmpfs_tmp_mb: num("sandbox-tmp"),
       tmpfs_home_mb: num("sandbox-home"),
     },
+  }, "Advanced settings saved. Restart the daemon to apply.");
+}
+
+async function saveBrokerNetworking() {
+  if (!requireNumbers([["broker-rate", "Per-client requests/min"]])) return;
+  const providerLimits = {};
+  for (const line of lines("broker-provider-rate")) {
+    const [name, value] = line.split("=").map((part) => part.trim());
+    if (name && value && Number.isFinite(Number(value))) providerLimits[name] = Number(value);
+  }
+  await persistSettings({
     broker: {
       bind: val("broker-bind"),
       public_url: val("broker-public"),
@@ -1070,7 +1108,7 @@ async function saveAdvancedSettings() {
       rate_limit_per_minute: num("broker-rate"),
       provider_rate_limits: providerLimits,
     },
-  }, "Advanced settings saved. Restart the daemon to apply.");
+  }, "Broker networking saved. Restart the daemon to apply.");
 }
 
 async function saveRepoSettings() {
@@ -1297,16 +1335,15 @@ async function renderOperator(seq) {
     h("div", { class: "operator-head" },
       h("div", {},
         h("strong", { text: "OPERATOR" }),
-        h("small", { id: "chat-scope", text: state.repo ? `repo · ${repoName(state.repo)}` : "select a repository" }),
+        h("small", { id: "chat-scope", text: state.repo ? `Repository: ${repoName(state.repo)}` : "Select a repository" }),
       ),
-      h("span", { class: "dim", text: "one operator per repo" }),
+      state.repo ? h("span", { class: "dim", text: "Scoped to this repository" }) : null,
     ),
     h("div", { class: "chat-log", id: "chat-log" }),
     h("form", { class: "chat-form", id: "chat-form", onsubmit: sendChat },
       h("textarea", { id: "chat-input", rows: "3", placeholder: "Ask the operator to plan a run, create tasks, or report status…" }),
       h("button", { class: "btn orange", type: "submit", id: "chat-send", text: "Send" }),
     ),
-    h("p", { class: "hint", text: "This operator only sees and changes the selected repository. It writes tasks and manages runs through MCP; check its plan before spending." }),
   );
   view.replaceChildren(page);
   await loadChat();
@@ -1338,7 +1375,7 @@ async function loadChat() {
   const scope = $("chat-scope");
   const input = $("chat-input");
   const send = $("chat-send");
-  scope.textContent = state.repo ? `repo · ${repoName(state.repo)}` : "select a repository";
+  scope.textContent = state.repo ? `Repository: ${repoName(state.repo)}` : "Select a repository";
   if (!state.repo) {
     input.disabled = true;
     send.disabled = true;
@@ -1420,8 +1457,9 @@ function appendChat(role, text) {
   const body = h("div", { class: "msg-body" });
   if (role === "user") body.append(text);
   else body.append(renderMarkdown(text));
+  const label = { user: "Request", assistant: "Operator", system: "Notice" }[role] || role;
   log.append(h("div", { class: `msg ${role}` },
-    h("span", { class: "role", text: role }),
+    h("span", { class: "role", text: label }),
     body,
   ));
   log.scrollTop = log.scrollHeight;
