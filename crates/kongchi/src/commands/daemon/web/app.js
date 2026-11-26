@@ -129,7 +129,10 @@ function table(headers, rows, empty = "Nothing here yet.") {
       h("thead", {}, h("tr", {}, ...headers.map((header) =>
         h("th", { class: numeric.has(header) ? "num" : undefined, text: header })))),
       h("tbody", {}, ...rows.map((cells) => h("tr", {},
-        ...cells.map((cell) => h("td", {}, cell instanceof Node ? cell : String(cell ?? "—"))),
+        ...cells.map((cell) => {
+          const numeric = cell instanceof Node && cell.classList?.contains("num");
+          return h("td", { class: numeric ? "num" : undefined }, cell instanceof Node ? cell : String(cell ?? "—"));
+        }),
       ))),
     ),
   );
@@ -817,7 +820,6 @@ function renderAgentGraph(sessions, messages) {
 async function renderAgents(seq) {
   const data = await api(`/api/v1/ui/agents${repoQuery()}`);
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "agents")) return;
-  if (unchanged("agents", data)) return;
   const sessions = data.sessions || [];
   const messages = data.messages || [];
   const pipeline = data.pipeline || [];
