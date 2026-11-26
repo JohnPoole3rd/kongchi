@@ -161,7 +161,6 @@ pub struct OperatorMessage {
     pub kind: String,
     pub body: String,
     pub data: Option<serde_json::Value>,
-    pub default_action: Option<String>,
     pub created_at: String,
     pub read_at: Option<String>,
     pub reply: Option<String>,
@@ -177,8 +176,6 @@ pub struct NewOperatorMessage {
     pub body: String,
     #[serde(default)]
     pub data: Option<serde_json::Value>,
-    #[serde(default)]
-    pub default_action: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

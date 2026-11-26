@@ -362,9 +362,6 @@ pub struct OperatorMessageArgs {
     /// Optional structured payload (files, tests, deviations, proposed tasks).
     #[serde(default)]
     pub data: Option<Value>,
-    /// Suggested action if the operator does not respond in time.
-    #[serde(default)]
-    pub default_action: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -848,7 +845,6 @@ impl KongchiMcp {
                 kind,
                 body: body.to_owned(),
                 data: args.data,
-                default_action: args.default_action,
             })
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
         ok_json(&json!({

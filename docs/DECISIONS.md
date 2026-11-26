@@ -27,7 +27,7 @@ Status of the product and architecture decisions discussed for Kongchi.
 | 19 | **Control-plane request guard** | The whole daemon API requires a loopback `Host`, a matching loopback `Origin` when present, same-origin/none fetch metadata, and JSON content type on mutations. MCP session workspaces must match the task worktree or an operator workspace. This blocks DNS-rebinding and cross-site simple requests on top of the loopback bind. |
 | 20 | **Managed OpenCode host** | The daemon starts and supervises a dedicated `opencode serve` process by default, with a broker-backed profile and an automatically enabled MCP server. The console exposes status and restart, not a server URL/password. External hosts remain available with `[opencode] external = true`. |
 | 21 | **MCP is always on** | The daemon mounts its MCP server unconditionally, like the broker. Managed hosts receive a generated token in their profile; no `--mcp-root`/`--mcp-token` is needed. External hosts can set a fixed token with `--mcp-token`. |
-| 22 | **Operator delegation loop** | Agents send structured reports/escalations to the repo operator with `operator_message`; the daemon wakes the operator session for that repo. The operator can read/ack and message agents but cannot edit code. Messages persist in `operator_messages`, with a 20/hour per-task limit. Timed `default_action` execution remains future work. |
+| 22 | **Operator delegation loop** | Agents send structured reports/escalations to the repo operator with `operator_message`; the daemon wakes the operator session for that repo. The operator can read/ack and message agents but cannot edit code. Messages persist in `operator_messages`, with a 20/hour per-task limit. |
 
 ## Landing and controller notes
 

@@ -145,7 +145,6 @@ CREATE TABLE IF NOT EXISTS operator_messages (
     kind TEXT NOT NULL,
     body TEXT NOT NULL,
     data TEXT,
-    default_action TEXT,
     created_at TEXT NOT NULL,
     read_at TEXT,
     reply TEXT
@@ -661,8 +660,8 @@ impl Store {
             let conn = self.lock()?;
             conn.execute(
                 "INSERT INTO operator_messages
-                 (id, repo, run_id, task_id, session_id, kind, body, data, default_action, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 (id, repo, run_id, task_id, session_id, kind, body, data, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     id,
                     input.repo,
@@ -672,7 +671,6 @@ impl Store {
                     input.kind,
                     input.body,
                     data,
-                    input.default_action,
                     now,
                 ],
             )?;
@@ -685,7 +683,7 @@ impl Store {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT id, repo, run_id, task_id, session_id, kind, body, data,
-                    default_action, created_at, read_at, reply
+                    created_at, read_at, reply
              FROM operator_messages WHERE id = ?1",
             params![id],
             map_operator_message,
@@ -704,13 +702,13 @@ impl Store {
         let conn = self.lock()?;
         let sql = if unread_only {
             "SELECT id, repo, run_id, task_id, session_id, kind, body, data,
-                    default_action, created_at, read_at, reply
+                    created_at, read_at, reply
              FROM operator_messages
              WHERE repo = ?1 AND read_at IS NULL
              ORDER BY created_at ASC, id ASC LIMIT ?2"
         } else {
             "SELECT id, repo, run_id, task_id, session_id, kind, body, data,
-                    default_action, created_at, read_at, reply
+                    created_at, read_at, reply
              FROM operator_messages
              WHERE repo = ?1
              ORDER BY created_at DESC, id DESC LIMIT ?2"
@@ -726,7 +724,7 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT id, repo, run_id, task_id, session_id, kind, body, data,
-                    default_action, created_at, read_at, reply
+                    created_at, read_at, reply
              FROM operator_messages
              WHERE read_at IS NULL
              ORDER BY created_at ASC, id ASC LIMIT ?1",
@@ -1390,10 +1388,9 @@ fn map_operator_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperatorMes
         kind: row.get(5)?,
         body: row.get(6)?,
         data: data.and_then(|value| serde_json::from_str(&value).ok()),
-        default_action: row.get(8)?,
-        created_at: row.get(9)?,
-        read_at: row.get(10)?,
-        reply: row.get(11)?,
+        created_at: row.get(8)?,
+        read_at: row.get(9)?,
+        reply: row.get(10)?,
     })
 }
 
@@ -1651,7 +1648,6 @@ mod tests {
                 kind: "escalation".into(),
                 body: "conflict in game.js".into(),
                 data: Some(serde_json::json!({ "files": ["src/game.js"] })),
-                default_action: Some("block".into()),
             })
             .unwrap();
         assert_eq!(store.list_unread_operator_messages(10).unwrap().len(), 1);

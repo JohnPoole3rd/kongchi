@@ -88,16 +88,14 @@ chat panel reports it instead of failing silently.
 
 Task agents can send structured messages to the repository operator with
 `operator_message` (`report`, `question`, `escalation`, `handoff`, or `note`).
-The message can include a JSON `data` payload and an advisory
-`default_action`. Messages are stored in `operator_messages`; a background
+The message can include a JSON `data` payload. Messages are stored in
+`operator_messages`; a background
 waker starts the operator turn for the affected repository, then the operator
 reads/acks messages and can create or adjust follow-up tasks. Agent messages
 are rate-limited to 20 per task per hour.
 
 The operator can message a task agent with `agent_message`. Agent-to-operator
-messages are durable and persisted with the operator reply. Timed automatic
-execution of `default_action` is not enabled; it is recorded and passed to the
-operator as guidance.
+messages are durable and persisted with the operator reply.
 
 ## Managed OpenCode host
 

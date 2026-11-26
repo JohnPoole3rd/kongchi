@@ -1793,14 +1793,13 @@ fn spawn_operator_waker(state: AppState) {
                     .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".into()))
                     .unwrap_or_else(|| "null".into());
                 let prompt = format!(
-                    "Operator message {} from task {} (run {}).\n\nKind: {}\nBody:\n{}\n\nData: {}\nDefault action if no reply: {}\n\nReview operator_inbox for this repository, acknowledge messages with operator_ack, and create or adjust follow-up tasks as needed. Act on the message; do not just describe it.",
+                    "Operator message {} from task {} (run {}).\n\nKind: {}\nBody:\n{}\n\nData: {}\n\nReview operator_inbox for this repository, acknowledge messages with operator_ack, and create or adjust follow-up tasks as needed. Act on the message; do not just describe it.",
                     message.id,
                     message.task_id,
                     message.run_id,
                     message.kind,
                     message.body,
                     data,
-                    message.default_action.as_deref().unwrap_or("none"),
                 );
                 match web::run_operator_turn(
                     &state,
