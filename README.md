@@ -266,7 +266,7 @@ architect = "deepseek/deepseek-flash"
 redteam = "deepseek/deepseek-flash"
 ```
 
-The scheduler only dispatches tasks in `ready` state, respects `max_concurrent`, and uses `KONGCHI_OPENCODE_PASSWORD` or `[opencode].password_file`. The default is 8 concurrent agents; a 40-task mock-host test confirms the scheduler starts exactly `max_concurrent` sessions and leaves the rest `ready`. Real-model concurrency and cost at 30–60 agents still need measurement before raising it further. Default test budgets are $0.25 per task and $2.00 per run.
+The scheduler only dispatches tasks in `ready` state, respects `max_concurrent`, and uses `KONGCHI_OPENCODE_PASSWORD` or `[opencode].password_file`. The default is 8 concurrent agents. A measured 60-task run on the Orbit Dodge clone reached **60 concurrent agent sessions** (held ~50 s), all 60 submitted in 163 s with zero errors, ~$0.075 model spend, and ~1.45 GB host RSS; short tasks peak lower because dispatch is sequential. The default stays 8 — raise `max_concurrent` per host after measuring that host. Details are in [`docs/CONCURRENCY.md`](docs/CONCURRENCY.md). Default test budgets are $0.25 per task and $2.00 per run.
 
 On startup the daemon reconciles agent sessions left `starting`/`running` by a previous process. It reattaches to live implementer and reviewer sessions (an already-idle implementer submits normally), stops orphaned sessions whose task moved on, and marks tasks `blocked` when the host session is gone. This keeps `max_concurrent` accounting correct across restarts.
 
