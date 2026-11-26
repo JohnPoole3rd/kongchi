@@ -27,10 +27,80 @@ pub struct Probe {
     pub user_namespaces_detail: String,
     pub cgroup_v2: bool,
     pub cgroup_detail: String,
+    /// Whether per-jail memory/pids/cpu limits can actually be applied.
+    pub cgroup_limits: bool,
+    pub cgroup_limits_detail: String,
     /// The current launcher builds its system view from `/nix/store`.
     pub nix_store: bool,
     pub issues: Vec<String>,
     pub required_ok: bool,
+}
+
+/// Resource limits applied to one sandbox cgroup. Every field is optional in
+/// practice: `0` disables that limit, and the launcher degrades to rlimits when
+/// cgroup delegation is unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CgroupLimits {
+    pub enabled: bool,
+    /// Move the processes in the current cgroup into a `manager` child before
+    /// enabling controllers. Only safe when Kongchi owns that cgroup (for
+    /// example a dedicated systemd service).
+    pub manager: bool,
+    /// `0` leaves memory unlimited.
+    pub memory_max_bytes: u64,
+    /// `0` leaves the process count unlimited.
+    pub pids_max: u64,
+    /// CPU quota in microseconds. `0` (with `cpu_period_us`) disables CPU.
+    pub cpu_quota_us: u64,
+    /// CPU period in microseconds. `0` disables CPU.
+    pub cpu_period_us: u64,
+}
+
+impl Default for CgroupLimits {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            manager: false,
+            memory_max_bytes: 2 * 1024 * 1024 * 1024,
+            pids_max: 256,
+            cpu_quota_us: 200_000,
+            cpu_period_us: 100_000,
+        }
+    }
+}
+
+impl CgroupLimits {
+    /// Limits disabled; the launcher uses rlimits only.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    /// Render the limits as `kongchi-sandbox run` arguments.
+    pub fn args(&self) -> Vec<String> {
+        if !self.enabled {
+            return vec!["--no-cgroup".to_owned()];
+        }
+        let mut args = Vec::new();
+        if self.manager {
+            args.push("--cgroup-manager".to_owned());
+        }
+        if self.memory_max_bytes > 0 {
+            args.push("--memory-max".to_owned());
+            args.push(self.memory_max_bytes.to_string());
+        }
+        if self.pids_max > 0 {
+            args.push("--pids-max".to_owned());
+            args.push(self.pids_max.to_string());
+        }
+        if self.cpu_quota_us > 0 && self.cpu_period_us > 0 {
+            args.push("--cpu-max".to_owned());
+            args.push(format!("{} {}", self.cpu_quota_us, self.cpu_period_us));
+        }
+        args
+    }
 }
 
 impl Probe {
@@ -39,8 +109,15 @@ impl Probe {
     }
 }
 
-/// Probe the running host without mutating it.
+/// Probe the running host without mutating it, using the default limits for
+/// the cgroup capability check.
 pub fn probe() -> Probe {
+    probe_with_cgroup_limits(&CgroupLimits::default())
+}
+
+/// Probe with the limits the daemon would actually use, so
+/// `cgroup_manager = true` and disabled limits are reported accurately.
+pub fn probe_with_cgroup_limits(limits: &CgroupLimits) -> Probe {
     let kernel =
         read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| std::env::consts::OS.to_string());
     let landlock_lsm = read_trim("/sys/kernel/security/lsm")
@@ -49,6 +126,7 @@ pub fn probe() -> Probe {
     let landlock_abi = landlock_abi();
     let (user_namespaces, user_namespaces_detail) = user_namespaces();
     let (cgroup_v2, cgroup_detail) = cgroup_v2();
+    let (cgroup_limits, cgroup_limits_detail) = cgroup_limit_probe(limits);
     let nix_store = Path::new("/nix/store").is_dir();
 
     let mut issues = Vec::new();
@@ -88,6 +166,8 @@ pub fn probe() -> Probe {
         user_namespaces_detail,
         cgroup_v2,
         cgroup_detail,
+        cgroup_limits,
+        cgroup_limits_detail,
         nix_store,
         issues,
         required_ok,
@@ -135,9 +215,48 @@ fn cgroup_v2() -> (bool, String) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn cgroup_limit_probe(limits: &CgroupLimits) -> (bool, String) {
+    run::probe_cgroup_limits(limits)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_limit_probe(_limits: &CgroupLimits) -> (bool, String) {
+    (false, "not Linux".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cgroup_limit_args_round_trip() {
+        let limits = CgroupLimits {
+            enabled: true,
+            manager: false,
+            memory_max_bytes: 1024,
+            pids_max: 7,
+            cpu_quota_us: 5,
+            cpu_period_us: 6,
+        };
+        assert_eq!(
+            limits.args(),
+            vec![
+                "--memory-max",
+                "1024",
+                "--pids-max",
+                "7",
+                "--cpu-max",
+                "5 6"
+            ]
+        );
+        let managed = CgroupLimits {
+            manager: true,
+            ..limits
+        };
+        assert!(managed.args().contains(&"--cgroup-manager".to_string()));
+        assert_eq!(CgroupLimits::disabled().args(), vec!["--no-cgroup"]);
+    }
 
     #[test]
     fn probe_does_not_panic() {

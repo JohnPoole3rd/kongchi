@@ -157,6 +157,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         let workspaces = mcp.workspaces.clone();
         let default_workspace = mcp.default_workspace.clone();
         let sandbox = state.config.sandbox.clone();
+        let cgroup_limits = super::sandbox_limits(&state.config);
         let messaging_store = store.clone();
         let service = StreamableHttpService::new(
             move || {
@@ -166,7 +167,9 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
                     Some(binary) => server.with_sandbox(binary.clone(), sandbox.shell_timeout_secs),
                     None => server.with_shell_timeout(sandbox.shell_timeout_secs),
                 };
-                Ok(server.with_messaging(messaging_store.clone()))
+                Ok(server
+                    .with_cgroup_limits(cgroup_limits)
+                    .with_messaging(messaging_store.clone()))
             },
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
@@ -1939,6 +1942,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
 
     let launcher = sandbox_launcher(&state.config);
     let timeout = state.config.sandbox.shell_timeout_secs.clamp(1, 900);
+    let limits = super::sandbox_limits(&state.config);
     let mut blocked = false;
 
     for (index, check) in checks.iter().enumerate() {
@@ -1950,6 +1954,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             .arg(worktree_path(&state, &task))
             .arg("--timeout")
             .arg(timeout.to_string())
+            .args(limits.args())
             .arg("--")
             .arg("/bin/sh")
             .arg("-lc")

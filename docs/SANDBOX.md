@@ -36,9 +36,10 @@ tested.
   available with `KONGCHI_SECCOMP_ALLOWLIST=1`; unknown syscalls return
   `ENOSYS` so libc and runtimes can fall back to older calls.
 - **Rlimits**: file descriptors, core dumps, processes, file size, and a 4 GiB
-  address-space cap. If the host delegates cgroup v2 controllers, the launcher
-  also creates a child cgroup with memory, pids, and CPU limits; otherwise it
-  falls back to rlimits. The 64 MB `/dev` tmpfs bounds fake-device growth.
+  address-space cap. Optionally, the launcher also creates a child cgroup with
+  memory, pids, and CPU limits when the host delegates the controllers; see
+  [Resource limits](#resource-limits-optional-cgroups). Otherwise it runs on
+  rlimits and never fails. The 64 MB `/dev` tmpfs bounds fake-device growth.
 - **Host-side sanitizer**: after every sandbox run, the launcher recursively
   strips `security.capability` xattrs and setuid/setgid bits from worktree
   files, so artifacts cannot carry privilege into a host-side consumer.
@@ -48,6 +49,47 @@ tested.
   code runs. The process remains uid 0 only for file ownership. This prevents
   writing v2 file-capability xattrs onto the host-backed worktree.
 - **Launcher timeout**: the whole sandbox process group is killed on timeout.
+
+## Resource limits (optional cgroups)
+
+The launcher always applies rlimits. It additionally creates a child cgroup
+v2 for each command when the host makes the controllers available:
+
+```toml
+[sandbox]
+cgroup_enabled = true
+cgroup_memory_max_bytes = 2147483648
+cgroup_pids_max = 256
+cgroup_cpu_quota_us = 200000
+cgroup_cpu_period_us = 100000
+cgroup_manager = false
+```
+
+- `memory.max` bounds the task's memory (including its tmpfs pages), and
+  `memory.oom.group=1` makes an OOM kill the whole sandbox instead of one
+  child.
+- `pids.max` is the reliable fork-bomb control; `RLIMIT_NPROC` is unreliable
+  inside a user namespace.
+- `cpu.max` stops one task from starving the others.
+- On timeout or error the launcher writes `cgroup.kill`, which also reaches a
+  double-forked/`setsid` process that left the process group.
+
+Degradation is deliberate and silent: if the cgroup cannot be created, the
+controllers are not delegated, or the move into it fails, the command still
+runs on rlimits. Set `KONGCHI_CGROUP_VERBOSE=1` to print the reason. `kongchi
+doctor` reports whether limits can actually be applied and shows the reason
+when they cannot.
+
+A cgroup v2 cgroup cannot enable controllers while it still contains processes.
+A daemon normally sits in its own unit cgroup, so the launcher may need to move
+those processes into a `manager/` child first. That is opt-in with
+`cgroup_manager = true` and only appropriate when Kongchi owns the cgroup (for
+example a dedicated systemd service). Do not enable it in a shared shell
+session, because it would move every process in that session's scope.
+
+Kongchi never runs as root and never creates a privileged helper. Enabling the
+controllers is a host/systemd delegation decision; without it the cgroup path
+is simply skipped.
 
 ## Adversarial coverage
 
@@ -173,10 +215,17 @@ turn newly discovered vectors into additional cases in `tests/red_team.rs`.
 - The current launcher requires a NixOS-style `/nix/store` system view. See
   `docs/FUTURE.md` for the non-Nix plan.
 - `/dev/null`, `/dev/zero`, and friends are regular files because this kernel
-  denies device-node creation in the unprivileged user namespace. Code that
-  depends on device semantics (for example `ioctl` on `/dev/null`) may differ.
-- Resource limits use rlimits, not cgroups. Memory and CPU bandwidth are not
-  hard-capped per run yet.
+  denies device-node creation in the unprivileged user namespace. Bind-mounting
+  the host devices looks promising but fails in practice: opening a bound
+  device with `O_CREAT` (used by shell redirection) is denied on a
+  user-namespace-owned tmpfs. `/dev` is capped at 64 MB, so writes to
+  `/dev/null` consume that tmpfs instead of being discarded.
+- Resource limits use rlimits unless cgroup controllers are delegated. Memory
+  and CPU are not hard-capped per run on a host without delegation. The
+  writable tmpfs mounts are individually bounded (`/tmp` 256 MB,
+  `/home/agent` 256 MB, `/dev` and `/dev/shm` 64 MB each), so a single
+  sandbox cannot grow them without bound; aggregate use is
+  `max_concurrent × roughly 640 MB` in the worst case.
 - The kernel is shared. Seccomp and Landlock remove many surfaces, but they are
   not a virtual machine boundary. Side channels and kernel 0-days remain.
 - PID-namespace init has special signal semantics; killing PID 1 from inside

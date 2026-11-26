@@ -2,7 +2,7 @@ use std::process::{Command, ExitCode};
 
 use kongchi_core::{KongchiConfig, Paths};
 use kongchi_opencode::{discover, OpencodeClient};
-use kongchi_sandbox::{probe, Probe, MIN_LANDLOCK_ABI};
+use kongchi_sandbox::{Probe, MIN_LANDLOCK_ABI};
 use serde::Serialize;
 
 use crate::cli::DoctorArgs;
@@ -77,8 +77,9 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
     let mut checks = config_existed;
     checks.extend(git_check());
 
-    let sandbox = probe();
-    checks.extend(sandbox_checks(&sandbox));
+    let limits = super::sandbox_limits(&config);
+    let sandbox = kongchi_sandbox::probe_with_cgroup_limits(&limits);
+    checks.extend(sandbox_checks(&sandbox, config.sandbox.require_cgroup_v2));
 
     checks.extend(opencode_checks(args.server.as_deref(), &config).await);
 
@@ -132,7 +133,7 @@ fn git_check() -> Vec<Check> {
     }
 }
 
-fn sandbox_checks(probe: &Probe) -> Vec<Check> {
+fn sandbox_checks(probe: &Probe, require_cgroup_limits: bool) -> Vec<Check> {
     let mut checks = Vec::new();
 
     checks.push(Check {
@@ -196,14 +197,23 @@ fn sandbox_checks(probe: &Probe) -> Vec<Check> {
 
     checks.push(Check {
         name: "cgroup v2".into(),
-        status: if probe.cgroup_v2 {
+        status: if probe.cgroup_limits {
             Status::Ok
+        } else if require_cgroup_limits {
+            Status::Fail
         } else {
             Status::Warn
         },
-        detail: probe.cgroup_detail.clone(),
-        hint: (!probe.cgroup_v2).then(|| {
-            "resource limits fall back to rlimits; per-jail memory/pids caps are unavailable".into()
+        detail: format!(
+            "{}; per-jail limits: {}",
+            probe.cgroup_detail, probe.cgroup_limits_detail
+        ),
+        hint: (!probe.cgroup_limits).then(|| {
+            if require_cgroup_limits {
+                "require_cgroup_v2 is set but memory/pids/cpu limits cannot be applied; delegate the controllers through systemd or disable the requirement".into()
+            } else {
+                "rlimits still apply; delegating cgroup controllers through systemd enables memory/pids/cpu limits without Kongchi running as root".into()
+            }
         }),
     });
 

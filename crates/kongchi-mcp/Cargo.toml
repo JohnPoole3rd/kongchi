@@ -9,6 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 kongchi-store = { path = "../kongchi-store" }
 kongchi-tools = { path = "../kongchi-tools" }
+kongchi-sandbox = { path = "../kongchi-sandbox" }
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true

@@ -9,6 +9,7 @@ pub mod messaging;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use kongchi_sandbox::CgroupLimits;
 use kongchi_store::Store;
 use kongchi_tools::Workspace;
 use messaging::Messaging;
@@ -69,6 +70,7 @@ pub struct KongchiMcp {
     default_workspace: Option<Workspace>,
     sandbox_binary: std::path::PathBuf,
     shell_timeout_secs: u64,
+    cgroup_limits: CgroupLimits,
     messaging: Option<Arc<Messaging>>,
 }
 
@@ -80,6 +82,7 @@ impl KongchiMcp {
             default_workspace: Some(workspace),
             sandbox_binary: default_sandbox_binary(),
             shell_timeout_secs: 300,
+            cgroup_limits: CgroupLimits::default(),
             messaging: None,
         }
     }
@@ -91,6 +94,7 @@ impl KongchiMcp {
             default_workspace: None,
             sandbox_binary: default_sandbox_binary(),
             shell_timeout_secs: 300,
+            cgroup_limits: CgroupLimits::default(),
             messaging: None,
         }
     }
@@ -103,6 +107,7 @@ impl KongchiMcp {
             default_workspace: Some(workspace),
             sandbox_binary: default_sandbox_binary(),
             shell_timeout_secs: 300,
+            cgroup_limits: CgroupLimits::default(),
             messaging: None,
         }
     }
@@ -121,6 +126,12 @@ impl KongchiMcp {
     /// Override the default shell timeout while keeping launcher discovery.
     pub fn with_shell_timeout(mut self, timeout_secs: u64) -> Self {
         self.shell_timeout_secs = timeout_secs.max(1);
+        self
+    }
+
+    /// Apply the daemon's cgroup limits to sandboxed commands.
+    pub fn with_cgroup_limits(mut self, limits: CgroupLimits) -> Self {
+        self.cgroup_limits = limits;
         self
     }
 
@@ -438,6 +449,7 @@ impl KongchiMcp {
             .arg(workspace.root())
             .arg("--timeout")
             .arg(timeout_secs.to_string())
+            .args(self.cgroup_limits.args())
             .arg("--")
             .arg("/bin/sh")
             .arg("-lc")

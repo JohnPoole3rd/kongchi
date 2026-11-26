@@ -325,6 +325,16 @@ Optional configuration:
 [sandbox]
 binary = "/path/to/kongchi-sandbox"   # default: sibling of the kongchi binary
 shell_timeout_secs = 300
+# Optional cgroup v2 limits. These degrade to rlimits when the host has not
+# delegated the controllers; nothing fails and Kongchi never needs root.
+cgroup_enabled = true
+cgroup_memory_max_bytes = 2147483648
+cgroup_pids_max = 256
+cgroup_cpu_quota_us = 200000
+cgroup_cpu_period_us = 100000
+# Only for a dedicated, delegated cgroup: move its members into manager/ so
+# controllers can be enabled. Do not enable this in a shared shell session.
+cgroup_manager = false
 ```
 
 ### Red-team agent

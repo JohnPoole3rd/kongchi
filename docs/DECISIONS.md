@@ -12,7 +12,7 @@ Status of the product and architecture decisions discussed for Kongchi.
 | 4 | **Budget is a hard block** | A task or run that exceeds its budget is stopped and marked blocked. No automatic override. |
 | 5 | **Red-team cadence** | Reviewing agents can request a red-team run when they see fit; landing also requires a completed red-team task by default, queuing one if missing. |
 | 6 | **Denylist is the seccomp default** | The denylist remains the chosen default. The allowlist stays opt-in/experimental and is not on the path to becoming the default without a new decision. |
-| 7 | **Resource limits** | Best-effort rlimits and cgroups are accepted for now. Disk quota and cgroup delegation are not blocking. |
+| 7 | **Resource limits** | Best-effort rlimits and cgroups are accepted for now. Cgroup v2 memory/pids/CPU limits, `memory.oom.group`, and `cgroup.kill` are implemented but optional: they degrade to rlimits when controllers are not delegated, and Kongchi never runs as root. Disk quota and cgroup delegation are not blocking. |
 | 8 | **Remove unused verifier/integrator agents** | Verification stays controller-run (the `kongchi` daemon, not an agent); landing stays explicit. The verifier and integrator agents were removed from the generated host config. |
 | 9 | **Concurrency** | The scheduler default is 8 agents. A mock-host test with 40 ready tasks starts exactly 8 sessions and leaves the rest ready. Measure real model throughput and cost at 30–60 before raising it further. Scale per host after measurement. |
 | 10 | **License** | GPL-3.0-or-later. Already set in `Cargo.toml` and `LICENSE`. |

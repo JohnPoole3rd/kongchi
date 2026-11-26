@@ -138,6 +138,20 @@ pub struct SandboxConfig {
     pub binary: Option<PathBuf>,
     /// Default shell command timeout for the MCP `shell_run` tool.
     pub shell_timeout_secs: u64,
+    /// Try to apply cgroup v2 limits. Degrades to rlimits when the host has not
+    /// delegated the controllers; never fails the command.
+    pub cgroup_enabled: bool,
+    /// Opt in to moving the daemon's cgroup members into a `manager` child so
+    /// controllers can be enabled. Only safe for a dedicated cgroup.
+    pub cgroup_manager: bool,
+    /// `memory.max` for one sandbox. `0` leaves memory unlimited.
+    pub cgroup_memory_max_bytes: u64,
+    /// `pids.max` for one sandbox. `0` leaves the process count unlimited.
+    pub cgroup_pids_max: u64,
+    /// CPU quota in microseconds; paired with the period. `0` disables CPU.
+    pub cgroup_cpu_quota_us: u64,
+    /// CPU period in microseconds. `0` disables CPU.
+    pub cgroup_cpu_period_us: u64,
 }
 
 impl Default for SandboxConfig {
@@ -149,6 +163,12 @@ impl Default for SandboxConfig {
             require_cgroup_v2: false,
             binary: None,
             shell_timeout_secs: 300,
+            cgroup_enabled: true,
+            cgroup_manager: false,
+            cgroup_memory_max_bytes: 2 * 1024 * 1024 * 1024,
+            cgroup_pids_max: 256,
+            cgroup_cpu_quota_us: 200_000,
+            cgroup_cpu_period_us: 100_000,
         }
     }
 }

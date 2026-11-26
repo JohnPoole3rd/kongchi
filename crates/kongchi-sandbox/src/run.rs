@@ -18,7 +18,12 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 
-pub fn run(root: &Path, command: &[String], timeout_secs: u64) -> io::Result<i32> {
+pub fn run(
+    root: &Path,
+    command: &[String],
+    timeout_secs: u64,
+    limits: &crate::CgroupLimits,
+) -> io::Result<i32> {
     if command.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -27,7 +32,7 @@ pub fn run(root: &Path, command: &[String], timeout_secs: u64) -> io::Result<i32
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (root, timeout_secs);
+        let _ = (root, timeout_secs, limits);
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the Kongchi sandbox requires Linux",
@@ -35,7 +40,22 @@ pub fn run(root: &Path, command: &[String], timeout_secs: u64) -> io::Result<i32
     }
     #[cfg(target_os = "linux")]
     {
-        linux::run(root, command, timeout_secs)
+        linux::run(root, command, timeout_secs, limits)
+    }
+}
+
+/// Report whether memory/pids/cpu limits can actually be applied on this host.
+/// This creates and removes one throwaway child cgroup, so run it from doctor
+/// or an explicit probe, not on every sandbox command.
+pub fn probe_cgroup_limits(limits: &crate::CgroupLimits) -> (bool, String) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = limits;
+        (false, "not Linux".to_string())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::probe_cgroup_limits(limits)
     }
 }
 
@@ -63,7 +83,12 @@ mod linux {
     const MOUNT_ATTR_NOSUID: u64 = 0x2;
     const MOUNT_ATTR_NODEV: u64 = 0x4;
 
-    pub fn run(root: &Path, command: &[String], timeout_secs: u64) -> io::Result<i32> {
+    pub fn run(
+        root: &Path,
+        command: &[String],
+        timeout_secs: u64,
+        limits: &crate::CgroupLimits,
+    ) -> io::Result<i32> {
         use std::os::unix::process::CommandExt;
 
         let worktree = std::fs::canonicalize(root)?;
@@ -86,7 +111,14 @@ mod linux {
         std::fs::create_dir_all(&rootfs)?;
 
         sanitize_worktree(&worktree);
-        let cgroup = prepare_cgroup();
+        let mut cgroup = match prepare_cgroup(limits) {
+            CgroupSetup::Applied(path) => Some(path),
+            CgroupSetup::Disabled => None,
+            CgroupSetup::Unavailable(reason) => {
+                warn_cgroup(&reason);
+                None
+            }
+        };
         let self_exe = std::env::current_exe()?;
         let mut child = std::process::Command::new("unshare")
             .args(["-Ur", "-C", "-T", "-m", "-p", "-n", "-i", "-u", "-f"])
@@ -107,8 +139,16 @@ mod linux {
                 )
             })?;
 
-        if let Some(cgroup) = &cgroup {
-            let _ = std::fs::write(cgroup.join("cgroup.procs"), child.id().to_string());
+        if let Some(path) = &cgroup {
+            if let Err(error) = std::fs::write(path.join("cgroup.procs"), child.id().to_string()) {
+                // Limits are optional. If the move fails, keep running with
+                // rlimits rather than failing the command.
+                warn_cgroup(&format!(
+                    "could not move the sandbox into its cgroup: {error}"
+                ));
+                cleanup_cgroup(path);
+                cgroup = None;
+            }
         }
         let pid = child.id() as i32;
         let deadline =
@@ -117,28 +157,34 @@ mod linux {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if std::time::Instant::now() >= deadline => {
-                    // Kill the whole sandbox process group, including the
-                    // namespace init and any descendants.
+                    // cgroup.kill reaches double-forked descendants that left
+                    // the process group; the group kill is the fallback.
+                    if let Some(path) = &cgroup {
+                        kill_cgroup(path);
+                    }
                     unsafe {
                         libc::kill(-pid, libc::SIGKILL);
                     }
                     let _ = child.wait();
                     sanitize_worktree(&worktree);
-                    if let Some(cgroup) = &cgroup {
-                        let _ = std::fs::remove_dir(cgroup);
+                    if let Some(path) = &cgroup {
+                        cleanup_cgroup(path);
                     }
                     let _ = std::fs::remove_dir_all(&rootfs);
                     return Ok(124);
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
                 Err(error) => {
+                    if let Some(path) = &cgroup {
+                        kill_cgroup(path);
+                    }
                     unsafe {
                         libc::kill(-pid, libc::SIGKILL);
                     }
                     let _ = child.wait();
                     sanitize_worktree(&worktree);
-                    if let Some(cgroup) = &cgroup {
-                        let _ = std::fs::remove_dir(cgroup);
+                    if let Some(path) = &cgroup {
+                        cleanup_cgroup(path);
                     }
                     let _ = std::fs::remove_dir_all(&rootfs);
                     return Err(error);
@@ -147,8 +193,8 @@ mod linux {
         };
 
         sanitize_worktree(&worktree);
-        if let Some(cgroup) = &cgroup {
-            let _ = std::fs::remove_dir(cgroup);
+        if let Some(path) = &cgroup {
+            cleanup_cgroup(path);
         }
         let _ = std::fs::remove_dir_all(&rootfs);
         if let Some(code) = status.code() {
@@ -158,20 +204,174 @@ mod linux {
         }
     }
 
-    /// Best-effort cgroup v2 limits. The launcher can create a child cgroup in
-    /// its own delegated scope; memory/pids/cpu writes only take effect on
-    /// hosts that delegate those controllers. Failure falls back to rlimits.
-    fn prepare_cgroup() -> Option<std::path::PathBuf> {
-        let current = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-        let relative = current.lines().find_map(|line| line.strip_prefix("0::"))?;
-        let base = std::path::Path::new("/sys/fs/cgroup")
-            .join(relative.trim_start_matches('/'))
-            .join(format!("kongchi-{}", std::process::id()));
-        std::fs::create_dir(&base).ok()?;
-        let _ = std::fs::write(base.join("memory.max"), "2147483648");
-        let _ = std::fs::write(base.join("pids.max"), "256");
-        let _ = std::fs::write(base.join("cpu.max"), "200000 100000");
-        Some(base)
+    enum CgroupSetup {
+        Applied(std::path::PathBuf),
+        Disabled,
+        Unavailable(String),
+    }
+
+    /// Create a child cgroup and apply the configured limits. Every failure is
+    /// reported as `Unavailable`, never as a command failure, so the sandbox
+    /// still runs (on rlimits) for an ordinary unprivileged user.
+    fn prepare_cgroup(limits: &crate::CgroupLimits) -> CgroupSetup {
+        let Some(base) = current_cgroup_dir() else {
+            return CgroupSetup::Unavailable("no cgroup v2 entry in /proc/self/cgroup".to_string());
+        };
+        prepare_cgroup_at(&base, &format!("kongchi-{}", std::process::id()), limits)
+    }
+
+    fn current_cgroup_dir() -> Option<std::path::PathBuf> {
+        let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let relative = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+        Some(std::path::Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
+    }
+
+    fn prepare_cgroup_at(base: &Path, name: &str, limits: &crate::CgroupLimits) -> CgroupSetup {
+        if !limits.enabled {
+            return CgroupSetup::Disabled;
+        }
+        let mut needed = Vec::new();
+        if limits.memory_max_bytes > 0 {
+            needed.push("memory");
+        }
+        if limits.pids_max > 0 {
+            needed.push("pids");
+        }
+        if limits.cpu_quota_us > 0 && limits.cpu_period_us > 0 {
+            needed.push("cpu");
+        }
+        if needed.is_empty() {
+            return CgroupSetup::Disabled;
+        }
+
+        let available = read_words(base.join("cgroup.controllers"));
+        if let Some(missing) = needed
+            .iter()
+            .find(|controller| !available.iter().any(|entry| entry == *controller))
+        {
+            return CgroupSetup::Unavailable(format!(
+                "controller {missing} is not available in the parent cgroup"
+            ));
+        }
+        let enabled = read_words(base.join("cgroup.subtree_control"));
+        let missing: Vec<&str> = needed
+            .iter()
+            .copied()
+            .filter(|controller| !enabled.iter().any(|entry| entry == controller))
+            .collect();
+        if !missing.is_empty() {
+            let request: Vec<String> = missing.iter().map(|name| format!("+{name}")).collect();
+            let mut written =
+                std::fs::write(base.join("cgroup.subtree_control"), request.join(" "));
+            if written.is_err() && limits.manager {
+                // The current cgroup usually holds the daemon itself, and
+                // cgroup v2 forbids enabling controllers while the cgroup has
+                // member processes. Move them into `manager/` first. This is
+                // opt-in because it touches every process in the cgroup.
+                if let Err(error) = take_over_cgroup(base) {
+                    return CgroupSetup::Unavailable(format!(
+                        "cannot move cgroup members into manager/: {error}"
+                    ));
+                }
+                written = std::fs::write(base.join("cgroup.subtree_control"), request.join(" "));
+            }
+            if let Err(error) = written {
+                return CgroupSetup::Unavailable(format!(
+                    "controllers {} are not delegated to this cgroup ({error})",
+                    missing.join(", ")
+                ));
+            }
+        }
+
+        let dir = base.join(name);
+        if let Err(error) = std::fs::create_dir(&dir) {
+            return CgroupSetup::Unavailable(format!("cannot create {}: {error}", dir.display()));
+        }
+        let applied = (|| -> io::Result<()> {
+            if limits.memory_max_bytes > 0 {
+                std::fs::write(dir.join("memory.max"), limits.memory_max_bytes.to_string())?;
+                let _ = std::fs::write(dir.join("memory.swap.max"), "0");
+                let _ = std::fs::write(dir.join("memory.oom.group"), "1");
+            }
+            if limits.pids_max > 0 {
+                std::fs::write(dir.join("pids.max"), limits.pids_max.to_string())?;
+            }
+            if limits.cpu_quota_us > 0 && limits.cpu_period_us > 0 {
+                std::fs::write(
+                    dir.join("cpu.max"),
+                    format!("{} {}", limits.cpu_quota_us, limits.cpu_period_us),
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = applied {
+            let _ = std::fs::remove_dir(&dir);
+            return CgroupSetup::Unavailable(format!("cannot apply cgroup limits: {error}"));
+        }
+        CgroupSetup::Applied(dir)
+    }
+
+    fn read_words(path: impl AsRef<Path>) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .map(|text| text.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    /// Move every process in `base` into `base/manager`. cgroup v2 requires a
+    /// cgroup to be free of member processes before controllers can be enabled
+    /// for its children, and a daemon normally sits in its own cgroup.
+    fn take_over_cgroup(base: &Path) -> io::Result<()> {
+        let manager = base.join("manager");
+        if !manager.exists() {
+            std::fs::create_dir(&manager)?;
+        }
+        let pids = std::fs::read_to_string(base.join("cgroup.procs"))?;
+        for pid in pids.split_whitespace() {
+            std::fs::write(manager.join("cgroup.procs"), pid)?;
+        }
+        Ok(())
+    }
+
+    fn kill_cgroup(dir: &Path) {
+        let _ = std::fs::write(dir.join("cgroup.kill"), "1");
+    }
+
+    /// Kill anything still in the cgroup and remove it. Stragglers can take a
+    /// moment to exit after `cgroup.kill`, so retry briefly.
+    fn cleanup_cgroup(dir: &Path) {
+        for _ in 0..20 {
+            let _ = std::fs::write(dir.join("cgroup.kill"), "1");
+            if std::fs::remove_dir(dir).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        kill_cgroup(dir);
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    fn warn_cgroup(reason: &str) {
+        if std::env::var_os("KONGCHI_CGROUP_VERBOSE").is_some() {
+            eprintln!("kongchi-sandbox: cgroup limits unavailable: {reason}");
+        }
+    }
+
+    pub fn probe_cgroup_limits(limits: &crate::CgroupLimits) -> (bool, String) {
+        let Some(base) = current_cgroup_dir() else {
+            return (false, "no cgroup v2 entry in /proc/self/cgroup".to_string());
+        };
+        let name = format!("kongchi-probe-{}", std::process::id());
+        match prepare_cgroup_at(&base, &name, limits) {
+            CgroupSetup::Applied(dir) => {
+                cleanup_cgroup(&dir);
+                (
+                    true,
+                    "memory/pids/cpu limits applied to a throwaway cgroup".to_string(),
+                )
+            }
+            CgroupSetup::Disabled => (false, "cgroup limits disabled".to_string()),
+            CgroupSetup::Unavailable(reason) => (false, reason),
+        }
     }
 
     /// Best-effort host-side cleanup: strip file capabilities and setuid/
@@ -522,10 +722,12 @@ mod linux {
             libc::MS_NOSUID | libc::MS_NOEXEC,
             Some("newinstance,ptmxmode=0666,mode=0620"),
         )?;
-        // Device-node bind mounts are denied by the kernel in this unprivileged
-        // user namespace. Use writable regular files as the /dev/null and
-        // /dev/zero stand-ins for this launcher iteration; getrandom(2) covers
-        // most randomness needs. Device-node support is a later hardening item.
+        // Device-node creation is denied in an unprivileged user namespace,
+        // and binding the host devices here does not work: opening a bound
+        // device with O_CREAT (what shell redirection does) is denied on a
+        // user-namespace-owned tmpfs. Use writable regular-file stand-ins for
+        // this launcher iteration. /dev/null therefore consumes /dev tmpfs
+        // when written; the mount is capped at 64M.
         for device in ["null", "zero", "full", "random", "urandom"] {
             let target = rootfs.join("dev").join(device);
             std::fs::write(&target, [])?;
@@ -891,5 +1093,151 @@ mod linux {
 
     fn with_step(step: &str, error: io::Error) -> io::Error {
         io::Error::new(error.kind(), format!("{step}: {error}"))
+    }
+
+    #[cfg(test)]
+    mod cgroup_tests {
+        use super::*;
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn fake_base(controllers: &str, subtree: &str) -> PathBuf {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!(
+                "kongchi-cgroup-test-{}-{stamp}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&base).expect("base");
+            std::fs::write(base.join("cgroup.controllers"), controllers).expect("controllers");
+            std::fs::write(base.join("cgroup.subtree_control"), subtree).expect("subtree");
+            base
+        }
+
+        fn limits() -> crate::CgroupLimits {
+            crate::CgroupLimits {
+                enabled: true,
+                manager: false,
+                memory_max_bytes: 1024,
+                pids_max: 7,
+                cpu_quota_us: 50_000,
+                cpu_period_us: 100_000,
+            }
+        }
+
+        #[test]
+        fn applies_limits_and_enables_controllers() {
+            let base = fake_base("cpu memory pids", "");
+            let dir = match prepare_cgroup_at(&base, "kid", &limits()) {
+                CgroupSetup::Applied(dir) => dir,
+                CgroupSetup::Disabled => panic!("unexpectedly disabled"),
+                CgroupSetup::Unavailable(reason) => panic!("unavailable: {reason}"),
+            };
+            assert_eq!(
+                std::fs::read_to_string(dir.join("memory.max")).unwrap(),
+                "1024"
+            );
+            assert_eq!(std::fs::read_to_string(dir.join("pids.max")).unwrap(), "7");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("cpu.max")).unwrap(),
+                "50000 100000"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("memory.oom.group")).unwrap(),
+                "1"
+            );
+            let subtree = std::fs::read_to_string(base.join("cgroup.subtree_control")).unwrap();
+            assert!(subtree.contains("+memory"));
+            assert!(subtree.contains("+pids"));
+            assert!(subtree.contains("+cpu"));
+            cleanup_cgroup(&dir);
+            // The fake cgroup has regular files, so rmdir cannot succeed the
+            // way it does in cgroupfs; the kill write is the observable part.
+            assert_eq!(
+                std::fs::read_to_string(dir.join("cgroup.kill")).unwrap_or_default(),
+                "1"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(!dir.exists());
+            let _ = std::fs::remove_dir_all(base);
+        }
+
+        #[test]
+        fn reports_missing_controllers_without_failing() {
+            let base = fake_base("cpu memory", "cpu memory");
+            match prepare_cgroup_at(&base, "kid", &limits()) {
+                CgroupSetup::Unavailable(reason) => assert!(reason.contains("pids")),
+                _ => panic!("expected unavailable"),
+            }
+            let _ = std::fs::remove_dir_all(base);
+        }
+
+        #[test]
+        fn undelegated_subtree_is_unavailable() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let base = fake_base("cpu memory pids", "");
+                let control = base.join("cgroup.subtree_control");
+                std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o444))
+                    .expect("chmod");
+                if unsafe { libc::geteuid() } == 0 {
+                    return;
+                }
+                match prepare_cgroup_at(&base, "kid", &limits()) {
+                    CgroupSetup::Unavailable(reason) => {
+                        assert!(reason.contains("not delegated"), "{reason}")
+                    }
+                    _ => panic!("expected unavailable"),
+                }
+                assert!(!base.join("kid").exists());
+                let _ = std::fs::remove_dir_all(base);
+            }
+        }
+
+        #[test]
+        fn disabled_limits_create_nothing() {
+            let base = fake_base("cpu memory pids", "cpu memory pids");
+            let disabled = crate::CgroupLimits {
+                enabled: false,
+                ..limits()
+            };
+            assert!(matches!(
+                prepare_cgroup_at(&base, "kid", &disabled),
+                CgroupSetup::Disabled
+            ));
+            assert!(!base.join("kid").exists());
+            let _ = std::fs::remove_dir_all(base);
+        }
+
+        #[test]
+        fn manager_takeover_moves_processes_before_retrying() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if unsafe { libc::geteuid() } == 0 {
+                    return;
+                }
+                let base = fake_base("cpu memory pids", "");
+                std::fs::write(base.join("cgroup.procs"), "1234\n").expect("procs");
+                let control = base.join("cgroup.subtree_control");
+                std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o444))
+                    .expect("chmod");
+                let mut limited = limits();
+                limited.manager = true;
+                match prepare_cgroup_at(&base, "kid", &limited) {
+                    CgroupSetup::Unavailable(reason) => {
+                        assert!(reason.contains("not delegated"), "{reason}")
+                    }
+                    _ => panic!("expected unavailable"),
+                }
+                let moved =
+                    std::fs::read_to_string(base.join("manager/cgroup.procs")).unwrap_or_default();
+                assert_eq!(moved.trim(), "1234");
+                let _ = std::fs::remove_dir_all(base);
+            }
+        }
     }
 }

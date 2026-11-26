@@ -106,10 +106,11 @@ Tests:
 
 ## 3. Per-run resource limits
 
-Rlimits now cap file descriptors, core dumps, process count, individual file
-size, and address space (4 GiB). The launcher also creates a child cgroup with
-memory/pids/CPU limits when the host delegates the controllers; on the
-development host it does not, so this falls back to rlimits.
+Rlimits cap file descriptors, core dumps, process count, individual file size,
+and address space (4 GiB). The launcher also creates a child cgroup with
+optional memory/pids/CPU limits, plus `memory.oom.group` and `cgroup.kill`. The
+cgroup path is entirely optional and skips cleanly when controllers are not
+delegated; `kongchi doctor` reports the reason.
 
 Still missing:
 
@@ -119,9 +120,11 @@ Still missing:
   submission, but this is detection, not an enforced quota: the agent can
   overshoot between checks. A btrfs qgroup or a quota-aware host-side guard is
   still the right fix for a hard limit; both require root at setup.
-- A portable way to request cgroup delegation (or a systemd scope) so memory,
-  pids, and CPU limits work without host-specific setup.
-- A bounded fork-storm and disk-fill test once the quota path exists.
+- A delegated cgroup on a test host to exercise the applied path end to end
+  (memory OOM, `pids.max` fork storm, `cgroup.kill` on a `setsid` child). The
+  unit tests cover limit application against a fake cgroup tree; the
+  dependency-free default remains rlimits.
+- A bounded fork-storm and disk-fill test once a quota path exists.
 
 ## 4. Seccomp allowlist (deferred)
 
