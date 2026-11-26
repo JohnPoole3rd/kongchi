@@ -20,6 +20,8 @@ Status of the product and architecture decisions discussed for Kongchi.
 | 12 | **Single machine for now** | No multi-machine deployment is planned. The broker defaults to loopback HTTP; TLS, mTLS, and Unix-socket transport stay built in but unused. Revisiting this needs a new decision. |
 | 13 | **Restart recovery** | On startup the daemon reconciles `starting`/`running` agent sessions: reattach to live implementer and reviewer sessions, stop orphaned sessions for tasks that moved on, and mark tasks blocked when the host session is gone. |
 | 14 | **Review recovery** | A reviewer reply that is not valid JSON gets one corrective turn in the same session. A `request_changes` verdict re-dispatches the implementer with the review notes and findings, up to three implementer sessions total, then blocks. `block` is reserved for security, data loss, or host escape; other defects use `request_changes`. |
+| 15 | **Operator console is loopback-only** | The daemon serves the web console and its API only when bound to a loopback address. It exposes settings, provider secrets management, and operator chat, so remote exposure requires a separate authenticated proxy and a new decision. |
+| 16 | **Operator bridge** | `kongchi-operator` is an OpenCode agent with a gated MCP toolset (`run_*`, `task_*`, `review_inbox`). It can create runs/tasks and manage task state but cannot edit code. Operator tools are available only to the chat session recorded in `operator_sessions`. |
 
 ## Landing and controller notes
 

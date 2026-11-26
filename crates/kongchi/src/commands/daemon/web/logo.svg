@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Kongchi marionette">
+  <rect width="64" height="64" fill="#08090a"/>
+  <g fill="none" stroke="#ff6a00" stroke-width="2">
+    <path d="M10 12h44M32 6v18"/>
+    <path d="M14 14 24 34M50 14 40 34M20 18 28 40M44 18 36 40"/>
+  </g>
+  <g fill="#0f1011" stroke="#ff6a00" stroke-width="2">
+    <circle cx="32" cy="29" r="5"/>
+    <path d="M32 34v12M32 38l-7 6M32 38l7 6M32 46l-5 10M32 46l5 10"/>
+  </g>
+  <circle cx="30" cy="28" r="1" fill="#ffd7b0"/>
+  <circle cx="34" cy="28" r="1" fill="#ffd7b0"/>
+</svg>

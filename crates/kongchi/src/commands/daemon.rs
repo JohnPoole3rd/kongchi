@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 use crate::cli::DaemonArgs;
 
+mod web;
+
 #[derive(Clone)]
 struct AppState {
     config: Arc<KongchiConfig>,
@@ -38,6 +40,7 @@ struct AppState {
     bind: String,
     mcp_workspaces: Option<McpWorkspaces>,
     verifying: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    chat_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
@@ -97,6 +100,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         bind: local.to_string(),
         mcp_workspaces: mcp.as_ref().map(|mcp| mcp.workspaces.clone()),
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        chat_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     tracing::info!(
@@ -171,7 +175,8 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
                 Ok(server
                     .with_cgroup_limits(cgroup_limits)
                     .with_sandbox_sizes(sandbox_sizes)
-                    .with_messaging(messaging_store.clone()))
+                    .with_messaging(messaging_store.clone())
+                    .with_store(messaging_store.clone()))
             },
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
@@ -192,6 +197,19 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         router = router.merge(mcp_router).merge(session_router);
     }
 
+    let web_allowed = state
+        .bind
+        .parse::<std::net::SocketAddr>()
+        .map(|address| address.ip().is_loopback())
+        .unwrap_or(false);
+    if web_allowed {
+        router = router.merge(web::routes());
+    } else {
+        tracing::warn!(
+            bind = %state.bind,
+            "operator console disabled: bind the daemon to loopback to enable the web UI"
+        );
+    }
     router.with_state(state)
 }
 
@@ -2663,14 +2681,22 @@ fn parse_review(text: &str) -> Result<ReviewerOutput, String> {
     serde_json::from_str(&text[start..=end]).map_err(|error| error.to_string())
 }
 
+/// Return the newest assistant text. OpenCode's message list is
+/// newest-first, and tool-call messages can contain no text, so pick by
+/// `time.created` rather than by array position.
 fn last_assistant_text(messages: &Value) -> Option<String> {
     let messages = messages
         .get("data")
         .and_then(Value::as_array)
         .or_else(|| messages.as_array())?;
-    let mut last = None;
-    for message in messages {
-        if message.get("type").and_then(Value::as_str) != Some("assistant") {
+    let mut newest: Option<(i64, String)> = None;
+    let mut fallback: Option<String> = None;
+    for (index, message) in messages.iter().enumerate() {
+        let kind = message
+            .get("type")
+            .and_then(Value::as_str)
+            .or_else(|| message.get("role").and_then(Value::as_str));
+        if kind != Some("assistant") {
             continue;
         }
         let Some(content) = message.get("content").and_then(Value::as_array) else {
@@ -2682,11 +2708,23 @@ fn last_assistant_text(messages: &Value) -> Option<String> {
             .filter_map(|part| part.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("");
-        if !text.trim().is_empty() {
-            last = Some(text);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let created = message
+            .pointer("/time/created")
+            .and_then(Value::as_i64)
+            .or_else(|| message.get("created").and_then(Value::as_i64))
+            // Fallback for older payloads: the list is newest-first.
+            .unwrap_or(-(index as i64));
+        if newest.as_ref().is_none_or(|(best, _)| created > *best) {
+            newest = Some((created, text.clone()));
+        }
+        if fallback.is_none() {
+            fallback = Some(text);
         }
     }
-    last
+    newest.map(|(_, text)| text).or(fallback)
 }
 
 /// Sum regular-file sizes under `root` without following symlinks. Used as a
@@ -2840,6 +2878,7 @@ mod tests {
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -2863,6 +2902,43 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(value["status"], "ok");
         assert_eq!(value["name"], "kongchi");
+    }
+
+    #[tokio::test]
+    async fn web_console_serves_index_and_overview() {
+        let state = test_state();
+        let response = app(state.clone(), None)
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("Kongchi Console"));
+
+        let response = app(state, None)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/ui/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = body_json(response).await;
+        assert_eq!(value["counts"]["runs"], 0);
+        assert!(value["repos"].is_array());
+    }
+
+    #[tokio::test]
+    async fn web_console_is_disabled_on_a_non_loopback_bind() {
+        let mut state = test_state();
+        state.bind = "0.0.0.0:8787".into();
+        let response = app(state, None)
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -3363,7 +3439,35 @@ mod tests {
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    #[test]
+    fn last_assistant_text_uses_newest_timestamp() {
+        let messages = json!({
+            "data": [
+                {
+                    "type": "assistant",
+                    "time": { "created": 30 },
+                    "content": [{ "type": "text", "text": "final answer" }]
+                },
+                {
+                    "type": "assistant",
+                    "time": { "created": 20 },
+                    "content": [{ "type": "text", "text": "narration" }]
+                },
+                {
+                    "type": "user",
+                    "time": { "created": 10 },
+                    "content": [{ "type": "text", "text": "hi" }]
+                }
+            ]
+        });
+        assert_eq!(
+            last_assistant_text(&messages).as_deref(),
+            Some("final answer")
+        );
     }
 
     fn setup_recovery_task(state: &AppState, status: &str) -> (Run, Task) {

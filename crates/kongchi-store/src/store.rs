@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::error::{Result, StoreError};
 use crate::model::{
     AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence, NewAgentMessage,
-    NewEvidence, NewReview, NewRun, NewTask, Review, Run, Task, Worktree,
+    NewEvidence, NewReview, NewRun, NewTask, RepoEntry, Review, Run, Task, Worktree,
 };
 
 const SCHEMA: &str = r#"
@@ -167,6 +167,18 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS events_run_idx ON events(run_id, id);
+
+CREATE TABLE IF NOT EXISTS repos (
+    path TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    added_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operator_sessions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 "#;
 
 /// A single-writer SQLite store with WAL enabled.
@@ -972,6 +984,104 @@ impl Store {
         let rows = statement.query_map(params![run_id], map_task)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    pub fn list_all_tasks(&self, limit: usize) -> Result<Vec<Task>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, run_id, title, role, risk, state, priority,
+                    budget_usd, spent_usd, created_at, updated_at
+             FROM tasks ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], map_task)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_recent_agent_sessions(&self, limit: usize) -> Result<Vec<AgentSession>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, task_id, role, session_id, host, state, created_at, ended_at
+             FROM agent_sessions ORDER BY created_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], map_agent)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_repos(&self) -> Result<Vec<RepoEntry>> {
+        let conn = self.lock()?;
+        let mut statement =
+            conn.prepare("SELECT path, name, added_at FROM repos ORDER BY name ASC")?;
+        let rows = statement.query_map([], |row| {
+            Ok(RepoEntry {
+                path: row.get(0)?,
+                name: row.get(1)?,
+                added_at: row.get(2)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn add_repo(&self, path: &str, name: &str) -> Result<RepoEntry> {
+        let entry = RepoEntry {
+            path: path.to_owned(),
+            name: name.to_owned(),
+            added_at: now(),
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO repos (path, name, added_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(path) DO UPDATE SET name = excluded.name",
+            params![entry.path, entry.name, entry.added_at],
+        )?;
+        Ok(entry)
+    }
+
+    pub fn remove_repo(&self, path: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute("DELETE FROM repos WHERE path = ?1", params![path])?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_operator_session(&self) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT session_id FROM operator_sessions WHERE id = 'operator'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn set_operator_session(&self, session_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO operator_sessions (id, session_id, created_at)
+             VALUES ('operator', ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id,
+                                          created_at = excluded.created_at",
+            params![session_id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_operator_session(&self) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM operator_sessions WHERE id = 'operator'", [])?;
+        Ok(())
+    }
+
+    pub fn is_operator_session(&self, session_id: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM operator_sessions WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 }
 

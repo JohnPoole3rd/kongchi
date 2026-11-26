@@ -418,6 +418,9 @@ pub struct HostConfigArgs {
     /// Model for reviewer/architect/verifier/integrator agents.
     #[arg(long, default_value = "deepseek/deepseek-flash")]
     pub model_reviewer: Option<String>,
+    /// Model for the operator bridge agent.
+    #[arg(long, default_value = "deepseek/deepseek-flash")]
+    pub model_operator: Option<String>,
     /// Overwrite an existing config.
     #[arg(long)]
     pub force: bool,

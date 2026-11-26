@@ -98,6 +98,7 @@ pub struct ModelsConfig {
     pub reviewer: String,
     pub architect: String,
     pub redteam: String,
+    pub operator: String,
 }
 
 impl Default for ModelsConfig {
@@ -107,6 +108,7 @@ impl Default for ModelsConfig {
             reviewer: "deepseek/deepseek-flash".into(),
             architect: "deepseek/deepseek-flash".into(),
             redteam: "deepseek/deepseek-flash".into(),
+            operator: "deepseek/deepseek-flash".into(),
         }
     }
 }
@@ -300,6 +302,21 @@ impl KongchiConfig {
     pub fn to_toml(&self) -> Result<String> {
         toml::to_string_pretty(self).map_err(Error::ConfigSerialize)
     }
+
+    /// Persist this configuration, creating parent directories.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = self.to_toml()?;
+        std::fs::write(path, text)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
 }
 
 /// Repository-local configuration. This is validated data, not executable code.
@@ -349,12 +366,17 @@ impl RepoConfig {
         if path.exists() {
             return Ok(false);
         }
+        self.write(path)?;
+        Ok(true)
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self).map_err(Error::ConfigSerialize)?;
         std::fs::write(path, text)?;
-        Ok(true)
+        Ok(())
     }
 }
 

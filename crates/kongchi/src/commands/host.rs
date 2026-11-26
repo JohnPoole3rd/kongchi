@@ -63,11 +63,14 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     let models = Models {
         implementer: args.model_implementer,
         reviewer: args.model_reviewer,
+        operator: args.model_operator,
     };
     for (name, description, prompt) in agents() {
         let path = agents_dir.join(format!("{name}.md"));
         let model = if name == "kongchi-implementer" {
             models.implementer.as_deref()
+        } else if name == "kongchi-operator" {
+            models.operator.as_deref()
         } else {
             models.reviewer.as_deref()
         };
@@ -126,6 +129,7 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
 struct Models {
     implementer: Option<String>,
     reviewer: Option<String>,
+    operator: Option<String>,
 }
 
 fn set_mode(path: &Path, mode: u32) -> anyhow::Result<()> {
@@ -135,7 +139,7 @@ fn set_mode(path: &Path, mode: u32) -> anyhow::Result<()> {
 
 fn import_default_auth(dir: &Path) -> anyhow::Result<()> {
     let export = Command::new("opencode")
-        .args(["auth", "export"])
+        .args(["auth", "export", "--standalone"])
         .output()
         .context("running `opencode auth export`")?;
     if !export.status.success() {
@@ -309,6 +313,11 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
             "kongchi-reviewer",
             "Kongchi reviewer: blind, SHA-bound review",
             "You are Kongchi's reviewer. Read the review packet and diff, then submit findings with severity, file, line, and rationale. Do not contact the author during blind review. Do not edit files.",
+        ),
+        (
+            "kongchi-operator",
+            "Kongchi operator bridge: talks to humans and manages runs and tasks",
+            "You are Kongchi's operator bridge between the human and the orchestration system. You do not edit code. Clarify the goal, then use the Kongchi operator tools: run_list, run_get, run_create, task_list, task_create, task_update_state, and review_inbox. Create small, file-scoped tasks with budgets; prefer several independent tasks over one vague task. Tell the human what you created, what is running, and what needs approval. Ask a short question when the repo, budget, or scope is ambiguous. Keep replies compact and operational.",
         ),
     ]
 }

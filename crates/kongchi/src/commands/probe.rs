@@ -175,8 +175,9 @@ fn assistant_text(messages: &Value) -> Option<String> {
         .and_then(Value::as_array)
         .or_else(|| messages.as_array())?;
 
-    let mut last = None;
-    for message in messages {
+    let mut newest: Option<(i64, String)> = None;
+    let mut fallback: Option<String> = None;
+    for (index, message) in messages.iter().enumerate() {
         if message.get("type").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
@@ -189,11 +190,22 @@ fn assistant_text(messages: &Value) -> Option<String> {
             .filter_map(|part| part.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("");
-        if !text.trim().is_empty() {
-            last = Some(text);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let created = message
+            .pointer("/time/created")
+            .and_then(Value::as_i64)
+            .or_else(|| message.get("created").and_then(Value::as_i64))
+            .unwrap_or(-(index as i64));
+        if newest.as_ref().is_none_or(|(best, _)| created > *best) {
+            newest = Some((created, text.clone()));
+        }
+        if fallback.is_none() {
+            fallback = Some(text);
         }
     }
-    last
+    newest.map(|(_, text)| text).or(fallback)
 }
 
 #[cfg(test)]
@@ -213,14 +225,14 @@ mod tests {
     fn extracts_last_assistant_text() {
         let messages = json!({
             "data": [
-                { "type": "user", "content": [] },
-                { "type": "assistant", "content": [
+                { "type": "assistant", "time": { "created": 30 }, "content": [
+                    { "type": "text", "text": "KONGCHI_PROBE_OK" }
+                ]},
+                { "type": "assistant", "time": { "created": 20 }, "content": [
                     { "type": "reasoning", "text": "thinking" },
                     { "type": "text", "text": "first" }
                 ]},
-                { "type": "assistant", "content": [
-                    { "type": "text", "text": "KONGCHI_PROBE_OK" }
-                ]}
+                { "type": "user", "time": { "created": 10 }, "content": [] }
             ]
         });
         assert_eq!(

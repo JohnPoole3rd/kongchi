@@ -280,3 +280,10 @@ pub struct Task {
     pub created_at: String,
     pub updated_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoEntry {
+    pub path: String,
+    pub name: String,
+    pub added_at: String,
+}

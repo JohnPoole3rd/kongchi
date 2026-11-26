@@ -7,6 +7,7 @@ pub mod store;
 pub use error::{Result, StoreError};
 pub use model::{
     AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence, Finding,
-    NewAgentMessage, NewEvidence, NewReview, NewRun, NewTask, Review, Run, Task, Worktree,
+    NewAgentMessage, NewEvidence, NewReview, NewRun, NewTask, RepoEntry, Review, Run, Task,
+    Worktree,
 };
 pub use store::Store;

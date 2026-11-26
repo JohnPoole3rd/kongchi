@@ -1,0 +1,1076 @@
+//! Loopback-only operator console: static assets and JSON endpoints.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, put};
+use axum::{Json, Router};
+use kongchi_core::{KongchiConfig, RepoConfig};
+use kongchi_opencode::{Endpoint, OpencodeClient};
+use kongchi_store::Task;
+use kongchi_tools::Workspace;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use url::Url;
+
+use super::{host_settings, last_assistant_text, parse_model, ApiError, AppState};
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/", get(index))
+        .route("/assets/app.css", get(css))
+        .route("/assets/app.js", get(js))
+        .route("/assets/logo.svg", get(logo))
+        .route("/api/v1/ui/overview", get(overview))
+        .route(
+            "/api/v1/ui/repos",
+            get(list_repos).post(add_repo).delete(remove_repo),
+        )
+        .route(
+            "/api/v1/ui/repos/settings",
+            get(repo_settings).put(save_repo),
+        )
+        .route("/api/v1/ui/tasks", get(list_tasks))
+        .route("/api/v1/ui/inbox", get(inbox))
+        .route("/api/v1/ui/agents", get(agents))
+        .route("/api/v1/ui/usage", get(usage))
+        .route("/api/v1/ui/settings", get(get_settings).put(put_settings))
+        .route("/api/v1/ui/providers", get(list_providers))
+        .route(
+            "/api/v1/ui/providers/{name}",
+            put(put_provider).delete(delete_provider),
+        )
+        .route("/api/v1/ui/chat", get(chat_state).post(chat))
+}
+
+fn asset(content_type: &'static str, body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
+async fn index() -> Response {
+    asset("text/html; charset=utf-8", include_str!("web/index.html"))
+}
+
+async fn css() -> Response {
+    asset("text/css; charset=utf-8", include_str!("web/app.css"))
+}
+
+async fn js() -> Response {
+    asset(
+        "application/javascript; charset=utf-8",
+        include_str!("web/app.js"),
+    )
+}
+
+async fn logo() -> Response {
+    asset("image/svg+xml", include_str!("web/logo.svg"))
+}
+
+/* ------------------------------------------------------------------ overview */
+
+async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    seed_repos(&state)?;
+    let repos = repo_stats(&state)?;
+    let runs = state.store.list_runs()?;
+    let tasks = state.store.list_all_tasks(300)?;
+    let active = state.store.count_active_agents()?;
+    let inbox = tasks.iter().filter(|task| needs_human(&task.state)).count();
+    let spend: f64 = tasks.iter().map(|task| task.spent_usd).sum();
+    let broker: Vec<_> = state.store.list_broker_requests(200)?;
+    Ok(Json(json!({
+        "scheduler": {
+            "enabled": state.config.scheduler.enabled,
+            "max_concurrent": state.config.scheduler.max_concurrent,
+            "auto_review": state.config.scheduler.auto_review,
+            "auto_merge": state.config.scheduler.auto_merge,
+        },
+        "host": state.config.opencode.server,
+        "counts": {
+            "runs": runs.len(),
+            "tasks": tasks.len(),
+            "active_agents": active,
+            "inbox": inbox,
+        },
+        "spend_usd": spend,
+        "repos": repos,
+        "recent_runs": runs.into_iter().take(8).collect::<Vec<_>>(),
+        "recent_tasks": tasks.into_iter().take(12).collect::<Vec<_>>(),
+        "broker": {
+            "requests": broker.len(),
+            "errors": broker.iter().filter(|request| request.status >= 400).count(),
+        },
+    })))
+}
+
+/* -------------------------------------------------------------------- repos */
+
+#[derive(Deserialize)]
+struct RepoPathArgs {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct AddRepoArgs {
+    path: String,
+}
+
+async fn list_repos(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    seed_repos(&state)?;
+    Ok(Json(json!({ "repos": repo_stats(&state)? })))
+}
+
+async fn add_repo(
+    State(state): State<AppState>,
+    Json(args): Json<AddRepoArgs>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = validate_repo(&args.path)?;
+    let name = repo
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo")
+        .to_owned();
+    let entry = state
+        .store
+        .add_repo(&repo.to_string_lossy(), &name)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({ "repo": entry })))
+}
+
+async fn remove_repo(
+    State(state): State<AppState>,
+    Query(args): Query<RepoPathArgs>,
+) -> Result<Json<Value>, ApiError> {
+    let removed = state
+        .store
+        .remove_repo(&args.path)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({ "removed": removed, "path": args.path })))
+}
+
+async fn repo_settings(Query(args): Query<RepoPathArgs>) -> Result<Json<Value>, ApiError> {
+    let repo = validate_repo(&args.path)?;
+    let path = kongchi_core::Paths::repo_config(&repo);
+    let (config, exists) = RepoConfig::load_or_default(&path)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({
+        "path": repo,
+        "settings_path": path,
+        "exists": exists,
+        "settings": config,
+    })))
+}
+
+#[derive(Deserialize)]
+struct RepoSettingsInput {
+    path: String,
+    base_branch: String,
+    #[serde(default)]
+    checks: Vec<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    deny_paths: Vec<String>,
+}
+
+async fn save_repo(
+    State(state): State<AppState>,
+    Json(args): Json<RepoSettingsInput>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = validate_repo(&args.path)?;
+    if args.base_branch.trim().is_empty() {
+        return Err(ApiError::bad_request("base branch must not be empty"));
+    }
+    let config = RepoConfig {
+        base_branch: args.base_branch,
+        checks: args.checks,
+        paths: args.paths,
+        deny_paths: args.deny_paths,
+    };
+    let path = kongchi_core::Paths::repo_config(&repo);
+    config
+        .write(&path)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let _ = state.store.add_repo(
+        &repo.to_string_lossy(),
+        repo.file_name().and_then(|n| n.to_str()).unwrap_or("repo"),
+    );
+    Ok(Json(json!({ "saved": true, "path": path })))
+}
+
+fn validate_repo(raw: &str) -> Result<PathBuf, ApiError> {
+    let repo = Path::new(raw)
+        .canonicalize()
+        .map_err(|error| ApiError::bad_request(format!("repo {raw}: {error}")))?;
+    if !repo.is_dir() {
+        return Err(ApiError::bad_request("repo must be a directory"));
+    }
+    if !repo.join(".git").exists() {
+        return Err(ApiError::bad_request("repo must be a git repository root"));
+    }
+    Ok(repo)
+}
+
+fn seed_repos(state: &AppState) -> Result<(), ApiError> {
+    let mut registered: HashSet<String> = state
+        .store
+        .list_repos()?
+        .into_iter()
+        .map(|repo| repo.path)
+        .collect();
+    for run in state.store.list_runs()? {
+        if registered.insert(run.repo.clone()) {
+            let name = Path::new(&run.repo)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("repo")
+                .to_owned();
+            let _ = state.store.add_repo(&run.repo, &name);
+        }
+    }
+    Ok(())
+}
+
+fn repo_stats(state: &AppState) -> Result<Vec<Value>, ApiError> {
+    let mut repos = state.store.list_repos()?;
+    let mut known: HashSet<String> = repos.iter().map(|repo| repo.path.clone()).collect();
+    for run in state.store.list_runs()? {
+        if known.insert(run.repo.clone()) {
+            repos.push(kongchi_store::RepoEntry {
+                path: run.repo.clone(),
+                name: Path::new(&run.repo)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("repo")
+                    .to_owned(),
+                added_at: String::new(),
+            });
+        }
+    }
+    let runs = state.store.list_runs()?;
+    let mut values = Vec::new();
+    for repo in repos {
+        let repo_runs: Vec<_> = runs.iter().filter(|run| run.repo == repo.path).collect();
+        let mut tasks = Vec::new();
+        for run in &repo_runs {
+            tasks.extend(state.store.list_tasks(&run.id)?);
+        }
+        let settings_path = kongchi_core::Paths::repo_config(Path::new(&repo.path));
+        let (settings, exists) = RepoConfig::load_or_default(&settings_path)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        values.push(json!({
+            "path": repo.path,
+            "name": repo.name,
+            "base_branch": settings.base_branch,
+            "settings_exists": exists,
+            "runs": repo_runs.len(),
+            "tasks": tasks.len(),
+            "active": tasks.iter().filter(|task| matches!(task.state.as_str(), "running" | "assigned" | "reviewing")).count(),
+            "inbox": tasks.iter().filter(|task| needs_human(&task.state)).count(),
+            "spend_usd": tasks.iter().map(|task| task.spent_usd).sum::<f64>(),
+        }));
+    }
+    values.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(values)
+}
+
+/* -------------------------------------------------------------------- tasks */
+
+#[derive(Deserialize)]
+struct TaskQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_tasks(
+    State(state): State<AppState>,
+    Query(query): Query<TaskQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let items = task_items(
+        &state,
+        query.repo.as_deref(),
+        query.state.as_deref(),
+        query.limit.unwrap_or(200),
+    )?;
+    Ok(Json(json!({ "count": items.len(), "tasks": items })))
+}
+
+async fn inbox(
+    State(state): State<AppState>,
+    Query(query): Query<TaskQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let items = task_items(
+        &state,
+        query.repo.as_deref(),
+        None,
+        query.limit.unwrap_or(200),
+    )?
+    .into_iter()
+    .filter(|item| item["task"]["state"].as_str().is_some_and(needs_human))
+    .collect::<Vec<_>>();
+    Ok(Json(json!({ "count": items.len(), "tasks": items })))
+}
+
+fn needs_human(state: &str) -> bool {
+    matches!(
+        state,
+        "changes_requested" | "blocked" | "submitted" | "reviewing" | "approved"
+    )
+}
+
+fn task_items(
+    state: &AppState,
+    repo: Option<&str>,
+    state_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>, ApiError> {
+    let runs = state.store.list_runs()?;
+    let run_by_id: HashMap<&str, &kongchi_store::Run> =
+        runs.iter().map(|run| (run.id.as_str(), run)).collect();
+    let mut tasks: Vec<Task> = state
+        .store
+        .list_all_tasks(limit.saturating_mul(2).min(500))?;
+    tasks.retain(|task| {
+        let Some(run) = run_by_id.get(task.run_id.as_str()) else {
+            return false;
+        };
+        if let Some(repo) = repo {
+            if run.repo != repo {
+                return false;
+            }
+        }
+        if let Some(filter) = state_filter {
+            if task.state != filter {
+                return false;
+            }
+        }
+        true
+    });
+    tasks.truncate(limit);
+    let mut items = Vec::new();
+    for task in tasks {
+        let run = run_by_id.get(task.run_id.as_str());
+        let changeset = state.store.get_changeset(&task.id)?;
+        let latest_review = state.store.list_reviews(&task.id)?.into_iter().last();
+        items.push(json!({
+            "task": task,
+            "repo": run.map(|run| run.repo.clone()),
+            "run_goal": run.map(|run| run.goal.clone()),
+            "changeset": changeset,
+            "latest_review": latest_review,
+        }));
+    }
+    Ok(items)
+}
+
+/* ------------------------------------------------------------------- agents */
+
+async fn agents(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let recent = state.store.list_recent_agent_sessions(200)?;
+    let mut items = Vec::new();
+    for session in recent {
+        let task = state.store.get_task(&session.task_id)?;
+        items.push(json!({
+            "session": session,
+            "task": task,
+        }));
+    }
+    Ok(Json(json!({
+        "active": state.store.count_active_agents()?,
+        "sessions": items,
+    })))
+}
+
+/* -------------------------------------------------------------------- usage */
+
+async fn usage(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let runs = state.store.list_runs()?;
+    let mut by_repo: HashMap<String, (f64, usize, usize)> = HashMap::new();
+    for run in &runs {
+        let tasks = state.store.list_tasks(&run.id)?;
+        let entry = by_repo.entry(run.repo.clone()).or_insert((0.0, 0, 0));
+        entry.0 += tasks.iter().map(|task| task.spent_usd).sum::<f64>();
+        entry.1 += 1;
+        entry.2 += tasks.len();
+    }
+    let mut repos: Vec<Value> = by_repo
+        .into_iter()
+        .map(|(repo, (spend, run_count, task_count))| {
+            json!({
+                "repo": repo,
+                "spend_usd": spend,
+                "runs": run_count,
+                "tasks": task_count,
+            })
+        })
+        .collect();
+    repos.sort_by(|a, b| {
+        b["spend_usd"]
+            .as_f64()
+            .partial_cmp(&a["spend_usd"].as_f64())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let broker = state.store.list_broker_requests(500)?;
+    let broker_errors = broker
+        .iter()
+        .filter(|request| request.status >= 400)
+        .count();
+    Ok(Json(json!({
+        "total_spend_usd": runs.iter().map(|run| run.spent_usd).sum::<f64>(),
+        "runs": runs.len(),
+        "repos": repos,
+        "broker": {
+            "requests": broker.len(),
+            "errors": broker_errors,
+            "providers": broker.iter().map(|request| request.provider.clone()).collect::<BTreeSet<_>>(),
+        }
+    })))
+}
+
+/* ----------------------------------------------------------------- settings */
+
+async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let config_path = state.paths.config_file();
+    let config = &state.config;
+    Ok(Json(json!({
+        "config_path": config_path,
+        "restart_required": false,
+        "settings": {
+            "scheduler": config.scheduler,
+            "models": config.models,
+            "sandbox": config.sandbox,
+            "broker": {
+                "enabled": config.broker.enabled,
+                "bind": config.broker.bind,
+                "public_url": config.broker.public_url,
+                "allow_remote": config.broker.allow_remote,
+                "rate_limit_per_minute": config.broker.rate_limit_per_minute,
+                "provider_rate_limits": config.broker.provider_rate_limits,
+                "admin_token_set": config.broker.admin_token.as_deref().is_some_and(|token| !token.is_empty()),
+            },
+            "opencode": {
+                "server": config.opencode.server,
+                "password_set": config.opencode.password.is_some() || std::env::var_os("KONGCHI_OPENCODE_PASSWORD").is_some(),
+            },
+            "paths": {
+                "config_dir": state.paths.config_dir,
+                "data_dir": state.paths.data_dir,
+            }
+        }
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct SettingsUpdate {
+    #[serde(default)]
+    scheduler: Option<SchedulerSettings>,
+    #[serde(default)]
+    models: Option<ModelSettings>,
+    #[serde(default)]
+    sandbox: Option<SandboxSettings>,
+    #[serde(default)]
+    broker: Option<BrokerSettings>,
+    #[serde(default)]
+    opencode: Option<OpenCodeSettings>,
+}
+
+#[derive(Deserialize, Default)]
+struct OpenCodeSettings {
+    server: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct SchedulerSettings {
+    enabled: Option<bool>,
+    interval_secs: Option<u64>,
+    max_concurrent: Option<u32>,
+    auto_review: Option<bool>,
+    auto_merge: Option<bool>,
+    require_redteam_for_landing: Option<bool>,
+    max_worktree_bytes: Option<u64>,
+    worktree_check_secs: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct ModelSettings {
+    implementer: Option<String>,
+    reviewer: Option<String>,
+    architect: Option<String>,
+    redteam: Option<String>,
+    operator: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct SandboxSettings {
+    shell_timeout_secs: Option<u64>,
+    cgroup_enabled: Option<bool>,
+    cgroup_memory_max_bytes: Option<u64>,
+    cgroup_pids_max: Option<u64>,
+    cgroup_cpu_quota_us: Option<u64>,
+    cgroup_cpu_period_us: Option<u64>,
+    tmpfs_root_mb: Option<u64>,
+    tmpfs_tmp_mb: Option<u64>,
+    tmpfs_home_mb: Option<u64>,
+    tmpfs_dev_mb: Option<u64>,
+    tmpfs_shm_mb: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct BrokerSettings {
+    enabled: Option<bool>,
+    bind: Option<String>,
+    public_url: Option<String>,
+    allow_remote: Option<bool>,
+    rate_limit_per_minute: Option<u32>,
+    provider_rate_limits: Option<HashMap<String, u32>>,
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    Json(update): Json<SettingsUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    let config_path = state.paths.config_file();
+    let mut config = KongchiConfig::load_or_default(&config_path)
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .0;
+    if let Some(scheduler) = update.scheduler {
+        if let Some(value) = scheduler.enabled {
+            config.scheduler.enabled = value;
+        }
+        if let Some(value) = scheduler.interval_secs {
+            config.scheduler.interval_secs = value.max(1);
+        }
+        if let Some(value) = scheduler.max_concurrent {
+            config.scheduler.max_concurrent = value.max(1);
+        }
+        if let Some(value) = scheduler.auto_review {
+            config.scheduler.auto_review = value;
+        }
+        if let Some(value) = scheduler.auto_merge {
+            config.scheduler.auto_merge = value;
+        }
+        if let Some(value) = scheduler.require_redteam_for_landing {
+            config.scheduler.require_redteam_for_landing = value;
+        }
+        if let Some(value) = scheduler.max_worktree_bytes {
+            config.scheduler.max_worktree_bytes = value;
+        }
+        if let Some(value) = scheduler.worktree_check_secs {
+            config.scheduler.worktree_check_secs = value.max(1);
+        }
+    }
+    if let Some(models) = update.models {
+        if let Some(value) = models.implementer.filter(|v| !v.trim().is_empty()) {
+            config.models.implementer = value;
+        }
+        if let Some(value) = models.reviewer.filter(|v| !v.trim().is_empty()) {
+            config.models.reviewer = value;
+        }
+        if let Some(value) = models.architect.filter(|v| !v.trim().is_empty()) {
+            config.models.architect = value;
+        }
+        if let Some(value) = models.redteam.filter(|v| !v.trim().is_empty()) {
+            config.models.redteam = value;
+        }
+        if let Some(value) = models.operator.filter(|v| !v.trim().is_empty()) {
+            config.models.operator = value;
+        }
+    }
+    if let Some(sandbox) = update.sandbox {
+        if let Some(value) = sandbox.shell_timeout_secs {
+            config.sandbox.shell_timeout_secs = value.clamp(1, 900);
+        }
+        if let Some(value) = sandbox.cgroup_enabled {
+            config.sandbox.cgroup_enabled = value;
+        }
+        if let Some(value) = sandbox.cgroup_memory_max_bytes {
+            config.sandbox.cgroup_memory_max_bytes = value;
+        }
+        if let Some(value) = sandbox.cgroup_pids_max {
+            config.sandbox.cgroup_pids_max = value;
+        }
+        if let Some(value) = sandbox.cgroup_cpu_quota_us {
+            config.sandbox.cgroup_cpu_quota_us = value;
+        }
+        if let Some(value) = sandbox.cgroup_cpu_period_us {
+            config.sandbox.cgroup_cpu_period_us = value;
+        }
+        if let Some(value) = sandbox.tmpfs_root_mb {
+            config.sandbox.tmpfs_root_mb = value;
+        }
+        if let Some(value) = sandbox.tmpfs_tmp_mb {
+            config.sandbox.tmpfs_tmp_mb = value;
+        }
+        if let Some(value) = sandbox.tmpfs_home_mb {
+            config.sandbox.tmpfs_home_mb = value;
+        }
+        if let Some(value) = sandbox.tmpfs_dev_mb {
+            config.sandbox.tmpfs_dev_mb = value;
+        }
+        if let Some(value) = sandbox.tmpfs_shm_mb {
+            config.sandbox.tmpfs_shm_mb = value;
+        }
+    }
+    if let Some(broker) = update.broker {
+        if let Some(value) = broker.enabled {
+            config.broker.enabled = value;
+        }
+        if let Some(value) = broker.bind.filter(|v| !v.trim().is_empty()) {
+            config.broker.bind = value;
+        }
+        if let Some(value) = broker.public_url.filter(|v| !v.trim().is_empty()) {
+            config.broker.public_url = Some(value);
+        }
+        if let Some(value) = broker.allow_remote {
+            config.broker.allow_remote = value;
+        }
+        if let Some(value) = broker.rate_limit_per_minute {
+            config.broker.rate_limit_per_minute = value;
+        }
+        if let Some(value) = broker.provider_rate_limits {
+            config.broker.provider_rate_limits = value;
+        }
+    }
+    if let Some(opencode) = update.opencode {
+        if let Some(value) = opencode.server.filter(|v| !v.trim().is_empty()) {
+            config.opencode.server = Some(value);
+        }
+        if let Some(value) = opencode.password.filter(|v| !v.is_empty()) {
+            config.opencode.password = Some(value);
+        }
+    }
+    config
+        .write(&config_path)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({
+        "saved": true,
+        "restart_required": true,
+        "config_path": config_path,
+    })))
+}
+
+/* ---------------------------------------------------------------- providers */
+
+#[derive(Debug, Deserialize, Default)]
+struct OAuthInput {
+    token_url: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    refresh_token: Option<String>,
+    access_token: Option<String>,
+    expires_at: Option<i64>,
+    scope: Option<String>,
+    auth_style: Option<String>,
+    account_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProviderInput {
+    upstream: String,
+    #[serde(default)]
+    auth: Option<String>,
+    #[serde(default)]
+    credential: Option<String>,
+    #[serde(default)]
+    models: Option<Vec<String>>,
+    #[serde(default)]
+    originator: Option<String>,
+    #[serde(default)]
+    oauth: Option<OAuthInput>,
+}
+
+fn provider_paths(state: &AppState) -> (PathBuf, Option<PathBuf>) {
+    let path = state
+        .config
+        .broker
+        .providers_file
+        .clone()
+        .unwrap_or_else(|| state.paths.config_dir.join("broker-providers.json"));
+    (path, state.config.broker.encryption_key_file.clone())
+}
+
+async fn list_providers(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let (path, key) = provider_paths(&state);
+    if !path.exists() {
+        return Ok(Json(json!({
+            "file": path,
+            "providers": [],
+            "restart_required": false,
+        })));
+    }
+    let value = crate::broker::read_broker_json(&path, key.as_deref())
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let providers = value
+        .get("providers")
+        .and_then(Value::as_object)
+        .map(|map| {
+            let mut items: Vec<Value> = map
+                .iter()
+                .map(|(name, provider)| redact_provider(name, provider))
+                .collect();
+            items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            items
+        })
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "file": path,
+        "encrypted": key.is_some(),
+        "providers": providers,
+        "restart_required": true,
+    })))
+}
+
+fn redact_provider(name: &str, provider: &Value) -> Value {
+    let oauth = provider.get("oauth").map(|oauth| {
+        json!({
+            "token_url": oauth.get("token_url"),
+            "client_id": oauth.get("client_id"),
+            "has_client_secret": oauth.get("client_secret").and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
+            "has_refresh_token": oauth.get("refresh_token").and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
+            "has_access_token": oauth.get("access_token").and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
+            "scope": oauth.get("scope"),
+            "auth_style": oauth.get("auth_style"),
+            "account_id": oauth.get("account_id"),
+            "expires_at": oauth.get("expires_at"),
+        })
+    });
+    json!({
+        "id": name,
+        "upstream": provider.get("upstream"),
+        "auth": provider.get("auth"),
+        "models": provider.get("models"),
+        "originator": provider.get("originator"),
+        "has_credential": provider.get("credential").and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
+        "oauth": oauth,
+    })
+}
+
+async fn put_provider(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    Json(input): Json<ProviderInput>,
+) -> Result<Json<Value>, ApiError> {
+    if name.trim().is_empty() || name.contains('/') {
+        return Err(ApiError::bad_request(
+            "provider name must be a simple identifier",
+        ));
+    }
+    validate_provider_url(&input.upstream)?;
+    let auth = input.auth.unwrap_or_else(|| "bearer".into());
+    if !matches!(
+        auth.as_str(),
+        "bearer" | "x-api-key" | "oauth" | "openai-oauth"
+    ) {
+        return Err(ApiError::bad_request("unsupported auth style"));
+    }
+    let (path, key) = provider_paths(&state);
+    let mut value = if path.exists() {
+        crate::broker::read_broker_json(&path, key.as_deref())
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    } else {
+        json!({ "providers": {} })
+    };
+    let providers = value
+        .get_mut("providers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| ApiError::internal("providers file is not an object"))?;
+    let mut provider = providers.get(&name).cloned().unwrap_or_else(|| json!({}));
+    provider["upstream"] = Value::String(input.upstream);
+    provider["auth"] = Value::String(auth);
+    if let Some(models) = input.models {
+        provider["models"] = json!(models);
+    }
+    if let Some(originator) = input.originator.filter(|value| !value.trim().is_empty()) {
+        provider["originator"] = Value::String(originator);
+    }
+    if let Some(credential) = input.credential.filter(|value| !value.is_empty()) {
+        provider["credential"] = Value::String(credential);
+    }
+    if let Some(oauth) = input.oauth {
+        let mut existing = provider.get("oauth").cloned().unwrap_or_else(|| json!({}));
+        if let Some(value) = oauth.token_url.filter(|value| !value.trim().is_empty()) {
+            existing["token_url"] = Value::String(value);
+        }
+        if let Some(value) = oauth.client_id.filter(|value| !value.trim().is_empty()) {
+            existing["client_id"] = Value::String(value);
+        }
+        for (field, value) in [
+            ("client_secret", oauth.client_secret),
+            ("refresh_token", oauth.refresh_token),
+            ("access_token", oauth.access_token),
+        ] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                existing[field] = Value::String(value);
+            }
+        }
+        if let Some(value) = oauth.expires_at {
+            existing["expires_at"] = json!(value);
+        }
+        if let Some(value) = oauth.scope.filter(|value| !value.trim().is_empty()) {
+            existing["scope"] = Value::String(value);
+        }
+        if let Some(value) = oauth.auth_style.filter(|value| !value.trim().is_empty()) {
+            existing["auth_style"] = Value::String(value);
+        }
+        if let Some(value) = oauth.account_id.filter(|value| !value.trim().is_empty()) {
+            existing["account_id"] = Value::String(value);
+        }
+        provider["oauth"] = existing;
+    }
+    providers.insert(name.clone(), provider.clone());
+    crate::broker::write_broker_json(&path, key.as_deref(), &value)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({
+        "provider": redact_provider(&name, &provider),
+        "restart_required": true,
+    })))
+}
+
+async fn delete_provider(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (path, key) = provider_paths(&state);
+    if !path.exists() {
+        return Err(ApiError::not_found("providers file does not exist"));
+    }
+    let mut value = crate::broker::read_broker_json(&path, key.as_deref())
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let removed = value
+        .get_mut("providers")
+        .and_then(Value::as_object_mut)
+        .and_then(|providers| providers.remove(&name))
+        .is_some();
+    if !removed {
+        return Err(ApiError::not_found(format!("provider {name} not found")));
+    }
+    crate::broker::write_broker_json(&path, key.as_deref(), &value)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(Json(json!({ "removed": name, "restart_required": true })))
+}
+
+fn validate_provider_url(raw: &str) -> Result<(), ApiError> {
+    let url =
+        Url::parse(raw).map_err(|error| ApiError::bad_request(format!("upstream: {error}")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::bad_request(
+            "upstream must not contain credentials",
+        ));
+    }
+    if url.host_str().is_none() {
+        return Err(ApiError::bad_request("upstream needs a host"));
+    }
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let loopback = match url.host() {
+                Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+                None => false,
+            };
+            if loopback {
+                Ok(())
+            } else {
+                Err(ApiError::bad_request(
+                    "upstream must use https unless it targets loopback",
+                ))
+            }
+        }
+        other => Err(ApiError::bad_request(format!(
+            "unsupported upstream scheme {other}"
+        ))),
+    }
+}
+
+/* -------------------------------------------------------------------- chat */
+
+async fn chat_state(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let Some(session_id) = state.store.get_operator_session()? else {
+        return Ok(Json(json!({ "session_id": null, "messages": [] })));
+    };
+    let Some((server, password)) = host_settings(&state.config) else {
+        return Ok(Json(json!({
+            "session_id": session_id,
+            "messages": [],
+            "warning": "no OpenCode host configured",
+        })));
+    };
+    let client = opencode_client(&server, password)?;
+    let messages = client
+        .messages(&session_id)
+        .await
+        .ok()
+        .map(|value| transcript(&value))
+        .unwrap_or_default();
+    Ok(Json(
+        json!({ "session_id": session_id, "messages": messages }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct ChatRequest {
+    message: String,
+}
+
+async fn chat(
+    State(state): State<AppState>,
+    Json(request): Json<ChatRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let message = request.message.trim();
+    if message.is_empty() {
+        return Err(ApiError::bad_request("message must not be empty"));
+    }
+    let _guard = state.chat_lock.lock().await;
+
+    let (server, password) = host_settings(&state.config)
+        .ok_or_else(|| ApiError::conflict("no OpenCode host configured; set [opencode].server"))?;
+    let workspaces = state.mcp_workspaces.clone().ok_or_else(|| {
+        ApiError::conflict("MCP is disabled; start the daemon with --mcp-root and --mcp-token")
+    })?;
+    let client = opencode_client(&server, password)?;
+
+    let operator_dir = state.paths.data_dir.join("operator");
+    std::fs::create_dir_all(&operator_dir)
+        .map_err(|error| ApiError::internal(format!("creating operator workspace: {error}")))?;
+
+    let mut session_id = state.store.get_operator_session()?;
+    if let Some(existing) = &session_id {
+        if client.session(existing).await.is_err() {
+            let _ = state.store.clear_operator_session();
+            session_id = None;
+        }
+    }
+    if session_id.is_none() {
+        let body = json!({
+            "title": format!("Kongchi operator — {}", chrono::Utc::now().to_rfc3339()),
+            "agent": "kongchi-operator",
+            "model": parse_model(&state.config.models.operator)?,
+            "location": { "directory": operator_dir.to_string_lossy() },
+        });
+        let created = client
+            .create_session(&body)
+            .await
+            .map_err(|error| ApiError::internal(format!("creating operator session: {error}")))?;
+        let Some(id) = created
+            .get("data")
+            .unwrap_or(&created)
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Err(ApiError::internal(
+                "OpenCode returned no operator session id",
+            ));
+        };
+        state
+            .store
+            .set_operator_session(&id)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        session_id = Some(id);
+    }
+    let session_id = session_id.expect("session id set above");
+
+    let workspace = Workspace::open(&operator_dir)
+        .map_err(|error| ApiError::internal(format!("opening operator workspace: {error}")))?;
+    workspaces.insert(session_id.clone(), workspace).await;
+
+    client
+        .prompt(&session_id, message)
+        .await
+        .map_err(|error| ApiError::internal(format!("operator prompt failed: {error}")))?;
+
+    // Wait for the operator turn to finish. The agent may create runs/tasks
+    // through MCP while it works.
+    for _ in 0..90 {
+        match client.session(&session_id).await {
+            Ok(value) => {
+                let idle = value.pointer("/data/time/idle").and_then(Value::as_i64);
+                let updated = value
+                    .pointer("/data/time/updated")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if idle.is_some_and(|idle| idle >= updated) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+
+    let messages = client
+        .messages(&session_id)
+        .await
+        .map_err(|error| ApiError::internal(format!("reading operator reply: {error}")))?;
+    let reply = last_assistant_text(&messages).unwrap_or_else(|| "(no reply)".to_owned());
+    Ok(Json(json!({
+        "session_id": session_id,
+        "reply": reply,
+        "messages": transcript(&messages),
+    })))
+}
+
+fn opencode_client(server: &str, password: Option<String>) -> Result<OpencodeClient, ApiError> {
+    let url = Url::parse(server)
+        .map_err(|error| ApiError::bad_request(format!("invalid OpenCode server URL: {error}")))?;
+    OpencodeClient::new(&Endpoint::new(url, password))
+        .map_err(|error| ApiError::internal(format!("building OpenCode client: {error}")))
+}
+
+fn transcript(value: &Value) -> Vec<Value> {
+    let Some(messages) = value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .or_else(|| message.get("type").and_then(Value::as_str))
+            .unwrap_or("event");
+        if !matches!(role, "user" | "assistant") {
+            continue;
+        }
+        let text = message
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| {
+                message
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        if let Some(text) = text {
+            let created = message
+                .pointer("/time/created")
+                .and_then(Value::as_i64)
+                .or_else(|| message.get("created").and_then(Value::as_i64))
+                .unwrap_or(-(index as i64));
+            items.push((created, json!({ "role": role, "text": text })));
+        }
+    }
+    items.sort_by_key(|(created, _)| *created);
+    items.into_iter().map(|(_, message)| message).collect()
+}

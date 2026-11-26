@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use kongchi_sandbox::{CgroupLimits, SandboxSizes};
-use kongchi_store::Store;
+use kongchi_store::{NewRun, NewTask, Store};
 use kongchi_tools::Workspace;
 use messaging::Messaging;
 use rmcp::handler::server::wrapper::Parameters;
@@ -73,6 +73,7 @@ pub struct KongchiMcp {
     cgroup_limits: CgroupLimits,
     sandbox_sizes: SandboxSizes,
     messaging: Option<Arc<Messaging>>,
+    store: Option<Arc<Store>>,
 }
 
 impl KongchiMcp {
@@ -86,6 +87,7 @@ impl KongchiMcp {
             cgroup_limits: CgroupLimits::default(),
             sandbox_sizes: SandboxSizes::default(),
             messaging: None,
+            store: None,
         }
     }
 
@@ -99,6 +101,7 @@ impl KongchiMcp {
             cgroup_limits: CgroupLimits::default(),
             sandbox_sizes: SandboxSizes::default(),
             messaging: None,
+            store: None,
         }
     }
 
@@ -113,6 +116,7 @@ impl KongchiMcp {
             cgroup_limits: CgroupLimits::default(),
             sandbox_sizes: SandboxSizes::default(),
             messaging: None,
+            store: None,
         }
     }
 
@@ -149,6 +153,30 @@ impl KongchiMcp {
     pub fn with_messaging(mut self, store: Arc<Store>) -> Self {
         self.messaging = Some(Arc::new(Messaging::new(store)));
         self
+    }
+
+    /// Give the operator bridge access to runs and tasks.
+    pub fn with_store(mut self, store: Arc<Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    fn operator_store(&self, ctx: &RequestContext<RoleServer>) -> Result<Arc<Store>, McpError> {
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| McpError::internal_error("operator store is not configured", None))?;
+        let session = self.session_id(ctx)?;
+        let allowed = store
+            .is_operator_session(&session)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        if !allowed {
+            return Err(McpError::invalid_params(
+                "operator tools are only available to the operator bridge session",
+                None,
+            ));
+        }
+        Ok(store)
     }
 
     fn session_id(&self, ctx: &RequestContext<RoleServer>) -> Result<String, McpError> {
@@ -308,6 +336,78 @@ pub struct RequestRedteamArgs {
     pub focus: String,
     /// Why the request is being made.
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RunCreateArgs {
+    /// Goal for the new run.
+    pub goal: String,
+    /// Absolute path to the git repository.
+    pub repo: String,
+    /// Target branch; defaults to main.
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    /// auto or plan_approval.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// low, medium, or high.
+    #[serde(default)]
+    pub risk: Option<String>,
+    /// Run budget in USD; 0 disables the cap.
+    #[serde(default)]
+    pub budget_usd: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskCreateArgs {
+    /// Run to add the task to.
+    pub run_id: String,
+    /// Task title; this is the implementer's instruction.
+    pub title: String,
+    /// implementer, architect, reviewer, or redteam.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// low, medium, or high.
+    #[serde(default)]
+    pub risk: Option<String>,
+    /// Scheduling priority; higher runs first.
+    #[serde(default)]
+    pub priority: Option<i64>,
+    /// Task budget in USD; 0 disables the cap.
+    #[serde(default)]
+    pub budget_usd: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskListArgs {
+    /// Optional run id; omit to list recent tasks across runs.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Optional state filter.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Maximum results (default 50).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RunGetArgs {
+    pub run_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskUpdateArgs {
+    pub task_id: String,
+    /// draft, ready, blocked, or cancelled.
+    pub state: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LimitArgs {
+    /// Maximum results (default 50).
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 const MAX_SHELL_OUTPUT_BYTES: usize = 100_000;
@@ -596,6 +696,213 @@ impl KongchiMcp {
             .request_redteam(&session_id, &args.focus, args.reason.as_deref())
             .map_err(message_failure)?;
         ok_json(&request)
+    }
+
+    #[tool(description = "List runs. Operator bridge only.")]
+    async fn run_list(
+        &self,
+        Parameters(args): Parameters<LimitArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.operator_store(&ctx)?;
+        let limit = args.limit.unwrap_or(50).min(200);
+        let runs = store
+            .list_runs()
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        ok_json(
+            &json!({ "count": runs.len().min(limit), "runs": runs.into_iter().take(limit).collect::<Vec<_>>() }),
+        )
+    }
+
+    #[tool(description = "Read one run. Operator bridge only.")]
+    async fn run_get(
+        &self,
+        Parameters(args): Parameters<RunGetArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.operator_store(&ctx)?;
+        let run = store
+            .get_run(&args.run_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("run {} not found", args.run_id), None)
+            })?;
+        ok_json(&run)
+    }
+
+    #[tool(
+        description = "Create a run for a git repository. Use for a new human goal after clarifying scope and budget. Operator bridge only."
+    )]
+    async fn run_create(
+        &self,
+        Parameters(args): Parameters<RunCreateArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.operator_store(&ctx)?;
+        let repo = std::path::Path::new(&args.repo)
+            .canonicalize()
+            .map_err(|error| {
+                McpError::invalid_params(format!("repo {}: {error}", args.repo), None)
+            })?;
+        if !repo.join(".git").exists() {
+            return Err(McpError::invalid_params(
+                "repo must be a git repository root",
+                None,
+            ));
+        }
+        let mode = args.mode.unwrap_or_else(|| "auto".into());
+        if !matches!(mode.as_str(), "auto" | "plan_approval") {
+            return Err(McpError::invalid_params(
+                "mode must be auto or plan_approval",
+                None,
+            ));
+        }
+        let risk = args.risk.unwrap_or_else(|| "medium".into());
+        if !matches!(risk.as_str(), "low" | "medium" | "high") {
+            return Err(McpError::invalid_params(
+                "risk must be low, medium, or high",
+                None,
+            ));
+        }
+        let mut input = NewRun::new(args.goal, repo.to_string_lossy());
+        input.mode = mode;
+        input.risk = risk;
+        if let Some(branch) = args.base_branch {
+            input.base_branch = branch;
+        }
+        if let Some(budget) = args.budget_usd {
+            input.budget_usd = budget.max(0.0);
+        }
+        let run = store
+            .create_run(input)
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        ok_json(&run)
+    }
+
+    #[tool(
+        description = "Add a task to a run and mark it ready. Provide a small, file-scoped instruction and a budget. Operator bridge only."
+    )]
+    async fn task_create(
+        &self,
+        Parameters(args): Parameters<TaskCreateArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.operator_store(&ctx)?;
+        store
+            .get_run(&args.run_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("run {} not found", args.run_id), None)
+            })?;
+        let role = args.role.unwrap_or_else(|| "implementer".into());
+        if !matches!(
+            role.as_str(),
+            "implementer" | "architect" | "reviewer" | "redteam"
+        ) {
+            return Err(McpError::invalid_params(
+                "role must be implementer, architect, reviewer, or redteam",
+                None,
+            ));
+        }
+        let task = store
+            .create_task(NewTask {
+                run_id: args.run_id,
+                title: args.title,
+                role,
+                risk: args.risk.unwrap_or_else(|| "medium".into()),
+                priority: args.priority.unwrap_or(50),
+                budget_usd: args.budget_usd.unwrap_or(0.25).max(0.0),
+            })
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        let task = store
+            .update_task_state(&task.id, "ready")
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        ok_json(&task)
+    }
+
+    #[tool(description = "List tasks by run or recent tasks across runs. Operator bridge only.")]
+    async fn task_list(
+        &self,
+        Parameters(args): Parameters<TaskListArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.operator_store(&ctx)?;
+        let limit = args.limit.unwrap_or(50).min(200);
+        let mut tasks = match &args.run_id {
+            Some(run_id) => store
+                .list_tasks(run_id)
+                .map_err(|error| McpError::invalid_params(error.to_string(), None))?,
+            None => store
+                .list_all_tasks(limit.min(200))
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?,
+        };
+        if let Some(state) = &args.state {
+            tasks.retain(|task| &task.state == state);
+        }
+        ok_json(
+            &json!({ "count": tasks.len().min(limit), "tasks": tasks.into_iter().take(limit).collect::<Vec<_>>() }),
+        )
+    }
+
+    #[tool(
+        description = "Set a task to draft, ready, blocked, or cancelled. Use ready to retry. Operator bridge only."
+    )]
+    async fn task_update_state(
+        &self,
+        Parameters(args): Parameters<TaskUpdateArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.operator_store(&ctx)?;
+        if !matches!(
+            args.state.as_str(),
+            "draft" | "ready" | "blocked" | "cancelled"
+        ) {
+            return Err(McpError::invalid_params(
+                "state must be draft, ready, blocked, or cancelled",
+                None,
+            ));
+        }
+        let task = store
+            .update_task_state(&args.task_id, &args.state)
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        ok_json(&task)
+    }
+
+    #[tool(
+        description = "List tasks that need a human: changes requested, blocked, submitted, reviewing, or approved. Includes the latest review."
+    )]
+    async fn review_inbox(
+        &self,
+        Parameters(args): Parameters<LimitArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.operator_store(&ctx)?;
+        let limit = args.limit.unwrap_or(50).min(200);
+        let tasks = store
+            .list_all_tasks(200)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let needs_human = [
+            "changes_requested",
+            "blocked",
+            "submitted",
+            "reviewing",
+            "approved",
+        ];
+        let mut items = Vec::new();
+        for task in tasks {
+            if !needs_human.contains(&task.state.as_str()) {
+                continue;
+            }
+            let latest = store
+                .list_reviews(&task.id)
+                .ok()
+                .and_then(|reviews| reviews.into_iter().last());
+            items.push(json!({ "task": task, "latest_review": latest }));
+            if items.len() >= limit {
+                break;
+            }
+        }
+        ok_json(&json!({ "count": items.len(), "items": items }))
     }
 }
 

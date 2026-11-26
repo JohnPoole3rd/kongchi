@@ -343,6 +343,23 @@ struct BrokerInner {
     client: reqwest::Client,
 }
 
+/// Read a broker JSON file, decrypting it when a key file is configured.
+pub(crate) fn read_broker_json(path: &Path, key_file: Option<&Path>) -> anyhow::Result<Value> {
+    let key = key_file.map(load_key).transpose()?;
+    read_secret_json(path, key.as_ref())
+}
+
+/// Write a broker JSON file atomically with `0600` permissions, encrypting it
+/// when a key file is configured.
+pub(crate) fn write_broker_json(
+    path: &Path,
+    key_file: Option<&Path>,
+    value: &Value,
+) -> anyhow::Result<()> {
+    let key = key_file.map(load_key).transpose()?;
+    write_secret_json(path, value, key.as_ref())
+}
+
 /// Encrypt a broker JSON file with a 32-byte key file. The output is mode 0600.
 pub fn encrypt_file(source: &Path, key_path: &Path, output: &Path) -> anyhow::Result<()> {
     let key = load_key(key_path)?;
