@@ -1050,7 +1050,16 @@ async fn dispatch_inner(
         .store
         .get_run(&task.run_id)?
         .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
-    let worktree = ensure_task_worktree(state, &task, &run).await?;
+    // Worktree creation moves the task to `assigned`. If a later step fails,
+    // put it back so the scheduler can retry instead of stranding it.
+    let original_state = task.state.clone();
+    let worktree = match ensure_task_worktree(state, &task, &run).await {
+        Ok(worktree) => worktree,
+        Err(error) => {
+            restore_task_state(state, &task, &original_state);
+            return Err(error);
+        }
+    };
 
     let url = Url::parse(&options.server)
         .map_err(|error| ApiError::bad_request(format!("invalid server URL: {error}")))?;
@@ -1081,13 +1090,21 @@ async fn dispatch_inner(
         }
     });
     if let Some(model) = &model {
-        body["model"] = parse_model(model)?;
+        match parse_model(model) {
+            Ok(parsed) => body["model"] = parsed,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&empty_dir);
+                restore_task_state(state, &task, &original_state);
+                return Err(error);
+            }
+        }
     }
 
     let created = match client.create_session(&body).await {
         Ok(created) => created,
         Err(error) => {
             let _ = std::fs::remove_dir_all(&empty_dir);
+            restore_task_state(state, &task, &original_state);
             return Err(ApiError::internal(format!(
                 "creating agent session: {error}"
             )));
@@ -1095,11 +1112,18 @@ async fn dispatch_inner(
     };
     let Some(session_id) = extract_session_id(&created) else {
         let _ = std::fs::remove_dir_all(&empty_dir);
+        restore_task_state(state, &task, &original_state);
         return Err(ApiError::internal("OpenCode returned no session id"));
     };
 
-    let workspace = Workspace::open(&worktree.path)
-        .map_err(|error| ApiError::internal(format!("opening worktree: {error}")))?;
+    let workspace = match Workspace::open(&worktree.path) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&empty_dir);
+            restore_task_state(state, &task, &original_state);
+            return Err(ApiError::internal(format!("opening worktree: {error}")));
+        }
+    };
     workspaces.insert(session_id.clone(), workspace).await;
 
     let prompt = options.prompt.unwrap_or_else(|| {
@@ -1114,12 +1138,23 @@ async fn dispatch_inner(
         workspaces.remove(&session_id).await;
         let _ = client.delete_session(&session_id).await;
         let _ = std::fs::remove_dir_all(&empty_dir);
+        restore_task_state(state, &task, &original_state);
         return Err(ApiError::internal(format!("prompting agent: {error}")));
     }
 
-    state
-        .store
-        .create_agent_session(&task.id, &agent, &session_id, Some(&options.server))?;
+    if let Err(error) =
+        state
+            .store
+            .create_agent_session(&task.id, &agent, &session_id, Some(&options.server))
+    {
+        workspaces.remove(&session_id).await;
+        let _ = client.delete_session(&session_id).await;
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        restore_task_state(state, &task, &original_state);
+        return Err(ApiError::internal(format!(
+            "recording agent session: {error}"
+        )));
+    }
     let task = state.store.update_task_state(&task.id, "running")?;
 
     let monitor = ImplementerMonitor {
@@ -1143,6 +1178,17 @@ async fn dispatch_inner(
         agent,
         model,
     })
+}
+
+fn restore_task_state(state: &AppState, task: &Task, original: &str) {
+    if let Err(error) = state.store.update_task_state(&task.id, original) {
+        tracing::warn!(
+            task = %task.id,
+            state = original,
+            error = %error,
+            "restoring task state after dispatch failure"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1640,6 +1686,18 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         if run.budget_usd > 0.0 && run.spent_usd >= run.budget_usd {
             tracing::warn!(run = %run.id, spent = run.spent_usd, budget = run.budget_usd, "run budget exhausted");
             continue;
+        }
+
+        // A crash or a failed dispatch can leave a task in `assigned` with no
+        // live agent. Put it back in the queue instead of stranding it.
+        for task in state.store.list_tasks_by_state(&run.id, "assigned")? {
+            if !state
+                .store
+                .has_active_agent(&task.id, "kongchi-implementer")?
+            {
+                tracing::warn!(task = %task.id, "recovering stranded assigned task");
+                let _ = state.store.update_task_state(&task.id, "ready");
+            }
         }
 
         if let Some((server, password)) = &host {

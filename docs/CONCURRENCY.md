@@ -18,6 +18,27 @@ Each task was synthetic: append one numbered line to `README.md`, then (for
 the sustained run) run `sleep 100` through `kongchi_shell_run`. No game code
 was changed and nothing was merged.
 
+## After parallel dispatch
+
+The scheduler now dispatches up to `max_concurrent` ready tasks at once. A fresh
+60-task burst (60 drafts flipped to `ready` in one batch) produced:
+
+| Metric | Value |
+| --- | --- |
+| Tasks | 60 |
+| Peak concurrent agents | **59** |
+| All submitted | 105 s |
+| Model spend | $0.142 |
+| Dispatch failures | 0 |
+
+The first attempt at this burst exposed two bugs, both fixed:
+
+- the OpenCode client's 10 s timeout tripped while 60 prompts started at once;
+  `create_session`/`prompt` now allow 60/120 s
+- a failed dispatch left the task in `assigned` with no retry; failures now
+  restore the previous task state, and the scheduler requeues any `assigned`
+  task with no live implementer
+
 ## Results
 
 ### Short tasks (append a README line only)
@@ -79,9 +100,9 @@ Total spend for pilot + both runs: about **$0.16** for 122 sessions.
 
 - 60 concurrent agent sessions work on one host with ample headroom.
 - The scheduler enforces `max_concurrent` exactly.
-- For short tasks the practical concurrency is limited by the sequential
-  dispatch ramp, not by the session limit. Real coding tasks last minutes, so
-  30–60 overlap naturally; dispatch is now parallel to remove that ramp.
+- With parallel dispatch, a 60-task burst reaches 59/60 concurrent immediately;
+  the session limit is now the practical bound. The earlier sequential numbers
+  remain the baseline.
 - The broker handled the concurrent request burst without errors.
 - The default remains 8; raise `max_concurrent` per host after measuring that
   host, keeping task and run budgets in place.

@@ -69,8 +69,15 @@ impl OpencodeClient {
 
     pub async fn create_session(&self, body: &Value) -> Result<Value, ClientError> {
         let url = self.base.join("/api/session")?;
-        self.send_json(self.with_auth(self.http.post(url).json(body)))
-            .await
+        self.send_json(
+            self.with_auth(
+                self.http
+                    .post(url)
+                    .json(body)
+                    .timeout(Duration::from_secs(60)),
+            ),
+        )
+        .await
     }
 
     pub async fn prompt(&self, session_id: &str, text: &str) -> Result<Value, ClientError> {
@@ -81,7 +88,10 @@ impl OpencodeClient {
             self.with_auth(
                 self.http
                     .post(url)
-                    .json(&serde_json::json!({ "text": text, "delivery": "queue" })),
+                    .json(&serde_json::json!({ "text": text, "delivery": "queue" }))
+                    // A burst of fresh sessions can take longer than the
+                    // client's default timeout before the host acknowledges.
+                    .timeout(Duration::from_secs(120)),
             ),
         )
         .await
