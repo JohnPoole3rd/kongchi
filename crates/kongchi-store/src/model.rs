@@ -146,6 +146,39 @@ pub struct AgentMessage {
     pub body: String,
     pub created_at: String,
     pub read_at: Option<String>,
+    /// True when the sender is the repository operator rather than a task.
+    #[serde(default)]
+    pub from_operator: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatorMessage {
+    pub id: String,
+    pub repo: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub session_id: String,
+    pub kind: String,
+    pub body: String,
+    pub data: Option<serde_json::Value>,
+    pub default_action: Option<String>,
+    pub created_at: String,
+    pub read_at: Option<String>,
+    pub reply: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewOperatorMessage {
+    pub repo: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub session_id: String,
+    pub kind: String,
+    pub body: String,
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+    #[serde(default)]
+    pub default_action: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

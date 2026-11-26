@@ -1618,9 +1618,28 @@ async fn chat(
     }
     let repo = validate_repo(raw_repo)?;
     let repo_key = repo.to_string_lossy().to_string();
+    let (session_id, reply, messages) =
+        run_operator_turn(&state, &repo, message, &request.images).await?;
+    Ok(Json(json!({
+        "repo": repo_key,
+        "session_id": session_id,
+        "reply": reply,
+        "messages": messages,
+    })))
+}
+
+/// Send one operator turn, creating the per-repo session if necessary.
+/// Used by both the chat endpoint and the background operator waker.
+pub(super) async fn run_operator_turn(
+    state: &AppState,
+    repo: &Path,
+    message: &str,
+    images: &[String],
+) -> Result<(String, String, Vec<Value>), ApiError> {
+    let repo_key = repo.to_string_lossy().to_string();
     let _guard = state.chat_lock.lock().await;
 
-    let (server, password) = host_settings(&state)
+    let (server, password) = host_settings(state)
         .ok_or_else(|| ApiError::conflict("the managed OpenCode host is not ready"))?;
     let workspaces = state
         .mcp_workspaces
@@ -1628,11 +1647,11 @@ async fn chat(
         .ok_or_else(|| ApiError::conflict("MCP is not available in this daemon"))?;
     let client = opencode_client(&server, password)?;
 
-    if let Some(warning) = operator_provider_warning(&state) {
+    if let Some(warning) = operator_provider_warning(state) {
         return Err(ApiError::conflict(warning));
     }
 
-    let operator_dir = operator_workspace(&state, &repo);
+    let operator_dir = operator_workspace(state, repo);
     std::fs::create_dir_all(&operator_dir)
         .map_err(|error| ApiError::internal(format!("creating operator workspace: {error}")))?;
     #[cfg(unix)]
@@ -1696,7 +1715,7 @@ async fn chat(
 
     let scoped = format!("Repository scope: {repo_key}\n\n{message}");
     if let Err(error) = client
-        .prompt_with_images(&session_id, &scoped, &request.images)
+        .prompt_with_images(&session_id, &scoped, images)
         .await
     {
         // A daemon or managed-host restart can leave the browser with a stale
@@ -1737,12 +1756,7 @@ async fn chat(
         return Err(ApiError::conflict(error));
     }
     let reply = last_assistant_text(&messages).unwrap_or_else(|| "(no reply)".to_owned());
-    Ok(Json(json!({
-        "repo": repo_key,
-        "session_id": session_id,
-        "reply": reply,
-        "messages": transcript(&messages),
-    })))
+    Ok((session_id, reply, transcript(&messages)))
 }
 
 fn operator_provider_warning(state: &AppState) -> Option<String> {

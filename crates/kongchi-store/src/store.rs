@@ -8,7 +8,8 @@ use uuid::Uuid;
 use crate::error::{Result, StoreError};
 use crate::model::{
     AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence, NewAgentMessage,
-    NewEvidence, NewReview, NewRun, NewTask, RepoEntry, Review, Run, Task, Worktree,
+    NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask, OperatorMessage, RepoEntry,
+    Review, Run, Task, Worktree,
 };
 
 const SCHEMA: &str = r#"
@@ -128,11 +129,30 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     kind TEXT NOT NULL,
     body TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    read_at TEXT
+    read_at TEXT,
+    from_operator INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS agent_messages_inbox_idx
     ON agent_messages(to_task_id, read_at, created_at);
+
+CREATE TABLE IF NOT EXISTS operator_messages (
+    id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    data TEXT,
+    default_action TEXT,
+    created_at TEXT NOT NULL,
+    read_at TEXT,
+    reply TEXT
+);
+
+CREATE INDEX IF NOT EXISTS operator_messages_repo_idx
+    ON operator_messages(repo, read_at, created_at);
 
 CREATE TABLE IF NOT EXISTS broker_leases (
     id TEXT PRIMARY KEY,
@@ -218,6 +238,12 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         ensure_column(&conn, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
         ensure_column(&conn, "runs", "plan_approved_at", "TEXT")?;
+        ensure_column(
+            &conn,
+            "agent_messages",
+            "from_operator",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Ok(())
     }
 
@@ -576,7 +602,7 @@ impl Store {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT id, run_id, from_task_id, from_session_id, to_task_id, kind, body,
-                    created_at, read_at
+                    created_at, read_at, from_operator
              FROM agent_messages WHERE id = ?1",
             params![id],
             map_message,
@@ -595,13 +621,13 @@ impl Store {
         let conn = self.lock()?;
         let sql = if unread_only {
             "SELECT id, run_id, from_task_id, from_session_id, to_task_id, kind, body,
-                    created_at, read_at
+                    created_at, read_at, from_operator
              FROM agent_messages
              WHERE to_task_id = ?1 AND read_at IS NULL
              ORDER BY created_at ASC, id ASC LIMIT ?2"
         } else {
             "SELECT id, run_id, from_task_id, from_session_id, to_task_id, kind, body,
-                    created_at, read_at
+                    created_at, read_at, from_operator
              FROM agent_messages
              WHERE to_task_id = ?1
              ORDER BY created_at ASC, id ASC LIMIT ?2"
@@ -618,13 +644,167 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT id, run_id, from_task_id, from_session_id, to_task_id, kind, body,
-                    created_at, read_at
+                    created_at, read_at, from_operator
              FROM agent_messages
              ORDER BY created_at DESC, id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit], map_message)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    pub fn create_operator_message(&self, input: NewOperatorMessage) -> Result<OperatorMessage> {
+        let id = format!("op_{}", Uuid::new_v4().simple());
+        let data = input.data.as_ref().map(serde_json::to_string).transpose()?;
+        let now = now();
+        {
+            let conn = self.lock()?;
+            conn.execute(
+                "INSERT INTO operator_messages
+                 (id, repo, run_id, task_id, session_id, kind, body, data, default_action, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    id,
+                    input.repo,
+                    input.run_id,
+                    input.task_id,
+                    input.session_id,
+                    input.kind,
+                    input.body,
+                    data,
+                    input.default_action,
+                    now,
+                ],
+            )?;
+        }
+        self.get_operator_message(&id)?
+            .ok_or_else(|| StoreError::NotFound(format!("operator message {id}")))
+    }
+
+    pub fn get_operator_message(&self, id: &str) -> Result<Option<OperatorMessage>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, repo, run_id, task_id, session_id, kind, body, data,
+                    default_action, created_at, read_at, reply
+             FROM operator_messages WHERE id = ?1",
+            params![id],
+            map_operator_message,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_operator_messages(
+        &self,
+        repo: &str,
+        unread_only: bool,
+        limit: usize,
+    ) -> Result<Vec<OperatorMessage>> {
+        let limit = limit.clamp(1, 200) as i64;
+        let conn = self.lock()?;
+        let sql = if unread_only {
+            "SELECT id, repo, run_id, task_id, session_id, kind, body, data,
+                    default_action, created_at, read_at, reply
+             FROM operator_messages
+             WHERE repo = ?1 AND read_at IS NULL
+             ORDER BY created_at ASC, id ASC LIMIT ?2"
+        } else {
+            "SELECT id, repo, run_id, task_id, session_id, kind, body, data,
+                    default_action, created_at, read_at, reply
+             FROM operator_messages
+             WHERE repo = ?1
+             ORDER BY created_at DESC, id DESC LIMIT ?2"
+        };
+        let mut statement = conn.prepare(sql)?;
+        let rows = statement.query_map(params![repo, limit], map_operator_message)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_unread_operator_messages(&self, limit: usize) -> Result<Vec<OperatorMessage>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, repo, run_id, task_id, session_id, kind, body, data,
+                    default_action, created_at, read_at, reply
+             FROM operator_messages
+             WHERE read_at IS NULL
+             ORDER BY created_at ASC, id ASC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit], map_operator_message)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn mark_operator_message_read(&self, id: &str, repo: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE operator_messages SET read_at = ?1
+             WHERE id = ?2 AND repo = ?3 AND read_at IS NULL",
+            params![now(), id, repo],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn mark_operator_message_unread(&self, id: &str, repo: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE operator_messages SET read_at = NULL WHERE id = ?1 AND repo = ?2",
+            params![id, repo],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_operator_message_reply(&self, id: &str, reply: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE operator_messages SET reply = ?1 WHERE id = ?2",
+            params![reply, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_operator_message_count(&self, task_id: &str, since: &str) -> Result<i64> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM operator_messages WHERE task_id = ?1 AND created_at >= ?2",
+            params![task_id, since],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+    }
+
+    pub fn create_operator_agent_message(
+        &self,
+        to_task_id: &str,
+        repo: &str,
+        kind: &str,
+        body: &str,
+    ) -> Result<AgentMessage> {
+        let task = self
+            .get_task(to_task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {to_task_id}")))?;
+        let run = self
+            .get_run(&task.run_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("run {}", task.run_id)))?;
+        if run.repo != repo {
+            return Err(StoreError::Conflict(
+                "operator message target belongs to another repository".into(),
+            ));
+        }
+        let id = format!("msg_{}", Uuid::new_v4().simple());
+        let now = now();
+        {
+            let conn = self.lock()?;
+            conn.execute(
+                "INSERT INTO agent_messages
+                 (id, run_id, from_task_id, from_session_id, to_task_id, kind, body, created_at, from_operator)
+                 VALUES (?1, ?2, ?3, 'operator', ?4, ?5, ?6, ?7, 1)",
+                params![id, task.run_id, to_task_id, to_task_id, kind, body, now],
+            )?;
+        }
+        self.get_agent_message(&id)?
+            .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
     }
 
     /// Mark a message read only when the task is the intended recipient.
@@ -1195,6 +1375,25 @@ fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessage> {
         body: row.get(6)?,
         created_at: row.get(7)?,
         read_at: row.get(8)?,
+        from_operator: row.get::<_, i64>(9)? != 0,
+    })
+}
+
+fn map_operator_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperatorMessage> {
+    let data: Option<String> = row.get(7)?;
+    Ok(OperatorMessage {
+        id: row.get(0)?,
+        repo: row.get(1)?,
+        run_id: row.get(2)?,
+        task_id: row.get(3)?,
+        session_id: row.get(4)?,
+        kind: row.get(5)?,
+        body: row.get(6)?,
+        data: data.and_then(|value| serde_json::from_str(&value).ok()),
+        default_action: row.get(8)?,
+        created_at: row.get(9)?,
+        read_at: row.get(10)?,
+        reply: row.get(11)?,
     })
 }
 
@@ -1425,6 +1624,65 @@ mod tests {
         assert_eq!(approved.state, "running");
         assert!(approved.plan_approved_at.is_some());
         assert_eq!(store.ready_tasks(&run.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn operator_messages_are_persisted_and_routable() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("operator test", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "escalate".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let message = store
+            .create_operator_message(NewOperatorMessage {
+                repo: "/repo".into(),
+                run_id: run.id.clone(),
+                task_id: task.id.clone(),
+                session_id: "ses_task".into(),
+                kind: "escalation".into(),
+                body: "conflict in game.js".into(),
+                data: Some(serde_json::json!({ "files": ["src/game.js"] })),
+                default_action: Some("block".into()),
+            })
+            .unwrap();
+        assert_eq!(store.list_unread_operator_messages(10).unwrap().len(), 1);
+        assert!(store
+            .mark_operator_message_read(&message.id, "/repo")
+            .unwrap());
+        assert!(store.list_unread_operator_messages(10).unwrap().is_empty());
+        assert!(store
+            .mark_operator_message_unread(&message.id, "/repo")
+            .unwrap());
+        store
+            .set_operator_message_reply(&message.id, "creating a follow-up task")
+            .unwrap();
+        let stored = store.get_operator_message(&message.id).unwrap().unwrap();
+        assert_eq!(stored.reply.as_deref(), Some("creating a follow-up task"));
+        assert_eq!(stored.data.unwrap()["files"][0], "src/game.js");
+
+        let to_agent = store
+            .create_operator_agent_message(&task.id, "/repo", "note", "use the smaller fix")
+            .unwrap();
+        assert!(to_agent.from_operator);
+        assert_eq!(
+            store
+                .list_agent_messages(&task.id, false, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .create_operator_agent_message(&task.id, "/other", "note", "wrong repo")
+            .is_err());
     }
 
     #[test]

@@ -287,12 +287,12 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "kongchi-architect",
             "Kongchi architect: read-only planning and task decomposition",
-            "You are Kongchi's architect. You can read the task workspace but must not edit files or run shell commands. Produce a compact, testable plan and use the Kongchi MCP tools for all reads.",
+            "You are Kongchi's architect. You can read the task workspace but must not edit files or run shell commands. Produce a compact, testable plan and use the Kongchi MCP tools for all reads. Send the plan handoff to the operator with operator_message, including proposed follow-up tasks in structured data.",
         ),
         (
             "kongchi-implementer",
             "Kongchi implementer: edits one task worktree through MCP file and shell tools",
-            "You are Kongchi's implementation worker. Use the Kongchi MCP file tools for reads and edits, and kongchi_shell_run for commands. Stay inside the task scope. Never use native shell, edit, read, or execute tools. Submit when the change and tests are complete. If a screenshot or diagram clarifies the result, attach it with task_attach_image using a workspace path.",
+            "You are Kongchi's implementation worker. Use the Kongchi MCP file tools for reads and edits, and kongchi_shell_run for commands. Stay inside the task scope. Never use native shell, edit, read, or execute tools. Submit when the change and tests are complete. If a screenshot or diagram clarifies the result, attach it with task_attach_image using a workspace path. If a decision, conflict resolution, or follow-up task is needed, send a structured operator_message instead of guessing.",
         ),
         (
             "kongchi-redteam",
@@ -302,12 +302,12 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "kongchi-reviewer",
             "Kongchi reviewer: blind, SHA-bound review",
-            "You are Kongchi's reviewer. Read the review packet and diff, then submit findings with severity, file, line, and rationale. Do not contact the author during blind review. Do not edit files.",
+            "You are Kongchi's reviewer. Read the review packet and diff, then submit findings with severity, file, line, and rationale. Do not contact the author during blind review. Do not edit files. If a decision or follow-up task is needed, send a structured operator_message.",
         ),
         (
             "kongchi-operator",
             "Kongchi operator bridge: one repo-scoped operator per repository",
-            "You are Kongchi's operator bridge for exactly one repository. Call operator_context first when you need to confirm which repo you own. Every operator tool is scoped to that repository: run_list, run_get, run_create, task_list, task_create, task_update_state, and review_inbox cannot see or change other repositories. You do not edit code. Clarify the goal, then create small, file-scoped tasks with budgets; prefer several independent tasks over one vague task. Tell the human what you created, what is running, and what needs approval. Ask a short question when scope or budget is ambiguous. Keep replies compact and operational.",
+            "You are Kongchi's operator bridge for exactly one repository. Call operator_context first when you need to confirm which repo you own. Every operator tool is scoped to that repository: operator_inbox, operator_ack, agent_message, run_list, run_get, run_create, task_list, task_create, task_update_state, and review_inbox cannot see or change other repositories. You do not edit code. Clarify the goal, then create small, file-scoped tasks with budgets; prefer several independent tasks over one vague task. Tell the human what you created, what is running, and what needs approval. Ask a short question when scope or budget is ambiguous. Keep replies compact and operational.",
         ),
     ]
 }

@@ -64,7 +64,9 @@ operator session and history.
 
 The operator has a restricted MCP toolset, scoped to its repository:
 
-- `operator_context` — confirm the bound repository and its counts
+- `operator_context` — confirm the bound repository and counts
+- `operator_inbox` / `operator_ack` — read and acknowledge agent messages
+- `agent_message` — message a task agent
 - `run_list`, `run_get`, `run_create`
 - `task_list`, `task_create`, `task_update_state`
 - `review_inbox`
@@ -81,6 +83,21 @@ token, so chat works without `--mcp-root`/`--mcp-token`. External hosts can be
 given a fixed token with `--mcp-token` and regenerated with
 `kongchi host config ... --model-operator <model>`. If no host is running, the
 chat panel reports it instead of failing silently.
+
+## Active delegation
+
+Task agents can send structured messages to the repository operator with
+`operator_message` (`report`, `question`, `escalation`, `handoff`, or `note`).
+The message can include a JSON `data` payload and an advisory
+`default_action`. Messages are stored in `operator_messages`; a background
+waker starts the operator turn for the affected repository, then the operator
+reads/acks messages and can create or adjust follow-up tasks. Agent messages
+are rate-limited to 20 per task per hour.
+
+The operator can message a task agent with `agent_message`. Agent-to-operator
+messages are durable and persisted with the operator reply. Timed automatic
+execution of `default_action` is not enabled; it is recorded and passed to the
+operator as guidance.
 
 ## Managed OpenCode host
 

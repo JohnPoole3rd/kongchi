@@ -80,7 +80,7 @@ curl -s -X POST http://127.0.0.1:8787/api/v1/mcp/sessions \
 
 The server exposes `file_read`, `file_list`, `file_write`, `file_delete`, `file_move`, `file_chmod`, `glob`, and `grep`, all scoped with `openat2` and symlink/traversal rejection, plus `shell_run`, which executes a command inside the task sandbox and returns exit code, stdout, stderr, timeout state, and sandbox attestation.
 
-Agents can attach workspace images to their task with `task_attach_image`; the inbox displays them with the task. Agents can also message each other across tasks in the same run with `agent_whoami`, `message_send`, `message_inbox`, and `message_ack`. Messages are stored in SQLite, bound to the sender's session and task, rejected across runs, and injected into the recipient's next implementer or reviewer prompt. Registering a session can bind it to a task for messaging:
+Agents can attach workspace images to their task with `task_attach_image`; the inbox displays them with the task. Agents can also message each other across tasks in the same run with `agent_whoami`, `message_send`, `message_inbox`, and `message_ack`, and send structured reports/escalations to the repository operator with `operator_message`. The operator can reply or message agents with `agent_message`. Messages are stored in SQLite, bound to the sender's session and task, rejected across runs, and injected into the recipient's next implementer or reviewer prompt. Registering a session can bind it to a task for messaging:
 
 ```sh
 curl -s -X POST http://127.0.0.1:8787/api/v1/mcp/sessions \

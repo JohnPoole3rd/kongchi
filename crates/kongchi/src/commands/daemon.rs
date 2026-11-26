@@ -164,6 +164,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
 
     recover_sessions(state.clone()).await;
     spawn_scheduler(state.clone());
+    spawn_operator_waker(state.clone());
 
     // Stop the host before asking the HTTP server to drain: the host keeps an
     // MCP connection open, and graceful shutdown would otherwise wait forever.
@@ -1765,6 +1766,75 @@ fn finish_interrupted(state: &AppState, session: &AgentSession) {
     let _ = state
         .store
         .finish_agent_session(&session.session_id, "interrupted");
+}
+
+fn spawn_operator_waker(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let messages = match state.store.list_unread_operator_messages(20) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    tracing::warn!(error = %error, "reading operator messages");
+                    continue;
+                }
+            };
+            for message in messages {
+                if !state
+                    .store
+                    .mark_operator_message_read(&message.id, &message.repo)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let data = message
+                    .data
+                    .as_ref()
+                    .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".into()))
+                    .unwrap_or_else(|| "null".into());
+                let prompt = format!(
+                    "Operator message {} from task {} (run {}).\n\nKind: {}\nBody:\n{}\n\nData: {}\nDefault action if no reply: {}\n\nReview operator_inbox for this repository, acknowledge messages with operator_ack, and create or adjust follow-up tasks as needed. Act on the message; do not just describe it.",
+                    message.id,
+                    message.task_id,
+                    message.run_id,
+                    message.kind,
+                    message.body,
+                    data,
+                    message.default_action.as_deref().unwrap_or("none"),
+                );
+                match web::run_operator_turn(
+                    &state,
+                    std::path::Path::new(&message.repo),
+                    &prompt,
+                    &[],
+                )
+                .await
+                {
+                    Ok((_session_id, reply, _messages)) => {
+                        let _ = state.store.set_operator_message_reply(&message.id, &reply);
+                        tracing::info!(
+                            message = %message.id,
+                            task = %message.task_id,
+                            repo = %message.repo,
+                            "operator handled agent message"
+                        );
+                    }
+                    Err(error) => {
+                        let _ = state
+                            .store
+                            .mark_operator_message_unread(&message.id, &message.repo);
+                        tracing::warn!(
+                            message = %message.id,
+                            repo = %message.repo,
+                            error = %error.message,
+                            "operator wake-up failed"
+                        );
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn spawn_scheduler(state: AppState) {

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+chrono.workspace = true
 kongchi-store = { path = "../kongchi-store" }
 kongchi-tools = { path = "../kongchi-tools" }
 kongchi-sandbox = { path = "../kongchi-sandbox" }

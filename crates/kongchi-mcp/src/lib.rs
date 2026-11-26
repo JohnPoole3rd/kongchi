@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kongchi_sandbox::{CgroupLimits, SandboxSizes};
-use kongchi_store::{NewRun, NewTask, Store};
+use kongchi_store::{NewOperatorMessage, NewRun, NewTask, Store};
 use kongchi_tools::Workspace;
 use messaging::Messaging;
 use rmcp::handler::server::wrapper::Parameters;
@@ -23,7 +23,7 @@ use rmcp::{
     tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 /// Stable MCP server name used by OpenCode (`<server>_<tool>`).
@@ -350,6 +350,43 @@ pub struct TaskAttachImageArgs {
     /// Optional display name; defaults to the file name.
     #[serde(default)]
     pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OperatorMessageArgs {
+    /// report, question, escalation, handoff, or note.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Human-readable summary.
+    pub body: String,
+    /// Optional structured payload (files, tests, deviations, proposed tasks).
+    #[serde(default)]
+    pub data: Option<Value>,
+    /// Suggested action if the operator does not respond in time.
+    #[serde(default)]
+    pub default_action: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OperatorInboxArgs {
+    #[serde(default)]
+    pub unread_only: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OperatorAckArgs {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentMessageArgs {
+    /// Target task id in the operator's repository.
+    pub task_id: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub body: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -749,6 +786,78 @@ impl KongchiMcp {
     }
 
     #[tool(
+        description = "Send a structured report, question, escalation, or handoff to the repository operator. Use this instead of guessing when a decision or follow-up task is needed."
+    )]
+    async fn operator_message(
+        &self,
+        Parameters(args): Parameters<OperatorMessageArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| McpError::internal_error("task store is not configured", None))?;
+        let session_id = self.session_id(&ctx)?;
+        let session = store
+            .find_agent_session(&session_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params("this session is not registered to a task", None)
+            })?;
+        let task = store
+            .get_task(&session.task_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| McpError::invalid_params("task not found", None))?;
+        let run = store
+            .get_run(&task.run_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| McpError::invalid_params("run not found", None))?;
+        let body = args.body.trim();
+        if body.is_empty() {
+            return Err(McpError::invalid_params(
+                "message body must not be empty",
+                None,
+            ));
+        }
+        let kind = args.kind.unwrap_or_else(|| "report".into());
+        if !matches!(
+            kind.as_str(),
+            "report" | "question" | "escalation" | "handoff" | "note"
+        ) {
+            return Err(McpError::invalid_params(
+                "kind must be report, question, escalation, handoff, or note",
+                None,
+            ));
+        }
+        let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let recent = store
+            .recent_operator_message_count(&task.id, &since)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        if recent >= 20 {
+            return Err(McpError::invalid_params(
+                "operator message rate limit reached for this task (20/hour)",
+                None,
+            ));
+        }
+        let message = store
+            .create_operator_message(NewOperatorMessage {
+                repo: run.repo.clone(),
+                run_id: run.id.clone(),
+                task_id: task.id.clone(),
+                session_id: session_id.clone(),
+                kind,
+                body: body.to_owned(),
+                data: args.data,
+                default_action: args.default_action,
+            })
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        ok_json(&json!({
+            "message": message,
+            "note": "The operator will be woken for this repository.",
+        }))
+    }
+
+    #[tool(
         description = "Attach a workspace image to the calling task so humans and reviewers can see it. Use for screenshots, diagrams, or visual clarification."
     )]
     async fn task_attach_image(
@@ -852,11 +961,80 @@ impl KongchiMcp {
             .iter()
             .filter(|task| run_ids.contains(task.run_id.as_str()))
             .count();
+        let unread = store
+            .list_operator_messages(&repo, true, 200)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .len();
         ok_json(&json!({
             "repo": repo,
             "run_count": runs.len(),
             "task_count": task_count,
+            "unread_operator_messages": unread,
         }))
+    }
+
+    #[tool(description = "List messages sent to this repository operator. Operator bridge only.")]
+    async fn operator_inbox(
+        &self,
+        Parameters(args): Parameters<OperatorInboxArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let messages = store
+            .list_operator_messages(&repo, args.unread_only, args.limit.unwrap_or(50))
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .into_iter()
+            .map(|message| {
+                let task = store.get_task(&message.task_id).ok().flatten();
+                json!({
+                    "message": message,
+                    "task": task,
+                })
+            })
+            .collect::<Vec<_>>();
+        ok_json(&json!({ "count": messages.len(), "messages": messages }))
+    }
+
+    #[tool(description = "Acknowledge a repository operator message. Operator bridge only.")]
+    async fn operator_ack(
+        &self,
+        Parameters(args): Parameters<OperatorAckArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let changed = store
+            .mark_operator_message_read(&args.id, &repo)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        if !changed {
+            return Err(McpError::invalid_params(
+                "message not found or already acknowledged",
+                None,
+            ));
+        }
+        ok_json(&json!({ "acknowledged": args.id }))
+    }
+
+    #[tool(
+        description = "Send a message or delegation to a task agent in this operator's repository. Operator bridge only."
+    )]
+    async fn agent_message(
+        &self,
+        Parameters(args): Parameters<AgentMessageArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let body = args.body.trim();
+        if body.is_empty() {
+            return Err(McpError::invalid_params(
+                "message body must not be empty",
+                None,
+            ));
+        }
+        let kind = args.kind.unwrap_or_else(|| "note".into());
+        let message = store
+            .create_operator_agent_message(&args.task_id, &repo, &kind, body)
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        ok_json(&json!({ "message": message }))
     }
 
     #[tool(description = "List runs. Operator bridge only.")]
