@@ -1,20 +1,24 @@
 const TABS = ["overview", "inbox", "agents", "usage", "operator", "settings"];
 const SETTINGS_TABS = [
-  ["global", "Global"],
+  ["general", "General"],
+  ["models", "Models"],
   ["providers", "Providers & keys"],
-  ["hosts", "Broker hosts"],
-  ["repo", "Repo settings"],
+  ["clients", "Broker clients"],
+  ["repo", "Repository"],
+  ["advanced", "Advanced"],
 ];
 
 const initialHash = location.hash.replace("#", "");
-const [initialTab, initialSettings] = initialHash.split("/");
+const [initialTab, initialSettingsRaw] = initialHash.split("/");
+const normalizeSettingsTab = (id) => (id === "global" ? "general" : id === "hosts" ? "clients" : id);
+const initialSettings = normalizeSettingsTab(initialSettingsRaw);
 const state = {
   tab: TABS.includes(initialTab) ? initialTab : "overview",
   repo: new URLSearchParams(location.search).get("repo") || "",
   repos: [],
   overview: null,
   autoMerge: true,
-  settingsTab: SETTINGS_TABS.some(([id]) => id === initialSettings) ? initialSettings : "global",
+  settingsTab: SETTINGS_TABS.some(([id]) => id === initialSettings) ? initialSettings : "general",
   chatBusy: false,
   actionBusy: false,
   loading: true,
@@ -160,7 +164,8 @@ window.addEventListener("hashchange", () => {
   const [next, sub] = location.hash.replace("#", "").split("/");
   if (!TABS.includes(next)) return;
   state.tab = next;
-  if (sub && SETTINGS_TABS.some(([id]) => id === sub)) state.settingsTab = sub;
+  const normalized = normalizeSettingsTab(sub);
+  if (normalized && SETTINGS_TABS.some(([id]) => id === normalized)) state.settingsTab = normalized;
   document.querySelectorAll("#main-tabs .tab").forEach((item) => {
     const active = item.dataset.tab === next;
     item.classList.toggle("active", active);
@@ -242,21 +247,21 @@ function renderHeader() {
   const opencode = overview.opencode || {};
   const host = $("host-status");
   if (opencode.stale) {
-    host.textContent = "host restart needed";
+    host.textContent = "OpenCode restart needed";
     host.className = "pill warn";
   } else if (overview.host) {
-    host.textContent = opencode.managed ? "managed host ready" : `host ${short(overview.host, 28)}`;
+    host.textContent = opencode.managed ? "OpenCode ready" : `OpenCode ${short(overview.host, 26)}`;
     host.className = "pill ok";
   } else {
-    host.textContent = "host not ready";
+    host.textContent = "OpenCode not ready";
     host.className = "pill warn";
   }
-  host.title = opencode.last_error || overview.host || "Kongchi starts and supervises its OpenCode host";
+  host.title = opencode.last_error || overview.host || "Kongchi starts and supervises the OpenCode process";
   const broker = overview.broker || {};
-  $("broker-status").textContent = broker.running ? "broker on" : "broker off";
+  $("broker-status").textContent = broker.running ? "broker ready" : "broker off";
   $("broker-status").className = `pill ${broker.running ? "ok" : "warn"}`;
   const mcp = overview.mcp || {};
-  $("mcp-status").textContent = mcp.enabled ? "mcp on" : "mcp off";
+  $("mcp-status").textContent = mcp.enabled ? "MCP ready" : "MCP off";
   $("mcp-status").className = `pill ${mcp.enabled ? "ok" : "warn"}`;
 }
 
@@ -305,15 +310,15 @@ function renderOverview() {
   const active = overview.active_agents || [];
   const children = [
     h("div", { class: "grid cols-4" },
-      card("Active agents", counts.active_agents ?? 0, `limit ${scheduler.max_concurrent ?? "—"}`, true),
-      card("Needs human", counts.inbox ?? 0, "reviews, blocks, merges"),
-      card("Tasks", counts.tasks ?? 0, `${counts.runs ?? 0} runs`),
-      card("Spend", fmtUSD(overview.spend_usd), `${overview.broker?.requests ?? 0} recent broker requests`),
+      card("Active agents", counts.active_agents ?? 0, `OpenCode sessions · limit ${scheduler.max_concurrent ?? "—"}`, true),
+      card("Needs action", counts.inbox ?? 0, "review queue"),
+      card("Tasks", counts.tasks ?? 0, `${counts.runs ?? 0} runs in scope`),
+      card("Spend", fmtUSD(overview.spend_usd), `${overview.broker?.requests ?? 0} broker requests`),
     ),
   ];
   if (active.length) {
     children.push(section("Active agents", table(
-      ["Role", "State", "Task", "Host"],
+      ["Role", "State", "Task", "Endpoint"],
       active.map((item) => [
         item.session.role,
         chip(item.session.state),
@@ -323,10 +328,11 @@ function renderOverview() {
     )));
   }
   children.push(section("Recent runs", table(
-    ["Run", "Repo", "State", "Spend", ""],
+    ["Run", "Goal", "Repo", "State", "Spend", ""],
     (overview.recent_runs || []).map((run) => [
       h("span", { class: "mono", text: short(run.id, 20), title: run.id }),
-      h("span", { class: "truncate", title: run.repo, text: short(run.repo, 48) }),
+      h("span", { class: "truncate", title: run.goal, text: short(run.goal, 48) }),
+      h("span", { class: "truncate", title: run.repo, text: short(run.repo, 34) }),
       chip(run.state),
       h("span", { class: "num", text: fmtUSD(run.spent_usd) }),
       h("div", { class: "actions" },
@@ -334,8 +340,8 @@ function renderOverview() {
         run.state === "done"
           ? h("span", { class: "dim", text: "landed" })
           : run.can_land
-            ? button("Land", () => runAction(run.id, "land"), "btn orange", state.actionBusy)
-            : h("span", { class: "dim", text: "tasks open" }),
+            ? button("Land run", () => runAction(run.id, "land"), "btn orange", state.actionBusy)
+            : h("span", { class: "dim", text: "unresolved tasks" }),
       ),
     ]),
   )));
@@ -401,7 +407,7 @@ async function renderInbox(seq) {
     )]);
   const body = h("div", { class: "view" },
     h("div", { class: "grid cols-4" },
-      card("Waiting on you", waiting.length, "needs a human decision", waiting.length > 0),
+      card("Needs action", waiting.length, "human decision required", waiting.length > 0),
       card("Changes requested", items.filter((item) => item.task.state === "changes_requested").length, "retry to continue"),
       card("Blocked", items.filter((item) => item.task.state === "blocked").length, "fix, retry, or cancel"),
       card("In review pipeline", items.filter((item) => ["submitted", "reviewing"].includes(item.task.state)).length, "automatic"),
@@ -565,22 +571,62 @@ async function renderAgents(seq) {
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "agents")) return;
   if (unchanged("agents", data)) return;
   const sessions = data.sessions || [];
+  const messages = data.messages || [];
+  const pipeline = (data.pipeline || []).filter((item) => item.count > 0);
   view.replaceChildren(
-    h("div", { class: "grid cols-3" },
+    h("div", { class: "grid cols-4" },
       card("Active agents", data.active ?? 0, "starting or running", true),
-      card("Sessions", sessions.length, "recent activity"),
-      card("Reviewers", sessions.filter((item) => item.session.role === "kongchi-reviewer").length, "recent review runs"),
+      card("Agent messages", messages.length, "recent exchanges"),
+      card("Tasks", data.task_count ?? 0, "in selected scope"),
+      card("Reviewers", sessions.filter((item) => item.session.role === "kongchi-reviewer").length, "recent sessions"),
+    ),
+    section("Pipeline",
+      pipeline.length
+        ? h("div", { class: "pipeline" }, ...pipeline.map((item) =>
+          h("div", { class: "pipeline-step" },
+            chip(item.state),
+            h("span", { class: "pipeline-count", text: item.count }),
+          )))
+        : h("div", { class: "empty" }, h("p", { text: "No tasks in this scope." })),
+      null,
+      state.repo ? repoName(state.repo) : "All repositories",
     ),
     section("Agent sessions", table(
-      ["Role", "State", "Task", "Host", "Started"],
+      ["Role", "State", "Task", "Endpoint", "Started"],
       sessions.map((item) => [
-        item.session.role,
+        h("span", { class: "truncate", title: item.session.role, text: item.session.role }),
         chip(item.session.state),
         h("span", { class: "truncate", title: item.task?.title || item.session.task_id, text: short(item.task?.title || item.session.task_id, 56) }),
         h("span", { class: "mono dim", title: item.session.host || "", text: short(item.session.host || "—", 30) }),
         fmtTime(item.session.created_at),
       ]),
-    )),
+    ), null, `${sessions.length} recent session${sessions.length === 1 ? "" : "s"}`),
+    section("Agent communication",
+      messages.length
+        ? h("div", { class: "comm-feed" }, ...messages.map((message) =>
+          h("article", { class: "comm" },
+            h("div", { class: "comm-head" },
+              h("span", { class: "comm-party" },
+                h("strong", { text: message.from?.role || "agent" }),
+                h("span", { class: "dim", text: short(message.from?.title || message.from?.task_id || "unknown task", 42) }),
+              ),
+              h("span", { class: "comm-arrow", text: "→" }),
+              h("span", { class: "comm-party" },
+                h("strong", { text: message.to?.role || "agent" }),
+                h("span", { class: "dim", text: short(message.to?.title || message.to?.task_id || "unknown task", 42) }),
+              ),
+              h("span", { class: "comm-meta" },
+                chip(message.kind),
+                h("span", { class: "dim", text: fmtTime(message.created_at) }),
+              ),
+            ),
+            h("div", { class: "comm-body", text: message.body }),
+          )))
+        : h("div", { class: "empty" },
+          h("p", { text: "No inter-agent messages in this scope." }),
+          h("p", { class: "dim", text: "Agents exchange messages with message_send; recent requests, findings, and handoffs appear here." }),
+        ),
+    ),
   );
 }
 
@@ -592,20 +638,30 @@ async function renderUsage(seq) {
   if (unchanged("usage", data)) return;
   view.replaceChildren(
     h("div", { class: "grid cols-4" },
-      card("Total spend", fmtUSD(data.total_spend_usd), state.repo ? "selected repo" : "all runs", true),
+      card("Total spend", fmtUSD(data.total_spend_usd), state.repo ? "selected repository" : "all repositories", true),
       card("Runs", data.runs ?? 0, "recorded"),
-      card("Broker requests", data.broker?.requests ?? 0, "recent; " + ((data.broker?.providers || []).join(", ") || "no provider traffic")),
-      card("Broker errors", data.broker?.errors ?? 0, "status >= 400"),
+      card("Tasks", data.tasks ?? 0, "recorded"),
+      card("Broker requests", data.broker?.requests ?? 0, `${data.broker?.errors ?? 0} errors`),
     ),
-    section("Spend by repo", table(
-      ["Repo", "Runs", "Tasks", "Spend"],
+    section("Spend by repository", table(
+      ["Repository", "Runs", "Tasks", "Spend"],
       (data.repos || []).map((repo) => [
         h("span", { class: "truncate", title: repo.repo, text: repo.repo }),
         h("span", { class: "num", text: repo.runs }),
         h("span", { class: "num", text: repo.tasks }),
         h("span", { class: "num", text: fmtUSD(repo.spend_usd) }),
       ]),
+      "No runs recorded for this scope.",
     )),
+    section("Provider traffic", table(
+      ["Provider", "Requests", "Errors"],
+      (data.broker?.by_provider || []).map((provider) => [
+        h("strong", { text: provider.provider }),
+        h("span", { class: "num", text: provider.requests }),
+        h("span", { class: "num", text: provider.errors }),
+      ]),
+      "No broker traffic recorded.",
+    ), null, "Recent requests recorded by the broker"),
   );
 }
 
@@ -643,46 +699,30 @@ async function renderSettings(seq) {
   );
 
   let panel;
-  if (state.settingsTab === "providers") {
+  if (state.settingsTab === "models") {
+    panel = modelsPanel(settings);
+  } else if (state.settingsTab === "providers") {
     panel = providersPanel(providerData);
-  } else if (state.settingsTab === "hosts") {
-    panel = hostsPanel(hostData, settings);
+  } else if (state.settingsTab === "clients") {
+    panel = clientsPanel(hostData, settings);
   } else if (state.settingsTab === "repo") {
     panel = repoSettingsPanel(repoSettings);
+  } else if (state.settingsTab === "advanced") {
+    panel = advancedPanel(settings, settingsData);
   } else {
-    panel = globalPanel(settings, settingsData);
+    panel = generalPanel(settings, settingsData);
   }
 
   view.replaceChildren(h("div", { class: "view" }, nav, panel));
 }
 
-function globalPanel(settings, settingsData) {
+function generalPanel(settings, settingsData) {
   const scheduler = settings.scheduler || {};
-  const models = settings.models || {};
-  const sandbox = settings.sandbox || {};
-  const broker = settings.broker || {};
   const opencode = settings.opencode || {};
-  return section("Global settings",
+  return section("General",
     h("div", {},
       h("div", { class: "grid cols-2" },
-        settingsSection("Scheduler", [
-          fieldText("scheduler-enabled", "Enabled", scheduler.enabled, "checkbox"),
-          fieldText("scheduler-interval", "Interval seconds", scheduler.interval_secs, "number"),
-          fieldText("scheduler-max", "Max concurrent", scheduler.max_concurrent, "number"),
-          fieldText("scheduler-auto-review", "Auto review", scheduler.auto_review, "checkbox"),
-          fieldText("scheduler-auto-merge", "Auto merge", scheduler.auto_merge, "checkbox"),
-          fieldText("scheduler-redteam", "Require red-team to land", scheduler.require_redteam_for_landing, "checkbox"),
-          fieldText("scheduler-worktree-bytes", "Worktree byte cap (0 off)", scheduler.max_worktree_bytes, "number"),
-          fieldText("scheduler-worktree-secs", "Worktree check seconds", scheduler.worktree_check_secs, "number"),
-        ]),
-        settingsSection("Models", [
-          fieldText("model-implementer", "Implementer", models.implementer),
-          fieldText("model-reviewer", "Reviewer", models.reviewer),
-          fieldText("model-architect", "Architect", models.architect),
-          fieldText("model-redteam", "Red-team", models.redteam),
-          fieldText("model-operator", "Operator bridge", models.operator),
-        ]),
-        settingsSection("OpenCode host", [
+        settingsSection("OpenCode", [
           h("div", { class: "field" },
             h("label", { text: "Mode" }),
             h("input", { value: opencode.managed ? "Managed by Kongchi" : "External", disabled: true }),
@@ -692,17 +732,67 @@ function globalPanel(settings, settingsData) {
             h("input", { value: opencode.url || "not running", disabled: true }),
           ),
           h("div", { class: "actions" },
-            button("Restart host", restartOpencode, "btn small", state.actionBusy || !opencode.managed),
+            button("Restart OpenCode", restartOpencode, "btn small", state.actionBusy || !opencode.managed),
           ),
           opencode.stale
-            ? h("p", { class: "hint", text: "Provider or host changes are waiting for a restart. Active agents are not interrupted automatically." })
+            ? h("p", { class: "hint", text: "Provider or client changes are waiting for a restart. Active agents are not interrupted automatically." })
             : null,
           opencode.last_error
-            ? h("p", { class: "hint", text: `Last host error: ${opencode.last_error}` })
+            ? h("p", { class: "hint", text: `Last OpenCode error: ${opencode.last_error}` })
             : null,
-          h("p", { class: "hint", text: "Kongchi starts and supervises this host. You do not need to enter a server address or password." }),
+          h("p", { class: "hint", text: "Kongchi starts, configures, and supervises this process. No server address or password entry is required." }),
         ]),
-        settingsSection("Sandbox", [
+        settingsSection("Automation", [
+          fieldText("scheduler-enabled", "Scheduler active", scheduler.enabled, "checkbox"),
+          fieldText("scheduler-max", "Parallel agent sessions", scheduler.max_concurrent, "number"),
+          h("p", { class: "hint", text: "Maximum OpenCode sessions running at once. Default 8; raise only after measuring the OpenCode process." }),
+          fieldText("scheduler-auto-review", "Automatic review", scheduler.auto_review, "checkbox"),
+          fieldText("scheduler-auto-merge", "Automatic merge into run branch", scheduler.auto_merge, "checkbox"),
+          fieldText("scheduler-redteam", "Require red-team before landing", scheduler.require_redteam_for_landing, "checkbox"),
+        ]),
+      ),
+      h("div", { class: "form-actions" },
+        button("Save general settings", saveGeneralSettings, "btn orange"),
+        h("span", { class: "hint", text: "Scheduler and concurrency changes apply on the next daemon restart." }),
+      ),
+    ),
+    null,
+    `Config: ${settingsData.config_path}`,
+  );
+}
+
+function modelsPanel(settings) {
+  const models = settings.models || {};
+  return section("Models",
+    h("div", {},
+      h("div", { class: "form-grid one" },
+        fieldText("model-implementer", "Implementer", models.implementer),
+        fieldText("model-reviewer", "Reviewer", models.reviewer),
+        fieldText("model-architect", "Architect", models.architect),
+        fieldText("model-redteam", "Red-team", models.redteam),
+        fieldText("model-operator", "Operator", models.operator),
+      ),
+      h("div", { class: "form-actions" },
+        button("Save models", saveModelSettings, "btn orange"),
+        h("span", { class: "hint", text: "Use provider/model IDs. The provider must exist under Providers & keys." }),
+      ),
+    ),
+  );
+}
+
+function advancedPanel(settings, settingsData) {
+  const scheduler = settings.scheduler || {};
+  const sandbox = settings.sandbox || {};
+  const broker = settings.broker || {};
+  return section("Advanced",
+    h("div", {},
+      h("div", { class: "grid cols-2" },
+        settingsSection("Scheduler timing", [
+          fieldText("scheduler-interval", "Poll interval seconds", scheduler.interval_secs, "number"),
+          fieldText("scheduler-worktree-bytes", "Worktree byte cap (0 disables)", scheduler.max_worktree_bytes, "number"),
+          fieldText("scheduler-worktree-secs", "Worktree check seconds", scheduler.worktree_check_secs, "number"),
+        ]),
+        settingsSection("Sandbox limits", [
           fieldText("sandbox-timeout", "Shell timeout seconds", sandbox.shell_timeout_secs, "number"),
           fieldText("sandbox-cgroup", "Cgroup limits", sandbox.cgroup_enabled, "checkbox"),
           fieldText("sandbox-memory", "Memory max bytes", sandbox.cgroup_memory_max_bytes, "number"),
@@ -712,17 +802,17 @@ function globalPanel(settings, settingsData) {
           fieldText("sandbox-tmp", "Tmpfs /tmp MiB", sandbox.tmpfs_tmp_mb, "number"),
           fieldText("sandbox-home", "Tmpfs home MiB", sandbox.tmpfs_home_mb, "number"),
         ]),
-        settingsSection("Broker (always on)", [
+        settingsSection("Broker networking", [
           fieldText("broker-bind", "Bind", broker.bind),
           fieldText("broker-public", "Public URL", broker.public_url),
           fieldText("broker-allow-remote", "Allow remote", broker.allow_remote, "checkbox"),
-          fieldText("broker-rate", "Per-host requests/min", broker.rate_limit_per_minute, "number"),
+          fieldText("broker-rate", "Per-client requests/min", broker.rate_limit_per_minute, "number"),
           fieldText("broker-provider-rate", "Per-provider limits (name=value per line)", toLines(broker.provider_rate_limits), "textarea"),
-        ]),
+        ], true),
       ),
       h("div", { class: "form-actions" },
-        button("Save global settings", saveSettings, "btn orange"),
-        h("span", { class: "hint", text: "Saved to kongchi.toml. Restart the daemon to apply." }),
+        button("Save advanced settings", saveAdvancedSettings, "btn orange"),
+        h("span", { class: "hint", text: "Advanced changes are written to kongchi.toml and need a daemon restart." }),
       ),
     ),
     null,
@@ -752,23 +842,23 @@ function providersPanel(providerData) {
             button("Delete", () => deleteProvider(provider.id), "btn small danger", state.actionBusy),
           ),
         ]),
-        "No providers yet. Add one so broker hosts can reach a model.",
+        "No providers configured. Add one to route model traffic through the broker.",
       ),
-      h("p", { class: "hint", text: `File: ${providerData.file}${providerData.encrypted ? " (encrypted)" : ""}. Changes apply immediately; the managed host restarts when no agents or operator turn are active.` }),
+      h("p", { class: "hint", text: `File: ${providerData.file}${providerData.encrypted ? " (encrypted)" : ""}. Changes apply immediately; managed OpenCode restarts when no agents or operator turn are active.` }),
     ),
   );
 }
 
-function hostsPanel(hostData, settings) {
+function clientsPanel(hostData, settings) {
   const broker = settings.broker || {};
   const brokerUrl = broker.public_url || (broker.bind ? `http://${broker.bind}` : "http://127.0.0.1:8788");
   const hosts = hostData.hosts || [];
   const token = state.hostToken;
-  const setupCommand = `kongchi host config --dir "$HOST_DIR" --mcp-url "$KONGCHI_DAEMON/mcp" --mcp-token "$MCP_TOKEN" --broker-url ${brokerUrl} --broker-token "$HOST_TOKEN"`;
-  return section("Broker hosts",
+  const setupCommand = `kongchi host config --dir "$CLIENT_DIR" --mcp-url "$KONGCHI_DAEMON/mcp" --mcp-token "$MCP_TOKEN" --broker-url ${brokerUrl} --broker-token "$CLIENT_TOKEN"`;
+  return section("Broker clients",
     h("div", {},
       h("div", { class: "actions", style: "margin-bottom:10px" },
-        button("+ Create host", () => openHost()),
+        button("+ Create client", () => openHost()),
       ),
       token
         ? h("div", { class: "token-box" },
@@ -781,11 +871,11 @@ function hostsPanel(hostData, settings) {
             button("Copy token", () => copyText(token.token)),
             button("Dismiss", () => { state.hostToken = null; state.renderedTab = ""; renderSettings(); }, "btn small ghost"),
           ),
-          h("p", { class: "hint", text: "Store this token in the host. It cannot be shown again; rotate if lost." }),
+          h("p", { class: "hint", text: "Store this token in the OpenCode client. It cannot be shown again; rotate if lost." }),
         )
         : null,
       table(
-        ["Host", "Status", "Providers", "Models", "Admin", ""],
+        ["Client", "Status", "Providers", "Models", "Admin", ""],
         hosts.map((host) => [
           h("strong", { text: host.name }),
           h("span", { class: `chip ${host.enabled ? "approved" : "blocked"}`, text: host.enabled ? "enabled" : "disabled" }),
@@ -798,15 +888,15 @@ function hostsPanel(hostData, settings) {
             button("Delete", () => hostAction(host.name, "delete"), "btn small danger", state.actionBusy),
           ),
         ]),
-        "No broker hosts yet. Create one to issue a host token.",
+        "No broker clients configured. Create one to issue a token for an OpenCode process.",
       ),
       h("div", { class: "setup" },
-        h("div", { class: "label", text: "Host setup" }),
+        h("div", { class: "label", text: "External client setup" }),
         h("code", { text: setupCommand }),
         h("div", { class: "actions", style: "margin-top:8px" },
           button("Copy setup command", () => copyText(setupCommand), "btn small"),
         ),
-        h("p", { class: "hint", text: "The daemon's managed host is created automatically; use this command only for an external host. Set HOST_DIR, KONGCHI_DAEMON, MCP_TOKEN, and HOST_TOKEN first. Hosts must use the broker; the developer-only --auth-from-default fallback is not for production." }),
+        h("p", { class: "hint", text: "The managed OpenCode client is created automatically; use this command only for an external client. Set CLIENT_DIR, KONGCHI_DAEMON, MCP_TOKEN, and CLIENT_TOKEN first. Broker use is mandatory; the developer-only --auth-from-default fallback is not for production." }),
       ),
     ),
   );
@@ -814,13 +904,13 @@ function hostsPanel(hostData, settings) {
 
 function repoSettingsPanel(repoSettings) {
   if (!state.repo || !repoSettings) {
-    return section("Repo settings", h("div", { class: "empty" },
-      h("p", { text: "Select a repo tab to edit its .kongchi/repo.toml." }),
+    return section("Repository settings", h("div", { class: "empty" },
+      h("p", { text: "Select a repository in the sidebar to edit its .kongchi/repo.toml." }),
       button("Add repo", () => openAddRepo(), "btn orange"),
     ));
   }
   const current = repoSettings.settings || {};
-  return section(`Repo settings · ${state.repos.find((repo) => repo.path === state.repo)?.name || state.repo}`, h("div", {},
+  return section(`Repository settings · ${state.repos.find((repo) => repo.path === state.repo)?.name || state.repo}`, h("div", {},
     h("div", { class: "form-grid one" },
       fieldText("repo-base", "Base branch", current.base_branch),
       fieldText("repo-checks", "Checks (one command per line)", toLines(current.checks), "textarea"),
@@ -828,16 +918,16 @@ function repoSettingsPanel(repoSettings) {
       fieldText("repo-deny", "Denied paths (one per line)", toLines(current.deny_paths), "textarea"),
     ),
     h("div", { class: "form-actions" },
-      button("Save repo settings", saveRepoSettings, "btn orange"),
-      button("Remove from console", removeRepo, "btn small danger"),
+      button("Save repository settings", saveRepoSettings, "btn orange"),
+      button("Remove repository", removeRepo, "btn small danger"),
     ),
     null,
     `File: ${repoSettings.settings_path}`,
   ));
 }
 
-function settingsSection(title, fields) {
-  return h("section", { class: "settings-group" },
+function settingsSection(title, fields, wide = false) {
+  return h("section", { class: `settings-group${wide ? " span-2" : ""}` },
     h("div", { class: "settings-group-head" }, h("h3", { text: title })),
     h("div", { class: "settings-group-body" }, ...fields),
   );
@@ -878,7 +968,7 @@ async function restartOpencode() {
   state.actionBusy = true;
   try {
     const data = await api("/api/v1/ui/opencode/restart", { method: "POST" });
-    toast("OpenCode host restarted");
+    toast("OpenCode restarted");
     if (data.opencode?.last_error) toast(data.opencode.last_error, true);
     state.renderedTab = "";
     await refresh({ silent: true });
@@ -889,52 +979,79 @@ async function restartOpencode() {
   }
 }
 
-async function saveSettings() {
-  const numericFields = [
-    ["scheduler-interval", "Interval seconds"],
-    ["scheduler-max", "Max concurrent"],
-    ["scheduler-worktree-bytes", "Worktree byte cap"],
-    ["scheduler-worktree-secs", "Worktree check seconds"],
-    ["sandbox-timeout", "Shell timeout seconds"],
-    ["sandbox-memory", "Memory max bytes"],
-    ["sandbox-pids", "Pids max"],
-    ["sandbox-cpu-quota", "CPU quota"],
-    ["sandbox-cpu-period", "CPU period"],
-    ["sandbox-tmp", "Tmpfs /tmp size"],
-    ["sandbox-home", "Tmpfs home size"],
-    ["broker-rate", "Per-host requests/min"],
-  ];
-  for (const [id, label] of numericFields) {
+function requireNumbers(fields) {
+  for (const [id, label] of fields) {
     const input = $(id);
     if (!input) continue;
     if (!input.value.trim() || !Number.isFinite(Number(input.value))) {
       toast(`${label} must be a number`, true);
       input.focus();
-      return;
+      return false;
     }
   }
-  const providerLimits = {};
-  for (const line of lines("broker-provider-rate")) {
-    const [name, value] = line.split("=").map((part) => part.trim());
-    if (name && value && Number.isFinite(Number(value))) providerLimits[name] = Number(value);
+  return true;
+}
+
+async function persistSettings(payload, message) {
+  try {
+    await api("/api/v1/ui/settings", { method: "PUT", body: JSON.stringify(payload) });
+    toast(message);
+    state.renderedTab = "";
+    await renderSettings();
+  } catch (error) {
+    toast(error.message, true);
   }
-  const payload = {
+}
+
+async function saveGeneralSettings() {
+  if (!requireNumbers([["scheduler-max", "Parallel agent sessions"]])) return;
+  await persistSettings({
     scheduler: {
       enabled: checked("scheduler-enabled"),
-      interval_secs: num("scheduler-interval"),
       max_concurrent: num("scheduler-max"),
       auto_review: checked("scheduler-auto-review"),
       auto_merge: checked("scheduler-auto-merge"),
       require_redteam_for_landing: checked("scheduler-redteam"),
-      max_worktree_bytes: num("scheduler-worktree-bytes"),
-      worktree_check_secs: num("scheduler-worktree-secs"),
     },
+  }, "General settings saved. Concurrency changes apply on the next daemon restart.");
+}
+
+async function saveModelSettings() {
+  await persistSettings({
     models: {
       implementer: val("model-implementer"),
       reviewer: val("model-reviewer"),
       architect: val("model-architect"),
       redteam: val("model-redteam"),
       operator: val("model-operator"),
+    },
+  }, "Models saved.");
+}
+
+async function saveAdvancedSettings() {
+  if (!requireNumbers([
+    ["scheduler-interval", "Poll interval"],
+    ["scheduler-worktree-bytes", "Worktree byte cap"],
+    ["scheduler-worktree-secs", "Worktree check seconds"],
+    ["sandbox-timeout", "Shell timeout"],
+    ["sandbox-memory", "Memory max bytes"],
+    ["sandbox-pids", "Pids max"],
+    ["sandbox-cpu-quota", "CPU quota"],
+    ["sandbox-cpu-period", "CPU period"],
+    ["sandbox-tmp", "Tmpfs /tmp size"],
+    ["sandbox-home", "Tmpfs home size"],
+    ["broker-rate", "Per-client requests/min"],
+  ])) return;
+  const providerLimits = {};
+  for (const line of lines("broker-provider-rate")) {
+    const [name, value] = line.split("=").map((part) => part.trim());
+    if (name && value && Number.isFinite(Number(value))) providerLimits[name] = Number(value);
+  }
+  await persistSettings({
+    scheduler: {
+      interval_secs: num("scheduler-interval"),
+      max_worktree_bytes: num("scheduler-worktree-bytes"),
+      worktree_check_secs: num("scheduler-worktree-secs"),
     },
     sandbox: {
       shell_timeout_secs: num("sandbox-timeout"),
@@ -953,15 +1070,7 @@ async function saveSettings() {
       rate_limit_per_minute: num("broker-rate"),
       provider_rate_limits: providerLimits,
     },
-  };
-  try {
-    await api("/api/v1/ui/settings", { method: "PUT", body: JSON.stringify(payload) });
-    toast("Settings saved. Scheduler, sandbox, and broker bind changes need a daemon restart.");
-    state.renderedTab = "";
-    await renderSettings();
-  } catch (error) {
-    toast(error.message, true);
-  }
+  }, "Advanced settings saved. Restart the daemon to apply.");
 }
 
 async function saveRepoSettings() {
@@ -975,7 +1084,7 @@ async function saveRepoSettings() {
   };
   try {
     await api("/api/v1/ui/repos/settings", { method: "PUT", body: JSON.stringify(payload) });
-    toast("Repo settings saved");
+    toast("Repository settings saved.");
   } catch (error) {
     toast(error.message, true);
   }
@@ -1070,7 +1179,7 @@ async function deleteProvider(name) {
     toast("Another action is still running");
     return;
   }
-  if (!confirm(`Remove provider ${name}? Hosts using it will fail.`)) return;
+  if (!confirm(`Remove provider ${name}? Broker clients using it will fail.`)) return;
   state.actionBusy = true;
   try {
     const data = await api(`/api/v1/ui/providers/${encodeURIComponent(name)}`, { method: "DELETE" });
@@ -1088,8 +1197,8 @@ async function deleteProvider(name) {
 /* ------------------------------------------------------------------ hosts */
 
 function openHost() {
-  openModal("Create broker host", [
-    fieldText("host-name", "Host name", ""),
+  openModal("Create broker client", [
+    fieldText("host-name", "Client name", ""),
     fieldText("host-providers", "Allowed providers (comma separated, blank means all)", ""),
     fieldText("host-models", "Allowed models (comma separated, blank means all)", ""),
   ], async () => {
@@ -1102,7 +1211,7 @@ function openHost() {
       }),
     });
     state.hostToken = { name: data.host.name, token: data.token };
-    toast("Host created");
+    toast("Broker client created");
     state.renderedTab = "";
     await renderSettings();
   });
@@ -1113,7 +1222,7 @@ async function hostAction(name, action) {
     toast("Another action is still running");
     return;
   }
-  if (action === "delete" && !confirm(`Delete broker host ${name}? Its token stops working immediately.`)) return;
+  if (action === "delete" && !confirm(`Delete broker client ${name}? Its token stops working immediately.`)) return;
   if (action === "rotate" && !confirm(`Rotate ${name}'s token? The old token stops working immediately.`)) return;
   state.actionBusy = true;
   try {
@@ -1121,7 +1230,7 @@ async function hostAction(name, action) {
     if (data.token) state.hostToken = { name, token: data.token };
     if (action === "delete" && state.hostToken?.name === name) state.hostToken = null;
     if (data.host_warning) toast(data.host_warning, true);
-    toast(`Host ${action === "rotate" ? "rotated" : action + "d"}`);
+    toast(`Client ${action === "rotate" ? "rotated" : action + "d"}`);
     state.renderedTab = "";
     await renderSettings();
   } catch (error) {

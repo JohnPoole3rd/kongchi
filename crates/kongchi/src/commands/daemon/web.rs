@@ -572,31 +572,90 @@ async fn agents(
     State(state): State<AppState>,
     Query(query): Query<RepoQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let runs = state.store.list_runs()?;
-    let allowed: HashSet<&str> = runs
-        .iter()
+    let runs: HashMap<String, kongchi_store::Run> = state
+        .store
+        .list_runs()?
+        .into_iter()
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
-        .map(|run| run.id.as_str())
+        .map(|run| (run.id.clone(), run))
+        .collect();
+    let tasks: HashMap<String, Task> = state
+        .store
+        .list_all_tasks(1000)?
+        .into_iter()
+        .filter(|task| runs.contains_key(&task.run_id))
+        .map(|task| (task.id.clone(), task))
         .collect();
     let recent = state.store.list_recent_agent_sessions(200)?;
     let mut items = Vec::new();
     for session in recent {
-        let task = state.store.get_task(&session.task_id)?;
-        if task
-            .as_ref()
-            .is_some_and(|task| allowed.contains(task.run_id.as_str()))
-        {
+        if let Some(task) = tasks.get(&session.task_id) {
             items.push(json!({
                 "session": session,
                 "task": task,
+                "run": runs.get(&task.run_id),
             }));
         }
     }
+    let messages: Vec<Value> = state
+        .store
+        .list_recent_agent_messages(200)?
+        .into_iter()
+        .filter(|message| runs.contains_key(&message.run_id))
+        .take(100)
+        .map(|message| {
+            let from = tasks.get(&message.from_task_id);
+            let to = tasks.get(&message.to_task_id);
+            json!({
+                "id": message.id,
+                "run_id": message.run_id,
+                "kind": message.kind,
+                "body": message.body,
+                "created_at": message.created_at,
+                "read_at": message.read_at,
+                "from": {
+                    "task_id": message.from_task_id,
+                    "title": from.map(|task| task.title.clone()),
+                    "role": from.map(|task| task.role.clone()),
+                },
+                "to": {
+                    "task_id": message.to_task_id,
+                    "title": to.map(|task| task.title.clone()),
+                    "role": to.map(|task| task.role.clone()),
+                }
+            })
+        })
+        .collect();
+    let states = [
+        "draft",
+        "assigned",
+        "ready",
+        "running",
+        "submitted",
+        "reviewing",
+        "changes_requested",
+        "blocked",
+        "approved",
+        "merged",
+        "cancelled",
+    ];
+    let pipeline: Vec<Value> = states
+        .into_iter()
+        .map(|state| {
+            json!({
+                "state": state,
+                "count": tasks.values().filter(|task| task.state == state).count(),
+            })
+        })
+        .collect();
     Ok(Json(json!({
         "active": items.iter().filter(|item| {
             item["session"]["state"].as_str().is_some_and(|state| matches!(state, "starting" | "running"))
         }).count(),
         "sessions": items,
+        "messages": messages,
+        "pipeline": pipeline,
+        "task_count": tasks.len(),
     })))
 }
 
@@ -637,19 +696,43 @@ async fn usage(
             .partial_cmp(&a["spend_usd"].as_f64())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    let tasks_total: usize = repos
+        .iter()
+        .filter_map(|repo| repo["tasks"].as_u64())
+        .map(|tasks| tasks as usize)
+        .sum();
     let broker = state.store.list_broker_requests(500)?;
     let broker_errors = broker
         .iter()
         .filter(|request| request.status >= 400)
         .count();
+    let mut by_provider: HashMap<String, (usize, usize)> = HashMap::new();
+    for request in &broker {
+        let entry = by_provider
+            .entry(request.provider.clone())
+            .or_insert((0, 0));
+        entry.0 += 1;
+        if request.status >= 400 {
+            entry.1 += 1;
+        }
+    }
+    let mut provider_traffic: Vec<Value> = by_provider
+        .into_iter()
+        .map(|(provider, (requests, errors))| {
+            json!({ "provider": provider, "requests": requests, "errors": errors })
+        })
+        .collect();
+    provider_traffic.sort_by(|a, b| b["requests"].as_u64().cmp(&a["requests"].as_u64()));
     Ok(Json(json!({
         "total_spend_usd": runs.iter().map(|run| run.spent_usd).sum::<f64>(),
         "runs": runs.len(),
+        "tasks": tasks_total,
         "repos": repos,
         "broker": {
             "requests": broker.len(),
             "errors": broker_errors,
             "providers": broker.iter().map(|request| request.provider.clone()).collect::<BTreeSet<_>>(),
+            "by_provider": provider_traffic,
         }
     })))
 }
@@ -658,7 +741,11 @@ async fn usage(
 
 async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let config_path = state.paths.config_file();
-    let config = &state.config;
+    // Show the saved configuration, not the runtime snapshot. Most settings
+    // take effect on restart; the page should still reflect what was saved.
+    let (config, _) = KongchiConfig::load_or_default(&config_path)
+        .unwrap_or_else(|_| ((*state.config).clone(), true));
+    let config = &config;
     Ok(Json(json!({
         "config_path": config_path,
         "restart_required": false,

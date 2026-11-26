@@ -612,6 +612,21 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// List recent messages across all runs, newest first.
+    pub fn list_recent_agent_messages(&self, limit: usize) -> Result<Vec<AgentMessage>> {
+        let limit = limit.clamp(1, 500) as i64;
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, run_id, from_task_id, from_session_id, to_task_id, kind, body,
+                    created_at, read_at
+             FROM agent_messages
+             ORDER BY created_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit], map_message)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Mark a message read only when the task is the intended recipient.
     pub fn mark_agent_message_read(&self, id: &str, task_id: &str) -> Result<bool> {
         let conn = self.lock()?;
@@ -1452,6 +1467,7 @@ mod tests {
             })
             .unwrap();
         assert!(message.id.starts_with("msg_"));
+        assert_eq!(store.list_recent_agent_messages(10).unwrap().len(), 1);
         assert_eq!(
             store.list_agent_messages(&to.id, true, 10).unwrap().len(),
             1

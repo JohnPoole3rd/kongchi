@@ -20,16 +20,17 @@ layer.
 - **Inbox** — changes requested, blocked, submitted/reviewing, and approved
   tasks. Each card shows the latest review, the change-set head and files, and
   actions: retry, approve, approve + merge, merge, cancel.
-- **Agents** — active and recent OpenCode sessions with role, state, task, and
-  host.
+- **Agents** — active and recent OpenCode sessions, task pipeline counts, and
+  a feed of inter-agent messages.
 - **Usage** — spend by repository, run counts, and broker request/error
   counts. Kongchi records model spend in USD; token counts are not stored.
 - **Operator** — the repo-scoped operator chat.
-- **Settings** — sub-tabs for **Global**, **Providers & keys**, **Broker hosts**,
-  and **Repo settings**. Global covers `kongchi.toml` values, sandbox/tmpfs
-  limits, broker limits, model selection, and managed OpenCode host status;
-  providers/API keys/OAuth and broker hosts are managed live; repo settings
-  edit that repo’s `.kongchi/repo.toml`.
+- **Settings** — sub-tabs for **General**, **Models**, **Providers & keys**,
+  **Broker clients**, **Repository**, and **Advanced**. General covers the
+  managed OpenCode status, automation toggles, and parallel agent sessions;
+  Models sets role models; providers/API keys/OAuth and broker clients are
+  managed live; Repository edits that repo’s `.kongchi/repo.toml`; Advanced
+  holds scheduler timing, sandbox limits, and broker networking.
 - **Repository sidebar** — one entry per repository, plus “All repos”.
   Selecting a repo filters the inbox and overview, scopes the operator, and
   pre-selects that repo’s settings. The selection is kept in `?repo=` so a
@@ -40,6 +41,12 @@ The header shows whether the managed OpenCode host is ready (it shows
 “host restart needed” when provider changes are waiting), broker state, a
 live-refresh timestamp, and the inbox count. The console refreshes every five seconds except
 while a modal, an action, or the operator chat is active.
+
+## Agent activity
+
+The Agents tab shows the task pipeline, recent OpenCode sessions, and recent
+inter-agent messages. Messages are the durable `message_send` exchanges scoped
+to the selected repository, with sender/recipient roles and task titles.
 
 ## Operator bridge
 
@@ -95,17 +102,18 @@ the existing value. The provider form supports `bearer`, `x-api-key`, generic
 Saving, editing, or deleting a provider is validated, persisted atomically, and
 applied to the running broker immediately. No daemon restart is needed.
 
-## Broker hosts
+## Broker clients
 
-The **Broker hosts** tab creates host tokens, shows each host’s enabled state,
+The **Broker clients** tab creates client tokens, shows each client’s enabled state,
 provider/model policy, and admin flag, and supports enable/disable, rotate, and
-delete. A new or rotated token is shown once; copy it into the host
+delete. A new or rotated token is shown once; copy it into the OpenCode client
 (`kongchi host config --broker-url ... --broker-token ...`). The tab also shows
-the exact host setup command.
+the external-client setup command.
 
 The broker itself is always on; there is no enabled switch. A fresh install
-starts with empty hosts and providers, and the console is the supported way to
-add them.
+starts with empty clients and providers, and the console is the supported way to
+add them. The managed OpenCode process uses the `kongchi-managed` client
+automatically.
 
 ## Security notes
 

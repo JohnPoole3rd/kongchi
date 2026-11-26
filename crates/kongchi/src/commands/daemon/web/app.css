@@ -147,7 +147,7 @@ small { font-size: 11px; }
 .grid.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
-.grid.cols-2 > .settings-group:last-child { grid-column: 1 / -1; }
+.span-2 { grid-column: 1 / -1; }
 @media (max-width: 1000px) {
   .grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid.cols-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -500,4 +500,38 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
   .settings-tab { padding: 7px 10px; font-size: 10px; }
   .repo-group-body { padding: 8px; }
   .task-when { display: none; }
+}
+
+/* pipeline and agent communication */
+.pipeline { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pipeline-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--line);
+  background: #0b0c0d;
+  padding: 5px 8px;
+}
+.pipeline-count { color: var(--text); font-size: 14px; font-variant-numeric: tabular-nums; }
+.comm-feed { display: flex; flex-direction: column; gap: 8px; }
+.comm { border: 1px solid var(--line); background: #0b0c0d; }
+.comm-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.comm-party { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+.comm-party strong { color: var(--orange-soft); font-size: 11px; font-weight: 600; }
+.comm-party span { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comm-arrow { color: var(--orange); }
+.comm-meta { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
+.comm-body { padding: 8px 10px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
+
+@media (max-width: 760px) {
+  .comm-party span { max-width: 150px; }
+  .comm-meta { width: 100%; margin-left: 0; }
 }

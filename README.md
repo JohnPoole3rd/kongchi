@@ -103,7 +103,7 @@ cargo run -- host config --dir /tmp/kongchi-host \
   --model-operator deepseek/deepseek-flash
 ```
 
-That writes an isolated OpenCode config, role agents, an empty location, and a state directory. It asks the broker for this host's allowed providers, writes `baseURL` overrides pointing at `/proxy/<provider>`, uses the host token as the OpenCode API key, and prints the exact `opencode serve` command. Provider keys stay in the broker. Managed hosts use the same profile automatically; host creation and token rotation are available in **Settings → Broker hosts** in the console.
+That writes an isolated OpenCode config, role agents, an empty location, and a state directory. It asks the broker for this host's allowed providers, writes `baseURL` overrides pointing at `/proxy/<provider>`, uses the host token as the OpenCode API key, and prints the exact `opencode serve` command. Provider keys stay in the broker. Managed hosts use the same profile automatically; host creation and token rotation are available in **Settings → Broker clients** in the console.
 
 The broker is the only supported way for OpenCode hosts to reach a model provider. There is no on/off switch and no token-vending lease path: `kongchi host config` requires `--broker-url`/`--broker-token` (or the developer-only `--auth-from-default` fallback). The daemon always starts the broker and creates an empty `broker-hosts.json` on first boot, so a fresh install can add providers and hosts from the console.
 
