@@ -547,6 +547,7 @@ fn task_items(
         let run = run_by_id.get(task.run_id.as_str());
         let changeset = state.store.get_changeset(&task.id)?;
         let latest_review = state.store.list_reviews(&task.id)?.into_iter().last();
+        let reviewer_active = state.store.has_active_agent(&task.id, "kongchi-reviewer")?;
         let evidence = state.store.list_evidence(&task.id)?;
         let verification = verification_label(
             &evidence,
@@ -567,6 +568,7 @@ fn task_items(
             "run_goal": run.map(|run| run.goal.clone()),
             "changeset": changeset,
             "latest_review": latest_review,
+            "reviewer_active": reviewer_active,
             "verification": verification,
             "attachments": attachments,
         }));

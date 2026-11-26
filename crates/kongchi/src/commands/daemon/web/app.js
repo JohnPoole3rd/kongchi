@@ -497,43 +497,68 @@ function taskCard(item) {
   const review = item.latest_review;
   const changeset = item.changeset;
   const attachments = item.attachments || [];
-  const approved = review?.verdict === "approve" && review?.head_sha === changeset?.head_sha;
+  const reviewerActive = Boolean(item.reviewer_active);
+  const reviewMatchesHead = Boolean(review && changeset && review.head_sha === changeset.head_sha);
+  const currentReview = reviewMatchesHead ? review : null;
+  const approved = currentReview?.verdict === "approve";
   const verified = item.verification === "passed";
   const canRetry = ["changes_requested", "blocked"].includes(task.state);
-  const canApprove = Boolean(changeset) && verified && !approved && !["merged", "cancelled"].includes(task.state);
+  const canApprove = Boolean(changeset) && verified && !approved && !reviewerActive && !["merged", "cancelled"].includes(task.state);
   const canMerge = Boolean(changeset) && (approved || task.state === "approved") && task.state !== "merged";
   const canCancel = !["merged", "cancelled"].includes(task.state);
   const busy = state.actionBusy;
+
+  const status = reviewerActive && task.state === "reviewing"
+    ? { tone: "info", title: "Reviewer is reviewing the current change", hint: "No action needed." }
+    : task.state === "submitted" && item.verification === "pending"
+      ? { tone: "info", title: "Verification is running", hint: "No action needed." }
+      : task.state === "submitted"
+        ? { tone: "info", title: "Waiting for the reviewer to start", hint: "No action needed." }
+        : task.state === "reviewing"
+          ? { tone: "warn", title: "Review is in progress", hint: "No reviewer session is active right now." }
+          : task.state === "changes_requested"
+            ? { tone: "warn", title: "Changes requested", hint: "Retry the implementer or cancel." }
+            : task.state === "blocked"
+              ? { tone: "bad", title: "Task blocked", hint: "Resolve the cause, retry, or cancel." }
+              : task.state === "approved"
+                ? { tone: "good", title: "Approved", hint: state.autoMerge ? "Merging automatically." : "Ready to merge." }
+                : { tone: "info", title: task.state, hint: nextStep(task.state) };
 
   const primary = canRetry
     ? button("Retry", (event) => taskAction(task.id, "retry", null, event.currentTarget), "btn orange", busy)
     : canMerge
       ? button("Merge", (event) => taskAction(task.id, "merge", null, event.currentTarget), "btn orange", busy)
-      : canApprove
-        ? button(
-          state.autoMerge ? "Approve" : "Approve & merge",
-          (event) => taskAction(task.id, state.autoMerge ? "approve" : "approve-merge", changeset.head_sha, event.currentTarget),
-          "btn orange",
-          busy,
-        )
-        : h("span", {
-          class: "dim",
-          text: task.state === "submitted" || task.state === "reviewing"
-            ? (item.verification === "pending" ? "waiting for verification" : "waiting for the reviewer")
-            : "—",
-        });
+      : h("span", { class: "dim", text: status.hint });
 
-  const reviewBody = review
+  const reviewBody = currentReview
     ? h("details", { class: "review" },
-      h("summary", {}, `Latest review — ${review.verdict}`, review.notes ? h("span", { class: "dim", text: ` · ${short(review.notes, 80)}` }) : null),
-      h("div", { class: "review-note markdown" }, renderMarkdown(review.notes || "(no notes)")),
+      h("summary", {}, `Review for current head — ${currentReview.verdict}`),
+      h("div", { class: "review-note markdown" }, renderMarkdown(currentReview.notes || "(no notes)")),
     )
-    : h("div", { class: "dim", text: "No review yet." });
+    : review
+      ? h("details", { class: "review stale" },
+        h("summary", {}, `Previous review (old head) — ${review.verdict}`),
+        h("div", { class: "review-note markdown" }, renderMarkdown(review.notes || "(no notes)")),
+      )
+      : h("div", { class: "dim", text: reviewerActive ? "No review for the current head yet." : "No review yet." });
+
+  const manualOverride = canApprove && ["submitted", "reviewing"].includes(task.state)
+    ? h("details", { class: "override" },
+      h("summary", {}, "Manual override"),
+      h("p", { class: "dim", text: "Approve the current head without waiting for the reviewer." }),
+      button(
+        "Approve current head",
+        (event) => taskAction(task.id, "approve", changeset.head_sha, event.currentTarget),
+        "btn small",
+        busy,
+      ),
+    )
+    : null;
 
   return h("article", { class: "task-card" },
     h("div", { class: "task-head" },
       h("div", { class: "task-main" },
-        h("div", { class: "task-title" }, task.title),
+        h("div", { class: "task-title", title: task.title }, task.title),
         h("div", { class: "task-meta" },
           chip(task.state),
           h("span", { text: task.role }),
@@ -545,11 +570,14 @@ function taskCard(item) {
       h("div", { class: "task-when dim", text: fmtTime(task.updated_at) }),
     ),
     h("div", { class: "task-body" },
-      h("div", { class: "next-step", text: nextStep(task.state) }),
+      h("div", { class: `task-status ${status.tone}` },
+        h("strong", { text: status.title }),
+        h("span", { text: status.hint }),
+      ),
       reviewBody,
       changeset
         ? h("div", { class: "files", title: (changeset.files || []).join("\n") },
-          `head ${short(changeset.head_sha, 10)} · ${(changeset.files || []).join(", ")}`)
+          `head ${short(changeset.head_sha, 10)} · ${short((changeset.files || []).join(", "), 120)}`)
         : null,
       attachments.length
         ? h("div", { class: "task-images" },
@@ -560,6 +588,7 @@ function taskCard(item) {
         : null,
       h("div", { class: "actions" },
         primary,
+        manualOverride,
         canCancel ? button("Cancel", (event) => taskAction(task.id, "cancel", null, event.currentTarget), "btn small danger", busy) : null,
       ),
     ),

@@ -628,3 +628,31 @@ body.operator-mode .chat-log {
   body.operator-mode .sidebar { flex: 0 0 auto; height: auto; max-height: none; }
   body.operator-mode .layout { flex: 1; min-height: 0; }
 }
+
+.task-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.task-status {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-left: 3px solid var(--line);
+  background: #0b0c0d;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+}
+.task-status strong { font-size: 12px; font-weight: 600; }
+.task-status span { color: var(--muted); font-size: 11px; }
+.task-status.info { border-left-color: var(--muted); }
+.task-status.good { border-left-color: var(--green); }
+.task-status.warn { border-left-color: var(--yellow); }
+.task-status.bad { border-left-color: var(--red); }
+.review.stale summary { color: var(--dim); }
+.override { margin-top: 8px; }
+.override summary { color: var(--dim); font-size: 11px; cursor: pointer; }
+.override summary:hover { color: var(--orange-soft); }
+.override p { margin: 6px 0; }
