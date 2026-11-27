@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
@@ -348,15 +349,44 @@ async fn list_runs(State(state): State<AppState>) -> Result<Json<Vec<Run>>, ApiE
     state.store.list_runs().map(Json).map_err(ApiError::from)
 }
 
+const MAX_RUN_GOAL_CHARS: usize = 600;
+const MAX_TASK_TITLE_CHARS: usize = 200;
+
 async fn create_run(
     State(state): State<AppState>,
-    Json(input): Json<NewRun>,
+    payload: Result<Json<NewRun>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Run>), ApiError> {
+    let Json(input) = payload.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
     if input.goal.trim().is_empty() {
         return Err(ApiError::bad_request("goal must not be empty"));
     }
+    if input.goal.chars().count() > MAX_RUN_GOAL_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "goal must be {MAX_RUN_GOAL_CHARS} characters or fewer; put detail in a plans/<run-id> note"
+        )));
+    }
     if input.repo.trim().is_empty() {
         return Err(ApiError::bad_request("repo must not be empty"));
+    }
+    let branch = input.base_branch.trim();
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ApiError::bad_request(
+            "base_branch must be a non-empty git branch name without whitespace",
+        ));
+    }
+    if !matches!(input.mode.as_str(), "auto" | "plan_approval") {
+        return Err(ApiError::bad_request("mode must be auto or plan_approval"));
+    }
+    if !matches!(input.risk.as_str(), "low" | "medium" | "high") {
+        return Err(ApiError::bad_request("risk must be low, medium, or high"));
+    }
+    if !input.budget_usd.is_finite() || input.budget_usd < 0.0 {
+        return Err(ApiError::bad_request(
+            "budget_usd must be a non-negative number",
+        ));
     }
     let run = state.store.create_run(input)?;
     Ok((StatusCode::CREATED, Json(run)))
@@ -741,10 +771,32 @@ fn default_task_budget() -> f64 {
 async fn create_task(
     State(state): State<AppState>,
     AxumPath(run_id): AxumPath<String>,
-    Json(input): Json<CreateTaskRequest>,
+    payload: Result<Json<CreateTaskRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Task>), ApiError> {
+    let Json(input) = payload.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
     if input.title.trim().is_empty() {
         return Err(ApiError::bad_request("title must not be empty"));
+    }
+    if input.title.chars().count() > MAX_TASK_TITLE_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "title must be {MAX_TASK_TITLE_CHARS} characters or fewer; put the spec in a tasks/<task-id>/spec note"
+        )));
+    }
+    if !matches!(
+        input.role.as_str(),
+        "implementer" | "architect" | "reviewer" | "redteam" | "integrator"
+    ) {
+        return Err(ApiError::bad_request(
+            "role must be implementer, architect, reviewer, redteam, or integrator",
+        ));
+    }
+    if !matches!(input.risk.as_str(), "low" | "medium" | "high") {
+        return Err(ApiError::bad_request("risk must be low, medium, or high"));
+    }
+    if !input.budget_usd.is_finite() || input.budget_usd < 0.0 {
+        return Err(ApiError::bad_request(
+            "budget_usd must be a non-negative number",
+        ));
     }
     let task = state.store.create_task(NewTask {
         run_id,
@@ -5561,6 +5613,247 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let value = body_json(response).await;
         assert_eq!(value["error"]["code"], "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn create_run_rejects_invalid_fields() {
+        for (name, body) in [
+            (
+                "empty base branch",
+                json!({"goal": "test", "repo": "/repo", "base_branch": "  "}),
+            ),
+            (
+                "unknown mode",
+                json!({"goal": "test", "repo": "/repo", "mode": "sometimes"}),
+            ),
+            (
+                "unknown risk",
+                json!({"goal": "test", "repo": "/repo", "risk": "extreme"}),
+            ),
+            (
+                "negative budget",
+                json!({"goal": "test", "repo": "/repo", "budget_usd": -0.5}),
+            ),
+            (
+                "overlong goal",
+                json!({"goal": "x".repeat(601), "repo": "/repo"}),
+            ),
+        ] {
+            let (status, value) =
+                request_json(test_state(), Method::POST, "/api/v1/runs", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {value}");
+            assert_eq!(value["error"]["code"], "invalid_request", "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_run_missing_goal_returns_a_json_bad_request() {
+        let (status, value) = request_json(
+            test_state(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({ "repo": "/repo" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], "invalid_request");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("goal"),
+            "{value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_task_rejects_invalid_fields() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("task validation", "/repo"))
+            .unwrap();
+        let uri = format!("/api/v1/runs/{}/tasks", run.id);
+        for (name, body) in [
+            (
+                "unknown role",
+                json!({"title": "do work", "role": "wizard"}),
+            ),
+            (
+                "unknown risk",
+                json!({"title": "do work", "risk": "extreme"}),
+            ),
+            (
+                "negative budget",
+                json!({"title": "do work", "budget_usd": -1.0}),
+            ),
+            ("overlong title", json!({"title": "x".repeat(201)})),
+        ] {
+            let (status, value) = request_json(state.clone(), Method::POST, &uri, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {value}");
+            assert_eq!(value["error"]["code"], "invalid_request", "{name}");
+        }
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &uri,
+            Some(json!({ "role": "implementer" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], "invalid_request");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("title"),
+            "{value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_task_for_an_unknown_run_is_a_json_404() {
+        let (status, value) = request_json(
+            test_state(),
+            Method::POST,
+            "/api/v1/runs/run_missing/tasks",
+            Some(json!({ "title": "do work" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn runs_endpoint_scopes_repos_and_reports_task_counts() {
+        let state = test_state();
+        let run_a = state
+            .store
+            .create_run(NewRun::new("repo a", "/repo-a"))
+            .unwrap();
+        let run_b = state
+            .store
+            .create_run(NewRun::new("repo b", "/repo-b"))
+            .unwrap();
+        let merged = state
+            .store
+            .create_task(NewTask {
+                run_id: run_a.id.clone(),
+                title: "merged work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&merged.id, "merged").unwrap();
+        state
+            .store
+            .create_task(NewTask {
+                run_id: run_a.id.clone(),
+                title: "draft work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 20,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .create_task(NewTask {
+                run_id: run_b.id.clone(),
+                title: "other repo work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+
+        let value = get_json(state.clone(), "/api/v1/ui/runs?repo=/repo-a").await;
+        let runs = value["runs"].as_array().unwrap();
+        assert!(runs.iter().any(|item| item["id"] == run_a.id));
+        assert!(!runs.iter().any(|item| item["id"] == run_b.id));
+        let item = runs
+            .iter()
+            .find(|item| item["id"] == run_a.id)
+            .expect("run a in response");
+        assert_eq!(item["landing"]["task_count"], 2);
+        assert_eq!(item["landing"]["counts"]["merged"], 1);
+        assert_eq!(item["landing"]["counts"]["draft"], 1);
+
+        let run = get_json(state.clone(), &format!("/api/v1/runs/{}", run_a.id)).await;
+        assert_eq!(run["id"], run_a.id);
+        let tasks = get_json(state.clone(), &format!("/api/v1/runs/{}/tasks", run_a.id)).await;
+        assert_eq!(tasks.as_array().unwrap().len(), 2);
+
+        let (status, value) =
+            request_json(state, Method::GET, "/api/v1/runs/run_missing", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn task_details_packet_reports_the_task_and_hides_unknown_tasks() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("task details", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: "detail me".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let packet = get_json(state.clone(), &format!("/api/v1/tasks/{}/packet", task.id)).await;
+        assert_eq!(packet["task"]["id"], task.id);
+        assert_eq!(packet["task"]["state"], "draft");
+        assert!(packet["changeset"].is_null());
+        assert!(packet["evidence"].as_array().unwrap().is_empty());
+
+        let (status, value) =
+            request_json(state, Method::GET, "/api/v1/tasks/tsk_missing/packet", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn runs_endpoint_counts_tasks_beyond_the_global_listing_limit() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("many tasks", "/repo-many"))
+            .unwrap();
+        for index in 0..1001 {
+            state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: format!("task {index}"),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 1.0,
+                })
+                .unwrap();
+        }
+
+        let value = get_json(state, "/api/v1/ui/runs?repo=/repo-many").await;
+        let item = value["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == run.id)
+            .expect("run in response");
+        assert_eq!(item["landing"]["task_count"], 1001);
+        assert_eq!(item["landing"]["counts"]["draft"], 1001);
     }
 
     fn sample_run(mode: &str, approved_at: Option<&str>) -> Run {

@@ -236,7 +236,6 @@ async fn runs(
         .into_iter()
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
         .collect();
-    let all_tasks = state.store.list_all_tasks(1000)?;
     let mut branch_counts: HashMap<String, usize> = HashMap::new();
     let mut repo_branches = json!({ "total": 0, "orphans": Vec::<String>::new() });
     if let Some(repo_path) = query.repo.as_deref() {
@@ -263,10 +262,7 @@ async fn runs(
     }
     let mut values = Vec::new();
     for run in runs {
-        let tasks: Vec<_> = all_tasks
-            .iter()
-            .filter(|task| task.run_id == run.id)
-            .collect();
+        let tasks = state.store.list_tasks(&run.id)?;
         let unfinished: Vec<_> = tasks
             .iter()
             .filter(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
