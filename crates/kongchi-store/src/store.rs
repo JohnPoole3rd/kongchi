@@ -1284,7 +1284,8 @@ impl Store {
             params![id, task_id, path, branch, base_sha, now],
         )?;
         conn.execute(
-            "UPDATE tasks SET state = 'assigned', updated_at = ?1 WHERE id = ?2",
+            "UPDATE tasks SET state = 'assigned', updated_at = ?1
+             WHERE id = ?2 AND state IN ('ready', 'changes_requested')",
             params![now, task_id],
         )?;
         drop(conn);
@@ -1526,6 +1527,48 @@ impl Store {
         }
         self.get_task(id)?
             .ok_or_else(|| StoreError::NotFound(format!("task {id}")))
+    }
+
+    pub fn cancel_task(&self, id: &str) -> Result<Option<Task>> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE tasks SET state = 'cancelled', updated_at = ?1
+             WHERE id = ?2 AND state NOT IN ('merged', 'cancelled')",
+            params![now(), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_task(id)
+    }
+
+    pub fn assign_task(&self, id: &str) -> Result<Option<Task>> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE tasks SET state = 'assigned', updated_at = ?1
+             WHERE id = ?2 AND state IN ('ready', 'changes_requested')",
+            params![now(), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_task(id)
+    }
+
+    pub fn set_task_running(&self, id: &str) -> Result<Option<Task>> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE tasks SET state = 'running', updated_at = ?1
+             WHERE id = ?2 AND state IN ('assigned', 'ready', 'changes_requested')",
+            params![now(), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_task(id)
     }
 
     pub fn list_tasks(&self, run_id: &str) -> Result<Vec<Task>> {

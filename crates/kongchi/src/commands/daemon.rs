@@ -733,11 +733,58 @@ async fn update_task_state(
             "state must be one of {ALLOWED:?}"
         )));
     }
+    if input.state == "cancelled" {
+        let current = state
+            .store
+            .get_task(&id)?
+            .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+        if current.state == "cancelled" {
+            return Ok(Json(current));
+        }
+        if current.state == "merged" {
+            return Err(ApiError::conflict("merged tasks cannot be cancelled"));
+        }
+        let Some(task) = state.store.cancel_task(&id)? else {
+            return Err(ApiError::conflict(format!(
+                "task {id} can no longer be cancelled"
+            )));
+        };
+        cancel_task_sessions(&state, &task).await;
+        return Ok(Json(task));
+    }
     state
         .store
         .update_task_state(&id, &input.state)
         .map(Json)
         .map_err(ApiError::from)
+}
+
+async fn cancel_task_sessions(state: &AppState, task: &Task) {
+    let Ok(sessions) = state.store.list_agents(&task.id) else {
+        return;
+    };
+    let Some((server, password)) = host_settings(state) else {
+        tracing::warn!(task = %task.id, "cancelled task has no host to signal");
+        return;
+    };
+    let Ok(url) = Url::parse(&server) else {
+        return;
+    };
+    let Ok(client) = OpencodeClient::new(&Endpoint::new(url, password)) else {
+        return;
+    };
+    for session in sessions {
+        if !matches!(session.state.as_str(), "starting" | "running") {
+            continue;
+        }
+        let _ = client.delete_session(&session.session_id).await;
+        if let Some(workspaces) = &state.mcp_workspaces {
+            workspaces.remove(&session.session_id).await;
+        }
+        let _ = state
+            .store
+            .finish_agent_session(&session.session_id, "cancelled");
+    }
 }
 
 async fn get_worktree(
@@ -847,6 +894,19 @@ async fn ensure_task_worktree(
 
     repo.create_worktree(&branch, &path, &base)
         .map_err(|error| ApiError::internal(format!("creating worktree: {error}")))?;
+    let valid = path.join(".git").is_file()
+        && repo.head_sha_in(&path).is_ok()
+        && (repo.commit_file_count(&base).unwrap_or(0) == 0
+            || repo.tracked_file_count(&path).unwrap_or(0) > 0);
+    if !valid {
+        let _ = repo.remove_worktree(&path, true);
+        let _ = repo.delete_branch(&branch);
+        return Err(ApiError::internal(format!(
+            "worktree for task {} at {} did not produce a usable checkout (base {base})",
+            task.id,
+            path.display()
+        )));
+    }
 
     match state.store.create_worktree_record(
         &task.id,
@@ -877,6 +937,12 @@ async fn submit_task(
         .store
         .get_task(&id)?
         .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    if task.state != "running" {
+        return Err(ApiError::conflict(format!(
+            "task {} is {}; submissions are only accepted from running tasks",
+            task.id, task.state
+        )));
+    }
     let worktree = state
         .store
         .get_worktree(&id)?
@@ -1482,13 +1548,14 @@ async fn dispatch_inner(
     task: Task,
     options: DispatchOptions,
 ) -> Result<DispatchResult, ApiError> {
-    if !matches!(
-        task.state.as_str(),
-        "draft" | "ready" | "assigned" | "changes_requested"
-    ) {
+    let current = state
+        .store
+        .get_task(&task.id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {} not found", task.id)))?;
+    if !matches!(current.state.as_str(), "ready" | "changes_requested") {
         return Err(ApiError::conflict(format!(
-            "task {} is {}, expected draft, ready, assigned, or changes_requested",
-            task.id, task.state
+            "task {} is {}, expected ready or changes_requested",
+            task.id, current.state
         )));
     }
     if task.budget_usd > 0.0 && task.spent_usd >= task.budget_usd {
@@ -1505,9 +1572,15 @@ async fn dispatch_inner(
         .store
         .get_run(&task.run_id)?
         .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
-    // Worktree creation moves the task to `assigned`. If a later step fails,
-    // put it back so the scheduler can retry instead of stranding it.
+    // Claim the task atomically before provisioning. This prevents a cancel
+    // or a concurrent dispatch from slipping through.
     let original_state = task.state.clone();
+    if state.store.assign_task(&task.id)?.is_none() {
+        return Err(ApiError::conflict(format!(
+            "task {} is no longer dispatchable",
+            task.id
+        )));
+    }
     let worktree = match ensure_task_worktree(state, &task, &run).await {
         Ok(worktree) => worktree,
         Err(error) => {
@@ -1515,6 +1588,16 @@ async fn dispatch_inner(
             return Err(error);
         }
     };
+    let current = state
+        .store
+        .get_task(&task.id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {} not found", task.id)))?;
+    if current.state != "assigned" {
+        return Err(ApiError::conflict(format!(
+            "task {} left dispatchable state ({}) before sandbox creation",
+            task.id, current.state
+        )));
+    }
 
     let url = Url::parse(&options.server)
         .map_err(|error| ApiError::bad_request(format!("invalid server URL: {error}")))?;
@@ -1555,6 +1638,17 @@ async fn dispatch_inner(
         }
     }
 
+    let current = state
+        .store
+        .get_task(&task.id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {} not found", task.id)))?;
+    if current.state != "assigned" {
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        return Err(ApiError::conflict(format!(
+            "task {} left dispatchable state ({}) before sandbox creation",
+            task.id, current.state
+        )));
+    }
     let created = match client.create_session(&body).await {
         Ok(created) => created,
         Err(error) => {
@@ -1570,6 +1664,18 @@ async fn dispatch_inner(
         restore_task_state(state, &task, &original_state);
         return Err(ApiError::internal("OpenCode returned no session id"));
     };
+    let current = state
+        .store
+        .get_task(&task.id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {} not found", task.id)))?;
+    if current.state != "assigned" {
+        let _ = client.delete_session(&session_id).await;
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        return Err(ApiError::conflict(format!(
+            "task {} was cancelled before its agent started",
+            task.id
+        )));
+    }
 
     let workspace = match Workspace::open(&worktree.path) {
         Ok(workspace) => workspace,
@@ -1587,8 +1693,14 @@ async fn dispatch_inner(
             task.id, task.title
         )
     });
+    let snapshot = format!(
+        "\n\nWorktree snapshot: base {} · HEAD {} · captured {}. If files this task expects are missing, report that instead of writing against a guessed layout.",
+        worktree.base_sha.as_deref().unwrap_or("unknown"),
+        worktree.head_sha.as_deref().unwrap_or("uncommitted"),
+        chrono::Utc::now().to_rfc3339()
+    );
     let prompt = format!(
-        "{prompt}{}{}",
+        "{prompt}{snapshot}{}{}",
         repo_context_prompt(state, &run.repo, true),
         unread_message_prompt(state, &task.id)
     );
@@ -1614,7 +1726,16 @@ async fn dispatch_inner(
             "recording agent session: {error}"
         )));
     }
-    let task = state.store.update_task_state(&task.id, "running")?;
+    let Some(task) = state.store.set_task_running(&task.id)? else {
+        workspaces.remove(&session_id).await;
+        let _ = state.store.finish_agent_session(&session_id, "cancelled");
+        let _ = client.delete_session(&session_id).await;
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        return Err(ApiError::conflict(format!(
+            "task {} was cancelled before its agent started",
+            task.id
+        )));
+    };
 
     let monitor = ImplementerMonitor {
         state: state.clone(),
@@ -1640,6 +1761,10 @@ async fn dispatch_inner(
 }
 
 fn restore_task_state(state: &AppState, task: &Task, original: &str) {
+    let current = state.store.get_task(&task.id).ok().flatten();
+    if !current.is_some_and(|current| current.state == "assigned") {
+        return;
+    }
     if let Err(error) = state.store.update_task_state(&task.id, original) {
         tracing::warn!(
             task = %task.id,
@@ -1653,6 +1778,7 @@ fn restore_task_state(state: &AppState, task: &Task, original: &str) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitOutcome {
     Completed,
+    Cancelled,
     BudgetExceeded,
     DiskExceeded,
     TimedOut,
@@ -1693,6 +1819,15 @@ async fn wait_with_budget(
     loop {
         if started.elapsed() >= timeout {
             return WaitOutcome::TimedOut;
+        }
+        if !state
+            .store
+            .get_task(&task.id)
+            .ok()
+            .flatten()
+            .is_some_and(|task| task.state == "running")
+        {
+            return WaitOutcome::Cancelled;
         }
         if max_worktree_bytes > 0 && started.elapsed() >= next_size_check {
             if let Some(worktree) = worktree {
@@ -1779,6 +1914,10 @@ impl ImplementerMonitor {
             },
         )
         .await;
+        if outcome == WaitOutcome::Cancelled {
+            self.cleanup("cancelled").await;
+            return;
+        }
         if outcome != WaitOutcome::Completed {
             tracing::warn!(
                 task = %self.task.id,
@@ -4163,6 +4302,99 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].kind, "blocked");
         assert!(messages[0].body.contains(&task.id));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_task_is_terminal_and_refuses_late_submission() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("cancel test", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: "cancel me".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "running").unwrap();
+        state
+            .store
+            .create_agent_session(&task.id, "implementer", "ses_cancel", None)
+            .unwrap();
+
+        let uri = format!("/api/v1/tasks/{}", task.id);
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PATCH,
+            &uri,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["state"], "cancelled");
+        assert_eq!(
+            state.store.get_task(&task.id).unwrap().unwrap().state,
+            "cancelled"
+        );
+
+        let (status, _) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/tasks/{}/submit", task.id),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, value) = request_json(
+            state,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "state": "cancelled" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["state"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn draft_tasks_cannot_be_dispatched() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("draft dispatch", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: "parked".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let error = dispatch_inner(
+            &state,
+            task,
+            DispatchOptions {
+                server: "http://127.0.0.1:9".into(),
+                password: None,
+                agent: "kongchi-implementer".into(),
+                model: Some("deepseek/test".into()),
+                prompt: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message.contains("expected ready"));
     }
 
     #[tokio::test]

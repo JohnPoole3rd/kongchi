@@ -175,6 +175,22 @@ impl Repo {
         self.run_in(worktree, &["status", "--porcelain"])
     }
 
+    pub fn tracked_file_count(&self, worktree: &Path) -> Result<usize> {
+        Ok(self
+            .run_in(worktree, &["ls-files"])?
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count())
+    }
+
+    pub fn commit_file_count(&self, revision: &str) -> Result<usize> {
+        Ok(self
+            .run(&["ls-tree", "-r", "--name-only", revision])?
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count())
+    }
+
     pub fn has_tracked_changes(&self, worktree: &Path) -> Result<bool> {
         Ok(!self
             .run_in(worktree, &["status", "--porcelain", "--untracked-files=no"])?
