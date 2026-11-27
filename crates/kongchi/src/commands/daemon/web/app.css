@@ -367,6 +367,7 @@ tr:hover td { background: #111315; }
 .chip.merged, .chip.approved, .chip.done, .chip.completed { color: var(--green); border-color: #1d4a32; }
 .chip.blocked, .chip.changes_requested, .chip.cancelled { color: var(--red); border-color: #5a201a; }
 .chip.submitted, .chip.ready, .chip.verifying { color: var(--yellow); border-color: #57451a; }
+.chip.playbook { color: var(--orange-soft); border-color: var(--orange-dim); }
 
 /* buttons + forms */
 .btn {
@@ -427,6 +428,38 @@ tr:hover td { background: #111315; }
   overflow: auto;
 }
 .files { color: var(--dim); font-size: 11px; }
+
+/* playbook proposal diff */
+.playbook-diff {
+  border-left: 2px solid var(--line);
+  background: #0b0c0d;
+  padding: 4px 0;
+  font-size: 11px;
+  line-height: 1.55;
+}
+.diff-row {
+  display: grid;
+  grid-template-columns: 3.4em 3.4em 1.2em minmax(0, 1fr);
+  gap: 6px;
+  padding: 0 8px;
+}
+.diff-no { color: var(--dim); text-align: right; user-select: none; }
+.diff-sign { color: var(--muted); text-align: center; user-select: none; }
+.diff-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-same .diff-text { color: var(--muted); }
+.diff-add { background: rgba(89, 209, 140, 0.12); }
+.diff-add .diff-text, .diff-add .diff-sign { color: #b8e6c9; }
+.diff-del { background: rgba(255, 81, 64, 0.12); }
+.diff-del .diff-text, .diff-del .diff-sign { color: #f2b6b0; }
+.diff-hunk {
+  color: var(--dim);
+  background: var(--panel-2);
+  padding: 2px 8px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.diff-hunk:first-child { border-top: 0; }
+.diff-hunk:last-child { border-bottom: 0; }
 
 /* operator page */
 .operator-page {

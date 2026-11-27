@@ -4712,9 +4712,19 @@ mod tests {
     #[tokio::test]
     async fn inbox_includes_pending_playbook_proposals() {
         let state = test_state();
+        state
+            .store
+            .write_repo_playbook(
+                "/repo",
+                "# Current\n\nOld line.\n",
+                0,
+                "human",
+                Some("human"),
+            )
+            .unwrap();
         let proposal = state
             .store
-            .create_repo_playbook_proposal("/repo", "Use npm test.", 0, Some("operator"))
+            .create_repo_playbook_proposal("/repo", "# Current\n\nNew line.\n", 1, Some("operator"))
             .unwrap();
         let value = get_json(state.clone(), "/api/v1/ui/inbox").await;
         assert_eq!(value["count"], 1);
@@ -4722,6 +4732,13 @@ mod tests {
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0]["id"], proposal.id);
         assert_eq!(proposals[0]["status"], "pending");
+        assert_eq!(proposals[0]["current_body"], "# Current\n\nOld line.\n");
+        assert_eq!(proposals[0]["current_revision"], 1);
+        let notes = get_json(state.clone(), "/api/v1/ui/repos/playbook?repo=/repo").await;
+        assert_eq!(
+            notes["proposals"][0]["current_body"],
+            "# Current\n\nOld line.\n"
+        );
         let overview = get_json(state, "/api/v1/ui/overview").await;
         assert_eq!(overview["counts"]["inbox"], 1);
     }

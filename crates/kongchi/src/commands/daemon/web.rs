@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, RepoConfig};
 use kongchi_git::Repo;
 use kongchi_opencode::{Endpoint, OpencodeClient};
-use kongchi_store::{RepoNote, RepoNoteMove, RepoNoteWrite, Task};
+use kongchi_store::{RepoNote, RepoNoteMove, RepoNoteWrite, RepoPlaybookProposal, Store, Task};
 use kongchi_tools::Workspace;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -642,6 +642,35 @@ async fn pin_note(
     Ok(Json(json!({ "note": note })))
 }
 
+/// Attach the playbook the proposal was written against so the console can
+/// render the proposal as a diff instead of a wall of Markdown.
+fn proposal_with_current(store: &Store, proposal: RepoPlaybookProposal) -> Value {
+    let current = store.get_repo_playbook(&proposal.repo).ok().flatten();
+    let current_body = current
+        .as_ref()
+        .map(|playbook| playbook.body.clone())
+        .unwrap_or_default();
+    let current_revision = current
+        .as_ref()
+        .map(|playbook| playbook.revision)
+        .unwrap_or(0);
+    json!({
+        "id": proposal.id,
+        "repo": proposal.repo,
+        "body": proposal.body,
+        "base_revision": proposal.base_revision,
+        "status": proposal.status,
+        "proposed_by_kind": proposal.proposed_by_kind,
+        "proposed_by_id": proposal.proposed_by_id,
+        "created_at": proposal.created_at,
+        "decided_at": proposal.decided_at,
+        "decided_by": proposal.decided_by,
+        "decision_note": proposal.decision_note,
+        "current_body": current_body,
+        "current_revision": current_revision,
+    })
+}
+
 async fn get_playbook(
     State(state): State<AppState>,
     Query(query): Query<NotesQuery>,
@@ -649,7 +678,10 @@ async fn get_playbook(
     let playbook = state.store.get_repo_playbook(&query.repo)?;
     let proposals = state
         .store
-        .list_repo_playbook_proposals(&query.repo, None, 20)?;
+        .list_repo_playbook_proposals(&query.repo, None, 20)?
+        .into_iter()
+        .map(|proposal| proposal_with_current(&state.store, proposal))
+        .collect::<Vec<_>>();
     let versions = state.store.list_repo_playbook_versions(&query.repo, 20)?;
     Ok(Json(json!({
         "repo": query.repo,
@@ -888,7 +920,10 @@ async fn inbox(
             .store
             .list_repo_playbook_proposals(repo, Some("pending"), 20)?,
         None => state.store.list_pending_playbook_proposals(20)?,
-    };
+    }
+    .into_iter()
+    .map(|proposal| proposal_with_current(&state.store, proposal))
+    .collect::<Vec<_>>();
     Ok(Json(json!({
         "count": items.len() + runs.len() + proposals.len(),
         "tasks": items,

@@ -724,7 +724,7 @@ function renderNotesView() {
       h("strong", { text: `Operator proposal · base r${proposal.base_revision}` }),
       h("span", { class: "dim", text: fmtTime(proposal.created_at) }),
     ),
-    h("div", { class: "markdown" }, renderMarkdown(proposal.body)),
+    playbookDiff(proposal.current_body, proposal.body),
     h("div", { class: "actions" },
       button("Approve", () => playbookDecision(proposal.id, true), "btn small orange"),
       button("Reject", () => playbookDecision(proposal.id, false), "btn small danger"),
@@ -977,31 +977,136 @@ async function revertPlaybook(revision) {
 
 /* ------------------------------------------------------------------ inbox */
 
+function diffPlaybook(before, after, context = 2) {
+  const a = String(before ?? "").replace(/\r\n/g, "\n").split("\n");
+  const b = String(after ?? "").replace(/\r\n/g, "\n").split("\n");
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      dp[i][j] = a[i] === b[j]
+        ? dp[i + 1][j + 1] + 1
+        : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const ops = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      ops.push({ kind: "same", text: a[i] });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      ops.push({ kind: "del", text: a[i] });
+      i += 1;
+    } else {
+      ops.push({ kind: "add", text: b[j] });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    ops.push({ kind: "del", text: a[i] });
+    i += 1;
+  }
+  while (j < n) {
+    ops.push({ kind: "add", text: b[j] });
+    j += 1;
+  }
+
+  const changed = [];
+  for (let k = 0; k < ops.length; k += 1) {
+    if (ops[k].kind !== "same") changed.push(k);
+  }
+  if (!changed.length) return [];
+
+  const ranges = [];
+  for (const index of changed) {
+    const start = Math.max(0, index - context);
+    const end = Math.min(ops.length - 1, index + context);
+    const last = ranges[ranges.length - 1];
+    if (last && start <= last.end + 1) {
+      last.end = Math.max(last.end, end);
+    } else {
+      ranges.push({ start, end });
+    }
+  }
+
+  const oldBefore = new Array(ops.length + 1).fill(0);
+  const newBefore = new Array(ops.length + 1).fill(0);
+  let oldNo = 0;
+  let newNo = 0;
+  for (let k = 0; k < ops.length; k += 1) {
+    oldBefore[k] = oldNo;
+    newBefore[k] = newNo;
+    if (ops[k].kind !== "add") oldNo += 1;
+    if (ops[k].kind !== "del") newNo += 1;
+  }
+
+  const rows = [];
+  for (const range of ranges) {
+    let oldCount = 0;
+    let newCount = 0;
+    for (let k = range.start; k <= range.end; k += 1) {
+      if (ops[k].kind !== "add") oldCount += 1;
+      if (ops[k].kind !== "del") newCount += 1;
+    }
+    const oldStart = oldCount === 0 ? oldBefore[range.start] : oldBefore[range.start] + 1;
+    const newStart = newCount === 0 ? newBefore[range.start] : newBefore[range.start] + 1;
+    rows.push({ kind: "hunk", text: `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@` });
+    for (let k = range.start; k <= range.end; k += 1) {
+      const op = ops[k];
+      rows.push({
+        kind: op.kind,
+        text: op.text,
+        oldNo: op.kind === "add" ? null : oldBefore[k] + 1,
+        newNo: op.kind === "del" ? null : newBefore[k] + 1,
+      });
+    }
+  }
+  return rows;
+}
+
+function playbookDiff(before, after) {
+  const rows = diffPlaybook(before, after);
+  if (!rows.length) {
+    return h("div", { class: "playbook-diff" },
+      h("div", { class: "diff-hunk", text: "No text changes" }),
+    );
+  }
+  return h("div", { class: "playbook-diff" }, ...rows.map((row) => {
+    if (row.kind === "hunk") {
+      return h("div", { class: "diff-hunk", text: row.text });
+    }
+    const sign = row.kind === "add" ? "+" : row.kind === "del" ? "-" : " ";
+    return h("div", { class: `diff-row diff-${row.kind}` },
+      h("span", { class: "diff-no", text: row.oldNo ?? "" }),
+      h("span", { class: "diff-no", text: row.newNo ?? "" }),
+      h("span", { class: "diff-sign", text: sign }),
+      h("span", { class: "diff-text", text: row.text === "" ? " " : row.text }),
+    );
+  }));
+}
+
 function playbookProposalCard(proposal) {
   return h("article", { class: "task-card" },
     h("div", { class: "task-head" },
       h("div", { class: "task-main" },
-        h("div", { class: "task-title", text: "Playbook change proposal" }),
+        h("div", { class: "task-title", text: "Update operator playbook" }),
         h("div", { class: "task-meta" },
-          h("span", { class: "chip ready", text: "operator proposal" }),
-          h("span", { class: "dim", text: `base revision ${proposal.base_revision}` }),
-          h("span", { class: "dim", text: repoName(proposal.repo) }),
+          h("span", { class: "chip playbook", text: "playbook" }),
+          h("span", { text: "operator" }),
+          h("span", { class: "dim", text: `revision ${proposal.base_revision}` }),
           h("span", { class: "mono", title: proposal.id, text: short(proposal.id, 18) }),
         ),
       ),
       h("div", { class: "task-when dim", text: fmtTime(proposal.created_at) }),
     ),
     h("div", { class: "task-body" },
-      h("div", { class: "task-status warn" },
-        h("strong", { text: "Approval needed" }),
-        h("span", { text: "This playbook is injected into every agent prompt after approval." }),
-      ),
-      h("details", { class: "review", open: true },
-        h("summary", { text: "Proposed content" }),
-        h("div", { class: "review-note markdown" }, renderMarkdown(proposal.body)),
-      ),
+      playbookDiff(proposal.current_body, proposal.body),
       h("div", { class: "actions" },
-        button("Approve playbook", () => playbookDecision(proposal.id, true), "btn orange", state.actionBusy),
+        button("Approve", () => playbookDecision(proposal.id, true), "btn orange", state.actionBusy),
         button("Reject", () => playbookDecision(proposal.id, false), "btn small danger", state.actionBusy),
         button("Open Notes", () => { location.hash = "notes"; }, "btn small ghost"),
       ),
@@ -1018,11 +1123,13 @@ async function renderInbox(seq) {
   const proposals = data.playbook_proposals || [];
   const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "approved"].includes(item.task.state));
   const groups = new Map();
-  for (const item of items) {
-    const key = item.repo || "unknown repo";
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(item);
-  }
+  const groupFor = (repo) => {
+    const key = repo || "unknown repo";
+    if (!groups.has(key)) groups.set(key, { tasks: [], proposals: [] });
+    return groups.get(key);
+  };
+  for (const item of items) groupFor(item.repo).tasks.push(item);
+  for (const proposal of proposals) groupFor(proposal.repo).proposals.push(proposal);
   const priority = {
     draft: 0,
     changes_requested: 1,
@@ -1033,10 +1140,16 @@ async function renderInbox(seq) {
   };
   const sortedGroups = [...groups.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([repo, group]) => [repo, group.sort((a, b) =>
-      (priority[a.task.state] ?? 9) - (priority[b.task.state] ?? 9)
-      || String(b.task.updated_at || "").localeCompare(String(a.task.updated_at || "")),
-    )]);
+    .map(([repo, group]) => [
+      repo,
+      group.tasks.sort((a, b) =>
+        (priority[a.task.state] ?? 9) - (priority[b.task.state] ?? 9)
+        || String(b.task.updated_at || "").localeCompare(String(a.task.updated_at || "")),
+      ),
+      group.proposals.sort((a, b) =>
+        String(b.created_at || "").localeCompare(String(a.created_at || "")),
+      ),
+    ]);
   const body = h("div", { class: "view" },
     h("div", { class: "grid cols-4" },
       card("Needs action", waiting.length + decisions.length + proposals.length, "human decision required", waiting.length + decisions.length + proposals.length > 0),
@@ -1059,23 +1172,27 @@ async function renderInbox(seq) {
         ]),
       ), null, "Plan-approval runs waiting to start")
       : null,
-    proposals.length
-      ? section("Playbook changes",
-        h("div", { class: "repo-group-body" }, ...proposals.map(playbookProposalCard)),
-        null,
-        `${proposals.length} pending approval${proposals.length === 1 ? "" : "s"}`)
-      : null,
-    items.length
-      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, group]) =>
-        h("section", { class: "repo-group" },
+    items.length || proposals.length
+      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, tasks, repoProposals]) => {
+        const parts = [];
+        if (repoProposals.length) {
+          parts.push(`${repoProposals.length} playbook change${repoProposals.length === 1 ? "" : "s"}`);
+        }
+        if (tasks.length) {
+          parts.push(`${tasks.length} task${tasks.length === 1 ? "" : "s"}`);
+        }
+        return h("section", { class: "repo-group" },
           h("div", { class: "repo-group-head" },
             h("h3", { title: repo, text: repoName(repo) }),
-            h("span", { class: "dim", text: `${group.length} task${group.length === 1 ? "" : "s"}` }),
+            h("span", { class: "dim", text: parts.join(" · ") }),
           ),
-          h("div", { class: "repo-group-body" }, ...group.map(taskCard)),
-        ),
-      ))
-      : (decisions.length || proposals.length ? null : section("Needs human", h("div", { class: "empty" },
+          h("div", { class: "repo-group-body" },
+            ...repoProposals.map(playbookProposalCard),
+            ...tasks.map(taskCard),
+          ),
+        );
+      }))
+      : (decisions.length ? null : section("Needs human", h("div", { class: "empty" },
         h("p", { text: "Nothing needs a decision right now." }),
         h("p", { class: "dim", text: "Plan approvals, playbook changes, blocked tasks, requested changes, and approved tasks waiting to merge will appear here." }),
       ))),
