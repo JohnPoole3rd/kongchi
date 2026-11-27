@@ -1,4 +1,6 @@
-use std::process::ExitCode;
+use std::ffi::OsString;
+use std::process::{ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +26,8 @@ use rmcp::transport::streamable_http_server::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use tokio::net::TcpListener;
 use url::Url;
 use uuid::Uuid;
@@ -32,6 +36,8 @@ use crate::cli::DaemonArgs;
 use crate::commands::managed_host::ManagedHost;
 
 mod web;
+
+static RESTARTING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 struct AppState {
@@ -3440,6 +3446,77 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn schedule_daemon_restart() -> Result<(), String> {
+    if RESTARTING.swap(true, Ordering::SeqCst) {
+        return Err("a restart is already in progress".into());
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => {
+            let text = exe.to_string_lossy();
+            match text.strip_suffix(" (deleted)") {
+                Some(stripped) => std::path::PathBuf::from(stripped),
+                None => exe,
+            }
+        }
+        Err(error) => {
+            RESTARTING.store(false, Ordering::SeqCst);
+            return Err(format!("locating executable: {error}"));
+        }
+    };
+    if !exe.exists() {
+        RESTARTING.store(false, Ordering::SeqCst);
+        return Err(format!(
+            "executable {} is missing; restart Kongchi manually",
+            exe.display()
+        ));
+    }
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let pid = std::process::id();
+
+    // A daemon managed by systemd will be restarted by its unit. Starting a
+    // second copy ourselves would race for the port.
+    if std::env::var_os("INVOCATION_ID").is_none() {
+        let script = r#"parent=$1; shift
+i=0
+while [ "$i" -lt 100 ]; do
+  if [ ! -d "/proc/$parent" ] || [ "$(awk '{print $3}' "/proc/$parent/stat" 2>/dev/null)" = "Z" ]; then
+    break
+  fi
+  i=$((i+1))
+  sleep 0.1
+done
+exec "$@""#;
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .arg("kongchi-restart")
+            .arg(pid.to_string())
+            .arg(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        #[cfg(unix)]
+        command.process_group(0);
+        if let Err(error) = command.spawn() {
+            RESTARTING.store(false, Ordering::SeqCst);
+            return Err(format!("starting restart helper: {error}"));
+        }
+    }
+
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if let Err(error) = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+        {
+            tracing::error!(error = %error, "sending restart signal failed");
+        }
+    });
+    Ok(())
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -3852,6 +3929,37 @@ mod tests {
         assert_eq!(orphans[0], "kongchi/run_orphan/tsk_orphan");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn daemon_restart_is_blocked_while_agents_are_active() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("restart guard", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "running work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .create_agent_session(&task.id, "implementer", "ses_restart", None)
+            .unwrap();
+        let (status, value) =
+            request_json(state, Method::POST, "/api/v1/ui/restart", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("agents are running"));
     }
 
     #[tokio::test]

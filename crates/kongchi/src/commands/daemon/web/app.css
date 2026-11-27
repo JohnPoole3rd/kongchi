@@ -87,7 +87,9 @@ small { font-size: 11px; }
   text-align: center;
 }
 .tab.active .badge { background: #0a0a0a; color: var(--orange); border-color: #0a0a0a; }
-.top-right { display: flex; align-items: center; gap: 10px; padding-right: 16px; }
+.top-right { display: flex; align-items: center; gap: 8px; padding-right: 12px; }
+.restart-icon { padding: 3px 6px !important; line-height: 1; }
+.restart-icon svg { display: block; width: 14px; height: 14px; }
 .pill {
   border: 1px solid var(--line);
   color: var(--muted);

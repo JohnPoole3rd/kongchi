@@ -191,6 +191,7 @@ window.addEventListener("hashchange", () => {
 });
 
 $("add-repo").addEventListener("click", () => openAddRepo());
+$("restart-daemon").addEventListener("click", restartKongchi);
 
 /* ------------------------------------------------------------------- data */
 
@@ -270,6 +271,13 @@ function renderHeader() {
   const overview = state.overview;
   if (!overview) return;
   $("inbox-badge").textContent = String(overview.counts?.inbox ?? 0);
+  const restartDaemon = $("restart-daemon");
+  if (restartDaemon) {
+    restartDaemon.disabled = (overview.counts?.active_agents ?? 0) > 0 || state.actionBusy;
+    restartDaemon.title = restartDaemon.disabled
+      ? "Restart is unavailable while agents are running or an action is in progress"
+      : "Restart the Kongchi daemon";
+  }
   const opencode = overview.opencode || {};
   const host = $("host-status");
   if (opencode.stale) {
@@ -1738,6 +1746,16 @@ function generalPanel(settings, settingsData) {
           fieldText("scheduler-redteam", "Require red-team before landing", scheduler.require_redteam_for_landing, "checkbox"),
         ]),
       ),
+      settingsSection("Kongchi daemon", [
+        h("div", { class: "field" },
+          h("label", { text: "Console endpoint" }),
+          h("input", { value: location.host, disabled: true }),
+        ),
+        h("div", { class: "actions" },
+          button("Restart Kongchi", restartKongchi, "btn small danger", state.actionBusy || (state.overview?.counts?.active_agents ?? 0) > 0),
+        ),
+        h("p", { class: "hint", text: "Restarts the daemon process. Active agents and operator turns block restart." }),
+      ], true),
       h("div", { class: "form-actions" },
         button("Save general settings", saveGeneralSettings, "btn orange"),
         h("span", { class: "hint", text: "Parallel agent limit applies immediately. Other scheduler changes apply on the next daemon restart." }),
@@ -1959,6 +1977,41 @@ const toLines = (value) => {
   }
   return value ?? "";
 };
+
+async function restartKongchi() {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  if (!confirm("Restart Kongchi? The console will reconnect when it is back.")) return;
+  state.actionBusy = true;
+  try {
+    await api("/api/v1/ui/restart", { method: "POST" });
+    toast("Kongchi restarting…");
+    state.renderedTab = "";
+    setTimeout(waitForKongchi, 1200);
+  } catch (error) {
+    toast(error.message, true);
+    state.actionBusy = false;
+  }
+}
+
+async function waitForKongchi() {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try {
+      const response = await fetch("/health", { cache: "no-store" });
+      if (response.ok) {
+        location.reload();
+        return;
+      }
+    } catch {
+      // The old process is gone; keep waiting for the replacement.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  state.actionBusy = false;
+  toast("Kongchi did not come back; reload the page", true);
+}
 
 async function restartOpencode() {
   if (state.actionBusy) {

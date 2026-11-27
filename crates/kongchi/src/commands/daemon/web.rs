@@ -79,6 +79,7 @@ pub(super) fn routes() -> Router<AppState> {
             get(chat_state).post(chat).delete(reset_chat),
         )
         .route("/api/v1/ui/opencode/restart", post(restart_opencode))
+        .route("/api/v1/ui/restart", post(restart_daemon))
 }
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
@@ -1911,6 +1912,19 @@ async fn set_host_providers_ui(
         "host_warning": host_warning,
         "opencode": opencode_status(&state),
     })))
+}
+
+async fn restart_daemon(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    if state.store.count_active_agents()? > 0 {
+        return Err(ApiError::conflict(
+            "agents are running; restart Kongchi after they finish",
+        ));
+    }
+    let _chat_guard = state.chat_lock.try_lock().map_err(|_| {
+        ApiError::conflict("an operator turn is running; restart Kongchi after it finishes")
+    })?;
+    super::schedule_daemon_restart().map_err(ApiError::internal)?;
+    Ok(Json(json!({ "restarting": true })))
 }
 
 async fn restart_opencode(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
