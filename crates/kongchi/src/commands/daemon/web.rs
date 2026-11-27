@@ -659,6 +659,25 @@ async fn session_activity(client: &OpencodeClient, session_id: &str) -> Option<V
     None
 }
 
+async fn session_state(client: &OpencodeClient, session_id: &str) -> String {
+    let Ok(value) = client.session(session_id).await else {
+        return "unknown".into();
+    };
+    let busy = value
+        .pointer("/data/time/busy")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let idle = value
+        .pointer("/data/time/idle")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if busy > idle {
+        "running".into()
+    } else {
+        "idle".into()
+    }
+}
+
 async fn agents(
     State(state): State<AppState>,
     Query(query): Query<RepoQuery>,
@@ -716,6 +735,7 @@ async fn agents(
                 "run_goal": runs.get(&message.run_id).map(|run| run.goal.clone()),
                 "created_at": message.created_at,
                 "read_at": message.read_at,
+                "from_operator": message.from_operator,
                 "from": {
                     "task_id": message.from_task_id,
                     "title": from.map(|task| task.title.clone()),
@@ -751,12 +771,60 @@ async fn agents(
             })
         })
         .collect();
+    let mut operator = Value::Null;
+    let mut operator_messages = Vec::new();
+    if let Some(repo) = query.repo.as_deref() {
+        let session_id = state.store.get_operator_session(repo)?;
+        let unread = state.store.list_operator_messages(repo, true, 200)?.len();
+        let mut state_name = "not started".to_owned();
+        let mut activity = None;
+        if let Some(session_id) = session_id.as_deref() {
+            if let Some(client) = activity_client.as_ref() {
+                state_name = session_state(client, session_id).await;
+                activity = session_activity(client, session_id).await;
+            }
+        }
+        operator = json!({
+            "repo": repo,
+            "session_id": session_id,
+            "state": state_name,
+            "activity": activity,
+            "unread": unread,
+        });
+        operator_messages = state
+            .store
+            .list_operator_messages(repo, false, 100)?
+            .into_iter()
+            .map(|message| {
+                let task = tasks.get(&message.task_id);
+                json!({
+                    "id": message.id,
+                    "kind": message.kind,
+                    "body": message.body,
+                    "data": message.data,
+                    "created_at": message.created_at,
+                    "read_at": message.read_at,
+                    "task": task,
+                    "task_id": message.task_id,
+                })
+            })
+            .collect();
+    }
+    let operator_active = operator["state"].as_str() == Some("running");
+    let active_sessions = items
+        .iter()
+        .filter(|item| {
+            item["session"]["state"]
+                .as_str()
+                .is_some_and(|state| matches!(state, "starting" | "running"))
+        })
+        .count();
     Ok(Json(json!({
-        "active": items.iter().filter(|item| {
-            item["session"]["state"].as_str().is_some_and(|state| matches!(state, "starting" | "running"))
-        }).count(),
+        "active": active_sessions + usize::from(operator_active),
         "sessions": items,
         "messages": messages,
+        "operator": operator,
+        "operator_messages": operator_messages,
         "pipeline": pipeline,
         "task_count": tasks.len(),
     })))

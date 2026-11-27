@@ -665,7 +665,9 @@ function svgEl(tag, attrs = {}, text = null) {
   return node;
 }
 
-function renderAgentGraph(sessions, messages) {
+const OPERATOR_NODE = "__operator__";
+
+function renderAgentGraph(sessions, messages, operatorMessages = [], operator = null) {
   const nodes = new Map();
   const ensure = (taskId, role, title, taskState, active = false, sessionItem = null) => {
     if (!taskId) return null;
@@ -682,6 +684,33 @@ function renderAgentGraph(sessions, messages) {
     return node;
   };
 
+  if (operator?.repo) {
+    nodes.set(OPERATOR_NODE, {
+      id: OPERATOR_NODE,
+      role: "operator",
+      title: `operator — ${repoName(operator.repo)}`,
+      state: operator.state,
+      active: operator.state === "running",
+      operator: true,
+      unread: operator.unread || 0,
+      sessionItem: operator.session_id
+        ? {
+          session: {
+            session_id: operator.session_id,
+            role: "kongchi-operator",
+            state: operator.state,
+            task_id: OPERATOR_NODE,
+            created_at: null,
+            host: null,
+          },
+          task: null,
+          run: { repo: operator.repo, goal: null },
+          activity: operator.activity,
+        }
+        : null,
+    });
+  }
+
   for (const item of sessions) {
     if (!["starting", "running"].includes(item.session.state)) continue;
     const task = item.task;
@@ -696,28 +725,39 @@ function renderAgentGraph(sessions, messages) {
   }
 
   const edges = new Map();
-  for (const message of messages) {
-    ensure(message.from?.task_id, message.from?.role, message.from?.title);
-    ensure(message.to?.task_id, message.to?.role, message.to?.title);
-    if (!message.from?.task_id || !message.to?.task_id || message.from.task_id === message.to.task_id) {
-      continue;
-    }
-    const key = `${message.from.task_id}->${message.to.task_id}`;
+  const addEdge = (from, to, kind, id, created) => {
+    if (!from || !to || from === to) return;
+    const key = `${from}->${to}`;
     let edge = edges.get(key);
     if (!edge) {
-      edge = { from: message.from.task_id, to: message.to.task_id, count: 0, kinds: new Set(), ids: [], latest: message.created_at };
+      edge = { from, to, count: 0, kinds: new Set(), ids: [], latest: created };
       edges.set(key, edge);
     }
     edge.count += 1;
-    edge.kinds.add(message.kind);
-    edge.ids.push(message.id);
-    if (String(message.created_at) > String(edge.latest)) edge.latest = message.created_at;
+    edge.kinds.add(kind);
+    edge.ids.push(id);
+    if (String(created) > String(edge.latest)) edge.latest = created;
+  };
+  for (const message of messages) {
+    const from = message.from_operator ? OPERATOR_NODE : message.from?.task_id;
+    ensure(message.to?.task_id, message.to?.role, message.to?.title);
+    if (from !== OPERATOR_NODE) {
+      ensure(message.from?.task_id, message.from?.role, message.from?.title);
+    }
+    addEdge(from, message.to?.task_id, message.kind, message.id, message.created_at);
+  }
+  for (const message of operatorMessages) {
+    ensure(message.task_id, message.task?.role, message.task?.title);
+    addEdge(message.task_id, OPERATOR_NODE, message.kind, message.id, message.created_at);
   }
 
   const scope = state.repo || "*";
   const previous = state.graphSeen;
   const baseline = previous && previous.scope === scope ? previous.ids : null;
-  const seenNow = new Set(messages.map((message) => message.id));
+  const seenNow = new Set([
+    ...messages.map((message) => message.id),
+    ...operatorMessages.map((message) => message.id),
+  ]);
   state.graphSeen = { scope, ids: seenNow };
 
   const list = [...nodes.values()];
@@ -727,15 +767,24 @@ function renderAgentGraph(sessions, messages) {
   const cy = height / 2;
   const rx = Math.max(150, Math.min(330, 80 + list.length * 40));
   const ry = Math.max(100, Math.min(135, 50 + list.length * 16));
-  list.forEach((node, index) => {
-    if (list.length === 1) {
+  const operatorNode = list.find((node) => node.operator);
+  const positioned = operatorNode ? list.filter((node) => !node.operator) : list;
+  if (operatorNode) {
+    operatorNode.x = cx;
+    operatorNode.y = cy;
+  }
+  positioned.forEach((node, index) => {
+    if (!operatorNode && positioned.length === 1) {
       node.x = cx;
       node.y = cy;
-    } else if (list.length === 2) {
+    } else if (positioned.length === 1) {
+      node.x = cx + 230;
+      node.y = cy;
+    } else if (!operatorNode && positioned.length === 2) {
       node.x = cx + (index === 0 ? -220 : 220);
       node.y = cy;
     } else {
-      const angle = -Math.PI / 2 + (index * Math.PI * 2) / list.length;
+      const angle = -Math.PI / 2 + (index * Math.PI * 2) / positioned.length;
       node.x = cx + rx * Math.cos(angle);
       node.y = cy + ry * Math.sin(angle);
     }
@@ -784,15 +833,18 @@ function renderAgentGraph(sessions, messages) {
 
   for (const node of list) {
     const group = svgEl("g", {
-      class: `graph-node${node.active ? " active" : ""}`,
+      class: `graph-node${node.active ? " active" : ""}${node.operator ? " operator" : ""}`,
       tabindex: "0",
       role: "button",
       "aria-label": `${node.role || "agent"} ${node.title || node.id}`,
     });
-    group.append(svgEl("circle", { cx: node.x, cy: node.y, r: node.active ? 14 : 10 }));
+    group.append(svgEl("circle", { cx: node.x, cy: node.y, r: node.operator ? 16 : node.active ? 14 : 10 }));
     const role = svgEl("text", { x: node.x, y: node.y + 26, class: "graph-role" }, node.role || "agent");
     const label = svgEl("text", { x: node.x, y: node.y + 40, class: "graph-label" }, short(node.title || node.id, 24));
-    group.append(role, label, svgEl("title", {}, `${node.role || "agent"} · ${node.title || node.id} · ${node.state || "unknown"}`));
+    const tooltip = node.operator
+      ? `operator · ${operator.unread || 0} unread · ${node.state}`
+      : `${node.role || "agent"} · ${node.title || node.id} · ${node.state || "unknown"}`;
+    group.append(role, label, svgEl("title", {}, tooltip));
     const open = (event) => {
       event.stopPropagation();
       showAgentCard(event.clientX ?? 200, event.clientY ?? 200, node);
@@ -844,6 +896,30 @@ function agentCardChildren(node) {
       : activity?.kind === "text"
         ? h("div", { class: "popover-text", text: activity.text })
         : h("div", { class: "dim", text: "Waiting for the next action." });
+
+  if (node.operator) {
+    return [
+      h("div", { class: "popover-head" },
+        h("div", {},
+          h("strong", { text: "operator" }),
+          h("div", { class: "dim", text: node.title }),
+        ),
+      ),
+      h("div", { class: "popover-badges" },
+        chip(session?.state || node.state || "not started"),
+        chip(`${node.unread || 0} unread`),
+      ),
+      h("div", { class: "popover-section" },
+        h("div", { class: "popover-label", text: "Current action · live" }),
+        action,
+      ),
+      h("div", { class: "popover-grid" },
+        popoverField("Repository", node.title.replace(/^operator — /, "")),
+        popoverField("Session", session?.session_id || "not started"),
+        popoverField("Unread", String(node.unread || 0)),
+      ),
+    ];
+  }
 
   return [
     h("div", { class: "popover-head" },
@@ -924,7 +1000,11 @@ function renderAgentsData(data) {
   const sessions = data.sessions || [];
   const messages = data.messages || [];
   const pipeline = data.pipeline || [];
-  const hasGraph = sessions.some((item) => ["starting", "running"].includes(item.session.state)) || messages.length > 0;
+  const operatorMessages = data.operator_messages || [];
+  const operator = data.operator || null;
+  const hasGraph = Boolean(operator?.repo)
+    || sessions.some((item) => ["starting", "running"].includes(item.session.state))
+    || messages.length > 0;
   const inReview = pipeline
     .filter((item) => ["submitted", "reviewing"].includes(item.state))
     .reduce((sum, item) => sum + (item.count || 0), 0);
@@ -932,13 +1012,13 @@ function renderAgentsData(data) {
   view.replaceChildren(
     h("div", { class: "grid cols-4" },
       card("Active agents", data.active ?? 0, "starting or running", true),
-      card("Agent messages", messages.length, "recent exchanges"),
+      card("Agent messages", messages.length + operatorMessages.length, "recent exchanges"),
       card("Tasks", data.task_count ?? 0, "in selected scope"),
       card("In review", inReview, "submitted or reviewing"),
     ),
     section("Agent network",
       hasGraph
-        ? renderAgentGraph(sessions, messages)
+        ? renderAgentGraph(sessions, messages, operatorMessages, operator)
         : h("div", { class: "empty" },
           h("p", { text: "No agent activity in this scope." }),
           h("p", { class: "dim", text: "Agents appear here when sessions start or when they message each other." }),
