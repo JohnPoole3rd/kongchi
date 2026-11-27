@@ -341,7 +341,7 @@ th {
   border-bottom: 1px solid var(--line);
   white-space: nowrap;
 }
-td { padding: 8px 10px; border-bottom: 1px solid #1c1e21; vertical-align: top; }
+td { padding: 8px 10px; border-bottom: 1px solid #1c1e21; vertical-align: middle; }
 tr:last-child td { border-bottom: 0; }
 tr:hover td { background: #111315; }
 .mono { font-family: var(--mono); }
@@ -611,11 +611,11 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
   overflow-wrap: anywhere;
   margin-bottom: 8px;
 }
-.setup { margin: 14px 0 18px; border-top: 1px solid var(--line); padding: 12px 0 4px; }
-.setup summary { cursor: pointer; color: var(--orange-soft); font-size: 12px; padding: 4px 0; }
+.setup { margin: 14px 0; border-top: 1px solid var(--line); padding: 2px 0; }
+.setup summary { cursor: pointer; color: var(--orange-soft); font-size: 12px; padding: 8px 0; }
 .setup summary:hover { color: var(--text); }
-.setup[open] summary { margin-bottom: 8px; }
-.setup .label { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 6px; }
+.setup[open] summary { margin-bottom: 6px; }
+.setup code { margin-top: 6px; }
 .setup code {
   display: block;
   background: #0b0c0d;
