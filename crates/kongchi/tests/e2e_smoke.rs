@@ -9,11 +9,13 @@
 //! Run it with:
 //!
 //! ```sh
-//! cargo test -p kongchi --test e2e_smoke -- --nocapture --test-threads=1
+//! KONGCHI_E2E_SMOKE=1 cargo test -p kongchi --test e2e_smoke -- --nocapture --test-threads=1
 //! ```
 //!
-//! or use `scripts/e2e-smoke.sh`, which also writes a transcript under
-//! `target/e2e-smoke/`.
+//! or use `scripts/e2e-smoke.sh`, which sets that variable and writes a transcript
+//! under `target/e2e-smoke/`. The live test is opt-in so `cargo test -p kongchi`
+//! does not spawn a daemon on every run; if it is enabled without a binary it
+//! fails instead of silently passing.
 //!
 //! The fake host simulates one OpenCode session per dispatched task. The test
 //! writes the "agent's" files into the real task worktree and then releases the
@@ -827,7 +829,29 @@ fn add_task(base: &str, run_id: &str, title: &str) -> Json {
     );
     let (status, value) = api_json(base, "POST", &format!("/api/v1/runs/{run_id}/tasks"), Some(&body));
     assert_eq!(status, 201, "add task: {value:?}");
-    value
+    let task_id = value
+        .get("id")
+        .and_then(Json::as_str)
+        .expect("created task id")
+        .to_owned();
+    // `create_task` stores new tasks as draft. The console Add task flow PATCHes
+    // them to ready, so the smoke test must do the same before dispatching.
+    let (promote_status, promoted) = api_json(
+        base,
+        "PATCH",
+        &format!("/api/v1/tasks/{task_id}"),
+        Some("{\"state\":\"ready\"}"),
+    );
+    assert_eq!(
+        promote_status, 200,
+        "promote task {task_id} to ready: {promoted:?}"
+    );
+    assert_eq!(
+        promoted.get("state").and_then(Json::as_str),
+        Some("ready"),
+        "task {task_id} was not promoted to ready: {promoted:?}"
+    );
+    promoted
 }
 
 fn write_note(base: &str, repo: &Path, path: &str, title: &str, body: &str) {
@@ -838,13 +862,25 @@ fn write_note(base: &str, repo: &Path, path: &str, title: &str, body: &str) {
         json_quote(title),
         json_quote(body)
     );
-    let (status, value) = api_json(base, "POST", "/api/v1/ui/repos/notes", Some(&body));
+    let (status, value) = api_json(base, "PUT", "/api/v1/ui/repos/notes", Some(&body));
     assert_eq!(status, 200, "write note {path}: {value:?}");
 }
 
 fn dispatch(base: &str, task_id: &str, fake: &FakeHost) -> Json {
+    dispatch_with_prompt(base, task_id, fake, None)
+}
+
+fn dispatch_with_prompt(
+    base: &str,
+    task_id: &str,
+    fake: &FakeHost,
+    prompt: Option<&str>,
+) -> Json {
+    let prompt_field = prompt
+        .map(|text| format!(",\"prompt\":{}", json_quote(text)))
+        .unwrap_or_default();
     let body = format!(
-        "{{\"server\":{},\"agent\":\"kongchi-implementer\",\"model\":\"deepseek/deepseek-flash\"}}",
+        "{{\"server\":{},\"agent\":\"kongchi-implementer\",\"model\":\"deepseek/deepseek-flash\"{prompt_field}}}",
         json_quote(&fake.base)
     );
     let (status, value) = api_json(
@@ -883,7 +919,7 @@ fn approve_and_merge(base: &str, task_id: &str) {
     let (review_status, review) = api_json(
         base,
         "POST",
-        &format!("/api/v1/tasks/{task_id}/review"),
+        &format!("/api/v1/tasks/{task_id}/reviews"),
         Some(&review_body),
     );
     assert_eq!(review_status, 201, "review {task_id}: {review:?}");
@@ -915,14 +951,26 @@ fn print_step(number: &str, text: &str) {
 // The live test.
 // ---------------------------------------------------------------------------
 
+const E2E_SMOKE_ENV: &str = "KONGCHI_E2E_SMOKE";
+
+fn e2e_smoke_enabled() -> bool {
+    std::env::var(E2E_SMOKE_ENV).is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+}
+
 #[test]
 fn e2e_smoke_full_run_lifecycle() {
-    let Some(_) = kongchi_binary() else {
+    if !e2e_smoke_enabled() {
         eprintln!(
-            "SKIP e2e_smoke_full_run_lifecycle: Kongchi binary unavailable. \
-             Run through `cargo test` or set KONGCHI_BIN."
+            "SKIP e2e_smoke_full_run_lifecycle: live daemon test is opt-in; \
+             set {E2E_SMOKE_ENV}=1 (scripts/e2e-smoke.sh does this)."
         );
         return;
+    }
+    let Some(_) = kongchi_binary() else {
+        panic!(
+            "{E2E_SMOKE_ENV}=1 but the Kongchi binary is unavailable; \
+             run through `cargo test -p kongchi --test e2e_smoke` or set KONGCHI_BIN."
+        );
     };
 
     let root = SmokeRoot::create();
@@ -1118,12 +1166,37 @@ fn e2e_smoke_full_run_lifecycle() {
     assert_eq!(after_retry, 1, "landing retry duplicated the integrator");
 
     print_step("8", "run the integrator and land the run");
-    let integration_dispatch = dispatch(&base, &integrator_id, &fake);
+    // The scheduler dispatches integrators with the same agent name but the
+    // dedicated integrator prompt. Mirror that here through the public dispatch
+    // prompt field, because the loopback fake host is not a configured scheduler
+    // host. The assertion below proves the integration instructions reach it.
+    let integration_prompt = format!(
+        "You are Kongchi's final integrator for run {run_id}. Task {integrator_id}: \
+         wire entry points and verify the assembled run. Verify the assembled product, \
+         not individual files. Read plans/{run_id} and the task handoff notes. Fix only \
+         the wiring and missing glue; do not redesign systems. Run the repository's full \
+         checks and all selftests. Write what you verified and changed to note \
+         tasks/{integrator_id}/handoff, then submit."
+    );
+    let integration_dispatch = dispatch_with_prompt(
+        &base,
+        &integrator_id,
+        &fake,
+        Some(&integration_prompt),
+    );
     let integration_session = integration_dispatch
         .get("session_id")
         .and_then(Json::as_str)
         .unwrap()
         .to_owned();
+    let received_integration_prompt = fake
+        .prompt_for(&integration_session)
+        .expect("integrator prompt");
+    assert!(
+        received_integration_prompt.contains("final integrator")
+            && received_integration_prompt.contains("Verify the assembled product"),
+        "integrator instructions did not reach the dispatched session: {received_integration_prompt}"
+    );
     let integration_worktree = integration_dispatch
         .at(&["worktree", "path"])
         .and_then(Json::as_str)
@@ -1240,15 +1313,29 @@ fn e2e_smoke_full_run_lifecycle() {
         &format!("/api/v1/runs/{edge_run_id}/land"),
         None,
     );
-    if edge_landing.status == 200 {
-        println!(
-            "    WARN: multi-task run landed with one merged + two cancelled tasks and no \
-             integrator (recorded for audit area C): {}",
-            edge_landing.body
+    let (_, edge_landing_run) =
+        api_json(&base, "GET", &format!("/api/v1/runs/{edge_run_id}"), None);
+    let edge_terminal = edge_landing_run
+        .get("state")
+        .and_then(Json::as_str)
+        .unwrap_or("<missing>")
+        .to_owned();
+    let edge_false_landing = edge_landing.status == 200 || edge_terminal == "done";
+    if edge_false_landing {
+        let warning = format!(
+            "multi-task run {edge_run_id} landed as {edge_terminal} with one merged + two \
+             cancelled tasks and no integrator (HTTP {}): {}",
+            edge_landing.status,
+            edge_landing.body.trim()
         );
+        println!("    WARN: {warning}");
+        if std::env::var("KONGCHI_E2E_STRICT_EDGE").is_ok_and(|value| value == "1") {
+            panic!("{warning}");
+        }
     } else {
         println!(
-            "    OK: gate refused the cancelled/merged mix with HTTP {}: {}",
+            "    OK: gate refused the cancelled/merged mix with HTTP {} (run state \
+             {edge_terminal}): {}",
             edge_landing.status,
             edge_landing.body.trim()
         );
@@ -1260,9 +1347,18 @@ fn e2e_smoke_full_run_lifecycle() {
         fake.delete_count(),
         daemon_logs(&root.path)
     );
-    println!(
-        "PASS: run {run_id} landed truthfully; edge run {edge_run_id} did not falsely report done"
-    );
+    if edge_false_landing {
+        println!(
+            "RESULT: happy path PASS; edge WARN. Run {run_id} landed truthfully, but edge \
+             run {edge_run_id} was observed in state {edge_terminal} after a false landing. \
+             That is the area C gate defect recorded above, not an area F pass."
+        );
+    } else {
+        println!(
+            "PASS: run {run_id} landed truthfully; edge run {edge_run_id} did not falsely \
+             report done"
+        );
+    }
     println!("logs: {}", root.path.join("logs").display());
 }
 

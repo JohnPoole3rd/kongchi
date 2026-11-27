@@ -13,6 +13,7 @@
 #   scripts/e2e-smoke.sh
 #   E2E_SMOKE_LOG_DIR=/tmp/smoke scripts/e2e-smoke.sh
 #   KONGCHI_SMOKE_KEEP=0 scripts/e2e-smoke.sh   # delete the temp repo
+#   KONGCHI_E2E_STRICT_EDGE=1 scripts/e2e-smoke.sh  # fail on the known area C defect
 
 set -euo pipefail
 
@@ -32,6 +33,9 @@ log_dir="${E2E_SMOKE_LOG_DIR:-$repo_root/target/e2e-smoke}"
 mkdir -p "$log_dir"
 log="$log_dir/$stamp.log"
 
+# The live test is opt-in; this wrapper is the supported replay entry point.
+export KONGCHI_E2E_SMOKE="${KONGCHI_E2E_SMOKE:-1}"
+# Set KONGCHI_E2E_STRICT_EDGE=1 to fail on the known area C gate defect.
 export KONGCHI_SMOKE_KEEP="${KONGCHI_SMOKE_KEEP:-1}"
 
 echo "e2e smoke transcript: $log"
@@ -41,7 +45,11 @@ status=${PIPESTATUS[0]}
 set -e
 
 if [ "$status" -eq 0 ]; then
-    echo "e2e smoke: PASS"
+    if grep -q "RESULT: happy path PASS; edge WARN" "$log"; then
+        echo "e2e smoke: PASS (happy path); WARN: area C gate defect observed, see $log" >&2
+    else
+        echo "e2e smoke: PASS"
+    fi
 else
     echo "e2e smoke: FAIL (exit $status)" >&2
 fi
