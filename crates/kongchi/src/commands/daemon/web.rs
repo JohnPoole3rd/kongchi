@@ -1088,6 +1088,26 @@ async fn session_actions(client: &OpencodeClient, session_id: &str, limit: usize
 
 fn action_detail(name: &str, input: &Value) -> String {
     let text = match name {
+        "operator_context" | "run_list" | "review_inbox" => String::new(),
+        "operator_inbox" => {
+            let mut parts = vec!["inbox".to_owned()];
+            if input
+                .get("unread_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                parts.push("unread only".to_owned());
+            }
+            if let Some(limit) = input.get("limit").and_then(Value::as_u64) {
+                parts.push(format!("limit {limit}"));
+            }
+            parts.join(", ")
+        }
+        "task_list" => input
+            .get("state")
+            .and_then(Value::as_str)
+            .map(|state| format!("state: {state}"))
+            .unwrap_or_default(),
         "task_update_state" => match (
             input.get("task_id").and_then(Value::as_str),
             input.get("state").and_then(Value::as_str),
@@ -2479,17 +2499,17 @@ fn transcript(value: &Value) -> Vec<Value> {
                     .map(str::to_owned)
             });
         if let Some(mut text) = text {
-            let handoff = text.starts_with("Operator message ");
             if role == "user" {
-                if handoff {
+                if let Some(rest) = text.strip_prefix("Repository scope: ") {
+                    if let Some((_, message)) = rest.split_once("\n\n") {
+                        text = message.to_owned();
+                    }
+                }
+                if text.starts_with("Operator message ") {
                     role = "handoff";
                     if let Some(index) = text.find("\n\nReview operator_inbox for this repository")
                     {
                         text.truncate(index);
-                    }
-                } else if let Some(rest) = text.strip_prefix("Repository scope: ") {
-                    if let Some((_, message)) = rest.split_once("\n\n") {
-                        text = message.to_owned();
                     }
                 }
             }
@@ -2600,7 +2620,7 @@ mod tests {
                 "role": "user",
                 "content": [{
                     "type": "text",
-                    "text": "Operator message op_1 from task tsk_1 (run run_1).\n\nKind: handoff\nBody:\nhello\n\nData: null\n\nReview operator_inbox for this repository, acknowledge messages with operator_ack, and create or adjust follow-up tasks as needed. Act on the message; do not just describe it."
+                    "text": "Repository scope: /repo\n\nOperator message op_1 from task tsk_1 (run run_1).\n\nKind: handoff\nBody:\nhello\n\nData: null\n\nReview operator_inbox for this repository, acknowledge messages with operator_ack, and create or adjust follow-up tasks as needed. Act on the message; do not just describe it."
                 }],
                 "time": { "created": 1 }
             }]
@@ -2610,5 +2630,6 @@ mod tests {
         let text = items[0]["text"].as_str().unwrap();
         assert!(text.contains("hello"));
         assert!(!text.contains("Review operator_inbox"));
+        assert!(!text.contains("Repository scope"));
     }
 }

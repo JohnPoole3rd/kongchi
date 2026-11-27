@@ -482,6 +482,18 @@ tr:hover td { background: #111315; }
 .msg.user { border-color: var(--orange-dim); background: #120c07; }
 .msg.assistant { background: var(--panel); }
 .msg.handoff { border-color: #1d4a32; background: #0b120e; }
+.msg.handoff summary {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  cursor: pointer;
+  list-style: none;
+}
+.msg.handoff summary::-webkit-details-marker { display: none; }
+.msg.handoff summary::before { content: "▸"; color: var(--dim); }
+.msg.handoff[open] summary::before { content: "▾"; }
+.msg.handoff summary .role { margin-bottom: 0; }
+.msg.handoff[open] summary { margin-bottom: 8px; }
 .msg .role { color: var(--dim); font-size: 9px; text-transform: uppercase; letter-spacing: 0.12em; display: block; margin-bottom: 4px; }
 .chat-repos { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .msg-body strong { color: var(--orange-soft); font-weight: 600; }

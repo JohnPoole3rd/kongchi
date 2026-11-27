@@ -2454,12 +2454,16 @@ const OPERATOR_TOOL_LABELS = {
 };
 
 function operatorToolLabel(name) {
-  return OPERATOR_TOOL_LABELS[name] || String(name || "tool").replaceAll("_", " ");
+  const normalized = String(name || "tool")
+    .replace(/^kongchi[_-]/, "")
+    .replaceAll("-", "_");
+  return OPERATOR_TOOL_LABELS[normalized] || normalized.replaceAll("_", " ");
 }
 
 function operatorActivityText(data) {
+  if (!data.active) return "Idle";
   const activity = data.activity;
-  if (!activity) return data.active ? "Working…" : "Idle";
+  if (!activity) return "Working…";
   if (activity.kind === "tool") {
     const label = operatorToolLabel(activity.name);
     const status = activity.status && activity.status !== "running" ? ` · ${activity.status}` : "";
@@ -2648,6 +2652,20 @@ function renderMarkdown(text) {
 
 function appendChat(role, text, images = []) {
   const log = $("chat-log");
+  if (role === "handoff") {
+    const match = String(text).match(/^Operator message \S+ from task (\S+)/);
+    const summary = match ? `from ${match[1]}` : short(String(text).split("\n").find((line) => line.trim()) || "Agent handoff", 100);
+    const details = h("details", { class: "msg handoff" },
+      h("summary", {},
+        h("span", { class: "role", text: "Agent handoff" }),
+        h("span", { class: "truncate", text: summary }),
+      ),
+      h("div", { class: "msg-body" }, renderMarkdown(text)),
+    );
+    log.append(details);
+    log.scrollTop = log.scrollHeight;
+    return;
+  }
   const body = h("div", { class: "msg-body" });
   if (role === "user") body.append(text);
   else body.append(renderMarkdown(text));
