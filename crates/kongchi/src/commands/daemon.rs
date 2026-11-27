@@ -1843,6 +1843,7 @@ struct WaitSpec<'a> {
     initial_cost: f64,
     worktree: Option<&'a std::path::Path>,
     max_worktree_bytes: u64,
+    active_state: &'a str,
 }
 
 async fn wait_with_budget(
@@ -1858,6 +1859,7 @@ async fn wait_with_budget(
         initial_cost,
         worktree,
         max_worktree_bytes,
+        active_state,
     } = spec;
     let started = std::time::Instant::now();
     let mut last_cost = initial_cost;
@@ -1874,7 +1876,7 @@ async fn wait_with_budget(
             .get_task(&task.id)
             .ok()
             .flatten()
-            .is_some_and(|task| task.state == "running")
+            .is_some_and(|task| task.state == active_state)
         {
             return WaitOutcome::Cancelled;
         }
@@ -1960,6 +1962,7 @@ impl ImplementerMonitor {
                 initial_cost: self.initial_cost,
                 worktree: Some(std::path::Path::new(&self.worktree.path)),
                 max_worktree_bytes: self.state.config.scheduler.max_worktree_bytes,
+                active_state: "running",
             },
         )
         .await;
@@ -3382,6 +3385,7 @@ async fn monitor_review(
                     initial_cost,
                     worktree: None,
                     max_worktree_bytes: 0,
+                    active_state: "reviewing",
                 },
             )
             .await
@@ -3432,6 +3436,7 @@ async fn monitor_review(
                             initial_cost: cost,
                             worktree: None,
                             max_worktree_bytes: 0,
+                            active_state: "reviewing",
                         },
                     )
                     .await
@@ -5722,6 +5727,67 @@ mod tests {
             state.store.update_task_state(&task.id, "ready").unwrap();
         }
         run.id
+    }
+
+    #[tokio::test]
+    async fn reviewer_wait_tracks_reviewing_state() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 20, "updated": 10 } } });
+        let (_mock, host) = start_mock_host(Some(busy)).await;
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("review wait", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "review me".into(),
+                role: "reviewer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "reviewing")
+            .unwrap();
+        let client =
+            OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
+        let reviewing = wait_with_budget(
+            &state,
+            &client,
+            "ses_review",
+            &task,
+            &run,
+            WaitSpec {
+                timeout: Duration::from_secs(5),
+                initial_cost: 0.0,
+                worktree: None,
+                max_worktree_bytes: 0,
+                active_state: "reviewing",
+            },
+        )
+        .await;
+        assert_eq!(reviewing, WaitOutcome::Completed);
+
+        let wrong_state = wait_with_budget(
+            &state,
+            &client,
+            "ses_review",
+            &task,
+            &run,
+            WaitSpec {
+                timeout: Duration::from_secs(5),
+                initial_cost: 0.0,
+                worktree: None,
+                max_worktree_bytes: 0,
+                active_state: "running",
+            },
+        )
+        .await;
+        assert_eq!(wrong_state, WaitOutcome::Cancelled);
     }
 
     #[tokio::test]
