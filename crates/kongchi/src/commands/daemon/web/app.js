@@ -312,14 +312,14 @@ function renderRepoTabs() {
         "aria-label": `Remove ${repo.name} from the sidebar`,
         onclick: (event) => {
           event.stopPropagation();
-          removeRepo(repo);
+          removeRepoFromSidebar(repo);
         },
       }),
     ));
   }
 }
 
-async function removeRepo(repo) {
+async function removeRepoFromSidebar(repo) {
   if (!confirm(`Remove ${repo.name} from the sidebar?\n\nThe repository and its runs stay on disk. Add the path again to show it.`)) return;
   if (state.actionBusy) {
     toast("Another action is still running");
