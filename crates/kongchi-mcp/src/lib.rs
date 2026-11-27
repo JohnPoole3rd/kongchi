@@ -452,6 +452,13 @@ pub struct AgentMessageArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct PeerListArgs {
+    /// Include merged and cancelled tasks as well as active ones.
+    #[serde(default)]
+    pub include_done: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct MessageInboxArgs {
     /// Only return messages that have not been acknowledged.
     #[serde(default)]
@@ -1207,6 +1214,51 @@ impl KongchiMcp {
             .create_repo_playbook_proposal(&repo, &args.body, args.base_revision, Some("operator"))
             .map_err(store_failure)?;
         ok_json(&json!({ "proposal": proposal, "requires_human_approval": true }))
+    }
+
+    #[tool(
+        description = "List tasks and agents in the caller's run so you can message them directly. Same run only; no other repositories."
+    )]
+    async fn peer_list(
+        &self,
+        Parameters(args): Parameters<PeerListArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (messaging, session_id) = self.messaging_for(&ctx)?;
+        let (_, caller) = messaging.resolve(&session_id).map_err(message_failure)?;
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| McpError::internal_error("operator store is not configured", None))?;
+        let tasks = store
+            .list_tasks(&caller.run_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let mut peers = Vec::new();
+        for task in tasks {
+            if !args.include_done && matches!(task.state.as_str(), "merged" | "cancelled") {
+                continue;
+            }
+            let sessions = store.list_agents(&task.id).unwrap_or_default();
+            let active = sessions
+                .iter()
+                .any(|session| matches!(session.state.as_str(), "starting" | "running"));
+            let session_state = sessions.last().map(|session| session.state.clone());
+            peers.push(json!({
+                "task_id": task.id,
+                "title": task.title,
+                "role": task.role,
+                "state": task.state,
+                "priority": task.priority,
+                "is_self": task.id == caller.id,
+                "active": active,
+                "session_state": session_state,
+            }));
+        }
+        ok_json(&json!({
+            "run_id": caller.run_id,
+            "count": peers.len(),
+            "peers": peers,
+        }))
     }
 
     #[tool(
