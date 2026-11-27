@@ -24,6 +24,7 @@ const state = {
   operatorPending: null,
   operatorActivityBusy: false,
   actionBusy: false,
+  integrationClosed: new Set(),
   loading: true,
   lastUpdated: 0,
   hostToken: null,
@@ -71,12 +72,16 @@ async function api(path, options = {}) {
   try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
   if (!response.ok) {
     const message = data?.error?.message || data?.message || response.statusText;
-    throw new Error(`${response.status}: ${message}`);
+    const error = new Error(`${response.status}: ${message}`);
+    error.status = response.status;
+    error.code = data?.error?.code || null;
+    throw error;
   }
   return data;
 }
 
 let toastTimer = null;
+let detailRequestSeq = 0;
 function toast(message, error = false) {
   const node = $("toast");
   node.textContent = message;
@@ -100,6 +105,11 @@ const csv = (id) => ($(id)?.value || "").split(",").map((item) => item.trim()).f
 const val = (id) => $(id)?.value ?? "";
 const num = (id) => Number($(id)?.value || 0);
 const checked = (id) => Boolean($(id)?.checked);
+const INTEGRATION_CLOSED_MESSAGE = "Integration started — start a new run to add work";
+function runHasOpenIntegrator(tasks) {
+  return Array.isArray(tasks)
+    && tasks.some((task) => task.role === "integrator" && task.state !== "cancelled");
+}
 
 function chip(value) {
   return h("span", { class: `chip ${String(value).toLowerCase()}`, text: value });
@@ -537,13 +547,19 @@ function renderRunCard(item) {
     h("span", { class: "label", text: label }),
     h("span", { text: value }),
   );
+  const integrationClosed = Boolean(item.integration_closed)
+    || runHasOpenIntegrator(item.tasks)
+    || state.integrationClosed.has(run.id);
   const addTaskButton = landed
     ? null
-    : button("Add task", () => openAddTask(run), "btn small ghost", state.actionBusy);
+    : integrationClosed
+      ? h("span", { class: "dim nowrap", text: INTEGRATION_CLOSED_MESSAGE })
+      : button("Add task", () => openAddTask(run), "btn small ghost", state.actionBusy);
   const children = [
     h("div", { class: "run-meta" },
       h("span", { class: `chip ${status.key}`, text: status.label }),
       h("span", { class: "mono dim", text: run.id }),
+      button("Details", () => openRunDetails(run), "btn small ghost", state.actionBusy),
       addTaskButton,
       deleteButton,
     ),
@@ -589,7 +605,7 @@ async function openNewRun() {
     fieldText("run-base", "Base branch", settings.base_branch || "main"),
     fieldSelect("run-mode", "Mode", "auto", [["auto", "automatic"], ["plan_approval", "plan approval"]]),
     fieldSelect("run-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
-    fieldText("run-budget", "Budget (USD)", "2", "number"),
+    fieldText("run-budget", "Budget (USD)", "2", "number", "any"),
   ], async () => {
     const run = await api("/api/v1/runs", {
       method: "POST",
@@ -609,44 +625,113 @@ async function openNewRun() {
 }
 
 function openAddTask(run) {
+  if (state.integrationClosed.has(run.id)) {
+    toast(INTEGRATION_CLOSED_MESSAGE, true);
+    return;
+  }
+  let createdTask = null;
   openModal(`Add task to ${short(run.id, 18)}`, [
     fieldText("task-title", "Title (short directive, file scope, acceptance)", ""),
-    fieldSelect("task-role", "Role", "implementer", [["implementer", "implementer"], ["architect", "architect"], ["integrator", "integrator"]]),
+    fieldSelect("task-role", "Role", "implementer", [["implementer", "implementer"], ["architect", "architect"], ["integrator", "integrator"], ["redteam", "redteam"]]),
     fieldSelect("task-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
     fieldText("task-priority", "Priority (higher first)", "50", "number"),
-    fieldText("task-budget", "Budget (USD)", "0.25", "number"),
+    fieldText("task-budget", "Budget (USD)", "0.25", "number", "any"),
     fieldText("task-queue", "Queue immediately", true, "checkbox"),
   ], async () => {
-    const task = await api(`/api/v1/runs/${run.id}/tasks`, {
-      method: "POST",
-      body: JSON.stringify({
-        title: val("task-title").trim(),
-        role: val("task-role"),
-        risk: val("task-risk"),
-        priority: Number(val("task-priority")) || 50,
-        budget_usd: Number(val("task-budget")) || 0,
-      }),
-    });
-    if ($("task-queue")?.checked) {
-      await api(`/api/v1/tasks/${task.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ state: "ready" }),
-      });
+    try {
+      if (!createdTask) {
+        createdTask = await api(`/api/v1/runs/${run.id}/tasks`, {
+          method: "POST",
+          body: JSON.stringify({
+            title: val("task-title").trim(),
+            role: val("task-role"),
+            risk: val("task-risk"),
+            priority: Number(val("task-priority")) || 50,
+            budget_usd: Number(val("task-budget")) || 0,
+          }),
+        });
+      }
+      const queued = Boolean($("task-queue")?.checked);
+      if (queued) {
+        await api(`/api/v1/tasks/${createdTask.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ state: "ready" }),
+        });
+      }
+      toast(queued ? "Task queued" : "Task created as draft");
+      await refresh({ silent: true });
+    } catch (error) {
+      if (error.status === 409 && (error.code === "integration_closed" || /integration/i.test(error.message))) {
+        state.integrationClosed.add(run.id);
+        state.renderedTab = "";
+        await refresh({ silent: true });
+      }
+      throw error;
     }
-    toast($("task-queue")?.checked ? "Task queued" : "Task created as draft");
-    await refresh({ silent: true });
   });
 }
 
-async function openTaskDetails(taskId) {
+async function openRunDetails(run) {
+  const requested = run.id;
+  const seq = ++detailRequestSeq;
+  openLoadingModal(`Run ${short(requested, 18)}`);
   try {
-    const [packet, changeset, evidence, reviews] = await Promise.all([
-      api(`/api/v1/tasks/${taskId}/packet`),
-      api(`/api/v1/tasks/${taskId}/changeset`).catch(() => null),
-      api(`/api/v1/tasks/${taskId}/evidence`).catch(() => []),
-      api(`/api/v1/tasks/${taskId}/reviews`).catch(() => []),
-    ]);
+    const detail = await api(`/api/v1/runs/${encodeURIComponent(requested)}`);
+    const info = detail.run || detail;
+    if (!info || info.id !== requested) {
+      throw new Error(`Run details returned ${info?.id || "no id"} for ${requested}`);
+    }
+    const tasks = Array.isArray(detail.tasks)
+      ? detail.tasks
+      : await api(`/api/v1/runs/${encodeURIComponent(requested)}/tasks`);
+    if (runHasOpenIntegrator(tasks)) state.integrationClosed.add(requested);
+    else state.integrationClosed.delete(requested);
+    const row = (label, value) => h("div", { class: "detail-row" },
+      h("span", { class: "label", text: label }),
+      h("span", { text: value ?? "—" }),
+    );
+    const nodes = [
+      h("div", { class: "detail-block" },
+        row("Run", info.id),
+        row("Goal", info.goal),
+        row("Repository", info.repo),
+        row("Base branch", info.base_branch),
+        row("State", info.state),
+        row("Mode", info.mode),
+        row("Risk", info.risk),
+        row("Spend", `${fmtUSD(info.spent_usd)} / ${fmtUSD(info.budget_usd)}`),
+        row("Created", fmtTime(info.created_at)),
+        row("Updated", fmtTime(info.updated_at)),
+      ),
+      h("div", { class: "detail-section" },
+        h("strong", { text: `Tasks (${tasks.length})` }),
+        tasks.length
+          ? h("div", { class: "detail-block" }, ...tasks.map((task) => h("div", { class: "detail-row" },
+            h("span", { class: "label", text: task.state }),
+            h("span", { text: `${task.role} · ${task.title}` }),
+          )))
+          : h("div", { class: "dim", text: "No tasks yet." }),
+      ),
+    ];
+    if (seq !== detailRequestSeq || !$("modal").open) return;
+    openInfoModal(`Run ${short(requested, 18)}`, nodes);
+  } catch (error) {
+    if (seq === detailRequestSeq) {
+      $("modal").close();
+      toast(error.message, true);
+    }
+  }
+}
+
+async function openTaskDetails(taskId) {
+  const seq = ++detailRequestSeq;
+  openLoadingModal(`Task ${short(taskId, 18)}`);
+  try {
+    const packet = await api(`/api/v1/tasks/${taskId}/packet`);
     const task = packet.task || {};
+    const changeset = packet.changeset || null;
+    const evidence = packet.evidence || [];
+    const reviews = packet.reviews || [];
     const row = (label, value) => h("div", { class: "detail-row" },
       h("span", { class: "label", text: label }),
       h("span", { text: value ?? "—" }),
@@ -673,7 +758,7 @@ async function openTaskDetails(taskId) {
         h("strong", { text: `Evidence (${evidence.length})` }),
         ...evidence.map((item) => h("details", { class: "review" },
           h("summary", { text: `${item.name} — exit ${item.exit_code ?? "—"}` }),
-          h("pre", { class: "detail-pre", text: item.output || "(no output)" }),
+          h("pre", { class: "detail-pre", text: item.output_tail || "(no output)" }),
         )),
       ));
     }
@@ -698,18 +783,44 @@ async function openTaskDetails(taskId) {
         )),
       ));
     }
+    if (seq !== detailRequestSeq || !$("modal").open) return;
     openInfoModal(`Task ${short(taskId, 18)}`, nodes);
   } catch (error) {
-    toast(error.message, true);
+    if (seq === detailRequestSeq) {
+      $("modal").close();
+      toast(error.message, true);
+    }
   }
 }
 
 async function renderRuns(seq) {
   const data = await api(`/api/v1/ui/runs${repoQuery()}`);
   if (seq !== state.refreshSeq || state.tab !== "runs") return;
-  if (unchanged("runs", data)) return;
   const items = data.runs || [];
   const branches = data.branches || {};
+  const taskLists = await Promise.all(items.map(async (item) => {
+    const run = item.run || item;
+    if (Number(item.landing?.task_count ?? 0) === 0) return [];
+    try {
+      return await api(`/api/v1/runs/${encodeURIComponent(run.id)}/tasks`);
+    } catch (_error) {
+      return null;
+    }
+  }));
+  items.forEach((item, index) => {
+    const run = item.run || item;
+    const tasks = taskLists[index];
+    if (tasks) {
+      const closed = runHasOpenIntegrator(tasks);
+      if (closed) state.integrationClosed.add(run.id);
+      else state.integrationClosed.delete(run.id);
+      item.integration_closed = closed;
+    } else {
+      item.integration_closed = state.integrationClosed.has(run.id);
+    }
+  });
+  if (seq !== state.refreshSeq || state.tab !== "runs") return;
+  if (unchanged("runs", data)) return;
   const orphans = branches.orphans || [];
   const children = items.length
     ? items.map(renderRunCard)
@@ -2274,7 +2385,7 @@ function settingsSection(title, fields, wide = false) {
   );
 }
 
-function fieldText(id, label, value, type = "text") {
+function fieldText(id, label, value, type = "text", step = type === "number" ? "1" : undefined) {
   if (type === "checkbox") {
     return h("label", { class: "check field check-field" },
       h("input", { id, type: "checkbox", checked: Boolean(value) }),
@@ -2289,7 +2400,7 @@ function fieldText(id, label, value, type = "text") {
   }
   return h("div", { class: "field" },
     h("label", { for: id, text: label }),
-    h("input", { id, type, value: value ?? "", min: type === "number" ? "0" : undefined, step: type === "number" ? "1" : undefined }),
+    h("input", { id, type, value: value ?? "", min: type === "number" ? "0" : undefined, step: type === "number" ? step : undefined }),
   );
 }
 
@@ -2645,8 +2756,8 @@ function openModal(title, fields, onSubmit, after = null) {
     h("h2", { text: title }),
     h("div", { class: "form-grid one" }, ...fields),
     h("div", { class: "form-actions" },
-      h("button", { class: "btn ghost", value: "cancel", text: "Cancel" }),
-      h("button", { class: "btn orange", value: "save", text: "Save" }),
+      h("button", { class: "btn ghost", type: "button", text: "Cancel", onclick: () => $("modal").close() }),
+      h("button", { class: "btn orange", type: "submit", value: "save", text: "Save" }),
     ),
   );
   form.onsubmit = async (event) => {
@@ -2670,13 +2781,17 @@ function openModal(title, fields, onSubmit, after = null) {
   if (after) after(form);
 }
 
+function openLoadingModal(title) {
+  openInfoModal(title, [h("div", { class: "empty", text: "Loading…" })]);
+}
+
 function openInfoModal(title, nodes) {
   const form = $("modal-form");
   form.replaceChildren(
     h("h2", { text: title }),
     h("div", { class: "form-grid one" }, ...nodes),
     h("div", { class: "form-actions" },
-      h("button", { class: "btn ghost", value: "cancel", text: "Close" }),
+      h("button", { class: "btn ghost", type: "button", text: "Close", onclick: () => $("modal").close() }),
     ),
   );
   form.onsubmit = (event) => {
