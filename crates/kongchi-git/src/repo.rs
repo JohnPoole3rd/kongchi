@@ -175,6 +175,20 @@ impl Repo {
         self.run_in(worktree, &["status", "--porcelain"])
     }
 
+    pub fn has_tracked_changes(&self, worktree: &Path) -> Result<bool> {
+        Ok(!self
+            .run_in(worktree, &["status", "--porcelain", "--untracked-files=no"])?
+            .trim()
+            .is_empty())
+    }
+
+    /// Fast-forward a checked-out worktree to a descendant commit, updating
+    /// its index and files. Fails rather than creating a merge commit.
+    pub fn fast_forward(&self, worktree: &Path, target: &str) -> Result<()> {
+        self.run_in(worktree, &["merge", "--ff-only", target])?;
+        Ok(())
+    }
+
     pub fn diff_name_status(&self, worktree: &Path, base: &str) -> Result<String> {
         self.run_in(worktree, &["diff", "--name-status", base])
     }

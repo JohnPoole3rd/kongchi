@@ -520,6 +520,51 @@ async fn cleanup_run(
     Ok(Json(report))
 }
 
+fn advance_target_branch(
+    repo: &Repo,
+    target_branch: &str,
+    previous_head: &str,
+    landed_head: &str,
+) -> Result<(), ApiError> {
+    let worktrees = repo
+        .worktree_paths_for_branch(target_branch)
+        .map_err(|error| ApiError::internal(format!("finding target worktree: {error}")))?;
+    if let Some(path) = worktrees.first() {
+        if repo
+            .has_tracked_changes(path)
+            .map_err(|error| ApiError::internal(format!("checking target worktree: {error}")))?
+        {
+            return Err(ApiError::conflict(format!(
+                "target branch {target_branch} is checked out at {} with local changes; commit or stash them before landing",
+                path.display()
+            )));
+        }
+        let current = repo
+            .head_sha_in(path)
+            .map_err(|error| ApiError::internal(format!("reading target worktree: {error}")))?;
+        if current != previous_head {
+            return Err(ApiError::conflict(format!(
+                "target branch moved: expected {previous_head}, found {current}"
+            )));
+        }
+        repo.fast_forward(path, landed_head).map_err(|error| {
+            ApiError::conflict(format!("fast-forwarding target worktree: {error}"))
+        })?;
+    } else {
+        repo.update_ref(target_branch, landed_head, previous_head)
+            .map_err(|error| ApiError::conflict(format!("target branch moved: {error}")))?;
+    }
+    let actual = repo
+        .branch_head(target_branch)
+        .map_err(|error| ApiError::internal(format!("reading target branch: {error}")))?;
+    if actual != landed_head {
+        return Err(ApiError::internal(format!(
+            "target branch is {actual}, expected {landed_head}"
+        )));
+    }
+    Ok(())
+}
+
 async fn land_run(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -553,8 +598,7 @@ async fn land_run(
     let previous_head = repo
         .branch_head(&target_branch)
         .map_err(|error| ApiError::conflict(format!("target branch is missing: {error}")))?;
-    repo.update_ref(&target_branch, &landed_head, &previous_head)
-        .map_err(|error| ApiError::conflict(format!("target branch moved: {error}")))?;
+    advance_target_branch(&repo, &target_branch, &previous_head, &landed_head)?;
 
     let landing_dir = state.paths.data_dir.join("landing");
     std::fs::create_dir_all(&landing_dir)
@@ -3957,6 +4001,42 @@ mod tests {
         assert!(!orphan_path.exists());
         assert!(repo.branch_exists(&known_run_branch).unwrap());
         assert!(repo.branch_exists(&known_task_branch).unwrap());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn landing_fast_forwards_a_checked_out_target_worktree() {
+        let dir = std::env::temp_dir().join(format!("kongchi-ff-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+        let base = repo.head_sha().unwrap();
+
+        let feature_path = dir.join("feature-wt");
+        repo.create_worktree("feature", &feature_path, "main")
+            .unwrap();
+        std::fs::write(feature_path.join("README.md"), "landed\n").unwrap();
+        let landed = repo.commit_all(&feature_path, "feature", "").unwrap();
+
+        advance_target_branch(&repo, "main", &base, &landed).unwrap();
+        assert_eq!(repo.branch_head("main").unwrap(), landed);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("README.md")).unwrap(),
+            "landed\n"
+        );
+        assert!(!repo.has_tracked_changes(&dir).unwrap());
+
+        std::fs::write(dir.join("README.md"), "dirty\n").unwrap();
+        let error = advance_target_branch(&repo, "main", &landed, &landed).unwrap_err();
+        assert!(error.message.contains("local changes"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -47,6 +47,9 @@ It is closest to pressing the merge button on a pull request, except it is local
 and explicit. Kongchi performs a compare-and-swap update: if the target branch
 has moved since the run started, landing fails rather than overwriting newer
 commits, and writes a `0600` landing record with the previous and new heads.
+If the target branch is checked out in a worktree, Kongchi fast-forwards that
+worktree as well so its index and files match the new head. Tracked local
+changes in that worktree block landing instead of being overwritten.
 
 **Current:** approved tasks merge into the run branch; landing is an explicit
 `POST /runs/{id}/land` or `kongchi land`.
