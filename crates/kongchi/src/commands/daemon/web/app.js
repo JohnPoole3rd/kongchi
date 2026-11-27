@@ -25,6 +25,7 @@ const state = {
   operatorActivityBusy: false,
   actionBusy: false,
   integrationClosed: new Set(),
+  pendingTasks: new Map(),
   loading: true,
   lastUpdated: 0,
   hostToken: null,
@@ -81,7 +82,7 @@ async function api(path, options = {}) {
 }
 
 let toastTimer = null;
-let detailRequestSeq = 0;
+let modalGeneration = 0;
 function toast(message, error = false) {
   const node = $("toast");
   node.textContent = message;
@@ -601,7 +602,7 @@ async function openNewRun() {
       h("label", { text: "Repository" }),
       h("div", { class: "mono dim", text: state.repo }),
     ),
-    fieldText("run-goal", "Goal (one short sentence)", ""),
+    fieldText("run-goal", "Goal (one short sentence)", "", "text", undefined, 600),
     fieldText("run-base", "Base branch", settings.base_branch || "main"),
     fieldSelect("run-mode", "Mode", "auto", [["auto", "automatic"], ["plan_approval", "plan approval"]]),
     fieldSelect("run-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
@@ -629,9 +630,9 @@ function openAddTask(run) {
     toast(INTEGRATION_CLOSED_MESSAGE, true);
     return;
   }
-  let createdTask = null;
+  let createdTask = state.pendingTasks.get(run.id) || null;
   openModal(`Add task to ${short(run.id, 18)}`, [
-    fieldText("task-title", "Title (short directive, file scope, acceptance)", ""),
+    fieldText("task-title", "Title (short directive, file scope, acceptance)", "", "text", undefined, 200),
     fieldSelect("task-role", "Role", "implementer", [["implementer", "implementer"], ["architect", "architect"], ["integrator", "integrator"], ["redteam", "redteam"]]),
     fieldSelect("task-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
     fieldText("task-priority", "Priority (higher first)", "50", "number"),
@@ -650,6 +651,7 @@ function openAddTask(run) {
             budget_usd: Number(val("task-budget")) || 0,
           }),
         });
+        state.pendingTasks.set(run.id, createdTask);
       }
       const queued = Boolean($("task-queue")?.checked);
       if (queued) {
@@ -658,14 +660,15 @@ function openAddTask(run) {
           body: JSON.stringify({ state: "ready" }),
         });
       }
+      state.pendingTasks.delete(run.id);
       toast(queued ? "Task queued" : "Task created as draft");
       await refresh({ silent: true });
     } catch (error) {
       if (error.status === 409 && (error.code === "integration_closed" || /integration/i.test(error.message))) {
         state.integrationClosed.add(run.id);
         state.renderedTab = "";
-        await refresh({ silent: true });
       }
+      await refresh({ silent: true });
       throw error;
     }
   });
@@ -673,8 +676,7 @@ function openAddTask(run) {
 
 async function openRunDetails(run) {
   const requested = run.id;
-  const seq = ++detailRequestSeq;
-  openLoadingModal(`Run ${short(requested, 18)}`);
+  const generation = openLoadingModal(`Run ${short(requested, 18)}`);
   try {
     const detail = await api(`/api/v1/runs/${encodeURIComponent(requested)}`);
     const info = detail.run || detail;
@@ -713,10 +715,10 @@ async function openRunDetails(run) {
           : h("div", { class: "dim", text: "No tasks yet." }),
       ),
     ];
-    if (seq !== detailRequestSeq || !$("modal").open) return;
+    if (generation !== modalGeneration || !$("modal").open) return;
     openInfoModal(`Run ${short(requested, 18)}`, nodes);
   } catch (error) {
-    if (seq === detailRequestSeq) {
+    if (generation === modalGeneration) {
       $("modal").close();
       toast(error.message, true);
     }
@@ -724,8 +726,7 @@ async function openRunDetails(run) {
 }
 
 async function openTaskDetails(taskId) {
-  const seq = ++detailRequestSeq;
-  openLoadingModal(`Task ${short(taskId, 18)}`);
+  const generation = openLoadingModal(`Task ${short(taskId, 18)}`);
   try {
     const packet = await api(`/api/v1/tasks/${taskId}/packet`);
     const task = packet.task || {};
@@ -783,10 +784,10 @@ async function openTaskDetails(taskId) {
         )),
       ));
     }
-    if (seq !== detailRequestSeq || !$("modal").open) return;
+    if (generation !== modalGeneration || !$("modal").open) return;
     openInfoModal(`Task ${short(taskId, 18)}`, nodes);
   } catch (error) {
-    if (seq === detailRequestSeq) {
+    if (generation === modalGeneration) {
       $("modal").close();
       toast(error.message, true);
     }
@@ -798,26 +799,12 @@ async function renderRuns(seq) {
   if (seq !== state.refreshSeq || state.tab !== "runs") return;
   const items = data.runs || [];
   const branches = data.branches || {};
-  const taskLists = await Promise.all(items.map(async (item) => {
+  items.forEach((item) => {
     const run = item.run || item;
-    if (Number(item.landing?.task_count ?? 0) === 0) return [];
-    try {
-      return await api(`/api/v1/runs/${encodeURIComponent(run.id)}/tasks`);
-    } catch (_error) {
-      return null;
-    }
-  }));
-  items.forEach((item, index) => {
-    const run = item.run || item;
-    const tasks = taskLists[index];
-    if (tasks) {
-      const closed = runHasOpenIntegrator(tasks);
-      if (closed) state.integrationClosed.add(run.id);
-      else state.integrationClosed.delete(run.id);
-      item.integration_closed = closed;
-    } else {
-      item.integration_closed = state.integrationClosed.has(run.id);
-    }
+    const closed = Boolean(item.landing?.integration?.closed);
+    if (closed) state.integrationClosed.add(run.id);
+    else state.integrationClosed.delete(run.id);
+    item.integration_closed = closed;
   });
   if (seq !== state.refreshSeq || state.tab !== "runs") return;
   if (unchanged("runs", data)) return;
@@ -2385,7 +2372,7 @@ function settingsSection(title, fields, wide = false) {
   );
 }
 
-function fieldText(id, label, value, type = "text", step = type === "number" ? "1" : undefined) {
+function fieldText(id, label, value, type = "text", step = type === "number" ? "1" : undefined, maxlength = undefined) {
   if (type === "checkbox") {
     return h("label", { class: "check field check-field" },
       h("input", { id, type: "checkbox", checked: Boolean(value) }),
@@ -2400,7 +2387,14 @@ function fieldText(id, label, value, type = "text", step = type === "number" ? "
   }
   return h("div", { class: "field" },
     h("label", { for: id, text: label }),
-    h("input", { id, type, value: value ?? "", min: type === "number" ? "0" : undefined, step: type === "number" ? step : undefined }),
+    h("input", {
+      id,
+      type,
+      value: value ?? "",
+      min: type === "number" ? "0" : undefined,
+      step: type === "number" ? step : undefined,
+      maxlength: maxlength,
+    }),
   );
 }
 
@@ -2751,6 +2745,7 @@ function openAddRepo() {
 /* ------------------------------------------------------------------- modal */
 
 function openModal(title, fields, onSubmit, after = null) {
+  const generation = ++modalGeneration;
   const form = $("modal-form");
   form.replaceChildren(
     h("h2", { text: title }),
@@ -2779,13 +2774,15 @@ function openModal(title, fields, onSubmit, after = null) {
   };
   $("modal").showModal();
   if (after) after(form);
+  return generation;
 }
 
 function openLoadingModal(title) {
-  openInfoModal(title, [h("div", { class: "empty", text: "Loading…" })]);
+  return openInfoModal(title, [h("div", { class: "empty", text: "Loading…" })]);
 }
 
 function openInfoModal(title, nodes) {
+  const generation = ++modalGeneration;
   const form = $("modal-form");
   form.replaceChildren(
     h("h2", { text: title }),
@@ -2799,6 +2796,7 @@ function openInfoModal(title, nodes) {
     $("modal").close();
   };
   $("modal").showModal();
+  return generation;
 }
 
 /* -------------------------------------------------------------------- chat */

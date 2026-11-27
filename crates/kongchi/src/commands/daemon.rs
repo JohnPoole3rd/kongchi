@@ -1431,12 +1431,6 @@ fn is_code_task(task: &Task) -> bool {
     )
 }
 
-/// Serializes the check-then-create below. The scheduler and the landing
-/// endpoint can both decide to queue the integration task in the same tick;
-/// without this lock both would observe "no integrator" and create a second
-/// task, and the run would dispatch two integrators.
-static INTEGRATION_TASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Return the run's integration task, creating it only if none exists yet.
 fn queue_integration_task(state: &AppState, run: &Run) -> Result<Task, ApiError> {
     let _guard = INTEGRATION_TASK_LOCK
@@ -2043,10 +2037,16 @@ async fn dispatch_inner(
     let context = if matches!(task.role.as_str(), "redteam" | "red-team") {
         String::new()
     } else {
+        let integrator_handoffs = if task.role == "integrator" {
+            run_handoff_prompt(state, &run.repo, &run.id, &task.id)
+        } else {
+            String::new()
+        };
         format!(
-            "{}{}{}",
+            "{}{}{}{}",
             repo_context_prompt(state, &run.repo, Some(NoteGuidance::ReadWrite)),
             run_context_prompt(state, &run.repo, &run.id, &task.id),
+            integrator_handoffs,
             unread_message_prompt(state, &task.id)
         )
     };
@@ -2320,12 +2320,12 @@ impl ImplementerMonitor {
                     .finish_task_agents(&self.task.id, "completed");
             }
             Err(error)
-                if self.task.role == "architect"
+                if matches!(self.task.role.as_str(), "architect" | "integrator")
                     && error.message.contains("no changes to submit") =>
             {
-                // The architect's deliverable is the plan note, not a code
-                // change. Finish the task so the run is not blocked by a
-                // deliberately empty worktree.
+                // Architect plans and clean integrator passes are note
+                // deliverables, not code changes. Finish the task so a
+                // deliberately empty worktree does not block the run.
                 let _ = self
                     .state
                     .store
@@ -2333,7 +2333,8 @@ impl ImplementerMonitor {
                 let _ = self.state.store.update_task_state(&self.task.id, "merged");
                 tracing::info!(
                     task = %self.task.id,
-                    "architect finished with a plan note"
+                    role = %self.task.role,
+                    "verification task finished with a note"
                 );
             }
             Err(error) => {
@@ -2878,12 +2879,22 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     continue;
                 }
                 let feedback = review_feedback(state, &task);
+                let dispatch = role_dispatch(&task, &run, &state.config);
+                let prompt = if task.role == "integrator" {
+                    let feedback = feedback.as_deref().unwrap_or("(none)");
+                    format!(
+                        "{}\n\nA reviewer requested changes:\n{feedback}\n\nAddress every actionable finding and submit again.",
+                        integrator_prompt(&task, &run)
+                    )
+                } else {
+                    implementer_retry_prompt(&task, &run, feedback.as_deref())
+                };
                 let options = DispatchOptions {
                     server: server.clone(),
                     password: password.clone(),
-                    agent: "kongchi-implementer".into(),
-                    model: Some(state.config.models.implementer.clone()),
-                    prompt: Some(implementer_retry_prompt(&task, &run, feedback.as_deref())),
+                    agent: dispatch.agent.to_owned(),
+                    model: Some(dispatch.model),
+                    prompt: Some(prompt),
                 };
                 match dispatch_inner(state, task.clone(), options).await {
                     Ok(result) => {
@@ -3612,10 +3623,10 @@ fn open_code_fence(text: &str) -> Option<String> {
                 }
                 open = Some((ch, count));
             }
-            Some((open_ch, open_len)) if open_ch == ch && count >= open_len => {
-                if trimmed[count..].trim().is_empty() {
-                    open = None;
-                }
+            Some((open_ch, open_len))
+                if open_ch == ch && count >= open_len && trimmed[count..].trim().is_empty() =>
+            {
+                open = None;
             }
             _ => {}
         }
@@ -3671,6 +3682,33 @@ fn handoff_prompt(state: &AppState, repo: &str, task_id: &str) -> String {
 
 const UNREAD_MESSAGE_BODY_MAX_BYTES: usize = 2000;
 const UNREAD_MESSAGE_TOTAL_MAX_BYTES: usize = 8000;
+
+fn run_handoff_prompt(state: &AppState, repo: &str, run_id: &str, task_id: &str) -> String {
+    let Ok(tasks) = state.store.list_tasks(run_id) else {
+        return String::new();
+    };
+    let mut text = String::new();
+    let mut total = 0usize;
+    for task in tasks.iter().filter(|task| task.id != task_id) {
+        if total >= 8000 {
+            break;
+        }
+        let path = format!("tasks/{}/handoff", task.id);
+        let Ok(Some(note)) = state.store.get_repo_note(repo, &path) else {
+            continue;
+        };
+        if note.body.trim().is_empty() {
+            continue;
+        }
+        let body = head_text(&note.body, 3000.min(8000 - total));
+        total += body.len();
+        text.push_str(&format!(
+            "\n\n<task_handoff task=\"{}\" path=\"{path}\" revision=\"{}\">\n{}\n</task_handoff>",
+            task.id, note.revision, body
+        ));
+    }
+    text
+}
 
 fn unread_message_prompt(state: &AppState, task_id: &str) -> String {
     let messages = state
@@ -5366,10 +5404,7 @@ mod tests {
                 budget_usd: 0.1,
             })
             .unwrap();
-        state
-            .store
-            .update_task_state(&task.id, task_state)
-            .unwrap()
+        state.store.update_task_state(&task.id, task_state).unwrap()
     }
 
     fn integrators(state: &AppState, run_id: &str) -> Vec<Task> {
@@ -5742,6 +5777,80 @@ mod tests {
             .filter(|line| line.trim_start().starts_with("```"))
             .count();
         assert_eq!(fences % 2, 0, "unbalanced code fences: {plan_section:?}");
+    }
+
+    #[test]
+    fn integrator_receives_sibling_handoffs_only_in_its_run() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("handoffs", "/repo"))
+            .unwrap();
+        let task = |title: &str| {
+            state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 50,
+                    budget_usd: 0.1,
+                })
+                .unwrap()
+        };
+        let first = task("first");
+        let second = task("second");
+        write_test_note(
+            &state,
+            "/repo",
+            &format!("tasks/{}/handoff", first.id),
+            "first handoff",
+        );
+        write_test_note(
+            &state,
+            "/repo",
+            &format!("tasks/{}/handoff", second.id),
+            "second handoff",
+        );
+        let text = run_handoff_prompt(&state, "/repo", &run.id, &second.id);
+        assert!(text.contains("first handoff"));
+        assert!(!text.contains("second handoff"));
+        assert!(text.contains(&first.id));
+    }
+
+    #[tokio::test]
+    async fn runs_ui_reports_integration_state_without_an_n_plus_one() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("runs ui integration", "/repo"))
+            .unwrap();
+        let integrator = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "Final integration".into(),
+                role: "integrator".into(),
+                risk: "low".into(),
+                priority: 90,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&integrator.id, "ready")
+            .unwrap();
+        let value = get_json(state, "/api/v1/ui/runs?repo=/repo").await;
+        let mine = value["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == run.id)
+            .expect("run in response");
+        assert_eq!(mine["landing"]["integration"]["closed"], true);
+        assert_eq!(mine["landing"]["integration"]["task_id"], integrator.id);
+        assert_eq!(mine["landing"]["integration"]["state"], "ready");
     }
 
     #[tokio::test]

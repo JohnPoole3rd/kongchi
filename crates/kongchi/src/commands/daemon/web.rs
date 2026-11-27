@@ -285,6 +285,10 @@ async fn runs(
                 })
             })
             .collect();
+        let integrator = tasks.iter().find(|task| task.role == "integrator");
+        let integration_closed = run.state == "done"
+            || run.state == "deleting"
+            || integrator.is_some_and(|task| task.state != "cancelled");
         let mut value = json!(run);
         value["landing"] = json!({
             "target_branch": run.base_branch,
@@ -295,6 +299,11 @@ async fn runs(
             "counts": counts,
             "task_count": tasks.len(),
             "branches_remaining": branches_remaining,
+            "integration": {
+                "closed": integration_closed,
+                "task_id": integrator.map(|task| task.id.clone()),
+                "state": integrator.map(|task| task.state.clone()),
+            },
         });
         values.push(value);
     }

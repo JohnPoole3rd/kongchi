@@ -307,12 +307,7 @@ struct HttpResponse {
     body: String,
 }
 
-fn http(
-    base: &str,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> std::io::Result<HttpResponse> {
+fn http(base: &str, method: &str, path: &str, body: Option<&str>) -> std::io::Result<HttpResponse> {
     let address = base
         .strip_prefix("http://")
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "http:// only"))?;
@@ -340,8 +335,7 @@ fn http(
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad status line"))?;
     let chunked = head.lines().any(|line| {
-        line.to_ascii_lowercase()
-            .starts_with("transfer-encoding:")
+        line.to_ascii_lowercase().starts_with("transfer-encoding:")
             && line.to_ascii_lowercase().contains("chunked")
     });
     let body_bytes = &raw[header_end + 4..];
@@ -387,8 +381,7 @@ fn decode_chunked(mut input: &[u8]) -> std::io::Result<String> {
 }
 
 fn api(base: &str, method: &str, path: &str, body: Option<&str>) -> HttpResponse {
-    http(base, method, path, body)
-        .unwrap_or_else(|error| panic!("{method} {path} failed: {error}"))
+    http(base, method, path, body).unwrap_or_else(|error| panic!("{method} {path} failed: {error}"))
 }
 
 fn api_json(base: &str, method: &str, path: &str, body: Option<&str>) -> (u16, Json) {
@@ -450,12 +443,7 @@ impl FakeHost {
     }
 
     fn prompt_for(&self, session_id: &str) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap()
-            .prompts
-            .get(session_id)
-            .cloned()
+        self.state.lock().unwrap().prompts.get(session_id).cloned()
     }
 
     fn release(&self, session_id: &str) {
@@ -538,11 +526,7 @@ fn route_fake(
         state.next += 1;
         let id = format!("ses_{}", state.next);
         state.sessions.insert(id.clone());
-        return (
-            201,
-            "Created",
-            format!("{{\"data\":{{\"id\":\"{id}\"}}}}"),
-        );
+        return (201, "Created", format!("{{\"data\":{{\"id\":\"{id}\"}}}}"));
     }
 
     let rest = match path.strip_prefix("/api/session/") {
@@ -694,7 +678,7 @@ fn make_repo(root: &Path) -> PathBuf {
     .expect("write repo config");
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "initial"]);
-    repo
+    fs::canonicalize(&repo).expect("canonicalize smoke repo")
 }
 
 fn write_config(root: &Path) {
@@ -800,9 +784,11 @@ fn task_state(base: &str, task_id: &str) -> String {
 }
 
 fn wait_task_state(base: &str, task_id: &str, wanted: &str, timeout: Duration) {
-    wait_for(&format!("task {task_id} to reach {wanted}"), timeout, || {
-        task_state(base, task_id) == wanted
-    });
+    wait_for(
+        &format!("task {task_id} to reach {wanted}"),
+        timeout,
+        || task_state(base, task_id) == wanted,
+    );
 }
 
 fn list_tasks(base: &str, run_id: &str) -> Vec<Json> {
@@ -827,7 +813,12 @@ fn add_task(base: &str, run_id: &str, title: &str) -> Json {
         "{{\"title\":{},\"role\":\"implementer\",\"risk\":\"low\",\"priority\":50,\"budget_usd\":1.0}}",
         json_quote(title)
     );
-    let (status, value) = api_json(base, "POST", &format!("/api/v1/runs/{run_id}/tasks"), Some(&body));
+    let (status, value) = api_json(
+        base,
+        "POST",
+        &format!("/api/v1/runs/{run_id}/tasks"),
+        Some(&body),
+    );
     assert_eq!(status, 201, "add task: {value:?}");
     let task_id = value
         .get("id")
@@ -870,12 +861,7 @@ fn dispatch(base: &str, task_id: &str, fake: &FakeHost) -> Json {
     dispatch_with_prompt(base, task_id, fake, None)
 }
 
-fn dispatch_with_prompt(
-    base: &str,
-    task_id: &str,
-    fake: &FakeHost,
-    prompt: Option<&str>,
-) -> Json {
+fn dispatch_with_prompt(base: &str, task_id: &str, fake: &FakeHost, prompt: Option<&str>) -> Json {
     let prompt_field = prompt
         .map(|text| format!(",\"prompt\":{}", json_quote(text)))
         .unwrap_or_default();
@@ -905,7 +891,11 @@ fn approve_and_merge(base: &str, task_id: &str) {
         &format!("/api/v1/tasks/{task_id}/changeset"),
         None,
     );
-    assert_eq!(changeset.0, 200, "changeset for {task_id}: {:?}", changeset.1);
+    assert_eq!(
+        changeset.0, 200,
+        "changeset for {task_id}: {:?}",
+        changeset.1
+    );
     let head_sha = changeset
         .1
         .get("head_sha")
@@ -928,7 +918,11 @@ fn approve_and_merge(base: &str, task_id: &str) {
         Some("approve"),
         "review verdict"
     );
-    assert_eq!(task_state(base, task_id), "approved", "task state after review");
+    assert_eq!(
+        task_state(base, task_id),
+        "approved",
+        "task state after review"
+    );
     let (merge_status, merge) = api_json(
         base,
         "POST",
@@ -937,7 +931,10 @@ fn approve_and_merge(base: &str, task_id: &str) {
     );
     assert_eq!(merge_status, 200, "merge {task_id}: {merge:?}");
     assert_eq!(
-        merge.get("task").and_then(|task| task.get("state")).and_then(Json::as_str),
+        merge
+            .get("task")
+            .and_then(|task| task.get("state"))
+            .and_then(Json::as_str),
         Some("merged"),
         "merge response"
     );
@@ -1016,8 +1013,16 @@ fn e2e_smoke_full_run_lifecycle() {
     print_step("2", "add two implementer tasks");
     let task_one = add_task(&base, &run_id, "SMOKE-TASK-ONE add alpha.txt");
     let task_two = add_task(&base, &run_id, "SMOKE-TASK-TWO add beta.txt");
-    let task_one_id = task_one.get("id").and_then(Json::as_str).unwrap().to_owned();
-    let task_two_id = task_two.get("id").and_then(Json::as_str).unwrap().to_owned();
+    let task_one_id = task_one
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let task_two_id = task_two
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
     write_note(
         &base,
         &repo,
@@ -1035,20 +1040,29 @@ fn e2e_smoke_full_run_lifecycle() {
     let tasks = list_tasks(&base, &run_id);
     assert_eq!(tasks.len(), 2, "tasks after add: {tasks:?}");
     assert!(
-        tasks.iter().all(|task| task.get("role").and_then(Json::as_str) == Some("implementer")),
+        tasks
+            .iter()
+            .all(|task| task.get("role").and_then(Json::as_str) == Some("implementer")),
         "tasks: {tasks:?}"
     );
     assert!(
-        tasks.iter().all(|task| task.get("state").and_then(Json::as_str) == Some("ready")),
+        tasks
+            .iter()
+            .all(|task| task.get("state").and_then(Json::as_str) == Some("ready")),
         "tasks: {tasks:?}"
     );
     assert!(
-        tasks.iter().all(|task| task.get("role").and_then(Json::as_str) != Some("integrator")),
+        tasks
+            .iter()
+            .all(|task| task.get("role").and_then(Json::as_str) != Some("integrator")),
         "integrator must not exist before both implementers merge: {tasks:?}"
     );
     println!("    tasks {task_one_id}, {task_two_id}");
 
-    print_step("3", "dispatch both implementers against the loopback fake host");
+    print_step(
+        "3",
+        "dispatch both implementers against the loopback fake host",
+    );
     let dispatch_one = dispatch(&base, &task_one_id, &fake);
     let dispatch_two = dispatch(&base, &task_two_id, &fake);
     let session_one = dispatch_one
@@ -1074,7 +1088,10 @@ fn e2e_smoke_full_run_lifecycle() {
     assert_eq!(task_state(&base, &task_one_id), "running");
     assert_eq!(task_state(&base, &task_two_id), "running");
 
-    print_step("4", "verify plan and only this task's spec reached each prompt");
+    print_step(
+        "4",
+        "verify plan and only this task's spec reached each prompt",
+    );
     let prompt_one = fake.prompt_for(&session_one).expect("task one prompt");
     let prompt_two = fake.prompt_for(&session_two).expect("task two prompt");
     assert!(
@@ -1101,7 +1118,11 @@ fn e2e_smoke_full_run_lifecycle() {
         !prompt_two.contains("SMOKE-SPEC-ONE"),
         "task two prompt leaked task one's spec: {prompt_two}"
     );
-    println!("    prompts bounded: one={} bytes two={} bytes", prompt_one.len(), prompt_two.len());
+    println!(
+        "    prompts bounded: one={} bytes two={} bytes",
+        prompt_one.len(),
+        prompt_two.len()
+    );
 
     print_step("5", "write agent files and let the daemon monitor submit");
     write_agent_file(&worktree_one, "alpha.txt", "alpha\n");
@@ -1117,14 +1138,21 @@ fn e2e_smoke_full_run_lifecycle() {
     approve_and_merge(&base, &task_two_id);
     println!("    both implementer branches merged into the run branch");
 
-    print_step("7", "integration gate: exactly one integrator, no duplicates");
-    wait_for("the integration task to be queued", Duration::from_secs(30), || {
-        list_tasks(&base, &run_id)
-            .iter()
-            .filter(|task| task.get("role").and_then(Json::as_str) == Some("integrator"))
-            .count()
-            == 1
-    });
+    print_step(
+        "7",
+        "integration gate: exactly one integrator, no duplicates",
+    );
+    wait_for(
+        "the integration task to be queued",
+        Duration::from_secs(30),
+        || {
+            list_tasks(&base, &run_id)
+                .iter()
+                .filter(|task| task.get("role").and_then(Json::as_str) == Some("integrator"))
+                .count()
+                == 1
+        },
+    );
     let tasks = list_tasks(&base, &run_id);
     let integrator = tasks
         .iter()
@@ -1150,10 +1178,17 @@ fn e2e_smoke_full_run_lifecycle() {
             );
         }
     }
-    println!("    integrator {integrator_id} state={:?}", integrator.get("state"));
+    println!(
+        "    integrator {integrator_id} state={:?}",
+        integrator.get("state")
+    );
 
     let retry = api(&base, "POST", &format!("/api/v1/runs/{run_id}/land"), None);
-    assert_eq!(retry.status, 409, "landing with a pending integrator: {}", retry.body);
+    assert_eq!(
+        retry.status, 409,
+        "landing with a pending integrator: {}",
+        retry.body
+    );
     assert!(
         retry.body.contains(&integrator_id),
         "landing conflict should name the integrator: {}",
@@ -1178,12 +1213,8 @@ fn e2e_smoke_full_run_lifecycle() {
          checks and all selftests. Write what you verified and changed to note \
          tasks/{integrator_id}/handoff, then submit."
     );
-    let integration_dispatch = dispatch_with_prompt(
-        &base,
-        &integrator_id,
-        &fake,
-        Some(&integration_prompt),
-    );
+    let integration_dispatch =
+        dispatch_with_prompt(&base, &integrator_id, &fake, Some(&integration_prompt));
     let integration_session = integration_dispatch
         .get("session_id")
         .and_then(Json::as_str)
@@ -1202,7 +1233,11 @@ fn e2e_smoke_full_run_lifecycle() {
         .and_then(Json::as_str)
         .unwrap()
         .to_owned();
-    write_agent_file(&integration_worktree, "INTEGRATION.md", "integration verified\n");
+    write_agent_file(
+        &integration_worktree,
+        "INTEGRATION.md",
+        "integration verified\n",
+    );
     fake.release(&integration_session);
     wait_task_state(&base, &integrator_id, "submitted", Duration::from_secs(60));
     approve_and_merge(&base, &integrator_id);
@@ -1244,13 +1279,32 @@ fn e2e_smoke_full_run_lifecycle() {
     );
     println!("    landed {run_id} at {landed_head}; all three files present on smoke-base");
 
-    print_step("9", "edge case: cancel one task on a second run, landing stays truthful");
-    let edge_run = create_run(&base, &repo, "SMOKE-EDGE: cancelled task must not report landed");
-    let edge_run_id = edge_run.get("id").and_then(Json::as_str).unwrap().to_owned();
+    print_step(
+        "9",
+        "edge case: cancel one task on a second run, landing stays truthful",
+    );
+    let edge_run = create_run(
+        &base,
+        &repo,
+        "SMOKE-EDGE: cancelled task must not report landed",
+    );
+    let edge_run_id = edge_run
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
     let edge_one = add_task(&base, &edge_run_id, "SMOKE-EDGE-TASK-ONE");
     let edge_two = add_task(&base, &edge_run_id, "SMOKE-EDGE-TASK-TWO");
-    let edge_one_id = edge_one.get("id").and_then(Json::as_str).unwrap().to_owned();
-    let edge_two_id = edge_two.get("id").and_then(Json::as_str).unwrap().to_owned();
+    let edge_one_id = edge_one
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let edge_two_id = edge_two
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
     let cancelled = api(
         &base,
         "PATCH",
@@ -1291,7 +1345,11 @@ fn e2e_smoke_full_run_lifecycle() {
     );
     expect_status(&cancelled_one, 200, "cancel the first edge task");
     let edge_three = add_task(&base, &edge_run_id, "SMOKE-EDGE-TASK-THREE");
-    let edge_three_id = edge_three.get("id").and_then(Json::as_str).unwrap().to_owned();
+    let edge_three_id = edge_three
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
     let three_dispatch = dispatch(&base, &edge_three_id, &fake);
     let three_session = three_dispatch
         .get("session_id")
@@ -1341,6 +1399,11 @@ fn e2e_smoke_full_run_lifecycle() {
         );
     }
 
+    wait_for(
+        "all agent sessions to be deleted",
+        Duration::from_secs(10),
+        || fake.delete_count() >= 4,
+    );
     assert!(
         fake.delete_count() >= 4,
         "expected the monitor to delete every agent session, saw {} deletions\n{}",
@@ -1381,7 +1444,10 @@ fn json_parser_round_trips_daemon_shapes() {
         Some(20.0)
     );
     assert_eq!(
-        value.at(&["data", "arr"]).and_then(Json::as_array).map(|a| a.len()),
+        value
+            .at(&["data", "arr"])
+            .and_then(Json::as_array)
+            .map(|a| a.len()),
         Some(4)
     );
     assert_eq!(
@@ -1426,7 +1492,12 @@ fn fake_host_answers_the_daemon_client_shape() {
         idle.at(&["data", "time", "idle"]).and_then(Json::as_f64),
         Some(20.0)
     );
-    let deleted = api(&fake.base, "DELETE", &format!("/api/session/{session}"), None);
+    let deleted = api(
+        &fake.base,
+        "DELETE",
+        &format!("/api/session/{session}"),
+        None,
+    );
     assert_eq!(deleted.status, 204);
     assert_eq!(fake.delete_count(), 1);
 }

@@ -33,8 +33,9 @@ log_dir="${E2E_SMOKE_LOG_DIR:-$repo_root/target/e2e-smoke}"
 mkdir -p "$log_dir"
 log="$log_dir/$stamp.log"
 
-# The live test is opt-in; this wrapper is the supported replay entry point.
-export KONGCHI_E2E_SMOKE="${KONGCHI_E2E_SMOKE:-1}"
+# This wrapper always runs the live test; an inherited 0 must not turn a
+# skipped test into a PASS.
+export KONGCHI_E2E_SMOKE=1
 # Set KONGCHI_E2E_STRICT_EDGE=1 to fail on the known area C gate defect.
 export KONGCHI_SMOKE_KEEP="${KONGCHI_SMOKE_KEEP:-1}"
 
@@ -43,6 +44,11 @@ set +e
 cargo test -p kongchi --test e2e_smoke -- --nocapture --test-threads=1 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 set -e
+
+if [ "$status" -eq 0 ] && grep -q "SKIP e2e_smoke_full_run_lifecycle" "$log"; then
+    echo "e2e smoke: SKIP (the live test did not run)" >&2
+    exit 1
+fi
 
 if [ "$status" -eq 0 ]; then
     if grep -q "RESULT: happy path PASS; edge WARN" "$log"; then
