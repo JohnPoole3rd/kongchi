@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path as AxumPath, Request, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -39,6 +39,10 @@ use crate::commands::managed_host::ManagedHost;
 mod web;
 
 static RESTARTING: AtomicBool = AtomicBool::new(false);
+
+/// Serializes task admission with the integration gate. Area C uses the same
+/// lock around its check-and-create so a late add cannot race a new integrator.
+static INTEGRATION_TASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone)]
 struct AppState {
@@ -356,7 +360,8 @@ async fn create_run(
     State(state): State<AppState>,
     payload: Result<Json<NewRun>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Run>), ApiError> {
-    let Json(input) = payload.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    let Json(mut input) =
+        payload.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
     if input.goal.trim().is_empty() {
         return Err(ApiError::bad_request("goal must not be empty"));
     }
@@ -365,10 +370,11 @@ async fn create_run(
             "goal must be {MAX_RUN_GOAL_CHARS} characters or fewer; put detail in a plans/<run-id> note"
         )));
     }
-    if input.repo.trim().is_empty() {
+    let repo_path = input.repo.trim().to_owned();
+    if repo_path.is_empty() {
         return Err(ApiError::bad_request("repo must not be empty"));
     }
-    let branch = input.base_branch.trim();
+    let branch = input.base_branch.trim().to_owned();
     if branch.is_empty()
         || branch.starts_with('-')
         || branch.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -388,29 +394,66 @@ async fn create_run(
             "budget_usd must be a non-negative number",
         ));
     }
+
+    // Store the normalized values. The old handler validated a trimmed copy
+    // but persisted the raw value, so `" main "` reached later git commands as
+    // an invalid ref; it also accepted paths that were not git repositories.
+    let repo = Repo::discover(&repo_path)
+        .map_err(|_| ApiError::bad_request(format!("repo {repo_path} is not a git repository")))?;
+    if !repo
+        .branch_exists(&branch)
+        .map_err(|error| ApiError::internal(format!("checking base_branch {branch}: {error}")))?
+    {
+        return Err(ApiError::bad_request(format!(
+            "base_branch {branch} does not exist in {repo_path}"
+        )));
+    }
+    input.base_branch = branch;
+    input.repo = repo.root().to_string_lossy().into_owned();
+
     let run = state.store.create_run(input)?;
     Ok((StatusCode::CREATED, Json(run)))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DetailsQuery {
+    repo: Option<String>,
+}
+
+/// The control API is loopback-global, but Details callers can pin the route to
+/// the repository they are viewing. A mismatch is a 404 so the response never
+/// reveals a run from another repo.
+fn ensure_details_repo(query: &DetailsQuery, run: &Run) -> Result<(), ApiError> {
+    if query.repo.as_deref().is_some_and(|repo| repo != run.repo) {
+        return Err(ApiError::not_found(format!("run {} not found", run.id)));
+    }
+    Ok(())
 }
 
 async fn get_run(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
 ) -> Result<Json<Run>, ApiError> {
-    state
+    let run = state
         .store
         .get_run(&id)?
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    Ok(Json(run))
 }
 
 async fn list_tasks(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
 ) -> Result<Json<Vec<Task>>, ApiError> {
     // Treat a missing run as 404 rather than returning an empty list.
-    if state.store.get_run(&id)?.is_none() {
-        return Err(ApiError::not_found(format!("run {id} not found")));
-    }
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
     state
         .store
         .list_tasks(&id)
@@ -798,14 +841,43 @@ async fn create_task(
             "budget_usd must be a non-negative number",
         ));
     }
-    let task = state.store.create_task(NewTask {
-        run_id,
-        title: input.title,
-        role: input.role,
-        risk: input.risk,
-        priority: input.priority,
-        budget_usd: input.budget_usd,
-    })?;
+
+    // The integration gate is exactly-once. Once a run is landed (or being
+    // deleted) or has an integrator that was not cancelled, new code would
+    // never be integrated, so refuse it instead of silently accepting it.
+    let task = {
+        let _admission = INTEGRATION_TASK_LOCK
+            .lock()
+            .map_err(|_| ApiError::internal("integration task lock poisoned"))?;
+        let run = state
+            .store
+            .get_run(&run_id)?
+            .ok_or_else(|| ApiError::not_found(format!("run {run_id} not found")))?;
+        if matches!(run.state.as_str(), "done" | "deleting") {
+            return Err(ApiError::integration_closed(format!(
+                "run {run_id} is closed for new tasks: the run is {}",
+                run.state
+            )));
+        }
+        let tasks = state.store.list_tasks(&run_id)?;
+        if let Some(integrator) = tasks
+            .iter()
+            .find(|task| task.role == "integrator" && task.state != "cancelled")
+        {
+            return Err(ApiError::integration_closed(format!(
+                "run {run_id} is closed for new tasks: final integration task {} is {}",
+                integrator.id, integrator.state
+            )));
+        }
+        state.store.create_task(NewTask {
+            run_id,
+            title: input.title,
+            role: input.role,
+            risk: input.risk,
+            priority: input.priority,
+            budget_usd: input.budget_usd,
+        })?
+    };
     Ok((StatusCode::CREATED, Json(task)))
 }
 
@@ -1312,11 +1384,18 @@ struct Packet {
 async fn get_packet(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
 ) -> Result<Json<Packet>, ApiError> {
     let task = state
         .store
         .get_task(&id)?
         .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    let run = state
+        .store
+        .get_run(&task.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    ensure_details_repo(&query, &run)
+        .map_err(|_| ApiError::not_found(format!("task {id} not found")))?;
     let changeset = state.store.get_changeset(&id)?;
     let evidence = state.store.list_evidence(&id)?;
     let reviews = state.store.list_reviews(&id)?;
@@ -3945,41 +4024,37 @@ fn host_settings(state: &AppState) -> Option<(String, Option<String>)> {
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
-    code: &'static str,
+    code: String,
     message: String,
 }
 
 impl ApiError {
-    fn bad_request(message: impl Into<String>) -> Self {
+    fn with_code(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_request",
+            status,
+            code: code.into(),
             message: message.into(),
         }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::BAD_REQUEST, "invalid_request", message)
     }
 
     fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            code: "not_found",
-            message: message.into(),
-        }
+        Self::with_code(StatusCode::NOT_FOUND, "not_found", message)
     }
 
     fn conflict(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            code: "conflict",
-            message: message.into(),
-        }
+        Self::with_code(StatusCode::CONFLICT, "conflict", message)
+    }
+
+    fn integration_closed(message: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::CONFLICT, "integration_closed", message)
     }
 
     fn internal(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal",
-            message: message.into(),
-        }
+        Self::with_code(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
     }
 }
 
@@ -3989,11 +4064,7 @@ impl From<StoreError> for ApiError {
             StoreError::NotFound(message) => Self::not_found(message),
             StoreError::Conflict(message) => Self::conflict(message),
             StoreError::Invalid(message) => Self::bad_request(message),
-            other => Self {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "internal",
-                message: other.to_string(),
-            },
+            other => Self::internal(other.to_string()),
         }
     }
 }
@@ -4139,6 +4210,21 @@ mod tests {
                 KongchiConfig::default().scheduler.max_concurrent,
             )),
         }
+    }
+
+    fn test_git_repo(prefix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("kongchi-{prefix}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+        dir
     }
 
     async fn body_json(response: Response) -> Value {
@@ -5486,13 +5572,20 @@ mod tests {
 
     #[tokio::test]
     async fn creates_lists_and_reads_runs() {
+        let repo = test_git_repo("run-create");
         let state = test_state();
         let create = Request::builder()
             .header("host", "127.0.0.1:8787")
             .method("POST")
             .uri("/api/v1/runs")
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"goal":"add rate limiting","repo":"/repo"}"#))
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "goal": "add rate limiting",
+                    "repo": repo.to_string_lossy(),
+                }))
+                .unwrap(),
+            ))
             .unwrap();
         let response = app(state.clone(), None).oneshot(create).await.unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
@@ -5527,10 +5620,12 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let fetched = body_json(response).await;
         assert_eq!(fetched["goal"], "add rate limiting");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[tokio::test]
     async fn creates_lists_and_updates_tasks() {
+        let repo = test_git_repo("task-create");
         let state = test_state();
         let response = app(state.clone(), None)
             .oneshot(
@@ -5539,7 +5634,13 @@ mod tests {
                     .method("POST")
                     .uri("/api/v1/runs")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"goal":"task test","repo":"/repo"}"#))
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "goal": "task test",
+                            "repo": repo.to_string_lossy(),
+                        }))
+                        .unwrap(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -5594,6 +5695,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let updated = body_json(response).await;
         assert_eq!(updated["state"], "ready");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[tokio::test]
@@ -5854,6 +5956,189 @@ mod tests {
             .expect("run in response");
         assert_eq!(item["landing"]["task_count"], 1001);
         assert_eq!(item["landing"]["counts"]["draft"], 1001);
+    }
+
+    #[tokio::test]
+    async fn create_run_normalizes_base_branch_and_requires_a_git_repo() {
+        let repo = test_git_repo("run-branch");
+        let repo_text = Repo::discover(&repo)
+            .unwrap()
+            .root()
+            .to_string_lossy()
+            .into_owned();
+
+        let (status, value) = request_json(
+            test_state(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "trim branch",
+                "repo": repo_text.clone(),
+                "base_branch": " main ",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["base_branch"], "main");
+        assert_eq!(value["repo"], repo_text);
+
+        let (status, value) = request_json(
+            test_state(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "unknown branch",
+                "repo": repo_text.clone(),
+                "base_branch": "does-not-exist",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_request");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("does-not-exist"),
+            "{value}"
+        );
+
+        let plain = std::env::temp_dir().join(format!("kongchi-plain-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&plain).unwrap();
+        let (status, value) = request_json(
+            test_state(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "not a repo",
+                "repo": plain.to_string_lossy(),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_request");
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    #[tokio::test]
+    async fn add_task_is_rejected_after_the_integration_gate_closes() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("late add", "/repo"))
+            .unwrap();
+        let uri = format!("/api/v1/runs/{}/tasks", run.id);
+        let integrator = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "final integration".into(),
+                role: "integrator".into(),
+                risk: "medium".into(),
+                priority: 95,
+                budget_usd: 0.5,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&integrator.id, "ready")
+            .unwrap();
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &uri,
+            Some(json!({ "title": "late code" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"]["code"], "integration_closed");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(integrator.id.as_str()),
+            "{value}"
+        );
+
+        // A cancelled integrator is the documented opt-out, so the run reopens.
+        state
+            .store
+            .update_task_state(&integrator.id, "cancelled")
+            .unwrap();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &uri,
+            Some(json!({ "title": "late code" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        // A landed run is terminal even when it has no integrator row.
+        let landed = state
+            .store
+            .create_run(NewRun::new("landed", "/repo"))
+            .unwrap();
+        state.store.update_run_state(&landed.id, "done").unwrap();
+        let (status, value) = request_json(
+            state,
+            Method::POST,
+            &format!("/api/v1/runs/{}/tasks", landed.id),
+            Some(json!({ "title": "too late" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"]["code"], "integration_closed");
+    }
+
+    #[tokio::test]
+    async fn details_routes_honor_optional_repo_scope() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("scoped details", "/repo-a"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "scoped task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let run_uri = format!("/api/v1/runs/{}", run.id);
+        let tasks_uri = format!("/api/v1/runs/{}/tasks", run.id);
+        let packet_uri = format!("/api/v1/tasks/{}/packet", task.id);
+
+        for uri in [
+            format!("{run_uri}?repo=/repo-b"),
+            format!("{tasks_uri}?repo=/repo-b"),
+            format!("{packet_uri}?repo=/repo-b"),
+        ] {
+            let (status, value) = request_json(state.clone(), Method::GET, &uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {value}");
+            assert_eq!(value["error"]["code"], "not_found");
+        }
+
+        for uri in [
+            format!("{run_uri}?repo=/repo-a"),
+            format!("{tasks_uri}?repo=/repo-a"),
+            format!("{packet_uri}?repo=/repo-a"),
+        ] {
+            let (status, value) = request_json(state.clone(), Method::GET, &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {value}");
+        }
+
+        // The bare routes remain the UI contract. Isolation is opt-in until the
+        // UI passes its selected repo.
+        let (status, _) = request_json(state, Method::GET, &run_uri, None).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     fn sample_run(mode: &str, approved_at: Option<&str>) -> Run {
