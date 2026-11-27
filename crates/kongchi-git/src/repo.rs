@@ -73,6 +73,29 @@ impl Repo {
         Ok(())
     }
 
+    /// Whether `ancestor` is an ancestor of `descendant` (or the same commit).
+    /// Landing uses this to refuse rewinding a target branch that moved while
+    /// a run was in flight.
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        let output = git_command(
+            &self.root,
+            &["merge-base", "--is-ancestor", ancestor, descendant],
+        )
+        .output()
+        .map_err(GitError::Io)?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                Err(GitError::Command(format!(
+                    "merge-base --is-ancestor {ancestor} {descendant}: {}",
+                    stderr.trim()
+                )))
+            }
+        }
+    }
+
     pub fn head_sha_in(&self, worktree: &Path) -> Result<String> {
         Ok(self
             .run_in(worktree, &["rev-parse", "HEAD"])?
