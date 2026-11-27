@@ -2574,7 +2574,7 @@ function appendChat(role, text, images = []) {
       ...images.map((src) => h("img", { src, alt: "Attached image", loading: "lazy" })),
     ));
   }
-  const label = { user: "Request", assistant: "Operator", system: "Notice" }[role] || role;
+  const label = { user: "Request", assistant: "Operator", system: "Notice", handoff: "Agent handoff" }[role] || role;
   log.append(h("div", { class: `msg ${role}` },
     h("span", { class: "role", text: label }),
     body,

@@ -2311,7 +2311,7 @@ fn transcript(value: &Value) -> Vec<Value> {
     };
     let mut items = Vec::new();
     for (index, message) in messages.iter().enumerate() {
-        let role = message
+        let mut role = message
             .get("role")
             .and_then(Value::as_str)
             .or_else(|| message.get("type").and_then(Value::as_str))
@@ -2338,8 +2338,15 @@ fn transcript(value: &Value) -> Vec<Value> {
                     .map(str::to_owned)
             });
         if let Some(mut text) = text {
+            let handoff = text.starts_with("Operator message ");
             if role == "user" {
-                if let Some(rest) = text.strip_prefix("Repository scope: ") {
+                if handoff {
+                    role = "handoff";
+                    if let Some(index) = text.find("\n\nReview operator_inbox for this repository")
+                    {
+                        text.truncate(index);
+                    }
+                } else if let Some(rest) = text.strip_prefix("Repository scope: ") {
                     if let Some((_, message)) = rest.split_once("\n\n") {
                         text = message.to_owned();
                     }
@@ -2423,5 +2430,24 @@ mod tests {
                 .expect("request");
             assert!(check_console_request(&request).is_ok(), "host {host}");
         }
+    }
+
+    #[test]
+    fn transcript_labels_operator_wakeups_as_handoffs() {
+        let value = json!({
+            "data": [{
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "Operator message op_1 from task tsk_1 (run run_1).\n\nKind: handoff\nBody:\nhello\n\nData: null\n\nReview operator_inbox for this repository, acknowledge messages with operator_ack, and create or adjust follow-up tasks as needed. Act on the message; do not just describe it."
+                }],
+                "time": { "created": 1 }
+            }]
+        });
+        let items = transcript(&value);
+        assert_eq!(items[0]["role"], "handoff");
+        let text = items[0]["text"].as_str().unwrap();
+        assert!(text.contains("hello"));
+        assert!(!text.contains("Review operator_inbox"));
     }
 }

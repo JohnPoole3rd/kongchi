@@ -449,6 +449,7 @@ tr:hover td { background: #111315; }
 .msg { border: 1px solid var(--line); padding: 8px 10px; white-space: pre-wrap; }
 .msg.user { border-color: var(--orange-dim); background: #120c07; }
 .msg.assistant { background: var(--panel); }
+.msg.handoff { border-color: #1d4a32; background: #0b120e; }
 .msg .role { color: var(--dim); font-size: 9px; text-transform: uppercase; letter-spacing: 0.12em; display: block; margin-bottom: 4px; }
 .chat-repos { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .msg-body strong { color: var(--orange-soft); font-weight: 600; }
