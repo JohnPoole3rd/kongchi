@@ -173,6 +173,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 CREATE INDEX IF NOT EXISTS tasks_run_idx ON tasks(run_id, state);
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_integrator_unique
+    ON tasks(run_id) WHERE role = 'integrator' AND state != 'cancelled';
 
 CREATE TABLE IF NOT EXISTS worktrees (
     id TEXT PRIMARY KEY,
@@ -643,8 +645,26 @@ impl Store {
                 "task title must be 200 characters or fewer; put the spec in a task note".into(),
             ));
         }
-        if self.get_run(&input.run_id)?.is_none() {
+        let Some(run) = self.get_run(&input.run_id)? else {
             return Err(StoreError::NotFound(format!("run {}", input.run_id)));
+        };
+        if matches!(run.state.as_str(), "done" | "deleting") {
+            return Err(StoreError::Conflict(format!(
+                "run {} is closed for new tasks",
+                run.id
+            )));
+        }
+        let integration_started = self
+            .list_tasks(&run.id)?
+            .iter()
+            .any(|task| task.role == "integrator" && task.state != "cancelled");
+        if integration_started
+            && !matches!(input.role.as_str(), "conflict" | "redteam" | "red-team")
+        {
+            return Err(StoreError::Conflict(format!(
+                "run {} is closed for new tasks: final integration has started",
+                run.id
+            )));
         }
         let id = format!("tsk_{}", Uuid::new_v4().simple());
         let now = now();
