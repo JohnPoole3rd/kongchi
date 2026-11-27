@@ -17,8 +17,8 @@ use kongchi_git::Repo;
 use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::{
-    AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewReview, NewRun, NewTask, Review,
-    Run, Store, StoreError, Task, Worktree,
+    AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewOperatorMessage, NewReview, NewRun,
+    NewTask, Review, Run, Store, StoreError, Task, Worktree,
 };
 use kongchi_tools::Workspace;
 use rmcp::transport::streamable_http_server::{
@@ -2031,10 +2031,49 @@ fn finish_interrupted(state: &AppState, session: &AgentSession) {
         .finish_agent_session(&session.session_id, "interrupted");
 }
 
+fn notify_blocked_tasks(state: &AppState) -> Result<(), ApiError> {
+    for run in state.store.active_runs()? {
+        for task in state.store.list_tasks_by_state(&run.id, "blocked")? {
+            if state
+                .store
+                .has_operator_message_of_kind(&task.id, "blocked")?
+            {
+                continue;
+            }
+            let body = format!(
+                "Task blocked: {}\n\nTask: {}\nRole: {}\nRun: {}\nRepository: {}\n\nInspect the task, then retry, cancel, or adjust the plan. Do not retry blindly.",
+                task.title, task.id, task.role, run.id, run.repo
+            );
+            state.store.create_operator_message(NewOperatorMessage {
+                repo: run.repo.clone(),
+                run_id: run.id.clone(),
+                task_id: task.id.clone(),
+                session_id: "kongchi".into(),
+                kind: "blocked".into(),
+                body,
+                data: Some(json!({
+                    "state": task.state,
+                    "role": task.role,
+                    "priority": task.priority,
+                })),
+            })?;
+            tracing::info!(
+                task = %task.id,
+                run = %run.id,
+                "queued blocked-task operator notification"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn spawn_operator_waker(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Err(error) = notify_blocked_tasks(&state) {
+                tracing::warn!(error = %error.message, "blocked-task notification failed");
+            }
             let messages = match state.store.list_unread_operator_messages(20) {
                 Ok(messages) => messages,
                 Err(error) => {
@@ -3960,6 +3999,36 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("agents are running"));
+    }
+
+    #[test]
+    fn blocked_tasks_notify_the_operator_once() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("blocked notify", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "blocked work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "blocked").unwrap();
+        notify_blocked_tasks(&state).unwrap();
+        notify_blocked_tasks(&state).unwrap();
+        let messages = state
+            .store
+            .list_operator_messages("/repo", false, 10)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].kind, "blocked");
+        assert!(messages[0].body.contains(&task.id));
     }
 
     #[tokio::test]

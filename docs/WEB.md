@@ -48,7 +48,9 @@ layer.
   counts. Kongchi records model spend in USD; token counts are not stored.
 - **Operator** — the repo-scoped operator chat. The operator plans and
   delegates but has no file or shell tools; it ends its turn after acting and
-  is woken when an agent messages it.
+  is woken when an agent messages it or a task becomes `blocked`. Blocked-task
+  notifications are sent once per block, so the operator can retry, cancel, or
+  adjust the task without polling.
 - **Settings** — sub-tabs for **General**, **Models**, **Providers**,
   **Broker clients**, **Repository**, and **Advanced**. General covers the
   managed OpenCode restart, automation toggles, parallel agent sessions, and a

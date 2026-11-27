@@ -968,6 +968,16 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn has_operator_message_of_kind(&self, task_id: &str, kind: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM operator_messages WHERE task_id = ?1 AND kind = ?2",
+            params![task_id, kind],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     pub fn mark_operator_message_read(&self, id: &str, repo: &str) -> Result<bool> {
         let conn = self.lock()?;
         let changed = conn.execute(
@@ -2703,6 +2713,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.list_unread_operator_messages(10).unwrap().len(), 1);
+        assert!(store
+            .has_operator_message_of_kind(&task.id, "escalation")
+            .unwrap());
+        assert!(!store
+            .has_operator_message_of_kind(&task.id, "blocked")
+            .unwrap());
         assert!(store
             .mark_operator_message_read(&message.id, "/repo")
             .unwrap());
