@@ -607,6 +607,14 @@ fn advance_target_branch(
             ApiError::conflict(format!("fast-forwarding target worktree: {error}"))
         })?;
     } else {
+        if !repo
+            .is_ancestor(previous_head, landed_head)
+            .map_err(|error| ApiError::internal(format!("checking target ancestry: {error}")))?
+        {
+            return Err(ApiError::conflict(format!(
+                "target branch {target_branch} moved or already contains the run; landing {landed_head} is not a fast-forward of {previous_head}"
+            )));
+        }
         repo.update_ref(target_branch, landed_head, previous_head)
             .map_err(|error| ApiError::conflict(format!("target branch moved: {error}")))?;
     }
@@ -1292,7 +1300,25 @@ fn is_code_task(task: &Task) -> bool {
     )
 }
 
+/// Serializes the check-then-create below. The scheduler and the landing
+/// endpoint can both decide to queue the integration task in the same tick;
+/// without this lock both would observe "no integrator" and create a second
+/// task, and the run would dispatch two integrators.
+static INTEGRATION_TASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Return the run's integration task, creating it only if none exists yet.
 fn queue_integration_task(state: &AppState, run: &Run) -> Result<Task, ApiError> {
+    let _guard = INTEGRATION_TASK_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(task) = state
+        .store
+        .list_tasks(&run.id)?
+        .into_iter()
+        .find(|task| task.role == "integrator")
+    {
+        return Ok(task);
+    }
     let task = state.store.create_task(NewTask {
         run_id: run.id.clone(),
         title: "Final integration: wire entry points and verify the assembled run".into(),
@@ -1322,27 +1348,30 @@ fn integration_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
     if merged < 2 || pending {
         return Ok(());
     }
-    let integrators: Vec<_> = tasks
-        .iter()
-        .filter(|task| task.role == "integrator")
-        .collect();
-    if integrators.iter().any(|task| task.state == "merged") {
-        return Ok(());
-    }
-    if integrators.iter().any(|task| task.state == "cancelled") {
-        return Ok(());
-    }
-    if let Some(task) = integrators.first() {
+    let had_integrator = tasks.iter().any(|task| task.role == "integrator");
+    let task = queue_integration_task(state, run)?;
+    if !had_integrator {
         return Err(ApiError::conflict(format!(
-            "integration task {} is {}; finish it before landing",
-            task.id, task.state
+            "final integration task queued as {}; retry landing after it merges",
+            task.id
         )));
     }
-    let task = queue_integration_task(state, run)?;
-    Err(ApiError::conflict(format!(
-        "final integration task queued as {}; retry landing after it merges",
-        task.id
-    )))
+    let integrators: Vec<_> = state
+        .store
+        .list_tasks(&run.id)?
+        .into_iter()
+        .filter(|task| task.role == "integrator")
+        .collect();
+    if let Some(active) = integrators
+        .iter()
+        .find(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
+    {
+        return Err(ApiError::conflict(format!(
+            "integration task {} is {}; finish it before landing",
+            active.id, active.state
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_integration_task(state: &AppState, run: &Run) -> Result<(), ApiError> {
@@ -4986,6 +5015,163 @@ mod tests {
     }
 
     #[test]
+    fn integration_task_is_created_exactly_once() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("exactly once", "/repo"))
+            .unwrap();
+
+        let first = queue_integration_task(&state, &run).unwrap();
+        let second = queue_integration_task(&state, &run).unwrap();
+        assert_eq!(
+            first.id, second.id,
+            "second call must reuse the queued task"
+        );
+        assert_eq!(second.state, "ready");
+
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let state = state.clone();
+                    let run = run.clone();
+                    scope.spawn(move || queue_integration_task(&state, &run).unwrap().id)
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        assert!(
+            ids.iter().all(|id| id == &first.id),
+            "concurrent callers created {ids:?}"
+        );
+        let count = state
+            .store
+            .list_tasks(&run.id)
+            .unwrap()
+            .into_iter()
+            .filter(|task| task.role == "integrator")
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn integration_gate_waits_for_pending_work_and_ignores_cancelled_slices() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("gate waits", "/repo"))
+            .unwrap();
+        let mut tasks = Vec::new();
+        for title in ["first slice", "second slice", "still running"] {
+            tasks.push(
+                state
+                    .store
+                    .create_task(NewTask {
+                        run_id: run.id.clone(),
+                        title: title.into(),
+                        role: "implementer".into(),
+                        risk: "low".into(),
+                        priority: 50,
+                        budget_usd: 0.1,
+                    })
+                    .unwrap(),
+            );
+        }
+        state
+            .store
+            .update_task_state(&tasks[0].id, "merged")
+            .unwrap();
+        state
+            .store
+            .update_task_state(&tasks[1].id, "merged")
+            .unwrap();
+        state
+            .store
+            .update_task_state(&tasks[2].id, "submitted")
+            .unwrap();
+
+        assert!(integration_gate(&state, &run).is_ok());
+        assert!(state
+            .store
+            .list_tasks(&run.id)
+            .unwrap()
+            .iter()
+            .all(|task| task.role != "integrator"));
+
+        state
+            .store
+            .update_task_state(&tasks[2].id, "cancelled")
+            .unwrap();
+        let error = integration_gate(&state, &run).unwrap_err();
+        assert!(error.message.contains("integration task queued"));
+        let count = state
+            .store
+            .list_tasks(&run.id)
+            .unwrap()
+            .into_iter()
+            .filter(|task| task.role == "integrator")
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn integration_gate_blocks_on_an_active_integrator_next_to_a_cancelled_one() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("duplicate integrator", "/repo"))
+            .unwrap();
+        for title in ["first slice", "second slice"] {
+            let task = state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 50,
+                    budget_usd: 0.1,
+                })
+                .unwrap();
+            state.store.update_task_state(&task.id, "merged").unwrap();
+        }
+        let cancelled = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "cancelled integration".into(),
+                role: "integrator".into(),
+                risk: "medium".into(),
+                priority: 95,
+                budget_usd: 0.5,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&cancelled.id, "cancelled")
+            .unwrap();
+        let active = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "active integration".into(),
+                role: "integrator".into(),
+                risk: "medium".into(),
+                priority: 95,
+                budget_usd: 0.5,
+            })
+            .unwrap();
+        state.store.update_task_state(&active.id, "ready").unwrap();
+
+        let error = integration_gate(&state, &run).unwrap_err();
+        assert!(error.message.contains("finish it before landing"));
+        assert!(error.message.contains(&active.id));
+    }
+
+    #[test]
     fn integration_gate_queues_and_releases_a_multi_task_run() {
         let state = test_state();
         let run = state
@@ -5327,6 +5513,61 @@ mod tests {
         assert!(!orphan_path.exists());
         assert!(repo.branch_exists(&known_run_branch).unwrap());
         assert!(repo.branch_exists(&known_task_branch).unwrap());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn landing_refuses_a_target_that_moved_after_the_run_branch_forked() {
+        let dir = std::env::temp_dir().join(format!("kongchi-land-moved-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        // The run branch forks from the base commit and gains one commit.
+        let run_path = dir.join("run-wt");
+        repo.create_worktree("kongchi/run/run_moved", &run_path, &base)
+            .unwrap();
+        std::fs::write(run_path.join("README.md"), "run\n").unwrap();
+        let landed = repo.commit_all(&run_path, "run work", "").unwrap();
+        repo.remove_worktree(&run_path, true).unwrap();
+
+        // The target advances on a different commit while the run is in
+        // flight and is not checked out in any worktree.
+        let advance_path = dir.join("advance-wt");
+        repo.create_worktree("advance", &advance_path, &base)
+            .unwrap();
+        std::fs::write(advance_path.join("LATER.md"), "later\n").unwrap();
+        let advanced = repo.commit_all(&advance_path, "target moved", "").unwrap();
+        repo.remove_worktree(&advance_path, true).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["checkout", "-q", "-b", "elsewhere"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        repo.update_ref("main", &advanced, &base).unwrap();
+
+        let error = advance_target_branch(&repo, "main", &advanced, &landed).unwrap_err();
+        assert!(
+            error.message.contains("not a fast-forward"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert_eq!(
+            repo.branch_head("main").unwrap(),
+            advanced,
+            "a refused landing must not rewind the target"
+        );
+        assert!(repo.is_ancestor(&base, &landed).unwrap());
+        assert!(!repo.is_ancestor(&advanced, &landed).unwrap());
 
         let _ = std::fs::remove_dir_all(dir);
     }
