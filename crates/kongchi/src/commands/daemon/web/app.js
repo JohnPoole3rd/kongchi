@@ -2490,10 +2490,6 @@ function renderOperatorActivity(data) {
       }),
     ));
   }
-  if (state.operatorPending) {
-    const body = state.operatorPending.querySelector(".msg-body");
-    if (body) body.textContent = operatorActivityText(data);
-  }
 }
 
 async function refreshOperatorActivity() {

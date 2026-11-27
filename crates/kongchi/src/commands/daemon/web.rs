@@ -1087,8 +1087,12 @@ async fn session_actions(client: &OpencodeClient, session_id: &str, limit: usize
 }
 
 fn action_detail(name: &str, input: &Value) -> String {
+    if input.is_null() || input.as_object().is_some_and(|object| object.is_empty()) {
+        return String::new();
+    }
     let text = match name {
-        "operator_context" | "run_list" | "review_inbox" => String::new(),
+        "operator_context" | "run_list" | "review_inbox" | "playbook_read" | "note_tree"
+        | "note_list" => String::new(),
         "operator_inbox" => {
             let mut parts = vec!["inbox".to_owned()];
             if input
@@ -2611,6 +2615,7 @@ mod tests {
             action_detail("task_create", &json!({ "title": "Build the HUD" })),
             "Build the HUD"
         );
+        assert_eq!(action_detail("playbook_read", &json!({})), "");
     }
 
     #[test]
