@@ -213,6 +213,30 @@ async fn runs(
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
         .collect();
     let all_tasks = state.store.list_all_tasks(1000)?;
+    let mut branch_counts: HashMap<String, usize> = HashMap::new();
+    let mut repo_branches = json!({ "total": 0, "orphans": Vec::<String>::new() });
+    if let Some(repo_path) = query.repo.as_deref() {
+        if let Ok(repo) = Repo::discover(repo_path) {
+            let known: HashSet<String> = state
+                .store
+                .list_runs()?
+                .into_iter()
+                .map(|run| run.id)
+                .collect();
+            let all = repo.branches_with_prefix("kongchi/").unwrap_or_default();
+            for branch in &all {
+                if let Some(run_id) = super::branch_run_id(branch) {
+                    *branch_counts.entry(run_id.to_owned()).or_default() += 1;
+                }
+            }
+            let orphans: Vec<String> = all
+                .iter()
+                .filter(|branch| super::branch_run_id(branch).is_some_and(|id| !known.contains(id)))
+                .cloned()
+                .collect();
+            repo_branches = json!({ "total": all.len(), "orphans": orphans });
+        }
+    }
     let mut values = Vec::new();
     for run in runs {
         let tasks: Vec<_> = all_tasks
@@ -229,6 +253,7 @@ async fn runs(
         }
         let landed = run.state == "done";
         let ready = !landed && !tasks.is_empty() && unfinished.is_empty();
+        let branches_remaining = branch_counts.get(&run.id).copied().unwrap_or(0);
         let blockers: Vec<Value> = unfinished
             .iter()
             .map(|task| {
@@ -249,29 +274,12 @@ async fn runs(
             "blockers": blockers,
             "counts": counts,
             "task_count": tasks.len(),
+            "branches_remaining": branches_remaining,
         });
         values.push(value);
     }
-    let mut branches = json!({ "total": 0, "orphans": Vec::<String>::new() });
-    if let Some(repo_path) = query.repo.as_deref() {
-        if let Ok(repo) = Repo::discover(repo_path) {
-            let known: HashSet<String> = state
-                .store
-                .list_runs()?
-                .into_iter()
-                .map(|run| run.id)
-                .collect();
-            let all = repo.branches_with_prefix("kongchi/").unwrap_or_default();
-            let orphans: Vec<String> = all
-                .iter()
-                .filter(|branch| super::branch_run_id(branch).is_some_and(|id| !known.contains(id)))
-                .cloned()
-                .collect();
-            branches = json!({ "total": all.len(), "orphans": orphans });
-        }
-    }
     Ok(Json(
-        json!({ "repo": query.repo, "runs": values, "branches": branches }),
+        json!({ "repo": query.repo, "runs": values, "branches": repo_branches }),
     ))
 }
 

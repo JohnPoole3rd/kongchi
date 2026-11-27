@@ -3757,6 +3757,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runs_endpoint_counts_remaining_run_branches() {
+        let dir = std::env::temp_dir().join(format!("kongchi-branches-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("branches", dir.to_string_lossy()))
+            .unwrap();
+        let branches = [
+            format!("kongchi/run/{}", run.id),
+            format!("kongchi/{}/tsk_one", run.id),
+            "kongchi/run_orphan/tsk_orphan".to_owned(),
+        ];
+        for branch in &branches {
+            let status = std::process::Command::new("git")
+                .args(["branch", branch, "main"])
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let uri = format!("/api/v1/ui/runs?repo={}", dir.to_string_lossy());
+        let value = get_json(state, &uri).await;
+        let item = value["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == run.id)
+            .expect("run in response");
+        assert_eq!(item["landing"]["branches_remaining"], 2);
+        let orphans = value["branches"]["orphans"].as_array().unwrap();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0], "kongchi/run_orphan/tsk_orphan");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn inbox_includes_draft_tasks() {
         let state = test_state();
         let run = state

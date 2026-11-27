@@ -434,11 +434,20 @@ async function runAction(runId, action) {
   }
   state.actionBusy = true;
   let ok = false;
+  let cleanup = null;
   try {
     if (action === "land") await api(`/api/v1/runs/${runId}/land`, { method: "POST" });
-    if (action === "cleanup") await api(`/api/v1/runs/${runId}/cleanup`, { method: "POST" });
+    if (action === "cleanup") cleanup = await api(`/api/v1/runs/${runId}/cleanup`, { method: "POST" });
     if (action === "approve-plan") await api(`/api/v1/runs/${runId}/plan/approve`, { method: "POST" });
-    toast(action === "cleanup" ? "Branches cleaned up" : "Run updated");
+    if (action === "cleanup") {
+      const branches = cleanup?.branches_deleted ?? 0;
+      const worktrees = cleanup?.worktrees_removed ?? 0;
+      toast(branches === 0 && worktrees === 0
+        ? "Nothing to clean up"
+        : `Removed ${branches} branch${branches === 1 ? "" : "es"} and ${worktrees} worktree${worktrees === 1 ? "" : "s"}`);
+    } else {
+      toast("Run updated");
+    }
     ok = true;
   } catch (error) {
     toast(error.message, true);
@@ -466,9 +475,12 @@ function renderRunCard(item) {
         : { key: "blocked", label: blockers.length ? `${blockers.length} open task${blockers.length === 1 ? "" : "s"}` : "in progress" };
   let actions;
   if (landed) {
+    const remaining = Number(landing.branches_remaining ?? 0);
     actions = h("div", { class: "actions" },
       h("span", { class: "chip done", text: "on main" }),
-      button("Clean up branches", () => runAction(run.id, "cleanup"), "btn small"),
+      remaining > 0
+        ? button(`Clean up branches (${remaining})`, () => runAction(run.id, "cleanup"), "btn small")
+        : h("span", { class: "dim nowrap", text: "no branches left" }),
     );
   } else if (run.state === "plan_review") {
     actions = h("div", { class: "actions" },
