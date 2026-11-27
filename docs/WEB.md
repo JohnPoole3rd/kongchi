@@ -49,13 +49,12 @@ layer.
 - **Operator** — the repo-scoped operator chat.
 - **Settings** — sub-tabs for **General**, **Models**, **Providers**,
   **Broker clients**, **Repository**, and **Advanced**. General covers the
-  managed OpenCode status, automation toggles, parallel agent sessions, and a
-  **Restart Kongchi** action; the same action is available in the top bar.
-  Restart is refused while agents or an operator turn are active. Models sets
-  role models; providers/API keys/OAuth and broker clients are
-  managed live; Repository edits that repo’s `.kongchi/repo.toml`; Advanced
-  holds scheduler timing and sandbox limits; broker networking lives under
-  Broker clients.
+  managed OpenCode restart, automation toggles, parallel agent sessions, and a
+  **Restart Kongchi** action. Restart is refused while agents or an operator
+  turn are active. Models sets role models; providers/API keys/OAuth and
+  broker clients are managed live; Repository edits that repo’s
+  `.kongchi/repo.toml`; Advanced holds scheduler timing and sandbox limits;
+  broker networking lives under Broker clients.
 - **Repository sidebar** — one entry per repository. A repository is always
   selected; the first repository is selected automatically. Selecting a repo
   filters the inbox, runs, and overview, scopes the operator, and pre-selects

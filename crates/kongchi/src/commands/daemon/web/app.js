@@ -191,7 +191,6 @@ window.addEventListener("hashchange", () => {
 });
 
 $("add-repo").addEventListener("click", () => openAddRepo());
-$("restart-daemon").addEventListener("click", restartKongchi);
 
 /* ------------------------------------------------------------------- data */
 
@@ -271,13 +270,6 @@ function renderHeader() {
   const overview = state.overview;
   if (!overview) return;
   $("inbox-badge").textContent = String(overview.counts?.inbox ?? 0);
-  const restartDaemon = $("restart-daemon");
-  if (restartDaemon) {
-    restartDaemon.disabled = (overview.counts?.active_agents ?? 0) > 0 || state.actionBusy;
-    restartDaemon.title = restartDaemon.disabled
-      ? "Restart is unavailable while agents are running or an action is in progress"
-      : "Restart the Kongchi daemon";
-  }
   const opencode = overview.opencode || {};
   const host = $("host-status");
   if (opencode.stale) {
@@ -1705,64 +1697,52 @@ async function renderSettings(seq) {
   } else if (state.settingsTab === "advanced") {
     panel = advancedPanel(settings, settingsData);
   } else {
-    panel = generalPanel(settings, settingsData);
+    panel = generalPanel(settings);
   }
 
   view.replaceChildren(h("div", { class: "view" }, nav, panel));
 }
 
-function generalPanel(settings, settingsData) {
+function generalPanel(settings) {
   const scheduler = settings.scheduler || {};
   const opencode = settings.opencode || {};
   return section("General",
     h("div", {},
       h("div", { class: "grid cols-2" },
-        settingsSection("OpenCode", [
-          h("div", { class: "field" },
-            h("label", { text: "Mode" }),
-            h("input", { value: opencode.managed ? "Managed by Kongchi" : "External", disabled: true }),
-          ),
-          h("div", { class: "field" },
-            h("label", { text: "Endpoint" }),
-            h("input", { value: opencode.url || "not running", disabled: true }),
-          ),
-          h("div", { class: "actions" },
-            button("Restart OpenCode", restartOpencode, "btn small", state.actionBusy || !opencode.managed),
-          ),
-          opencode.stale
-            ? h("p", { class: "hint", text: "Provider or client changes are waiting for a restart. Active agents are not interrupted automatically." })
-            : null,
-          opencode.last_error
-            ? h("p", { class: "hint", text: `Last OpenCode error: ${opencode.last_error}` })
-            : null,
-          h("p", { class: "hint", text: "Kongchi starts, configures, and supervises this process. No server address or password entry is required." }),
-        ]),
+        h("div", { class: "settings-stack" },
+          settingsSection("OpenCode", [
+            h("div", { class: "actions" },
+              button("Restart OpenCode", restartOpencode, "btn small", state.actionBusy || !opencode.managed),
+            ),
+            opencode.stale
+              ? h("p", { class: "hint", text: "Provider or client changes are waiting for a restart." })
+              : null,
+            opencode.last_error
+              ? h("p", { class: "hint", text: `Last OpenCode error: ${opencode.last_error}` })
+              : null,
+            h("p", { class: "hint", text: "Kongchi starts and supervises this process." }),
+          ]),
+          settingsSection("Daemon", [
+            h("div", { class: "actions" },
+              button("Restart Kongchi", restartKongchi, "btn small danger", state.actionBusy || (state.overview?.counts?.active_agents ?? 0) > 0),
+            ),
+            h("p", { class: "hint", text: "Active agents and operator turns block restart." }),
+          ]),
+        ),
         settingsSection("Automation", [
           fieldText("scheduler-enabled", "Scheduler active", scheduler.enabled, "checkbox"),
           fieldText("scheduler-max", "Parallel agents", scheduler.max_concurrent, "number"),
-          h("p", { class: "hint", text: "Maximum agents working at once. Default 8; applies immediately. Raise only after measuring the OpenCode process." }),
+          h("p", { class: "hint", text: "Maximum agents working at once. Applies immediately." }),
           fieldText("scheduler-auto-review", "Automatic review", scheduler.auto_review, "checkbox"),
           fieldText("scheduler-auto-merge", "Automatic merge into run branch", scheduler.auto_merge, "checkbox"),
           fieldText("scheduler-redteam", "Require red-team before landing", scheduler.require_redteam_for_landing, "checkbox"),
         ]),
       ),
-      settingsSection("Kongchi daemon", [
-        h("div", { class: "field" },
-          h("label", { text: "Console endpoint" }),
-          h("input", { value: location.host, disabled: true }),
-        ),
-        h("div", { class: "actions" },
-          button("Restart Kongchi", restartKongchi, "btn small danger", state.actionBusy || (state.overview?.counts?.active_agents ?? 0) > 0),
-        ),
-        h("p", { class: "hint", text: "Restarts the daemon process. Active agents and operator turns block restart." }),
-      ], true),
       h("div", { class: "form-actions" },
         button("Save general settings", saveGeneralSettings, "btn orange"),
-        h("span", { class: "hint", text: "Parallel agent limit applies immediately. Other scheduler changes apply on the next daemon restart." }),
+        h("span", { class: "hint", text: "Scheduler changes apply on the next daemon restart." }),
       ),
     ),
-    null,
-    `Config: ${settingsData.config_path}`,
   );
 }
 
@@ -1791,13 +1771,11 @@ function advancedPanel(settings, settingsData) {
   const cgroup = sandbox.cgroup_status || {};
   return section("Advanced",
     h("div", {},
-      h("div", { class: "grid cols-2" },
-        settingsSection("Scheduler timing", [
+      h("div", { class: "settings-stack" },
+        settingsSection("Scheduler", [
           fieldText("scheduler-interval", "Poll interval seconds", scheduler.interval_secs, "number"),
-          fieldText("scheduler-worktree-bytes", "Worktree byte cap (0 disables)", scheduler.max_worktree_bytes, "number"),
-          fieldText("scheduler-worktree-secs", "Worktree check seconds", scheduler.worktree_check_secs, "number"),
         ]),
-        settingsSection("Sandbox limits", [
+        settingsSection("Sandbox", [
           fieldText("sandbox-timeout", "Shell timeout seconds", sandbox.shell_timeout_secs, "number"),
           fieldText("sandbox-cgroup", "Cgroup limits", sandbox.cgroup_enabled, "checkbox"),
           h("div", { class: "field" },
@@ -1810,12 +1788,7 @@ function advancedPanel(settings, settingsData) {
               h("span", { class: "dim", text: cgroup.detail || "status unavailable" }),
             ),
           ),
-          fieldText("sandbox-memory", "Memory max bytes", sandbox.cgroup_memory_max_bytes, "number"),
-          fieldText("sandbox-pids", "Pids max", sandbox.cgroup_pids_max, "number"),
-          fieldText("sandbox-cpu-quota", "CPU quota us", sandbox.cgroup_cpu_quota_us, "number"),
-          fieldText("sandbox-cpu-period", "CPU period us", sandbox.cgroup_cpu_period_us, "number"),
-          fieldText("sandbox-tmp", "Tmpfs /tmp MiB", sandbox.tmpfs_tmp_mb, "number"),
-          fieldText("sandbox-home", "Tmpfs home MiB", sandbox.tmpfs_home_mb, "number"),
+          h("p", { class: "hint", text: "Memory, pids, CPU, worktree, and tmpfs caps stay in kongchi.toml." }),
         ]),
       ),
       h("div", { class: "form-actions" },
@@ -1897,13 +1870,13 @@ function clientsPanel(hostData, settings) {
         ]),
         "No broker clients configured. Create one to issue a token for an OpenCode process.",
       ),
-      h("div", { class: "setup" },
-        h("div", { class: "label", text: "External client setup" }),
+      h("details", { class: "setup" },
+        h("summary", { text: "External client setup" }),
         h("code", { text: setupCommand }),
         h("div", { class: "actions", style: "margin-top:8px" },
           button("Copy setup command", () => copyText(setupCommand), "btn small"),
         ),
-        h("p", { class: "hint", text: "The managed OpenCode client is created automatically; use this command only for an external client. Set CLIENT_DIR, KONGCHI_DAEMON, MCP_TOKEN, and CLIENT_TOKEN first. Broker use is mandatory; the developer-only --auth-from-default fallback is not for production." }),
+        h("p", { class: "hint", text: "Only for external clients. Set CLIENT_DIR, KONGCHI_DAEMON, MCP_TOKEN, and CLIENT_TOKEN first." }),
       ),
       settingsSection("Broker networking", [
         fieldText("broker-bind", "Bind", broker.bind),
@@ -2085,31 +2058,15 @@ async function saveModelSettings() {
 async function saveAdvancedSettings() {
   if (!requireNumbers([
     ["scheduler-interval", "Poll interval"],
-    ["scheduler-worktree-bytes", "Worktree byte cap"],
-    ["scheduler-worktree-secs", "Worktree check seconds"],
     ["sandbox-timeout", "Shell timeout"],
-    ["sandbox-memory", "Memory max bytes"],
-    ["sandbox-pids", "Pids max"],
-    ["sandbox-cpu-quota", "CPU quota"],
-    ["sandbox-cpu-period", "CPU period"],
-    ["sandbox-tmp", "Tmpfs /tmp size"],
-    ["sandbox-home", "Tmpfs home size"],
   ])) return;
   await persistSettings({
     scheduler: {
       interval_secs: num("scheduler-interval"),
-      max_worktree_bytes: num("scheduler-worktree-bytes"),
-      worktree_check_secs: num("scheduler-worktree-secs"),
     },
     sandbox: {
       shell_timeout_secs: num("sandbox-timeout"),
       cgroup_enabled: checked("sandbox-cgroup"),
-      cgroup_memory_max_bytes: num("sandbox-memory"),
-      cgroup_pids_max: num("sandbox-pids"),
-      cgroup_cpu_quota_us: num("sandbox-cpu-quota"),
-      cgroup_cpu_period_us: num("sandbox-cpu-period"),
-      tmpfs_tmp_mb: num("sandbox-tmp"),
-      tmpfs_home_mb: num("sandbox-home"),
     },
   }, "Advanced settings saved. Restart the daemon to apply.");
 }

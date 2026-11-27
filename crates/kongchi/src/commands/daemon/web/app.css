@@ -87,9 +87,7 @@ small { font-size: 11px; }
   text-align: center;
 }
 .tab.active .badge { background: #0a0a0a; color: var(--orange); border-color: #0a0a0a; }
-.top-right { display: flex; align-items: center; gap: 8px; padding-right: 12px; }
-.restart-icon { padding: 3px 6px !important; line-height: 1; }
-.restart-icon svg { display: block; width: 14px; height: 14px; }
+.top-right { display: flex; align-items: center; gap: 10px; padding-right: 16px; }
 .pill {
   border: 1px solid var(--line);
   color: var(--muted);
@@ -529,6 +527,7 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
 .settings-tab.active { color: #0a0a0a; background: var(--orange); border-color: var(--orange); }
 
 .settings-group { border: 1px solid var(--line); background: var(--panel); }
+.settings-stack { display: flex; flex-direction: column; gap: 12px; }
 .settings-group-head {
   padding: 8px 12px;
   border-bottom: 1px solid var(--line);
@@ -595,6 +594,9 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
   margin-bottom: 8px;
 }
 .setup { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+.setup summary { cursor: pointer; color: var(--orange-soft); font-size: 12px; }
+.setup summary:hover { color: var(--text); }
+.setup[open] summary { margin-bottom: 8px; }
 .setup .label { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 6px; }
 .setup code {
   display: block;
