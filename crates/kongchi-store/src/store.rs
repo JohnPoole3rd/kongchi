@@ -558,6 +558,12 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn delete_run(&self, id: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute("DELETE FROM runs WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
     pub fn approve_plan(&self, run_id: &str) -> Result<Run> {
         let now = now();
         let conn = self.lock()?;

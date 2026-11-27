@@ -217,7 +217,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/health", get(health))
         .route("/api/v1/info", get(info))
         .route("/api/v1/runs", get(list_runs).post(create_run))
-        .route("/api/v1/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}", get(get_run).delete(delete_run))
         .route("/api/v1/runs/{id}/plan/approve", post(approve_plan))
         .route("/api/v1/runs/{id}/land", post(land_run))
         .route("/api/v1/runs/{id}/cleanup", post(cleanup_run))
@@ -501,6 +501,55 @@ fn cleanup_orphan_branches(state: &AppState, repo_path: &str) -> Result<CleanupR
         }
     }
     Ok(report)
+}
+
+async fn delete_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    let tasks = state.store.list_tasks(&id)?;
+    let task_ids: std::collections::HashSet<&str> =
+        tasks.iter().map(|task| task.id.as_str()).collect();
+    if state
+        .store
+        .list_active_agents()?
+        .iter()
+        .any(|session| task_ids.contains(session.task_id.as_str()))
+    {
+        return Err(ApiError::conflict(
+            "cancel the run's active agents before deleting it",
+        ));
+    }
+
+    // Remove it from the scheduler before touching branches or rows.
+    state.store.update_run_state(&id, "deleting")?;
+    let cleanup = cleanup_run_branches(&state, &run);
+    let deleted = state.store.delete_run(&id)?;
+    if !deleted {
+        let _ = state.store.update_run_state(&id, &run.state);
+        return Err(ApiError::not_found(format!("run {id} not found")));
+    }
+    let bundle = state
+        .paths
+        .data_dir
+        .join("landing")
+        .join(format!("{id}.json"));
+    let _ = std::fs::remove_file(bundle);
+    tracing::info!(
+        run = %id,
+        branches = cleanup.branches_deleted,
+        worktrees = cleanup.worktrees_removed,
+        "deleted run"
+    );
+    Ok(Json(json!({
+        "deleted": true,
+        "run": id,
+        "cleanup": cleanup,
+    })))
 }
 
 async fn cleanup_run(
@@ -4302,6 +4351,65 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].kind, "blocked");
         assert!(messages[0].body.contains(&task.id));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_run_removes_tasks_and_refuses_active_agents() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("delete me", "/repo"))
+            .unwrap();
+        state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::DELETE,
+            &format!("/api/v1/runs/{}", run.id),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["deleted"], true);
+        assert!(state.store.get_run(&run.id).unwrap().is_none());
+        assert!(state.store.list_tasks(&run.id).unwrap().is_empty());
+
+        let blocked = state
+            .store
+            .create_run(NewRun::new("active run", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: blocked.id.clone(),
+                title: "running task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .create_agent_session(&task.id, "implementer", "ses_active_delete", None)
+            .unwrap();
+        let (status, _) = request_json(
+            state,
+            Method::DELETE,
+            &format!("/api/v1/runs/{}", blocked.id),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

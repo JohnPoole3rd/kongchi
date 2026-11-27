@@ -23,8 +23,11 @@ layer.
   writes the landing record, then deletes the run’s task branches, its run
   branch, and its worktrees. Landed runs show **Clean up branches (N)** only
   while that run still has branches; after cleanup the action is replaced by
-  “no branches left”. Branches left by runs that no longer exist in the
-  database are listed as orphan branches and can be removed from the same tab.
+  “no branches left”. Each run also has an **×** delete action that removes
+  the run, its tasks, branches, worktrees, and landing bundle. Deletion is
+  refused while any of that run's agents are active. Branches left by runs
+  that no longer exist in the database are listed as orphan branches and can
+  be removed from the same tab.
 - **Notes** — the repository playbook plus shared agent notes. The playbook is
   the only notes-derived content injected into agent prompts; operator
   proposals appear here and require explicit human **Approve** or **Reject**.

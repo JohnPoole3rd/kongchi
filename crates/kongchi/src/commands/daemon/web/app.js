@@ -464,6 +464,25 @@ async function runAction(runId, action) {
   if (ok) await refresh({ silent: true });
 }
 
+async function deleteRun(run) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  if (!confirm(`Delete run ${run.id}?\n\nIts tasks, branches, and worktrees will be removed. This cannot be undone.`)) return;
+  state.actionBusy = true;
+  try {
+    await api(`/api/v1/runs/${run.id}`, { method: "DELETE" });
+    toast("Run deleted");
+    state.renderedTab = "";
+    await refresh({ silent: true });
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+}
+
 /* -------------------------------------------------------------------- runs */
 
 function renderRunCard(item) {
@@ -480,6 +499,13 @@ function renderRunCard(item) {
       : ready
         ? { key: "ready", label: "ready to land" }
         : { key: "blocked", label: blockers.length ? `${blockers.length} open task${blockers.length === 1 ? "" : "s"}` : "in progress" };
+  const deleteButton = h("button", {
+    class: "btn small danger",
+    type: "button",
+    title: `Delete run ${run.id}`,
+    "aria-label": "Delete run",
+    onclick: () => deleteRun(run),
+  }, "×");
   let actions;
   if (landed) {
     const remaining = Number(landing.branches_remaining ?? 0);
@@ -488,10 +514,12 @@ function renderRunCard(item) {
       remaining > 0
         ? button(`Clean up branches (${remaining})`, () => runAction(run.id, "cleanup"), "btn small")
         : h("span", { class: "dim nowrap", text: "no branches left" }),
+      deleteButton,
     );
   } else if (run.state === "plan_review") {
     actions = h("div", { class: "actions" },
       button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small"),
+      deleteButton,
     );
   } else {
     actions = h("div", { class: "actions" },
@@ -505,6 +533,7 @@ function renderRunCard(item) {
             : "no tasks yet",
       }),
       !ready && blockers.length ? button("Open inbox", () => { location.hash = "inbox"; }, "btn small ghost") : null,
+      deleteButton,
     );
   }
   const stat = (label, value) => h("div", { class: "run-stat" },
