@@ -122,6 +122,44 @@ impl Repo {
         Ok(())
     }
 
+    pub fn delete_branch(&self, branch: &str) -> Result<()> {
+        self.run(&["branch", "-D", branch])?;
+        Ok(())
+    }
+
+    pub fn branches_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let pattern = format!("refs/heads/{prefix}");
+        let output = self.run(&["for-each-ref", "--format=%(refname:short)", &pattern])?;
+        Ok(output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub fn worktree_paths_for_branch(&self, branch: &str) -> Result<Vec<std::path::PathBuf>> {
+        let output = self.run(&["worktree", "list", "--porcelain"])?;
+        let target = format!("branch refs/heads/{branch}");
+        let mut paths = Vec::new();
+        let mut current: Option<std::path::PathBuf> = None;
+        for line in output.lines() {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                current = Some(std::path::PathBuf::from(path));
+            } else if line == target {
+                if let Some(path) = current.take() {
+                    paths.push(path);
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    pub fn prune_worktrees(&self) -> Result<()> {
+        self.run(&["worktree", "prune"])?;
+        Ok(())
+    }
+
     pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<()> {
         let path_text = path.to_string_lossy();
         let mut args = vec!["worktree", "remove"];

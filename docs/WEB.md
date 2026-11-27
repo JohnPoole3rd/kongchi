@@ -16,7 +16,14 @@ layer.
 ## Tabs
 
 - **Overview** — active agents, tasks needing attention, recent runs and
-  tasks, spend, and broker activity. Runs can be approved and landed here.
+  tasks, spend, and broker activity. Plan approvals are available here.
+- **Runs** — every run for the selected repository with its target branch,
+  landing readiness, and blocking tasks. A run whose tasks are all merged or
+  cancelled has a **Land to main** button. Landing updates the target branch,
+  writes the landing record, then deletes the run’s task branches, its run
+  branch, and its worktrees. Landed runs keep a **Clean up branches** action
+  for retrying cleanup. Branches left by runs that no longer exist in the
+  database are listed as orphan branches and can be removed from the same tab.
 - **Inbox** — plan-approval runs and changes requested, blocked,
   submitted/reviewing, and approved tasks. Each card shows the latest review,
   the change-set head and files, images attached by agents with
@@ -40,9 +47,9 @@ layer.
   Broker clients.
 - **Repository sidebar** — one entry per repository. A repository is always
   selected; the first repository is selected automatically. Selecting a repo
-  filters the inbox and overview, scopes the operator, and pre-selects that
-  repo’s settings. The selection is kept in `?repo=` so a reload stays on the
-  same repository.
+  filters the inbox, runs, and overview, scopes the operator, and pre-selects
+  that repo’s settings. The selection is kept in `?repo=` so a reload stays on
+  the same repository.
 
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
 The header shows whether managed OpenCode is ready (it shows

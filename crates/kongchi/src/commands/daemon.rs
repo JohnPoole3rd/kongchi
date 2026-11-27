@@ -214,6 +214,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/plan/approve", post(approve_plan))
         .route("/api/v1/runs/{id}/land", post(land_run))
+        .route("/api/v1/runs/{id}/cleanup", post(cleanup_run))
         .route("/api/v1/runs/{id}/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task).patch(update_task_state))
         .route(
@@ -387,6 +388,136 @@ struct LandingResult {
     previous_head: String,
     landed_head: String,
     bundle: String,
+    cleanup: CleanupReport,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+struct CleanupReport {
+    worktrees_removed: usize,
+    branches_deleted: usize,
+    run_branch_deleted: bool,
+}
+
+/// Remove the run's worktrees and every branch it owns. Called after landing,
+/// when the commits are safely on the target branch and the branches are only
+/// clutter.
+fn cleanup_run_branches(state: &AppState, run: &Run) -> CleanupReport {
+    let mut report = CleanupReport::default();
+    let repo = match Repo::discover(&run.repo) {
+        Ok(repo) => repo,
+        Err(error) => {
+            tracing::warn!(run = %run.id, error = %error, "cleanup: cannot open repo");
+            return report;
+        }
+    };
+    if let Ok(tasks) = state.store.list_tasks(&run.id) {
+        for task in tasks {
+            if let Ok(Some(worktree)) = state.store.get_worktree(&task.id) {
+                let path = std::path::Path::new(&worktree.path);
+                if path.exists() && repo.remove_worktree(path, true).is_ok() {
+                    report.worktrees_removed += 1;
+                }
+                let _ = state.store.remove_worktree_record(&task.id);
+            }
+        }
+    }
+    let integration = state
+        .paths
+        .worktrees_dir()
+        .join(&run.id)
+        .join("integration");
+    if integration.exists() && repo.remove_worktree(&integration, true).is_ok() {
+        report.worktrees_removed += 1;
+    }
+    // Clear worktree admin entries left behind by paths that no longer exist,
+    // otherwise git refuses to delete branches still recorded there.
+    let _ = repo.prune_worktrees();
+    // Delete every branch this run owns, including orphans that no longer have
+    // a worktree record.
+    if let Ok(branches) = repo.branches_with_prefix(&format!("kongchi/{}/", run.id)) {
+        for branch in branches {
+            if repo.delete_branch(&branch).is_ok() {
+                report.branches_deleted += 1;
+            }
+        }
+    }
+    let run_branch = format!("kongchi/run/{}", run.id);
+    if repo.delete_branch(&run_branch).is_ok() {
+        report.run_branch_deleted = true;
+        report.branches_deleted += 1;
+    }
+    let _ = repo.prune_worktrees();
+    let _ = std::fs::remove_dir_all(state.paths.worktrees_dir().join(&run.id));
+    report
+}
+
+fn branch_run_id(branch: &str) -> Option<&str> {
+    let rest = branch.strip_prefix("kongchi/")?;
+    if let Some(run_id) = rest.strip_prefix("run/") {
+        (!run_id.is_empty() && !run_id.contains('/')).then_some(run_id)
+    } else {
+        let (run_id, _) = rest.split_once('/')?;
+        (!run_id.is_empty()).then_some(run_id)
+    }
+}
+
+fn cleanup_orphan_branches(state: &AppState, repo_path: &str) -> Result<CleanupReport, ApiError> {
+    let repo = Repo::discover(repo_path)
+        .map_err(|error| ApiError::internal(format!("opening repo {repo_path}: {error}")))?;
+    let known: std::collections::HashSet<String> = state
+        .store
+        .list_runs()?
+        .into_iter()
+        .map(|run| run.id)
+        .collect();
+    let mut report = CleanupReport::default();
+    let branches = repo
+        .branches_with_prefix("kongchi/")
+        .map_err(|error| ApiError::internal(format!("listing branches: {error}")))?;
+    for branch in branches {
+        let Some(run_id) = branch_run_id(&branch) else {
+            continue;
+        };
+        if known.contains(run_id) {
+            continue;
+        }
+        let paths = repo
+            .worktree_paths_for_branch(&branch)
+            .map_err(|error| ApiError::internal(format!("listing worktrees: {error}")))?;
+        for path in paths {
+            if repo.remove_worktree(&path, true).is_ok() {
+                report.worktrees_removed += 1;
+            }
+        }
+        let _ = repo.prune_worktrees();
+        if repo.delete_branch(&branch).is_ok() {
+            report.branches_deleted += 1;
+        }
+    }
+    Ok(report)
+}
+
+async fn cleanup_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<CleanupReport>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    if run.state != "done" {
+        return Err(ApiError::conflict(
+            "land the run before cleaning up its branches",
+        ));
+    }
+    let report = cleanup_run_branches(&state, &run);
+    tracing::info!(
+        run = %run.id,
+        branches = report.branches_deleted,
+        worktrees = report.worktrees_removed,
+        "cleaned up landed run branches"
+    );
+    Ok(Json(report))
 }
 
 async fn land_run(
@@ -449,12 +580,20 @@ async fn land_run(
     }
 
     let run = state.store.update_run_state(&run.id, "done")?;
+    let cleanup = cleanup_run_branches(&state, &run);
+    tracing::info!(
+        run = %run.id,
+        branches = cleanup.branches_deleted,
+        worktrees = cleanup.worktrees_removed,
+        "landed run and cleaned up its branches"
+    );
     Ok(Json(LandingResult {
         run,
         target_branch,
         previous_head,
         landed_head,
         bundle: bundle_path.display().to_string(),
+        cleanup,
     }))
 }
 
@@ -3295,6 +3434,21 @@ mod tests {
         serde_json::from_slice(&body).unwrap()
     }
 
+    async fn get_json(state: AppState, uri: &str) -> Value {
+        let response = app(state, None)
+            .oneshot(
+                Request::builder()
+                    .header("host", "127.0.0.1:8787")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_json(response).await
+    }
+
     #[tokio::test]
     async fn health_returns_ok() {
         let response = app(test_state(), None)
@@ -3490,6 +3644,249 @@ mod tests {
             store.get_task(&original.id).unwrap().unwrap().state,
             "merged"
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn runs_endpoint_reports_landing_readiness_and_blockers() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("landing", "/repo"))
+            .unwrap();
+        let merged = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "finished work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&merged.id, "merged").unwrap();
+        let blocked = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "unfinished work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 20,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&blocked.id, "blocked")
+            .unwrap();
+
+        let value = get_json(state.clone(), "/api/v1/ui/runs").await;
+        let item = value["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == run.id)
+            .expect("run in response");
+        assert_eq!(item["landing"]["ready"], false);
+        assert_eq!(item["landing"]["target_branch"], "main");
+        let blockers = item["landing"]["blockers"].as_array().unwrap();
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0]["id"], blocked.id);
+        assert_eq!(blockers[0]["state"], "blocked");
+
+        state
+            .store
+            .update_task_state(&blocked.id, "merged")
+            .unwrap();
+        let value = get_json(state, "/api/v1/ui/runs").await;
+        let item = value["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == run.id)
+            .expect("run in response");
+        assert_eq!(item["landing"]["ready"], true);
+        assert!(item["landing"]["blockers"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn landing_cleanup_removes_run_branches_and_worktrees() {
+        let dir = std::env::temp_dir().join(format!("kongchi-cleanup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+        let base = repo.head_sha().unwrap();
+
+        let state = AppState {
+            config: Arc::new(KongchiConfig::default()),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: Arc::new(Store::open_in_memory().unwrap()),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+        };
+        let run = state
+            .store
+            .create_run(NewRun::new("cleanup", dir.to_string_lossy()))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+
+        let task_branch = format!("kongchi/{}/{}", run.id, task.id);
+        let task_path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
+        repo.create_worktree(&task_branch, &task_path, "main")
+            .unwrap();
+        std::fs::write(task_path.join("README.md"), "task\n").unwrap();
+        repo.commit_all(&task_path, "task", "").unwrap();
+        state
+            .store
+            .create_worktree_record(
+                &task.id,
+                &task_path.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let integration = state
+            .paths
+            .worktrees_dir()
+            .join(&run.id)
+            .join("integration");
+        repo.create_worktree(&run_branch, &integration, "main")
+            .unwrap();
+
+        let orphan = format!("kongchi/{}/orphan", run.id);
+        let status = std::process::Command::new("git")
+            .args(["branch", &orphan, "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        state.store.update_run_state(&run.id, "done").unwrap();
+        let report = cleanup_run_branches(&state, &run);
+        assert_eq!(report.worktrees_removed, 2);
+        assert_eq!(report.branches_deleted, 3);
+        assert!(report.run_branch_deleted);
+        assert!(!repo.branch_exists(&task_branch).unwrap());
+        assert!(!repo.branch_exists(&orphan).unwrap());
+        assert!(!repo.branch_exists(&run_branch).unwrap());
+        assert!(repo.branch_exists("main").unwrap());
+        assert!(!task_path.exists());
+        assert!(!integration.exists());
+        assert!(state.store.get_worktree(&task.id).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn branch_run_id_parses_run_and_task_branches() {
+        assert_eq!(branch_run_id("kongchi/run/run_1"), Some("run_1"));
+        assert_eq!(branch_run_id("kongchi/run_1/tsk_1"), Some("run_1"));
+        assert_eq!(branch_run_id("kongchi/run_1/resolve_abc"), Some("run_1"));
+        assert_eq!(branch_run_id("main"), None);
+        assert_eq!(branch_run_id("kongchi/"), None);
+        assert_eq!(branch_run_id("kongchi/run/"), None);
+    }
+
+    #[test]
+    fn orphan_branch_cleanup_keeps_known_runs() {
+        let dir = std::env::temp_dir().join(format!("kongchi-orphans-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+
+        let state = AppState {
+            config: Arc::new(KongchiConfig::default()),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: Arc::new(Store::open_in_memory().unwrap()),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+        };
+        let known = state
+            .store
+            .create_run(NewRun::new("known", dir.to_string_lossy()))
+            .unwrap();
+        let known_run_branch = format!("kongchi/run/{}", known.id);
+        let known_task_branch = format!("kongchi/{}/tsk_known", known.id);
+        for branch in [&known_run_branch, &known_task_branch] {
+            let status = std::process::Command::new("git")
+                .args(["branch", branch, "main"])
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let orphan_run_branch = "kongchi/run/run_orphan".to_owned();
+        let status = std::process::Command::new("git")
+            .args(["branch", &orphan_run_branch, "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let orphan_task_branch = "kongchi/run_orphan/tsk_orphan".to_owned();
+        let orphan_path = dir.join("orphan-wt");
+        repo.create_worktree(&orphan_task_branch, &orphan_path, "main")
+            .unwrap();
+
+        let report = cleanup_orphan_branches(&state, &dir.to_string_lossy()).unwrap();
+        assert_eq!(report.branches_deleted, 2);
+        assert_eq!(report.worktrees_removed, 1);
+        assert!(!repo.branch_exists(&orphan_run_branch).unwrap());
+        assert!(!repo.branch_exists(&orphan_task_branch).unwrap());
+        assert!(!orphan_path.exists());
+        assert!(repo.branch_exists(&known_run_branch).unwrap());
+        assert!(repo.branch_exists(&known_task_branch).unwrap());
 
         let _ = std::fs::remove_dir_all(dir);
     }

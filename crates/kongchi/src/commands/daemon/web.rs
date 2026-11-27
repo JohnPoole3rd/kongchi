@@ -1,6 +1,6 @@
 //! Loopback-only operator console: static assets and JSON endpoints.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, RepoConfig};
+use kongchi_git::Repo;
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::Task;
 use kongchi_tools::Workspace;
@@ -29,6 +30,11 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/assets/app.js", get(js))
         .route("/assets/logo.svg", get(logo))
         .route("/api/v1/ui/overview", get(overview))
+        .route("/api/v1/ui/runs", get(runs))
+        .route(
+            "/api/v1/ui/repos/branches/cleanup",
+            post(cleanup_orphan_branches),
+        )
         .route(
             "/api/v1/ui/repos",
             get(list_repos).post(add_repo).delete(remove_repo),
@@ -194,6 +200,89 @@ async fn logo() -> Response {
 struct RepoQuery {
     #[serde(default)]
     repo: Option<String>,
+}
+
+async fn runs(
+    State(state): State<AppState>,
+    Query(query): Query<RepoQuery>,
+) -> Result<Json<Value>, ApiError> {
+    seed_repos(&state)?;
+    let all_runs = state.store.list_runs()?;
+    let runs: Vec<_> = all_runs
+        .into_iter()
+        .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
+        .collect();
+    let all_tasks = state.store.list_all_tasks(1000)?;
+    let mut values = Vec::new();
+    for run in runs {
+        let tasks: Vec<_> = all_tasks
+            .iter()
+            .filter(|task| task.run_id == run.id)
+            .collect();
+        let unfinished: Vec<_> = tasks
+            .iter()
+            .filter(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
+            .collect();
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for task in &tasks {
+            *counts.entry(task.state.as_str()).or_default() += 1;
+        }
+        let landed = run.state == "done";
+        let ready = !landed && !tasks.is_empty() && unfinished.is_empty();
+        let blockers: Vec<Value> = unfinished
+            .iter()
+            .map(|task| {
+                json!({
+                    "id": task.id,
+                    "title": task.title,
+                    "role": task.role,
+                    "state": task.state,
+                })
+            })
+            .collect();
+        let mut value = json!(run);
+        value["landing"] = json!({
+            "target_branch": run.base_branch,
+            "run_branch": format!("kongchi/run/{}", run.id),
+            "ready": ready,
+            "landed": landed,
+            "blockers": blockers,
+            "counts": counts,
+            "task_count": tasks.len(),
+        });
+        values.push(value);
+    }
+    let mut branches = json!({ "total": 0, "orphans": Vec::<String>::new() });
+    if let Some(repo_path) = query.repo.as_deref() {
+        if let Ok(repo) = Repo::discover(repo_path) {
+            let known: HashSet<String> = state
+                .store
+                .list_runs()?
+                .into_iter()
+                .map(|run| run.id)
+                .collect();
+            let all = repo.branches_with_prefix("kongchi/").unwrap_or_default();
+            let orphans: Vec<String> = all
+                .iter()
+                .filter(|branch| super::branch_run_id(branch).is_some_and(|id| !known.contains(id)))
+                .cloned()
+                .collect();
+            branches = json!({ "total": all.len(), "orphans": orphans });
+        }
+    }
+    Ok(Json(
+        json!({ "repo": query.repo, "runs": values, "branches": branches }),
+    ))
+}
+
+async fn cleanup_orphan_branches(
+    State(state): State<AppState>,
+    Query(query): Query<RepoQuery>,
+) -> Result<Json<super::CleanupReport>, ApiError> {
+    let repo = query
+        .repo
+        .ok_or_else(|| ApiError::bad_request("repo is required"))?;
+    Ok(Json(super::cleanup_orphan_branches(&state, &repo)?))
 }
 
 async fn overview(

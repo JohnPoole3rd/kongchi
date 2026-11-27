@@ -222,6 +222,24 @@ small { font-size: 11px; }
 .section-body.tight { padding: 0; }
 .empty { color: var(--dim); padding: 18px; text-align: center; }
 
+/* runs */
+.run-meta { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.run-stats { display: flex; gap: 22px; flex-wrap: wrap; margin-bottom: 4px; }
+.run-stat { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.run-stat .label { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.12em; }
+.run-blockers {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.run-blockers > .label { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.12em; }
+.run-blocker { display: flex; gap: 8px; align-items: center; font-size: 12px; min-width: 0; }
+.run-blocker-role { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.run-blocker-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* tables */
 table { width: 100%; border-collapse: collapse; font-size: 12px; }
 th {

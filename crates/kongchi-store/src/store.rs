@@ -1077,6 +1077,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn remove_worktree_record(&self, task_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE worktrees SET state = 'removed' WHERE task_id = ?1 AND state = 'active'",
+            params![task_id],
+        )?;
+        Ok(())
+    }
+
     pub fn create_changeset(
         &self,
         task_id: &str,

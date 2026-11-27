@@ -1,4 +1,4 @@
-const TABS = ["overview", "inbox", "agents", "usage", "operator", "settings"];
+const TABS = ["overview", "runs", "inbox", "agents", "usage", "operator", "settings"];
 const SETTINGS_TABS = [
   ["general", "General"],
   ["models", "Models"],
@@ -224,6 +224,7 @@ async function refresh({ silent = false } = {}) {
     renderHeader();
     if (state.tab !== tab) return;
     if (tab === "overview") renderOverview();
+    else if (tab === "runs") await renderRuns(seq);
     else if (tab === "inbox") await renderInbox(seq);
     else if (tab === "agents") await renderAgents(seq);
     else if (tab === "usage") await renderUsage(seq);
@@ -374,7 +375,7 @@ function renderOverview() {
             ? h("span", { class: "dim", text: "landed" })
             : run.can_land
               ? button("Land run", () => runAction(run.id, "land"), "btn orange", state.actionBusy)
-              : h("span", { class: "dim", text: "open tasks" }),
+              : button("View blockers", () => { location.hash = "runs"; }, "btn small ghost"),
         ),
       ];
     }),
@@ -401,8 +402,9 @@ async function runAction(runId, action) {
   let ok = false;
   try {
     if (action === "land") await api(`/api/v1/runs/${runId}/land`, { method: "POST" });
+    if (action === "cleanup") await api(`/api/v1/runs/${runId}/cleanup`, { method: "POST" });
     if (action === "approve-plan") await api(`/api/v1/runs/${runId}/plan/approve`, { method: "POST" });
-    toast("Run updated");
+    toast(action === "cleanup" ? "Branches cleaned up" : "Run updated");
     ok = true;
   } catch (error) {
     toast(error.message, true);
@@ -410,6 +412,125 @@ async function runAction(runId, action) {
     state.actionBusy = false;
   }
   if (ok) await refresh({ silent: true });
+}
+
+/* -------------------------------------------------------------------- runs */
+
+function renderRunCard(item) {
+  const run = item.run || item;
+  const landing = item.landing || {};
+  const blockers = landing.blockers || [];
+  const counts = landing.counts || {};
+  const landed = Boolean(landing.landed) || run.state === "done";
+  const ready = Boolean(landing.ready);
+  const status = landed
+    ? { key: "done", label: "landed to main" }
+    : run.state === "plan_review"
+      ? { key: "reviewing", label: "plan review" }
+      : ready
+        ? { key: "ready", label: "ready to land" }
+        : { key: "blocked", label: blockers.length ? `${blockers.length} open task${blockers.length === 1 ? "" : "s"}` : "in progress" };
+  let actions;
+  if (landed) {
+    actions = h("div", { class: "actions" },
+      h("span", { class: "chip done", text: "on main" }),
+      button("Clean up branches", () => runAction(run.id, "cleanup"), "btn small"),
+    );
+  } else if (run.state === "plan_review") {
+    actions = h("div", { class: "actions" },
+      button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small"),
+    );
+  } else {
+    actions = h("div", { class: "actions" },
+      button("Land to main", () => runAction(run.id, "land"), "btn orange", !ready || state.actionBusy),
+      h("span", {
+        class: "dim",
+        text: ready
+          ? `merges ${short(landing.run_branch || "the run branch", 34)} into ${landing.target_branch || run.base_branch || "main"}`
+          : blockers.length
+            ? "resolve the blockers below first"
+            : "no tasks yet",
+      }),
+      !ready && blockers.length ? button("Open inbox", () => { location.hash = "inbox"; }, "btn small ghost") : null,
+    );
+  }
+  const stat = (label, value) => h("div", { class: "run-stat" },
+    h("span", { class: "label", text: label }),
+    h("span", { text: value }),
+  );
+  const children = [
+    h("div", { class: "run-meta" },
+      h("span", { class: `chip ${status.key}`, text: status.label }),
+      h("span", { class: "mono dim", text: run.id }),
+    ),
+    h("div", { class: "run-stats" },
+      stat("Target", landing.target_branch || run.base_branch || "main"),
+      stat("Tasks", String(landing.task_count ?? 0)),
+      stat("Merged", String(counts.merged ?? 0)),
+      stat("Cancelled", String(counts.cancelled ?? 0)),
+      stat("Spend", fmtUSD(run.spent_usd)),
+    ),
+  ];
+  if (blockers.length) {
+    children.push(h("div", { class: "run-blockers" },
+      h("div", { class: "label", text: "Blocking tasks" }),
+      ...blockers.map((task) => h("div", { class: "run-blocker" },
+        h("span", { class: `chip ${task.state}`, text: task.state }),
+        h("span", { class: "run-blocker-role", text: task.role }),
+        h("span", { class: "run-blocker-title", title: task.title, text: task.title }),
+      )),
+    ));
+  }
+  return section(run.goal, children, actions, short(run.id, 20));
+}
+
+async function renderRuns(seq) {
+  const data = await api(`/api/v1/ui/runs${repoQuery()}`);
+  if (seq !== state.refreshSeq || state.tab !== "runs") return;
+  if (unchanged("runs", data)) return;
+  const items = data.runs || [];
+  const branches = data.branches || {};
+  const orphans = branches.orphans || [];
+  const children = items.length
+    ? items.map(renderRunCard)
+    : [section("Runs",
+      h("div", { class: "empty" }, h("p", { text: "No runs for this repository yet." })),
+    )];
+  if (orphans.length) {
+    children.push(section("Orphan branches",
+      h("div", {},
+        h("p", {
+          class: "dim",
+          text: `${orphans.length} of ${branches.total ?? orphans.length} kongchi branches belong to runs that are no longer in Kongchi's database. They are leftovers from an older run or a reset database.`,
+        }),
+        h("div", { class: "actions" },
+          button("Clean up orphan branches", cleanupOrphans, "btn small danger"),
+        ),
+      ),
+      null,
+      short(orphans.join(", "), 80),
+    ));
+  }
+  view.replaceChildren(...children);
+}
+
+async function cleanupOrphans() {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  state.actionBusy = true;
+  try {
+    const report = await api(`/api/v1/ui/repos/branches/cleanup${repoQuery()}`, { method: "POST" });
+    const branches = report.branches_deleted ?? 0;
+    const worktrees = report.worktrees_removed ?? 0;
+    toast(`Removed ${branches} orphan branch${branches === 1 ? "" : "es"} and ${worktrees} worktree${worktrees === 1 ? "" : "s"}`);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  await refresh({ silent: true });
 }
 
 /* ------------------------------------------------------------------ inbox */

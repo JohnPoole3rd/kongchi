@@ -56,6 +56,17 @@ merges approved tasks into `kongchi/run/<run>` automatically
 (`scheduler.auto_merge = true`). Landing to the target branch remains an
 explicit `POST /runs/{id}/land` or `kongchi land`.
 
+After a successful landing, Kongchi deletes the run’s task branches, the run
+branch, and the run’s worktrees. The landed commits are already on the target
+branch and the landing bundle records the previous and new heads, so the
+deleted branches are only clutter. A landed run exposes
+`POST /runs/{id}/cleanup` (and **Clean up branches** in the console) to retry
+cleanup if a worktree could not be removed.
+
+The console’s **Runs** tab shows each run’s target branch, landing readiness,
+and the exact tasks blocking landing. Approve and merge in the Inbox until the
+blocker list is empty, then land from Runs.
+
 Auto-land is not enabled. It would need a policy engine for risk/approval/
 red-team gates, rebase-and-reverify when the target branch moves, a rollback
 plan, and an audit trail of who/what approved the landing.
