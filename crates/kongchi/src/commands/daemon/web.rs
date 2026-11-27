@@ -1090,6 +1090,7 @@ fn action_detail(name: &str, input: &Value) -> String {
     if input.is_null() || input.as_object().is_some_and(|object| object.is_empty()) {
         return String::new();
     }
+    let name = name.strip_prefix("kongchi_").unwrap_or(name);
     let text = match name {
         "operator_context" | "run_list" | "review_inbox" | "playbook_read" | "note_tree"
         | "note_list" => String::new(),
@@ -2616,6 +2617,13 @@ mod tests {
             "Build the HUD"
         );
         assert_eq!(action_detail("playbook_read", &json!({})), "");
+        assert_eq!(
+            action_detail(
+                "kongchi_task_update_state",
+                &json!({ "task_id": "tsk_1", "state": "ready" })
+            ),
+            "tsk_1 → ready"
+        );
     }
 
     #[test]
