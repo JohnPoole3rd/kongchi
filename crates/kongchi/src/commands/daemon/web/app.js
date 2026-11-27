@@ -21,6 +21,8 @@ const state = {
   settingsTab: SETTINGS_TABS.some(([id]) => id === initialSettings) ? initialSettings : "general",
   chatBusy: false,
   chatImages: [],
+  operatorPending: null,
+  operatorActivityBusy: false,
   actionBusy: false,
   loading: true,
   lastUpdated: 0,
@@ -2317,6 +2319,11 @@ async function renderOperator(seq) {
         button("New chat", resetOperatorChat, "btn small ghost", state.chatBusy || !state.repo),
       ),
     ),
+    h("div", { class: "operator-status", id: "operator-status" },
+      h("span", { class: "dot" }),
+      h("span", { id: "operator-status-text", text: "Idle" }),
+      h("div", { class: "operator-actions", id: "operator-actions" }),
+    ),
     h("div", { class: "chat-log", id: "chat-log" }),
     h("form", { class: "chat-form", id: "chat-form", onsubmit: sendChat },
       h("textarea", {
@@ -2348,6 +2355,7 @@ async function renderOperator(seq) {
   );
   view.replaceChildren(page);
   await loadChat();
+  await refreshOperatorActivity();
 }
 
 const repoName = (path) => path.split("/").filter(Boolean).pop() || path;
@@ -2423,6 +2431,80 @@ function showChatRepoPicker(log, message) {
   );
   log.append(chooser);
   log.scrollTop = log.scrollHeight;
+}
+
+const OPERATOR_TOOL_LABELS = {
+  task_create: "Creating task",
+  run_create: "Creating run",
+  task_update_state: "Updating task",
+  agent_message: "Messaging agent",
+  operator_inbox: "Reading agent messages",
+  operator_ack: "Acknowledging message",
+  review_inbox: "Reading reviews",
+  note_write: "Writing note",
+  note_move: "Moving note",
+  note_delete: "Deleting note",
+  note_pin: "Pinning note",
+  playbook_read: "Reading playbook",
+  playbook_propose: "Proposing playbook",
+  task_list: "Listing tasks",
+  run_list: "Listing runs",
+  run_get: "Reading run",
+  operator_context: "Reading repo context",
+};
+
+function operatorToolLabel(name) {
+  return OPERATOR_TOOL_LABELS[name] || String(name || "tool").replaceAll("_", " ");
+}
+
+function operatorActivityText(data) {
+  const activity = data.activity;
+  if (!activity) return data.active ? "Working…" : "Idle";
+  if (activity.kind === "tool") {
+    const label = operatorToolLabel(activity.name);
+    const status = activity.status && activity.status !== "running" ? ` · ${activity.status}` : "";
+    return activity.detail ? `${label}${status} — ${activity.detail}` : `${label}${status}`;
+  }
+  if (activity.kind === "text") return short(activity.text, 160);
+  return data.active ? "Working…" : "Idle";
+}
+
+function renderOperatorActivity(data) {
+  const status = $("operator-status");
+  if (!status) return;
+  status.classList.toggle("running", Boolean(data.active));
+  const text = $("operator-status-text");
+  if (text) text.textContent = operatorActivityText(data);
+  const host = $("operator-actions");
+  if (host) {
+    const actions = data.actions || [];
+    host.replaceChildren(...actions.slice(-5).map((action) =>
+      h("span", {
+        class: `operator-action ${action.status || ""}`,
+        title: action.detail || "",
+        text: operatorToolLabel(action.name),
+      }),
+    ));
+  }
+  if (state.operatorPending) {
+    const body = state.operatorPending.querySelector(".msg-body");
+    if (body) body.textContent = operatorActivityText(data);
+  }
+}
+
+async function refreshOperatorActivity() {
+  if (!state.repo || state.tab !== "operator" || state.operatorActivityBusy) return;
+  const repo = state.repo;
+  state.operatorActivityBusy = true;
+  try {
+    const data = await api(`/api/v1/ui/chat/activity?repo=${encodeURIComponent(repo)}`);
+    if (repo !== state.repo || state.tab !== "operator") return;
+    renderOperatorActivity(data);
+  } catch {
+    // Transient while the managed host restarts.
+  } finally {
+    state.operatorActivityBusy = false;
+  }
 }
 
 async function loadChat() {
@@ -2600,15 +2682,21 @@ async function sendChat(event) {
   renderChatPreviews();
   state.chatBusy = true;
   $("chat-send").disabled = true;
-  const pending = h("div", { class: "msg assistant" }, h("span", { class: "role", text: "operator" }), "working…");
+  const pending = h("div", { class: "msg assistant pending" },
+    h("span", { class: "role", text: "operator" }),
+    h("div", { class: "msg-body", text: "Working…" }),
+  );
+  state.operatorPending = pending;
   $("chat-log").append(pending);
   $("chat-log").scrollTop = $("chat-log").scrollHeight;
+  refreshOperatorActivity();
   try {
     const data = await api("/api/v1/ui/chat", {
       method: "POST",
       body: JSON.stringify({ message, repo: requested, images }),
     });
     pending.remove();
+    state.operatorPending = null;
     if (requested === state.repo) {
       appendChat("assistant", data.reply || "(no reply)");
       refresh({ silent: true });
@@ -2617,12 +2705,14 @@ async function sendChat(event) {
     }
   } catch (error) {
     pending.remove();
+    state.operatorPending = null;
     if (requested === state.repo) appendChat("system", error.message);
     else await loadChat();
   } finally {
     state.chatBusy = false;
     $("chat-send").disabled = false;
     $("chat-input")?.focus();
+    refreshOperatorActivity();
   }
 }
 
@@ -2640,4 +2730,8 @@ setInterval(() => {
   if (document.hidden || state.actionBusy || state.chatBusy || state.tab !== "agents") return;
   if ($("modal").open) return;
   refreshAgentsLive();
+}, 1000);
+setInterval(() => {
+  if (document.hidden || state.tab !== "operator" || !state.repo) return;
+  refreshOperatorActivity();
 }, 1000);

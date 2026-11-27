@@ -78,6 +78,7 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/v1/ui/chat",
             get(chat_state).post(chat).delete(reset_chat),
         )
+        .route("/api/v1/ui/chat/activity", get(chat_activity))
         .route("/api/v1/ui/opencode/restart", post(restart_opencode))
         .route("/api/v1/ui/restart", post(restart_daemon))
 }
@@ -982,7 +983,7 @@ async fn session_activity(client: &OpencodeClient, session_id: &str) -> Option<V
         .get("data")
         .and_then(Value::as_array)
         .or_else(|| messages.as_array())?;
-    for message in messages {
+    for message in messages.iter().rev() {
         let parts = message
             .get("content")
             .or_else(|| message.get("parts"))
@@ -1035,6 +1036,146 @@ async fn session_activity(client: &OpencodeClient, session_id: &str) -> Option<V
         }
     }
     None
+}
+
+async fn session_actions(client: &OpencodeClient, session_id: &str, limit: usize) -> Vec<Value> {
+    let Ok(messages) = client.messages(session_id).await else {
+        return Vec::new();
+    };
+    let Some(messages) = messages
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| messages.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    'outer: for message in messages.iter().rev() {
+        let parts = message
+            .get("content")
+            .or_else(|| message.get("parts"))
+            .and_then(Value::as_array);
+        let Some(parts) = parts else {
+            continue;
+        };
+        for part in parts.iter().rev() {
+            if part.get("type").and_then(Value::as_str) != Some("tool") {
+                continue;
+            }
+            let name = part.get("name").and_then(Value::as_str).unwrap_or("tool");
+            let state = part.get("state");
+            let status = state
+                .and_then(|state| state.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let input = state
+                .and_then(|state| state.get("input"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            actions.push(json!({
+                "name": name,
+                "status": status,
+                "detail": action_detail(name, &input),
+            }));
+            if actions.len() >= limit {
+                break 'outer;
+            }
+        }
+    }
+    actions.reverse();
+    actions
+}
+
+fn action_detail(name: &str, input: &Value) -> String {
+    let text = match name {
+        "task_update_state" => match (
+            input.get("task_id").and_then(Value::as_str),
+            input.get("state").and_then(Value::as_str),
+        ) {
+            (Some(task), Some(state)) => format!("{task} → {state}"),
+            _ => String::new(),
+        },
+        "agent_message" => match (
+            input.get("task_id").and_then(Value::as_str),
+            input.get("body").and_then(Value::as_str),
+        ) {
+            (Some(task), Some(body)) => format!("{task}: {body}"),
+            _ => String::new(),
+        },
+        "task_create" | "run_create" => input
+            .get("title")
+            .or_else(|| input.get("goal"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        _ => ["command", "path", "task_id", "body", "id"]
+            .iter()
+            .find_map(|key| input.get(*key).and_then(Value::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| serde_json::to_string(input).unwrap_or_default()),
+    };
+    text.chars().take(180).collect()
+}
+
+async fn chat_activity(
+    State(state): State<AppState>,
+    Query(query): Query<ChatRepoQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(raw) = query.repo.as_deref().filter(|repo| !repo.trim().is_empty()) else {
+        return Ok(Json(json!({
+            "active": false,
+            "state": "idle",
+            "activity": null,
+            "actions": [],
+        })));
+    };
+    let repo = validate_repo(raw)?;
+    let repo_key = repo.to_string_lossy().to_string();
+    let Some(session_id) = state.store.get_operator_session(&repo_key)? else {
+        return Ok(Json(json!({
+            "repo": repo_key,
+            "active": false,
+            "state": "idle",
+            "activity": null,
+            "actions": [],
+        })));
+    };
+    let Some((server, password)) = host_settings(&state) else {
+        return Ok(Json(json!({
+            "repo": repo_key,
+            "session_id": session_id,
+            "active": false,
+            "state": "idle",
+            "activity": null,
+            "actions": [],
+        })));
+    };
+    let client = opencode_client(&server, password)?;
+    if client.session(&session_id).await.is_err() {
+        state.store.clear_operator_session(&repo_key)?;
+        return Ok(Json(json!({
+            "repo": repo_key,
+            "active": false,
+            "state": "idle",
+            "activity": null,
+            "actions": [],
+        })));
+    }
+    let state_name = session_state(&client, &session_id).await;
+    let activity = if state_name == "running" {
+        session_activity(&client, &session_id).await
+    } else {
+        None
+    };
+    let actions = session_actions(&client, &session_id, 6).await;
+    Ok(Json(json!({
+        "repo": repo_key,
+        "session_id": session_id,
+        "active": state_name == "running",
+        "state": state_name,
+        "activity": activity,
+        "actions": actions,
+    })))
 }
 
 async fn session_state(client: &OpencodeClient, session_id: &str) -> String {
@@ -2430,6 +2571,26 @@ mod tests {
                 .expect("request");
             assert!(check_console_request(&request).is_ok(), "host {host}");
         }
+    }
+
+    #[test]
+    fn action_detail_summarizes_operator_tools() {
+        assert_eq!(
+            action_detail(
+                "task_update_state",
+                &json!({ "task_id": "tsk_1", "state": "ready" })
+            ),
+            "tsk_1 → ready"
+        );
+        assert!(action_detail(
+            "agent_message",
+            &json!({ "task_id": "tsk_1", "body": "please verify" })
+        )
+        .contains("please verify"));
+        assert_eq!(
+            action_detail("task_create", &json!({ "title": "Build the HUD" })),
+            "Build the HUD"
+        );
     }
 
     #[test]
