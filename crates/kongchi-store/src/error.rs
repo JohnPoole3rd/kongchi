@@ -21,4 +21,7 @@ pub enum StoreError {
 
     #[error("conflict: {0}")]
     Conflict(String),
+
+    #[error("invalid input: {0}")]
+    Invalid(String),
 }

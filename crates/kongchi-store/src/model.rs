@@ -331,3 +331,57 @@ pub struct RepoEntry {
     pub name: String,
     pub added_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoNote {
+    pub id: String,
+    pub repo: String,
+    pub path: String,
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub author_kind: String,
+    pub author_task_id: Option<String>,
+    pub author_role: Option<String>,
+    pub revision: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoPlaybook {
+    pub repo: String,
+    pub body: String,
+    pub revision: i64,
+    pub updated_by_kind: String,
+    pub updated_by_id: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoPlaybookVersion {
+    pub id: String,
+    pub repo: String,
+    pub revision: i64,
+    pub body: String,
+    pub author_kind: String,
+    pub author_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoPlaybookProposal {
+    pub id: String,
+    pub repo: String,
+    pub body: String,
+    pub base_revision: i64,
+    pub status: String,
+    pub proposed_by_kind: String,
+    pub proposed_by_id: Option<String>,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+    pub decided_by: Option<String>,
+    pub decision_note: Option<String>,
+}

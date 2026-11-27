@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, RepoConfig};
 use kongchi_git::Repo;
 use kongchi_opencode::{Endpoint, OpencodeClient};
-use kongchi_store::Task;
+use kongchi_store::{RepoNote, RepoNoteMove, RepoNoteWrite, Task};
 use kongchi_tools::Workspace;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -35,6 +35,21 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/v1/ui/repos/branches/cleanup",
             post(cleanup_orphan_branches),
         )
+        .route(
+            "/api/v1/ui/repos/notes",
+            get(list_notes).put(put_note).delete(delete_note),
+        )
+        .route("/api/v1/ui/repos/notes/move", post(move_note))
+        .route("/api/v1/ui/repos/notes/pin", post(pin_note))
+        .route(
+            "/api/v1/ui/repos/playbook",
+            get(get_playbook).put(put_playbook),
+        )
+        .route(
+            "/api/v1/ui/repos/playbook/decide",
+            post(decide_playbook_proposal),
+        )
+        .route("/api/v1/ui/repos/playbook/revert", post(revert_playbook))
         .route(
             "/api/v1/ui/repos",
             get(list_repos).post(add_repo).delete(remove_repo),
@@ -423,6 +438,249 @@ async fn remove_repo(
         .remove_repo(&args.path)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     Ok(Json(json!({ "removed": removed, "path": args.path })))
+}
+
+#[derive(Deserialize)]
+struct NotesQuery {
+    repo: String,
+    #[serde(default)]
+    prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NoteInput {
+    repo: String,
+    path: String,
+    body: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    expected_revision: Option<i64>,
+    #[serde(default)]
+    pinned: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct NoteDeleteQuery {
+    repo: String,
+    path: String,
+    #[serde(default)]
+    revision: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct NoteMoveInput {
+    repo: String,
+    from: String,
+    to: String,
+    expected_revision: i64,
+}
+
+#[derive(Deserialize)]
+struct NotePinInput {
+    repo: String,
+    path: String,
+    pinned: bool,
+    #[serde(default)]
+    expected_revision: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct PlaybookInput {
+    repo: String,
+    body: String,
+    expected_revision: i64,
+}
+
+#[derive(Deserialize)]
+struct PlaybookDecision {
+    id: String,
+    approve: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PlaybookRevert {
+    repo: String,
+    revision: i64,
+}
+
+fn note_folders(notes: &[RepoNote], prefix: &str) -> Vec<Value> {
+    let prefix = prefix.trim_matches('/');
+    let prefix_with_slash = format!("{prefix}/");
+    let mut folders: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for note in notes {
+        let relative = if prefix.is_empty() {
+            note.path.as_str()
+        } else if note.path == prefix {
+            ""
+        } else {
+            note.path
+                .strip_prefix(&prefix_with_slash)
+                .unwrap_or(&note.path)
+        };
+        if relative.is_empty() {
+            continue;
+        }
+        let mut segments = relative.split('/');
+        let first = segments.next().unwrap_or_default();
+        if segments.next().is_some() {
+            let folder = if prefix.is_empty() {
+                first.to_owned()
+            } else {
+                format!("{prefix}/{first}")
+            };
+            let entry = folders.entry(folder).or_insert((0, 0));
+            entry.0 += 1;
+            if note.pinned {
+                entry.1 += 1;
+            }
+        }
+    }
+    folders
+        .into_iter()
+        .map(|(path, (note_count, pinned_count))| {
+            json!({ "path": path, "note_count": note_count, "pinned_count": pinned_count })
+        })
+        .collect()
+}
+
+async fn list_notes(
+    State(state): State<AppState>,
+    Query(query): Query<NotesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let notes = state
+        .store
+        .list_repo_notes(&query.repo, query.prefix.as_deref(), 500)?;
+    let prefix = query.prefix.as_deref().unwrap_or("");
+    Ok(Json(json!({
+        "repo": query.repo,
+        "prefix": prefix,
+        "folders": note_folders(&notes, prefix),
+        "notes": notes,
+    })))
+}
+
+async fn put_note(
+    State(state): State<AppState>,
+    Json(input): Json<NoteInput>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
+    let tags = input.tags.unwrap_or_default();
+    let note = state.store.write_repo_note(RepoNoteWrite {
+        repo: &repo,
+        path: &input.path,
+        title: input.title.as_deref(),
+        body: &input.body,
+        tags: &tags,
+        author_kind: "human",
+        author_task_id: None,
+        author_role: Some("human"),
+        expected_revision: input.expected_revision,
+        pinned: input.pinned,
+    })?;
+    Ok(Json(json!({ "note": note })))
+}
+
+async fn delete_note(
+    State(state): State<AppState>,
+    Query(query): Query<NoteDeleteQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let deleted = state
+        .store
+        .delete_repo_note(&query.repo, &query.path, query.revision)?;
+    Ok(Json(json!({ "deleted": deleted, "path": query.path })))
+}
+
+async fn move_note(
+    State(state): State<AppState>,
+    Json(input): Json<NoteMoveInput>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
+    let note = state.store.move_repo_note(RepoNoteMove {
+        repo: &repo,
+        from: &input.from,
+        to: &input.to,
+        expected_revision: input.expected_revision,
+        author_kind: "human",
+        author_task_id: None,
+        author_role: Some("human"),
+    })?;
+    Ok(Json(json!({ "note": note })))
+}
+
+async fn pin_note(
+    State(state): State<AppState>,
+    Json(input): Json<NotePinInput>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
+    let note = state.store.set_repo_note_pinned(
+        &repo,
+        &input.path,
+        input.pinned,
+        input.expected_revision,
+    )?;
+    Ok(Json(json!({ "note": note })))
+}
+
+async fn get_playbook(
+    State(state): State<AppState>,
+    Query(query): Query<NotesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let playbook = state.store.get_repo_playbook(&query.repo)?;
+    let proposals = state
+        .store
+        .list_repo_playbook_proposals(&query.repo, None, 20)?;
+    let versions = state.store.list_repo_playbook_versions(&query.repo, 20)?;
+    Ok(Json(json!({
+        "repo": query.repo,
+        "playbook": playbook,
+        "proposals": proposals,
+        "versions": versions,
+    })))
+}
+
+async fn put_playbook(
+    State(state): State<AppState>,
+    Json(input): Json<PlaybookInput>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
+    let playbook = state.store.write_repo_playbook(
+        &repo,
+        &input.body,
+        input.expected_revision,
+        "human",
+        Some("human"),
+    )?;
+    Ok(Json(json!({ "playbook": playbook })))
+}
+
+async fn decide_playbook_proposal(
+    State(state): State<AppState>,
+    Json(input): Json<PlaybookDecision>,
+) -> Result<Json<Value>, ApiError> {
+    let proposal = state.store.decide_repo_playbook_proposal(
+        &input.id,
+        input.approve,
+        Some("human"),
+        input.note.as_deref(),
+    )?;
+    let playbook = state.store.get_repo_playbook(&proposal.repo)?;
+    Ok(Json(json!({ "proposal": proposal, "playbook": playbook })))
+}
+
+async fn revert_playbook(
+    State(state): State<AppState>,
+    Json(input): Json<PlaybookRevert>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
+    let playbook = state
+        .store
+        .revert_repo_playbook(&repo, input.revision, Some("human"))?;
+    Ok(Json(json!({ "playbook": playbook })))
 }
 
 async fn repo_settings(Query(args): Query<RepoPathArgs>) -> Result<Json<Value>, ApiError> {

@@ -177,7 +177,7 @@ impl Messaging {
         }
     }
 
-    fn resolve(&self, session_id: &str) -> Result<(AgentSession, Task), String> {
+    pub(crate) fn resolve(&self, session_id: &str) -> Result<(AgentSession, Task), String> {
         let agent = self
             .store
             .find_agent_session(session_id)

@@ -1,4 +1,4 @@
-const TABS = ["overview", "runs", "inbox", "agents", "usage", "operator", "settings"];
+const TABS = ["overview", "runs", "notes", "inbox", "agents", "usage", "operator", "settings"];
 const SETTINGS_TABS = [
   ["general", "General"],
   ["models", "Models"],
@@ -28,6 +28,8 @@ const state = {
   refreshSeq: 0,
   agentsBusy: false,
   agentPage: 0,
+  noteSelection: "",
+  noteCollapsed: new Set(),
   renderDigest: "",
   renderedTab: "",
 };
@@ -226,6 +228,7 @@ async function refresh({ silent = false } = {}) {
     if (state.tab !== tab) return;
     if (tab === "overview") renderOverview();
     else if (tab === "runs") await renderRuns(seq);
+    else if (tab === "notes") await renderNotes(seq);
     else if (tab === "inbox") await renderInbox(seq);
     else if (tab === "agents") await renderAgents(seq);
     else if (tab === "usage") await renderUsage(seq);
@@ -348,6 +351,8 @@ function setRepoInUrl(path) {
 function selectRepo(path) {
   state.repo = path;
   state.agentPage = 0;
+  state.noteSelection = "";
+  state.noteCollapsed = new Set();
   setRepoInUrl(path);
   renderRepoTabs();
   refresh();
@@ -577,6 +582,359 @@ async function cleanupOrphans() {
     state.actionBusy = false;
   }
   await refresh({ silent: true });
+}
+
+/* -------------------------------------------------------------------- notes */
+
+function noteTreeData(notes) {
+  const root = { name: "", path: "", folders: new Map(), notes: [] };
+  for (const note of notes) {
+    const segments = note.path.split("/");
+    let node = root;
+    for (let index = 0; index < segments.length - 1; index += 1) {
+      const name = segments[index];
+      const path = segments.slice(0, index + 1).join("/");
+      if (!node.folders.has(name)) {
+        node.folders.set(name, { name, path, folders: new Map(), notes: [] });
+      }
+      node = node.folders.get(name);
+    }
+    node.notes.push(note);
+  }
+  return root;
+}
+
+function noteTreeCount(node) {
+  let count = node.notes.length;
+  for (const folder of node.folders.values()) count += noteTreeCount(folder);
+  return count;
+}
+
+function noteTreeButton(note) {
+  return h("button", {
+    class: `note-tree-note${state.noteSelection === note.path ? " active" : ""}`,
+    type: "button",
+    title: note.path,
+    onclick: () => {
+      state.noteSelection = note.path;
+      renderNotesView();
+    },
+  },
+    note.pinned ? h("span", { class: "pin", text: "•" }) : null,
+    h("span", { class: "truncate", text: note.title }),
+  );
+}
+
+function renderNoteTreeNodes(node, depth = 0) {
+  const parts = [];
+  const folders = [...node.folders.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const notes = [...node.notes].sort((a, b) =>
+    (Number(b.pinned) - Number(a.pinned)) || a.title.localeCompare(b.title));
+  for (const folder of folders) {
+    parts.push(h("details", {
+      class: "note-folder",
+      open: !state.noteCollapsed.has(folder.path),
+      ontoggle: (event) => {
+        if (event.currentTarget.open) state.noteCollapsed.delete(folder.path);
+        else state.noteCollapsed.add(folder.path);
+      },
+    },
+      h("summary", {},
+        h("span", { text: folder.name }),
+        h("span", { class: "dim", text: ` ${noteTreeCount(folder)}` }),
+      ),
+      h("div", { class: "note-folder-body" }, ...renderNoteTreeNodes(folder, depth + 1)),
+    ));
+  }
+  for (const note of notes) parts.push(noteTreeButton(note));
+  return parts;
+}
+
+function renderNoteDetail(note) {
+  if (!note) {
+    return h("div", { class: "note-detail empty" },
+      h("p", { text: "Select a note or create one." }),
+      h("p", { class: "dim", text: "Folders are implicit in the note path. Notes live in Kongchi, not in the repository." }),
+    );
+  }
+  return h("div", { class: "note-detail" },
+    h("div", { class: "note-detail-head" },
+      h("h3", { text: note.title }),
+      h("span", { class: "mono dim", text: note.path }),
+    ),
+    h("div", { class: "note-meta" },
+      h("span", { class: `chip ${note.author_kind}`, text: note.author_kind }),
+      note.pinned ? h("span", { class: "chip ready", text: "pinned" }) : null,
+      h("span", { class: "dim", text: `r${note.revision}` }),
+      h("span", { class: "dim", text: fmtTime(note.updated_at) }),
+      ...(note.tags || []).map((tag) => h("span", { class: "chip", text: tag })),
+    ),
+    h("div", { class: "markdown note-body" }, renderMarkdown(note.body)),
+    h("div", { class: "actions" },
+      button("Edit", () => openNoteEditor(note, false), "btn small"),
+      button("Move", () => openMoveNote(note), "btn small ghost"),
+      button(note.pinned ? "Unpin" : "Pin", () => notePin(note), "btn small ghost"),
+      button("Promote to playbook", () => promoteNote(note), "btn small ghost"),
+      button("Delete", () => deleteNote(note), "btn small danger"),
+    ),
+  );
+}
+
+function renderNotesView() {
+  const notesData = state.notesData || { notes: [] };
+  const playbookData = state.playbookData || {};
+  const notes = notesData.notes || [];
+  const playbook = playbookData.playbook || { body: "", revision: 0 };
+  const proposals = (playbookData.proposals || []).filter((item) => item.status === "pending");
+  const versions = playbookData.versions || [];
+  const selected = notes.find((note) => note.path === state.noteSelection) || null;
+  const pinned = notes.filter((note) => note.pinned);
+
+  const proposalNodes = proposals.map((proposal) => h("div", { class: "proposal" },
+    h("div", { class: "proposal-head" },
+      h("strong", { text: `Operator proposal · base r${proposal.base_revision}` }),
+      h("span", { class: "dim", text: fmtTime(proposal.created_at) }),
+    ),
+    h("div", { class: "markdown" }, renderMarkdown(proposal.body)),
+    h("div", { class: "actions" },
+      button("Approve", () => playbookDecision(proposal.id, true), "btn small orange"),
+      button("Reject", () => playbookDecision(proposal.id, false), "btn small danger"),
+    ),
+  ));
+
+  const versionNodes = versions.slice(0, 8).map((version) => h("div", { class: "proposal-row" },
+    h("span", { text: `r${version.revision}` }),
+    h("span", { class: "dim", text: `${version.author_kind} · ${fmtTime(version.created_at)}` }),
+    button("Revert", () => revertPlaybook(version.revision), "btn small ghost"),
+  ));
+
+  const playbookSection = section("Playbook",
+    h("div", {},
+      h("div", { class: "run-meta" },
+        h("span", { class: "chip done", text: "human approved" }),
+        h("span", { class: "dim", text: `revision ${playbook.revision ?? 0}` }),
+        h("span", { class: "dim", text: `updated by ${playbook.updated_by_kind || "—"}` }),
+      ),
+      h("div", { class: "markdown note-body" },
+        renderMarkdown(playbook.body?.trim() ? playbook.body : "No playbook yet."),
+      ),
+      h("div", { class: "note-divider" }),
+      h("div", { class: "label", text: "Pending operator proposals" }),
+      proposalNodes.length
+        ? h("div", {}, ...proposalNodes)
+        : h("p", { class: "dim", text: "No pending proposals." }),
+      versions.length
+        ? h("details", { class: "proposal" },
+          h("summary", { text: `Version history (${versions.length})` }),
+          ...versionNodes,
+        )
+        : null,
+    ),
+    h("div", { class: "actions" },
+      button("Edit playbook", openPlaybookEditor, "btn small"),
+    ),
+    `Every playbook change requires human approval · last updated ${fmtTime(playbook.updated_at)}`,
+  );
+
+  const treeParts = [];
+  if (pinned.length) {
+    treeParts.push(h("div", { class: "note-pinned" },
+      h("div", { class: "label", text: "Pinned" }),
+      ...pinned.map(noteTreeButton),
+    ));
+  }
+  treeParts.push(...renderNoteTreeNodes(noteTreeData(notes)));
+
+  const notesSection = section("Shared notes",
+    h("div", { class: "notes-layout" },
+      h("div", { class: "note-tree" },
+        treeParts.length ? treeParts : h("p", { class: "dim", text: "No notes yet." }),
+      ),
+      renderNoteDetail(selected),
+    ),
+    h("div", { class: "actions" },
+      button("New note", () => openNoteEditor(null, true), "btn small orange"),
+      h("span", { class: "dim", text: `${notes.length} note${notes.length === 1 ? "" : "s"} · folders follow the path` }),
+    ),
+    "Agent-written notes are reference data. They are not injected into prompts.",
+  );
+
+  view.replaceChildren(playbookSection, notesSection);
+}
+
+async function renderNotes(seq) {
+  if (!state.repo) {
+    view.replaceChildren(section("Notes",
+      h("div", { class: "empty" }, h("p", { text: "Select a repository to see its notes." })),
+    ));
+    return;
+  }
+  const [notesData, playbookData] = await Promise.all([
+    api(`/api/v1/ui/repos/notes${repoQuery()}`),
+    api(`/api/v1/ui/repos/playbook${repoQuery()}`),
+  ]);
+  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "notes")) return;
+  state.notesData = notesData;
+  state.playbookData = playbookData;
+  const notes = notesData.notes || [];
+  if (!notes.some((note) => note.path === state.noteSelection)) {
+    state.noteSelection = notes.find((note) => note.pinned)?.path || notes[0]?.path || "";
+  }
+  renderNotesView();
+}
+
+function openNoteEditor(note, isNew) {
+  const fields = [];
+  if (isNew) {
+    fields.push(fieldText("note-path", "Path (folders use /)", ""));
+  } else {
+    fields.push(h("div", { class: "field" },
+      h("label", { text: "Path" }),
+      h("div", { class: "mono", text: note.path }),
+    ));
+  }
+  fields.push(fieldText("note-title", "Title", note?.title || ""));
+  fields.push(fieldText("note-tags", "Tags (comma separated)", (note?.tags || []).join(", ")));
+  fields.push(h("div", { class: "field" },
+    h("label", { for: "note-body", text: "Body (Markdown)" }),
+    h("textarea", { id: "note-body", rows: "14", text: note?.body || "" }),
+  ));
+  openModal(isNew ? "New note" : `Edit ${note.path}`, fields, async () => {
+    const data = await api("/api/v1/ui/repos/notes", {
+      method: "PUT",
+      body: JSON.stringify({
+        repo: state.repo,
+        path: isNew ? val("note-path").trim() : note.path,
+        title: val("note-title").trim(),
+        tags: csv("note-tags"),
+        body: val("note-body"),
+        expected_revision: isNew ? null : note.revision,
+      }),
+    });
+    state.noteSelection = data.note.path;
+    toast("Note saved");
+    await refresh({ silent: true });
+  });
+}
+
+function openMoveNote(note) {
+  openModal(`Move ${note.path}`, [
+    fieldText("note-new-path", "New path", note.path),
+  ], async () => {
+    const data = await api("/api/v1/ui/repos/notes/move", {
+      method: "POST",
+      body: JSON.stringify({
+        repo: state.repo,
+        from: note.path,
+        to: val("note-new-path").trim(),
+        expected_revision: note.revision,
+      }),
+    });
+    state.noteSelection = data.note.path;
+    toast("Note moved");
+    await refresh({ silent: true });
+  });
+}
+
+async function notePin(note) {
+  try {
+    await api("/api/v1/ui/repos/notes/pin", {
+      method: "POST",
+      body: JSON.stringify({
+        repo: state.repo,
+        path: note.path,
+        pinned: !note.pinned,
+        expected_revision: note.revision,
+      }),
+    });
+    toast(note.pinned ? "Note unpinned" : "Note pinned");
+    await refresh({ silent: true });
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function deleteNote(note) {
+  if (!confirm(`Delete note ${note.path}?`)) return;
+  try {
+    await api(`/api/v1/ui/repos/notes?repo=${encodeURIComponent(state.repo)}&path=${encodeURIComponent(note.path)}&revision=${note.revision}`, { method: "DELETE" });
+    state.noteSelection = "";
+    toast("Note deleted");
+    await refresh({ silent: true });
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function openPlaybookEditor() {
+  const playbook = state.playbookData?.playbook || { body: "", revision: 0 };
+  openModal("Edit playbook", [
+    h("div", { class: "field" },
+      h("label", { for: "playbook-body", text: "Playbook (Markdown)" }),
+      h("textarea", { id: "playbook-body", rows: "18", text: playbook.body || "" }),
+    ),
+  ], async () => {
+    await api("/api/v1/ui/repos/playbook", {
+      method: "PUT",
+      body: JSON.stringify({
+        repo: state.repo,
+        body: val("playbook-body"),
+        expected_revision: playbook.revision || 0,
+      }),
+    });
+    toast("Playbook saved");
+    await refresh({ silent: true });
+  });
+}
+
+function promoteNote(note) {
+  const playbook = state.playbookData?.playbook || { body: "", revision: 0 };
+  const body = `${playbook.body?.trim() ? `${playbook.body.trim()}\n\n` : ""}${note.body}`;
+  openModal(`Promote ${note.path} into the playbook`, [
+    h("div", { class: "field" },
+      h("label", { for: "playbook-body", text: "Review the merged playbook before saving" }),
+      h("textarea", { id: "playbook-body", rows: "18", text: body }),
+    ),
+  ], async () => {
+    await api("/api/v1/ui/repos/playbook", {
+      method: "PUT",
+      body: JSON.stringify({
+        repo: state.repo,
+        body: val("playbook-body"),
+        expected_revision: playbook.revision || 0,
+      }),
+    });
+    toast("Note promoted into the playbook");
+    await refresh({ silent: true });
+  });
+}
+
+async function playbookDecision(id, approve) {
+  if (!approve && !confirm("Reject this playbook proposal?")) return;
+  try {
+    await api("/api/v1/ui/repos/playbook/decide", {
+      method: "POST",
+      body: JSON.stringify({ id, approve }),
+    });
+    toast(approve ? "Playbook proposal approved" : "Playbook proposal rejected");
+    await refresh({ silent: true });
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function revertPlaybook(revision) {
+  if (!confirm(`Revert the playbook to revision ${revision}?`)) return;
+  try {
+    await api("/api/v1/ui/repos/playbook/revert", {
+      method: "POST",
+      body: JSON.stringify({ repo: state.repo, revision }),
+    });
+    toast(`Playbook reverted to r${revision}`);
+    await refresh({ silent: true });
+  } catch (error) {
+    toast(error.message, true);
+  }
 }
 
 /* ------------------------------------------------------------------ inbox */

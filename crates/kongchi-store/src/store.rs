@@ -9,8 +9,135 @@ use crate::error::{Result, StoreError};
 use crate::model::{
     AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence, MergeConflict,
     NewAgentMessage, NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask, OperatorMessage,
-    RepoEntry, Review, Run, Task, Worktree,
+    RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, Review, Run,
+    Task, Worktree,
 };
+
+const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
+const NOTE_PATH_MAX_CHARS: usize = 120;
+const NOTE_SEGMENT_MAX_CHARS: usize = 64;
+const NOTE_MAX_DEPTH: usize = 4;
+const NOTES_PER_REPO_MAX: usize = 200;
+const NOTE_TAGS_MAX: usize = 8;
+const PLAYBOOK_BODY_MAX_BYTES: usize = 16 * 1024;
+const PLAYBOOK_VERSIONS_KEPT: i64 = 50;
+
+pub fn normalize_note_path(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(StoreError::Invalid("note path must not be empty".into()));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") {
+        return Err(StoreError::Invalid(
+            "note path must not start or end with / or contain //".into(),
+        ));
+    }
+    let mut segments = Vec::new();
+    for part in raw.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(StoreError::Invalid(
+                "note path contains an empty or reserved segment".into(),
+            ));
+        }
+        let mut normalized = String::new();
+        let mut pending_dash = false;
+        for ch in part.chars() {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() || lower == '.' || lower == '_' || lower == '-' {
+                if pending_dash && !normalized.is_empty() {
+                    normalized.push('-');
+                }
+                normalized.push(lower);
+                pending_dash = false;
+            } else if ch.is_whitespace() {
+                pending_dash = true;
+            } else {
+                return Err(StoreError::Invalid(format!(
+                    "note path segment contains unsupported character {ch:?}"
+                )));
+            }
+        }
+        let normalized = normalized.trim_matches('-').to_owned();
+        if normalized.is_empty() {
+            return Err(StoreError::Invalid(
+                "note path segment must contain letters or digits".into(),
+            ));
+        }
+        if normalized.chars().count() > NOTE_SEGMENT_MAX_CHARS {
+            return Err(StoreError::Invalid(format!(
+                "note path segment exceeds {NOTE_SEGMENT_MAX_CHARS} characters"
+            )));
+        }
+        segments.push(normalized);
+    }
+    if segments.len() > NOTE_MAX_DEPTH {
+        return Err(StoreError::Invalid(format!(
+            "note path exceeds {NOTE_MAX_DEPTH} segments"
+        )));
+    }
+    if segments[0] == "_playbook" {
+        return Err(StoreError::Invalid(
+            "_playbook is reserved; use the playbook tools".into(),
+        ));
+    }
+    let path = segments.join("/");
+    if path.chars().count() > NOTE_PATH_MAX_CHARS {
+        return Err(StoreError::Invalid(format!(
+            "note path exceeds {NOTE_PATH_MAX_CHARS} characters"
+        )));
+    }
+    Ok(path)
+}
+
+fn default_note_title(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .replace(['-', '_'], " ")
+}
+
+fn normalize_tags(tags: &[String]) -> Result<Vec<String>> {
+    let mut values = Vec::new();
+    for tag in tags {
+        let tag = tag.trim().to_ascii_lowercase().replace(' ', "-");
+        if tag.is_empty() {
+            continue;
+        }
+        if tag.chars().count() > 32 {
+            return Err(StoreError::Invalid("note tag exceeds 32 characters".into()));
+        }
+        if !values.contains(&tag) {
+            values.push(tag);
+        }
+    }
+    if values.len() > NOTE_TAGS_MAX {
+        return Err(StoreError::Invalid(format!(
+            "note exceeds {NOTE_TAGS_MAX} tags"
+        )));
+    }
+    Ok(values)
+}
+
+fn validate_note_body(body: &str) -> Result<()> {
+    if body.trim().is_empty() {
+        return Err(StoreError::Invalid("note body must not be empty".into()));
+    }
+    if body.len() > NOTE_BODY_MAX_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "note body exceeds {NOTE_BODY_MAX_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_playbook_body(body: &str) -> Result<()> {
+    if body.len() > PLAYBOOK_BODY_MAX_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "playbook body exceeds {PLAYBOOK_BODY_MAX_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -214,6 +341,69 @@ CREATE TABLE IF NOT EXISTS removed_repos (
     removed_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS repo_notes (
+    id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    path TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '[]',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    author_kind TEXT NOT NULL,
+    author_task_id TEXT,
+    author_role TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    UNIQUE(repo, path)
+);
+
+CREATE INDEX IF NOT EXISTS repo_notes_prefix_idx
+    ON repo_notes(repo, path);
+
+CREATE INDEX IF NOT EXISTS repo_notes_updated_idx
+    ON repo_notes(repo, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS repo_playbooks (
+    repo TEXT PRIMARY KEY,
+    body TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 0,
+    updated_by_kind TEXT NOT NULL,
+    updated_by_id TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repo_playbook_versions (
+    id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    author_kind TEXT NOT NULL,
+    author_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS repo_playbook_versions_idx
+    ON repo_playbook_versions(repo, revision DESC);
+
+CREATE TABLE IF NOT EXISTS repo_playbook_proposals (
+    id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    body TEXT NOT NULL,
+    base_revision INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    proposed_by_kind TEXT NOT NULL,
+    proposed_by_id TEXT,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    decided_by TEXT,
+    decision_note TEXT
+);
+
+CREATE INDEX IF NOT EXISTS repo_playbook_proposals_idx
+    ON repo_playbook_proposals(repo, status, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS operator_sessions (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -224,6 +414,29 @@ CREATE TABLE IF NOT EXISTS operator_sessions (
 /// A single-writer SQLite store with WAL enabled.
 pub struct Store {
     conn: Mutex<Connection>,
+}
+
+pub struct RepoNoteWrite<'a> {
+    pub repo: &'a str,
+    pub path: &'a str,
+    pub title: Option<&'a str>,
+    pub body: &'a str,
+    pub tags: &'a [String],
+    pub author_kind: &'a str,
+    pub author_task_id: Option<&'a str>,
+    pub author_role: Option<&'a str>,
+    pub expected_revision: Option<i64>,
+    pub pinned: Option<bool>,
+}
+
+pub struct RepoNoteMove<'a> {
+    pub repo: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub expected_revision: i64,
+    pub author_kind: &'a str,
+    pub author_task_id: Option<&'a str>,
+    pub author_role: Option<&'a str>,
 }
 
 impl Store {
@@ -1387,6 +1600,621 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn write_repo_note(&self, input: RepoNoteWrite<'_>) -> Result<RepoNote> {
+        let RepoNoteWrite {
+            repo,
+            path,
+            title,
+            body,
+            tags,
+            author_kind,
+            author_task_id,
+            author_role,
+            expected_revision,
+            pinned,
+        } = input;
+        let path = normalize_note_path(path)?;
+        validate_note_body(body)?;
+        let tags = normalize_tags(tags)?;
+        let tags_json = serde_json::to_string(&tags)?;
+        let now = now();
+        let conn = self.lock()?;
+        let existing = conn
+            .query_row(
+                "SELECT id, repo, path, title, body, tags, pinned, author_kind,
+                        author_task_id, author_role, revision, created_at, updated_at, deleted_at
+                 FROM repo_notes WHERE repo = ?1 AND path = ?2",
+                params![repo, path],
+                map_repo_note,
+            )
+            .optional()?;
+        let active_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM repo_notes WHERE repo = ?1 AND deleted_at IS NULL",
+            params![repo],
+            |row| row.get(0),
+        )?;
+        let active = existing
+            .as_ref()
+            .is_some_and(|note| note.deleted_at.is_none());
+        if !active && active_count as usize >= NOTES_PER_REPO_MAX {
+            return Err(StoreError::Invalid(format!(
+                "repository already has {NOTES_PER_REPO_MAX} active notes"
+            )));
+        }
+        let title = title
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(120).collect::<String>())
+            .unwrap_or_else(|| default_note_title(&path));
+
+        let (id, revision, created_at, next_pinned) = match &existing {
+            Some(note) if note.deleted_at.is_none() => {
+                let expected = expected_revision.ok_or_else(|| {
+                    StoreError::Conflict(format!(
+                        "note {path} exists at revision {}; pass expected_revision",
+                        note.revision
+                    ))
+                })?;
+                if expected != note.revision {
+                    return Err(StoreError::Conflict(format!(
+                        "note {path} changed: expected revision {expected}, current {}",
+                        note.revision
+                    )));
+                }
+                (
+                    note.id.clone(),
+                    note.revision + 1,
+                    note.created_at.clone(),
+                    pinned.unwrap_or(note.pinned),
+                )
+            }
+            Some(note) => {
+                if author_kind == "agent" && (note.author_kind != "agent" || note.pinned) {
+                    return Err(StoreError::Conflict(
+                        "deleted note is owned by the operator/human".into(),
+                    ));
+                }
+                (
+                    note.id.clone(),
+                    note.revision + 1,
+                    note.created_at.clone(),
+                    pinned.unwrap_or(false),
+                )
+            }
+            None => (
+                format!("note_{}", Uuid::new_v4().simple()),
+                1,
+                now.clone(),
+                pinned.unwrap_or(false),
+            ),
+        };
+        match &existing {
+            Some(_) => {
+                conn.execute(
+                    "UPDATE repo_notes SET title = ?1, body = ?2, tags = ?3, pinned = ?4,
+                            author_kind = ?5, author_task_id = ?6, author_role = ?7,
+                            revision = ?8, updated_at = ?9, deleted_at = NULL
+                     WHERE id = ?10",
+                    params![
+                        title,
+                        body,
+                        tags_json,
+                        next_pinned as i64,
+                        author_kind,
+                        author_task_id,
+                        author_role,
+                        revision,
+                        now,
+                        id
+                    ],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "INSERT INTO repo_notes
+                     (id, repo, path, title, body, tags, pinned, author_kind,
+                      author_task_id, author_role, revision, created_at, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL)",
+                    params![
+                        id,
+                        repo,
+                        path,
+                        title,
+                        body,
+                        tags_json,
+                        next_pinned as i64,
+                        author_kind,
+                        author_task_id,
+                        author_role,
+                        revision,
+                        created_at,
+                        now
+                    ],
+                )?;
+            }
+        }
+        conn.query_row(
+            "SELECT id, repo, path, title, body, tags, pinned, author_kind,
+                    author_task_id, author_role, revision, created_at, updated_at, deleted_at
+             FROM repo_notes WHERE id = ?1",
+            params![id],
+            map_repo_note,
+        )
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_repo_notes(
+        &self,
+        repo: &str,
+        prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RepoNote>> {
+        let prefix = match prefix.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => normalize_note_path(value)?,
+            None => String::new(),
+        };
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, repo, path, title, body, tags, pinned, author_kind,
+                    author_task_id, author_role, revision, created_at, updated_at, deleted_at
+             FROM repo_notes
+             WHERE repo = ?1 AND deleted_at IS NULL
+               AND (?2 = '' OR path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')
+             ORDER BY pinned DESC, path ASC
+             LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![repo, prefix, limit.clamp(1, 500) as i64],
+            map_repo_note,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn get_repo_note(&self, repo: &str, path: &str) -> Result<Option<RepoNote>> {
+        let path = normalize_note_path(path)?;
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, repo, path, title, body, tags, pinned, author_kind,
+                    author_task_id, author_role, revision, created_at, updated_at, deleted_at
+             FROM repo_notes WHERE repo = ?1 AND path = ?2 AND deleted_at IS NULL",
+            params![repo, path],
+            map_repo_note,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn move_repo_note(&self, input: RepoNoteMove<'_>) -> Result<RepoNote> {
+        let RepoNoteMove {
+            repo,
+            from,
+            to,
+            expected_revision,
+            author_kind,
+            author_task_id,
+            author_role,
+        } = input;
+        let from = normalize_note_path(from)?;
+        let to = normalize_note_path(to)?;
+        if from == to {
+            return self
+                .get_repo_note(repo, &from)?
+                .ok_or_else(|| StoreError::NotFound(format!("note {from}")));
+        }
+        let conn = self.lock()?;
+        let note = conn
+            .query_row(
+                "SELECT id, repo, path, title, body, tags, pinned, author_kind,
+                        author_task_id, author_role, revision, created_at, updated_at, deleted_at
+                 FROM repo_notes WHERE repo = ?1 AND path = ?2 AND deleted_at IS NULL",
+                params![repo, from],
+                map_repo_note,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("note {from}")))?;
+        if note.revision != expected_revision {
+            return Err(StoreError::Conflict(format!(
+                "note {from} changed: expected revision {expected_revision}, current {}",
+                note.revision
+            )));
+        }
+        let target = conn
+            .query_row(
+                "SELECT id, deleted_at FROM repo_notes WHERE repo = ?1 AND path = ?2",
+                params![repo, to],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        if let Some((_, deleted_at)) = &target {
+            if deleted_at.is_none() {
+                return Err(StoreError::Conflict(format!("note {to} already exists")));
+            }
+            conn.execute(
+                "DELETE FROM repo_notes WHERE repo = ?1 AND path = ?2 AND deleted_at IS NOT NULL",
+                params![repo, to],
+            )?;
+        }
+        conn.execute(
+            "UPDATE repo_notes SET path = ?1, revision = revision + 1, updated_at = ?2,
+                    author_kind = ?3, author_task_id = ?4, author_role = ?5
+             WHERE id = ?6",
+            params![to, now(), author_kind, author_task_id, author_role, note.id],
+        )?;
+        conn.query_row(
+            "SELECT id, repo, path, title, body, tags, pinned, author_kind,
+                    author_task_id, author_role, revision, created_at, updated_at, deleted_at
+             FROM repo_notes WHERE id = ?1",
+            params![note.id],
+            map_repo_note,
+        )
+        .map_err(StoreError::from)
+    }
+
+    pub fn delete_repo_note(
+        &self,
+        repo: &str,
+        path: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<bool> {
+        let path = normalize_note_path(path)?;
+        let conn = self.lock()?;
+        let note = conn
+            .query_row(
+                "SELECT id, repo, path, title, body, tags, pinned, author_kind,
+                        author_task_id, author_role, revision, created_at, updated_at, deleted_at
+                 FROM repo_notes WHERE repo = ?1 AND path = ?2 AND deleted_at IS NULL",
+                params![repo, path],
+                map_repo_note,
+            )
+            .optional()?;
+        let Some(note) = note else {
+            return Ok(false);
+        };
+        if let Some(expected) = expected_revision {
+            if expected != note.revision {
+                return Err(StoreError::Conflict(format!(
+                    "note {path} changed: expected revision {expected}, current {}",
+                    note.revision
+                )));
+            }
+        }
+        conn.execute(
+            "UPDATE repo_notes SET deleted_at = ?1, revision = revision + 1, updated_at = ?1
+             WHERE id = ?2",
+            params![now(), note.id],
+        )?;
+        Ok(true)
+    }
+
+    pub fn set_repo_note_pinned(
+        &self,
+        repo: &str,
+        path: &str,
+        pinned: bool,
+        expected_revision: Option<i64>,
+    ) -> Result<RepoNote> {
+        let path = normalize_note_path(path)?;
+        let conn = self.lock()?;
+        let note = conn
+            .query_row(
+                "SELECT id, repo, path, title, body, tags, pinned, author_kind,
+                        author_task_id, author_role, revision, created_at, updated_at, deleted_at
+                 FROM repo_notes WHERE repo = ?1 AND path = ?2 AND deleted_at IS NULL",
+                params![repo, path],
+                map_repo_note,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("note {path}")))?;
+        if let Some(expected) = expected_revision {
+            if expected != note.revision {
+                return Err(StoreError::Conflict(format!(
+                    "note {path} changed: expected revision {expected}, current {}",
+                    note.revision
+                )));
+            }
+        }
+        conn.execute(
+            "UPDATE repo_notes SET pinned = ?1, revision = revision + 1, updated_at = ?2
+             WHERE id = ?3",
+            params![pinned as i64, now(), note.id],
+        )?;
+        conn.query_row(
+            "SELECT id, repo, path, title, body, tags, pinned, author_kind,
+                    author_task_id, author_role, revision, created_at, updated_at, deleted_at
+             FROM repo_notes WHERE id = ?1",
+            params![note.id],
+            map_repo_note,
+        )
+        .map_err(StoreError::from)
+    }
+
+    pub fn get_repo_playbook(&self, repo: &str) -> Result<Option<RepoPlaybook>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT repo, body, revision, updated_by_kind, updated_by_id, updated_at
+             FROM repo_playbooks WHERE repo = ?1",
+            params![repo],
+            map_repo_playbook,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn write_repo_playbook(
+        &self,
+        repo: &str,
+        body: &str,
+        expected_revision: i64,
+        author_kind: &str,
+        author_id: Option<&str>,
+    ) -> Result<RepoPlaybook> {
+        validate_playbook_body(body)?;
+        let conn = self.lock()?;
+        let current_revision: i64 = conn
+            .query_row(
+                "SELECT revision FROM repo_playbooks WHERE repo = ?1",
+                params![repo],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if current_revision != expected_revision {
+            return Err(StoreError::Conflict(format!(
+                "playbook changed: expected revision {expected_revision}, current {current_revision}"
+            )));
+        }
+        let revision = current_revision + 1;
+        let now = now();
+        conn.execute(
+            "INSERT INTO repo_playbooks
+             (repo, body, revision, updated_by_kind, updated_by_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(repo) DO UPDATE SET
+                body = excluded.body,
+                revision = excluded.revision,
+                updated_by_kind = excluded.updated_by_kind,
+                updated_by_id = excluded.updated_by_id,
+                updated_at = excluded.updated_at",
+            params![repo, body, revision, author_kind, author_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO repo_playbook_versions
+             (id, repo, revision, body, author_kind, author_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                format!("pbv_{}", Uuid::new_v4().simple()),
+                repo,
+                revision,
+                body,
+                author_kind,
+                author_id,
+                now
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM repo_playbook_versions
+             WHERE repo = ?1 AND id NOT IN (
+                 SELECT id FROM repo_playbook_versions
+                 WHERE repo = ?1 ORDER BY revision DESC LIMIT ?2
+             )",
+            params![repo, PLAYBOOK_VERSIONS_KEPT],
+        )?;
+        conn.query_row(
+            "SELECT repo, body, revision, updated_by_kind, updated_by_id, updated_at
+             FROM repo_playbooks WHERE repo = ?1",
+            params![repo],
+            map_repo_playbook,
+        )
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_repo_playbook_versions(
+        &self,
+        repo: &str,
+        limit: usize,
+    ) -> Result<Vec<RepoPlaybookVersion>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, repo, revision, body, author_kind, author_id, created_at
+             FROM repo_playbook_versions WHERE repo = ?1
+             ORDER BY revision DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(
+            params![repo, limit.clamp(1, 200) as i64],
+            map_repo_playbook_version,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn create_repo_playbook_proposal(
+        &self,
+        repo: &str,
+        body: &str,
+        base_revision: i64,
+        proposed_by_id: Option<&str>,
+    ) -> Result<RepoPlaybookProposal> {
+        validate_playbook_body(body)?;
+        let conn = self.lock()?;
+        let current_revision: i64 = conn
+            .query_row(
+                "SELECT revision FROM repo_playbooks WHERE repo = ?1",
+                params![repo],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if current_revision != base_revision {
+            return Err(StoreError::Conflict(format!(
+                "playbook changed: proposal base {base_revision}, current {current_revision}"
+            )));
+        }
+        let now = now();
+        conn.execute(
+            "UPDATE repo_playbook_proposals
+             SET status = 'superseded', decided_at = ?1
+             WHERE repo = ?2 AND status = 'pending'",
+            params![now, repo],
+        )?;
+        let id = format!("pbp_{}", Uuid::new_v4().simple());
+        conn.execute(
+            "INSERT INTO repo_playbook_proposals
+             (id, repo, body, base_revision, status, proposed_by_kind, proposed_by_id,
+              created_at, decided_at, decided_by, decision_note)
+             VALUES (?1, ?2, ?3, ?4, 'pending', 'operator', ?5, ?6, NULL, NULL, NULL)",
+            params![id, repo, body, base_revision, proposed_by_id, now],
+        )?;
+        conn.query_row(
+            "SELECT id, repo, body, base_revision, status, proposed_by_kind, proposed_by_id,
+                    created_at, decided_at, decided_by, decision_note
+             FROM repo_playbook_proposals WHERE id = ?1",
+            params![id],
+            map_repo_playbook_proposal,
+        )
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_repo_playbook_proposals(
+        &self,
+        repo: &str,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RepoPlaybookProposal>> {
+        let status = status.unwrap_or("").trim();
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, repo, body, base_revision, status, proposed_by_kind, proposed_by_id,
+                    created_at, decided_at, decided_by, decision_note
+             FROM repo_playbook_proposals
+             WHERE repo = ?1 AND (?2 = '' OR status = ?2)
+             ORDER BY created_at DESC LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![repo, status, limit.clamp(1, 200) as i64],
+            map_repo_playbook_proposal,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn decide_repo_playbook_proposal(
+        &self,
+        id: &str,
+        approve: bool,
+        decided_by: Option<&str>,
+        decision_note: Option<&str>,
+    ) -> Result<RepoPlaybookProposal> {
+        let conn = self.lock()?;
+        let proposal = conn
+            .query_row(
+                "SELECT id, repo, body, base_revision, status, proposed_by_kind, proposed_by_id,
+                        created_at, decided_at, decided_by, decision_note
+                 FROM repo_playbook_proposals WHERE id = ?1",
+                params![id],
+                map_repo_playbook_proposal,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("playbook proposal {id}")))?;
+        if proposal.status != "pending" {
+            return Err(StoreError::Conflict(format!(
+                "playbook proposal is {}",
+                proposal.status
+            )));
+        }
+        let now = now();
+        if approve {
+            let current_revision: i64 = conn
+                .query_row(
+                    "SELECT revision FROM repo_playbooks WHERE repo = ?1",
+                    params![proposal.repo],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if current_revision != proposal.base_revision {
+                return Err(StoreError::Conflict(format!(
+                    "proposal is stale: base revision {}, current {current_revision}",
+                    proposal.base_revision
+                )));
+            }
+            let revision = current_revision + 1;
+            conn.execute(
+                "INSERT INTO repo_playbooks
+                 (repo, body, revision, updated_by_kind, updated_by_id, updated_at)
+                 VALUES (?1, ?2, ?3, 'human', ?4, ?5)
+                 ON CONFLICT(repo) DO UPDATE SET
+                    body = excluded.body,
+                    revision = excluded.revision,
+                    updated_by_kind = excluded.updated_by_kind,
+                    updated_by_id = excluded.updated_by_id,
+                    updated_at = excluded.updated_at",
+                params![proposal.repo, proposal.body, revision, decided_by, now],
+            )?;
+            conn.execute(
+                "INSERT INTO repo_playbook_versions
+                 (id, repo, revision, body, author_kind, author_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'human', ?5, ?6)",
+                params![
+                    format!("pbv_{}", Uuid::new_v4().simple()),
+                    proposal.repo,
+                    revision,
+                    proposal.body,
+                    decided_by,
+                    now
+                ],
+            )?;
+            conn.execute(
+                "DELETE FROM repo_playbook_versions
+                 WHERE repo = ?1 AND id NOT IN (
+                     SELECT id FROM repo_playbook_versions
+                     WHERE repo = ?1 ORDER BY revision DESC LIMIT ?2
+                 )",
+                params![proposal.repo, PLAYBOOK_VERSIONS_KEPT],
+            )?;
+        }
+        let status = if approve { "approved" } else { "rejected" };
+        conn.execute(
+            "UPDATE repo_playbook_proposals
+             SET status = ?1, decided_at = ?2, decided_by = ?3, decision_note = ?4
+             WHERE id = ?5",
+            params![status, now, decided_by, decision_note, id],
+        )?;
+        conn.query_row(
+            "SELECT id, repo, body, base_revision, status, proposed_by_kind, proposed_by_id,
+                    created_at, decided_at, decided_by, decision_note
+             FROM repo_playbook_proposals WHERE id = ?1",
+            params![id],
+            map_repo_playbook_proposal,
+        )
+        .map_err(StoreError::from)
+    }
+
+    pub fn revert_repo_playbook(
+        &self,
+        repo: &str,
+        revision: i64,
+        decided_by: Option<&str>,
+    ) -> Result<RepoPlaybook> {
+        let body: String = {
+            let conn = self.lock()?;
+            conn.query_row(
+                "SELECT body FROM repo_playbook_versions WHERE repo = ?1 AND revision = ?2",
+                params![repo, revision],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("playbook revision {revision} for {repo}"))
+            })?
+        };
+        let current = self
+            .get_repo_playbook(repo)?
+            .map(|playbook| playbook.revision)
+            .unwrap_or(0);
+        self.write_repo_playbook(repo, &body, current, "human", decided_by)
+    }
+
     pub fn get_operator_session(&self, repo: &str) -> Result<Option<String>> {
         let conn = self.lock()?;
         conn.query_row(
@@ -1605,6 +2433,65 @@ fn map_changeset(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeSet> {
         diff_sha256: row.get(5)?,
         files: serde_json::from_str(&files_json).unwrap_or_default(),
         created_at: row.get(7)?,
+    })
+}
+
+fn map_repo_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoNote> {
+    let tags: String = row.get(5)?;
+    Ok(RepoNote {
+        id: row.get(0)?,
+        repo: row.get(1)?,
+        path: row.get(2)?,
+        title: row.get(3)?,
+        body: row.get(4)?,
+        tags: serde_json::from_str(&tags).unwrap_or_default(),
+        pinned: row.get::<_, i64>(6)? != 0,
+        author_kind: row.get(7)?,
+        author_task_id: row.get(8)?,
+        author_role: row.get(9)?,
+        revision: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        deleted_at: row.get(13)?,
+    })
+}
+
+fn map_repo_playbook(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoPlaybook> {
+    Ok(RepoPlaybook {
+        repo: row.get(0)?,
+        body: row.get(1)?,
+        revision: row.get(2)?,
+        updated_by_kind: row.get(3)?,
+        updated_by_id: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+fn map_repo_playbook_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoPlaybookVersion> {
+    Ok(RepoPlaybookVersion {
+        id: row.get(0)?,
+        repo: row.get(1)?,
+        revision: row.get(2)?,
+        body: row.get(3)?,
+        author_kind: row.get(4)?,
+        author_id: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
+fn map_repo_playbook_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoPlaybookProposal> {
+    Ok(RepoPlaybookProposal {
+        id: row.get(0)?,
+        repo: row.get(1)?,
+        body: row.get(2)?,
+        base_revision: row.get(3)?,
+        status: row.get(4)?,
+        proposed_by_kind: row.get(5)?,
+        proposed_by_id: row.get(6)?,
+        created_at: row.get(7)?,
+        decided_at: row.get(8)?,
+        decided_by: row.get(9)?,
+        decision_note: row.get(10)?,
     })
 }
 
@@ -1985,5 +2872,170 @@ mod tests {
         assert!(path.exists());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn note_paths_are_normalized_and_validated() {
+        assert_eq!(
+            normalize_note_path(" Build/Test Commands ").unwrap(),
+            "build/test-commands"
+        );
+        assert_eq!(
+            normalize_note_path("tasks/tsk_1/handoff").unwrap(),
+            "tasks/tsk_1/handoff"
+        );
+        assert!(normalize_note_path("").is_err());
+        assert!(normalize_note_path("/build").is_err());
+        assert!(normalize_note_path("build//test").is_err());
+        assert!(normalize_note_path("build/../test").is_err());
+        assert!(normalize_note_path("_playbook").is_err());
+        assert!(normalize_note_path("a/b/c/d/e").is_err());
+    }
+
+    #[test]
+    fn notes_support_folders_revisions_move_and_soft_delete() {
+        let store = Store::open_in_memory().unwrap();
+        let note = store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/repo",
+                path: "build/commands",
+                title: None,
+                body: "npm test",
+                tags: &["testing".into()],
+                author_kind: "agent",
+                author_task_id: Some("tsk_1"),
+                author_role: Some("implementer"),
+                expected_revision: None,
+                pinned: None,
+            })
+            .unwrap();
+        assert_eq!(note.path, "build/commands");
+        assert_eq!(note.title, "commands");
+        assert_eq!(note.revision, 1);
+        assert!(store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/repo",
+                path: "build/commands",
+                title: None,
+                body: "npm run test",
+                tags: &[],
+                author_kind: "agent",
+                author_task_id: Some("tsk_1"),
+                author_role: Some("implementer"),
+                expected_revision: None,
+                pinned: None,
+            })
+            .is_err());
+        let updated = store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/repo",
+                path: "build/commands",
+                title: Some("Build commands"),
+                body: "npm run test",
+                tags: &[],
+                author_kind: "agent",
+                author_task_id: Some("tsk_1"),
+                author_role: Some("implementer"),
+                expected_revision: Some(1),
+                pinned: None,
+            })
+            .unwrap();
+        assert_eq!(updated.revision, 2);
+        let other = store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/repo",
+                path: "decisions/audio",
+                title: None,
+                body: "WebAudio only",
+                tags: &[],
+                author_kind: "operator",
+                author_task_id: None,
+                author_role: Some("operator"),
+                expected_revision: None,
+                pinned: Some(true),
+            })
+            .unwrap();
+        assert!(other.pinned);
+        let listed = store.list_repo_notes("/repo", None, 50).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].path, "decisions/audio");
+        let build = store.list_repo_notes("/repo", Some("build"), 50).unwrap();
+        assert_eq!(build.len(), 1);
+        let moved = store
+            .move_repo_note(RepoNoteMove {
+                repo: "/repo",
+                from: "build/commands",
+                to: "build/test-commands",
+                expected_revision: 2,
+                author_kind: "agent",
+                author_task_id: Some("tsk_1"),
+                author_role: Some("implementer"),
+            })
+            .unwrap();
+        assert_eq!(moved.path, "build/test-commands");
+        assert_eq!(moved.revision, 3);
+        assert!(store
+            .delete_repo_note("/repo", "build/test-commands", Some(3))
+            .unwrap());
+        assert!(store
+            .get_repo_note("/repo", "build/test-commands")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .list_repo_notes("/other", None, 50)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn playbook_requires_approval_and_keeps_versions() {
+        let store = Store::open_in_memory().unwrap();
+        let proposal = store
+            .create_repo_playbook_proposal("/repo", "initial guidance", 0, Some("operator"))
+            .unwrap();
+        assert_eq!(proposal.status, "pending");
+        assert!(store.get_repo_playbook("/repo").unwrap().is_none());
+        let approved = store
+            .decide_repo_playbook_proposal(&proposal.id, true, Some("human"), None)
+            .unwrap();
+        assert_eq!(approved.status, "approved");
+        let playbook = store.get_repo_playbook("/repo").unwrap().unwrap();
+        assert_eq!(playbook.body, "initial guidance");
+        assert_eq!(playbook.revision, 1);
+        assert_eq!(
+            store
+                .list_repo_playbook_versions("/repo", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        assert!(store
+            .create_repo_playbook_proposal("/repo", "stale", 0, Some("operator"))
+            .is_err());
+
+        let second = store
+            .create_repo_playbook_proposal("/repo", "second", 1, Some("operator"))
+            .unwrap();
+        assert_eq!(second.status, "pending");
+        let direct = store
+            .write_repo_playbook("/repo", "direct edit", 1, "human", Some("human"))
+            .unwrap();
+        assert_eq!(direct.revision, 2);
+        assert!(store
+            .decide_repo_playbook_proposal(&second.id, true, Some("human"), None)
+            .is_err());
+        let reverted = store
+            .revert_repo_playbook("/repo", 1, Some("human"))
+            .unwrap();
+        assert_eq!(reverted.body, "initial guidance");
+        assert_eq!(reverted.revision, 3);
+        assert_eq!(
+            store
+                .list_repo_playbook_versions("/repo", 10)
+                .unwrap()
+                .len(),
+            3
+        );
     }
 }
