@@ -678,14 +678,14 @@ async function openRunDetails(run) {
   const requested = run.id;
   const generation = openLoadingModal(`Run ${short(requested, 18)}`);
   try {
-    const detail = await api(`/api/v1/runs/${encodeURIComponent(requested)}`);
+    const detail = await api(`/api/v1/runs/${encodeURIComponent(requested)}${repoQuery()}`);
     const info = detail.run || detail;
     if (!info || info.id !== requested) {
       throw new Error(`Run details returned ${info?.id || "no id"} for ${requested}`);
     }
     const tasks = Array.isArray(detail.tasks)
       ? detail.tasks
-      : await api(`/api/v1/runs/${encodeURIComponent(requested)}/tasks`);
+      : await api(`/api/v1/runs/${encodeURIComponent(requested)}/tasks${repoQuery()}`);
     if (runHasOpenIntegrator(tasks)) state.integrationClosed.add(requested);
     else state.integrationClosed.delete(requested);
     const row = (label, value) => h("div", { class: "detail-row" },
@@ -728,7 +728,7 @@ async function openRunDetails(run) {
 async function openTaskDetails(taskId) {
   const generation = openLoadingModal(`Task ${short(taskId, 18)}`);
   try {
-    const packet = await api(`/api/v1/tasks/${taskId}/packet`);
+    const packet = await api(`/api/v1/tasks/${taskId}/packet${repoQuery()}`);
     const task = packet.task || {};
     const changeset = packet.changeset || null;
     const evidence = packet.evidence || [];

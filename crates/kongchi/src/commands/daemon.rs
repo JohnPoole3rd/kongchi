@@ -3597,12 +3597,18 @@ fn head_text(value: &str, max: usize) -> String {
 /// unbalanced fence, so the caller closes it before adding the truncation
 /// marker.
 fn open_code_fence(text: &str) -> Option<String> {
-    let mut open: Option<(u8, usize)> = None;
+    let mut open: Option<(String, u8, usize)> = None;
     for line in text.split('\n') {
-        let trimmed = line.trim_start_matches(' ');
-        if line.len() - trimmed.len() > 3 {
-            continue;
+        // Fences can be nested in blockquotes or list items. Keep the
+        // container prefix so the synthetic closing marker lands in the same
+        // container as the opener.
+        let mut prefix_end = 0;
+        let bytes = line.as_bytes();
+        while prefix_end < bytes.len() && matches!(bytes[prefix_end], b' ' | b'\t' | b'>') {
+            prefix_end += 1;
         }
+        let prefix = &line[..prefix_end];
+        let trimmed = &line[prefix_end..];
         let bytes = trimmed.as_bytes();
         let Some(&ch) = bytes.first() else {
             continue;
@@ -3621,9 +3627,9 @@ fn open_code_fence(text: &str) -> Option<String> {
                 if ch == b'`' && bytes[count..].contains(&b'`') {
                     continue;
                 }
-                open = Some((ch, count));
+                open = Some((prefix.to_owned(), ch, count));
             }
-            Some((open_ch, open_len))
+            Some((_, open_ch, open_len))
                 if open_ch == ch && count >= open_len && trimmed[count..].trim().is_empty() =>
             {
                 open = None;
@@ -3631,7 +3637,7 @@ fn open_code_fence(text: &str) -> Option<String> {
             _ => {}
         }
     }
-    open.map(|(ch, count)| (ch as char).to_string().repeat(count))
+    open.map(|(prefix, ch, count)| format!("{prefix}{}", (ch as char).to_string().repeat(count)))
 }
 
 fn run_context_prompt(state: &AppState, repo: &str, run_id: &str, task_id: &str) -> String {
@@ -5693,6 +5699,13 @@ mod tests {
         let head = head_text(&body, 100);
         assert!(head.contains("~~~\n[truncated at"));
         assert_eq!(head.matches("~~~").count() % 2, 0);
+    }
+
+    #[test]
+    fn head_text_closes_a_fence_inside_a_blockquote() {
+        let body = format!("> ```\n> {}\n", "x".repeat(7000));
+        let head = head_text(&body, 100);
+        assert!(head.contains("> ```\n[truncated at"), "{head:?}");
     }
 
     #[test]

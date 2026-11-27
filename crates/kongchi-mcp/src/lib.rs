@@ -1707,6 +1707,21 @@ impl KongchiMcp {
                 None,
             ));
         }
+        let tasks = store
+            .list_tasks(&run.id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let integration_started = tasks
+            .iter()
+            .any(|task| task.role == "integrator" && task.state != "cancelled");
+        if run.state == "done" || run.state == "deleting" || integration_started {
+            return Err(McpError::invalid_params(
+                format!(
+                    "run {} is closed for new tasks: final integration has started",
+                    run.id
+                ),
+                None,
+            ));
+        }
         let role = args.role.unwrap_or_else(|| "implementer".into());
         if !matches!(
             role.as_str(),
