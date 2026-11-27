@@ -1332,20 +1332,33 @@ fn queue_integration_task(state: &AppState, run: &Run) -> Result<Task, ApiError>
     Ok(task)
 }
 
+/// Whether a multi-task run needs (or already has) its single integration pass.
+///
+/// The gate keys off the number of code tasks, not the merged count: a run
+/// created with two or more code tasks gets one integrator once every code
+/// task is resolved (`merged` or `cancelled`), even if only one merged. A run
+/// whose code tasks were all cancelled needs no integration pass, and a
+/// single-task run never gets one.
+fn integration_due(tasks: &[Task]) -> bool {
+    let code_tasks: Vec<&Task> = tasks.iter().filter(|task| is_code_task(task)).collect();
+    if code_tasks.len() < 2 {
+        return false;
+    }
+    if code_tasks
+        .iter()
+        .any(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
+    {
+        return false;
+    }
+    code_tasks.iter().any(|task| task.state == "merged")
+}
+
 fn integration_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
     if !state.config.scheduler.require_integration_for_landing {
         return Ok(());
     }
     let tasks = state.store.list_tasks(&run.id)?;
-    let merged = tasks
-        .iter()
-        .filter(|task| is_code_task(task) && task.state == "merged")
-        .count();
-    let pending = tasks
-        .iter()
-        .filter(|task| is_code_task(task))
-        .any(|task| !matches!(task.state.as_str(), "merged" | "cancelled"));
-    if merged < 2 || pending {
+    if !integration_due(&tasks) {
         return Ok(());
     }
     let had_integrator = tasks.iter().any(|task| task.role == "integrator");
@@ -1382,15 +1395,7 @@ fn ensure_integration_task(state: &AppState, run: &Run) -> Result<(), ApiError> 
     if tasks.iter().any(|task| task.role == "integrator") {
         return Ok(());
     }
-    let merged = tasks
-        .iter()
-        .filter(|task| is_code_task(task) && task.state == "merged")
-        .count();
-    let pending = tasks
-        .iter()
-        .filter(|task| is_code_task(task))
-        .any(|task| !matches!(task.state.as_str(), "merged" | "cancelled"));
-    if merged < 2 || pending {
+    if !integration_due(&tasks) {
         return Ok(());
     }
     queue_integration_task(state, run)?;
@@ -5115,6 +5120,119 @@ mod tests {
             .filter(|task| task.role == "integrator")
             .count();
         assert_eq!(count, 1);
+    }
+
+    fn code_task_with_state(state: &AppState, run: &Run, title: &str, task_state: &str) -> Task {
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: title.into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&task.id, task_state)
+            .unwrap()
+    }
+
+    fn integrators(state: &AppState, run_id: &str) -> Vec<Task> {
+        state
+            .store
+            .list_tasks(run_id)
+            .unwrap()
+            .into_iter()
+            .filter(|task| task.role == "integrator")
+            .collect()
+    }
+
+    #[test]
+    fn integration_gate_queues_one_integrator_for_one_merged_and_one_cancelled_slice() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("one merged, one cancelled", "/repo"))
+            .unwrap();
+        code_task_with_state(&state, &run, "completed slice", "merged");
+        code_task_with_state(&state, &run, "abandoned slice", "cancelled");
+
+        // Regression (round 2): the gate keyed off `merged >= 2`, so a run
+        // that resolved one slice by merging and one by cancelling landed with
+        // no integrator and silently skipped integration.
+        let error = integration_gate(&state, &run).unwrap_err();
+        assert!(
+            error.message.contains("integration task queued"),
+            "unexpected error: {}",
+            error.message
+        );
+        let queued = integrators(&state, &run.id);
+        assert_eq!(queued.len(), 1, "exactly one integrator");
+        assert_eq!(queued[0].state, "ready");
+
+        // Exactly-once: a retried landing reuses the queued integrator and
+        // blocks until it finishes instead of creating another one.
+        let error = integration_gate(&state, &run).unwrap_err();
+        assert!(
+            error.message.contains("finish it before landing"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert_eq!(integrators(&state, &run.id).len(), 1);
+
+        // Once the integrator merges, landing has no unfinished work left, so
+        // the run completes instead of stopping at `done` with a skipped slice.
+        let integrator = integrators(&state, &run.id).remove(0);
+        state
+            .store
+            .update_task_state(&integrator.id, "merged")
+            .unwrap();
+        assert!(integration_gate(&state, &run).is_ok());
+        let tasks = state.store.list_tasks(&run.id).unwrap();
+        assert!(unfinished_tasks(&tasks).is_empty());
+    }
+
+    #[test]
+    fn ensure_integration_task_queues_one_integrator_for_one_merged_and_one_cancelled_slice() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("scheduled integration", "/repo"))
+            .unwrap();
+        code_task_with_state(&state, &run, "completed slice", "merged");
+        code_task_with_state(&state, &run, "abandoned slice", "cancelled");
+
+        assert!(ensure_integration_task(&state, &run).is_ok());
+        assert_eq!(integrators(&state, &run.id).len(), 1);
+        assert!(ensure_integration_task(&state, &run).is_ok());
+        assert_eq!(integrators(&state, &run.id).len(), 1);
+    }
+
+    #[test]
+    fn integration_gates_skip_runs_with_nothing_to_integrate() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("all cancelled", "/repo"))
+            .unwrap();
+        code_task_with_state(&state, &run, "first slice", "cancelled");
+        code_task_with_state(&state, &run, "second slice", "cancelled");
+        assert!(ensure_integration_task(&state, &run).is_ok());
+        assert!(integration_gate(&state, &run).is_ok());
+        assert!(integrators(&state, &run.id).is_empty());
+
+        // A single-task run never gets an integrator either.
+        let single = state
+            .store
+            .create_run(NewRun::new("single task", "/repo"))
+            .unwrap();
+        code_task_with_state(&state, &single, "only slice", "merged");
+        assert!(ensure_integration_task(&state, &single).is_ok());
+        assert!(integration_gate(&state, &single).is_ok());
+        assert!(integrators(&state, &single.id).is_empty());
     }
 
     #[test]
