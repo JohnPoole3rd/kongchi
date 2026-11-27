@@ -316,7 +316,8 @@ small { font-size: 11px; }
 .note-detail-head { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
 .note-detail-head h3 { color: var(--orange-soft); font-size: 14px; }
 .note-meta { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin: 10px 0 12px; color: var(--muted); font-size: 11px; }
-.note-body { margin-top: 8px; }
+.note-body { margin-top: 0; }
+.note-detail .actions { margin-top: 12px; }
 .note-divider { border-top: 1px solid var(--line); margin: 10px 0 8px; }
 .proposal { border: 1px solid var(--line); background: var(--panel); padding: 8px; margin-top: 6px; }
 .proposal-head { display: flex; gap: 10px; justify-content: space-between; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; font-size: 12px; }
