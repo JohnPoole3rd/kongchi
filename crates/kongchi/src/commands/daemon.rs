@@ -783,17 +783,67 @@ async fn ensure_task_worktree(
     task: &Task,
     run: &Run,
 ) -> Result<Worktree, ApiError> {
-    if let Some(worktree) = state.store.get_worktree(&task.id)? {
-        return Ok(worktree);
-    }
-    let repo = Repo::discover(&run.repo)
-        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
-    let base = run
+    let existing = state.store.get_worktree(&task.id)?;
+    let repo = match Repo::discover(&run.repo) {
+        Ok(repo) => repo,
+        Err(error) => {
+            // Unit-test and recovery fixtures can bind a worktree record
+            // without a real git repository. Keep the existing worktree.
+            if let Some(worktree) = existing {
+                return Ok(worktree);
+            }
+            return Err(ApiError::internal(format!(
+                "opening repo {}: {error}",
+                run.repo
+            )));
+        }
+    };
+    let run_branch = format!("kongchi/run/{}", run.id);
+    // A task must start from the current integration branch, not the run's
+    // original base. Otherwise a task dispatched after earlier work merged
+    // gets a checkout of the old base and cannot see any merged modules.
+    let fallback = run
         .base_sha
         .clone()
         .unwrap_or_else(|| run.base_branch.clone());
+    let base = repo.branch_head(&run_branch).unwrap_or(fallback);
     let branch = format!("kongchi/{}/{}", run.id, task.id);
     let path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
+
+    if let Some(worktree) = existing {
+        if worktree.base_sha.as_deref() == Some(base.as_str()) {
+            return Ok(worktree);
+        }
+        let worktree_path = std::path::Path::new(&worktree.path);
+        let untouched = if worktree_path.exists() {
+            let head = repo.head_sha_in(worktree_path).ok();
+            let clean = repo
+                .status_porcelain(worktree_path)
+                .map(|status| status.trim().is_empty())
+                .unwrap_or(false);
+            let original = worktree.base_sha.clone().unwrap_or_default();
+            // Older records stored the base branch name (for example "main")
+            // instead of a commit SHA. Resolve it before deciding whether the
+            // worktree is untouched.
+            let original_head = if original.is_empty() {
+                None
+            } else {
+                repo.branch_head(&original)
+                    .ok()
+                    .or_else(|| Some(original.clone()))
+            };
+            original_head.as_deref() == head.as_deref() && clean
+        } else {
+            false
+        };
+        let has_changeset = state.store.get_changeset(&task.id)?.is_some();
+        if worktree_path.exists() && (has_changeset || !untouched) {
+            return Ok(worktree);
+        }
+        let _ = repo.remove_worktree(worktree_path, true);
+        let _ = repo.delete_branch(&worktree.branch);
+        let _ = state.store.remove_worktree_record(&task.id);
+    }
 
     repo.create_worktree(&branch, &path, &base)
         .map_err(|error| ApiError::internal(format!("creating worktree: {error}")))?;
@@ -3999,6 +4049,90 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("agents are running"));
+    }
+
+    #[tokio::test]
+    async fn task_worktrees_start_from_the_current_run_branch() {
+        let dir = std::env::temp_dir().join(format!("kongchi-base-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+
+        let state = AppState {
+            config: Arc::new(KongchiConfig::default()),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: Arc::new(Store::open_in_memory().unwrap()),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+        };
+        let run = state
+            .store
+            .create_run(NewRun::new("base test", dir.to_string_lossy()))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "dependent task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let integration = state
+            .paths
+            .worktrees_dir()
+            .join(&run.id)
+            .join("integration");
+        repo.create_worktree(&run_branch, &integration, "main")
+            .unwrap();
+        std::fs::write(integration.join("merged.txt"), "from earlier task\n").unwrap();
+        let run_head = repo.commit_all(&integration, "merged work", "").unwrap();
+
+        let task_branch = format!("kongchi/{}/{}", run.id, task.id);
+        let task_path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
+        repo.create_worktree(&task_branch, &task_path, "main")
+            .unwrap();
+        state
+            .store
+            .create_worktree_record(
+                &task.id,
+                &task_path.to_string_lossy(),
+                &task_branch,
+                Some("main"),
+            )
+            .unwrap();
+
+        let worktree = ensure_task_worktree(&state, &task, &run).await.unwrap();
+        assert_eq!(worktree.base_sha.as_deref(), Some(run_head.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&worktree.path).join("merged.txt"))
+                .unwrap(),
+            "from earlier task\n"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

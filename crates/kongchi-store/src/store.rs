@@ -1271,8 +1271,16 @@ impl Store {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO worktrees
-             (id, task_id, path, branch, base_sha, head_sha, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'active', ?6)",
+             (id, task_id, path, branch, base_sha, head_sha, state, created_at, removed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'active', ?6, NULL)
+             ON CONFLICT(task_id) DO UPDATE SET
+                path = excluded.path,
+                branch = excluded.branch,
+                base_sha = excluded.base_sha,
+                head_sha = NULL,
+                state = 'active',
+                created_at = excluded.created_at,
+                removed_at = NULL",
             params![id, task_id, path, branch, base_sha, now],
         )?;
         conn.execute(
