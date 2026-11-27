@@ -481,6 +481,7 @@ fn validate_repo(raw: &str) -> Result<PathBuf, ApiError> {
 }
 
 fn seed_repos(state: &AppState) -> Result<(), ApiError> {
+    let removed: HashSet<String> = state.store.removed_repos()?.into_iter().collect();
     let mut registered: HashSet<String> = state
         .store
         .list_repos()?
@@ -488,6 +489,9 @@ fn seed_repos(state: &AppState) -> Result<(), ApiError> {
         .map(|repo| repo.path)
         .collect();
     for run in state.store.list_runs()? {
+        if removed.contains(&run.repo) {
+            continue;
+        }
         if registered.insert(run.repo.clone()) {
             let name = Path::new(&run.repo)
                 .file_name()
@@ -501,9 +505,18 @@ fn seed_repos(state: &AppState) -> Result<(), ApiError> {
 }
 
 fn repo_stats(state: &AppState) -> Result<Vec<Value>, ApiError> {
-    let mut repos = state.store.list_repos()?;
+    let removed: HashSet<String> = state.store.removed_repos()?.into_iter().collect();
+    let mut repos: Vec<_> = state
+        .store
+        .list_repos()?
+        .into_iter()
+        .filter(|repo| !removed.contains(&repo.path))
+        .collect();
     let mut known: HashSet<String> = repos.iter().map(|repo| repo.path.clone()).collect();
     for run in state.store.list_runs()? {
+        if removed.contains(&run.repo) {
+            continue;
+        }
         if known.insert(run.repo.clone()) {
             repos.push(kongchi_store::RepoEntry {
                 path: run.repo.clone(),

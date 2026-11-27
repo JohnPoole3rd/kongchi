@@ -3738,6 +3738,50 @@ mod tests {
         assert_eq!(value["tasks"][0]["task"]["state"], "draft");
     }
 
+    #[tokio::test]
+    async fn removed_repo_stays_hidden_after_overview_seed() {
+        let state = test_state();
+        state
+            .store
+            .create_run(NewRun::new("hidden repo", "/repo"))
+            .unwrap();
+        let value = get_json(state.clone(), "/api/v1/ui/overview").await;
+        assert!(value["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|repo| repo["path"] == "/repo"));
+
+        let response = app(state.clone(), None)
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .header("host", "127.0.0.1:8787")
+                    .header("content-type", "application/json")
+                    .uri("/api/v1/ui/repos?path=%2Frepo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let value = get_json(state.clone(), "/api/v1/ui/overview").await;
+        assert!(!value["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|repo| repo["path"] == "/repo"));
+
+        state.store.add_repo("/repo", "repo").unwrap();
+        let value = get_json(state, "/api/v1/ui/overview").await;
+        assert!(value["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|repo| repo["path"] == "/repo"));
+    }
+
     #[test]
     fn landing_cleanup_removes_run_branches_and_worktrees() {
         let dir = std::env::temp_dir().join(format!("kongchi-cleanup-{}", Uuid::new_v4()));

@@ -296,14 +296,46 @@ function renderRepoTabs() {
     return;
   }
   for (const repo of state.repos) {
-    bar.append(h("button", {
-      class: `repo-tab${state.repo === repo.path ? " active" : ""}`,
-      type: "button",
-      text: repo.name,
-      title: repo.path,
-      onclick: () => selectRepo(repo.path),
-    }));
+    bar.append(h("div", { class: "repo-row" },
+      h("button", {
+        class: `repo-tab${state.repo === repo.path ? " active" : ""}`,
+        type: "button",
+        text: repo.name,
+        title: repo.path,
+        onclick: () => selectRepo(repo.path),
+      }),
+      h("button", {
+        class: "repo-remove",
+        type: "button",
+        text: "×",
+        title: `Remove ${repo.name} from the sidebar`,
+        "aria-label": `Remove ${repo.name} from the sidebar`,
+        onclick: (event) => {
+          event.stopPropagation();
+          removeRepo(repo);
+        },
+      }),
+    ));
   }
+}
+
+async function removeRepo(repo) {
+  if (!confirm(`Remove ${repo.name} from the sidebar?\n\nThe repository and its runs stay on disk. Add the path again to show it.`)) return;
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  state.actionBusy = true;
+  try {
+    await api(`/api/v1/ui/repos?path=${encodeURIComponent(repo.path)}`, { method: "DELETE" });
+    toast(`${repo.name} removed from the sidebar`);
+    if (state.repo === repo.path) state.repo = "";
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  await refresh({ silent: true });
 }
 
 function setRepoInUrl(path) {

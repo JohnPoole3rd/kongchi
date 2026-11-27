@@ -209,6 +209,11 @@ CREATE TABLE IF NOT EXISTS repos (
     added_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS removed_repos (
+    path TEXT PRIMARY KEY,
+    removed_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS operator_sessions (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -1350,6 +1355,10 @@ impl Store {
         };
         let conn = self.lock()?;
         conn.execute(
+            "DELETE FROM removed_repos WHERE path = ?1",
+            params![entry.path],
+        )?;
+        conn.execute(
             "INSERT INTO repos (path, name, added_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(path) DO UPDATE SET name = excluded.name",
             params![entry.path, entry.name, entry.added_at],
@@ -1359,8 +1368,23 @@ impl Store {
 
     pub fn remove_repo(&self, path: &str) -> Result<bool> {
         let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO removed_repos (path, removed_at) VALUES (?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET removed_at = excluded.removed_at",
+            params![path, now()],
+        )?;
         let changed = conn.execute("DELETE FROM repos WHERE path = ?1", params![path])?;
         Ok(changed > 0)
+    }
+
+    /// Paths hidden from the sidebar. Removing a repo keeps its runs and tasks
+    /// but must not let `seed_repos` add it back on the next refresh.
+    pub fn removed_repos(&self) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare("SELECT path FROM removed_repos")?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     pub fn get_operator_session(&self, repo: &str) -> Result<Option<String>> {

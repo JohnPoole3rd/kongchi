@@ -51,7 +51,10 @@ layer.
   selected; the first repository is selected automatically. Selecting a repo
   filters the inbox, runs, and overview, scopes the operator, and pre-selects
   that repo’s settings. The selection is kept in `?repo=` so a reload stays on
-  the same repository.
+  the same repository. Each row has a **×** control that removes it from the
+  sidebar; the repository and its runs stay on disk. Add the same path again
+  to bring it back. A removed repository stays hidden even though its runs
+  still exist.
 
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
 The header shows whether managed OpenCode is ready (it shows
