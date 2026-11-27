@@ -24,15 +24,16 @@ layer.
   branch, and its worktrees. Landed runs keep a **Clean up branches** action
   for retrying cleanup. Branches left by runs that no longer exist in the
   database are listed as orphan branches and can be removed from the same tab.
-- **Inbox** — plan-approval runs and changes requested, blocked,
+- **Inbox** — plan-approval runs and draft, changes requested, blocked,
   submitted/reviewing, and approved tasks. Each card shows the latest review,
   the change-set head and files, images attached by agents with
-  `task_attach_image`, and actions: retry, approve, approve + merge, merge,
-  cancel. Review notes render as Markdown. A merge conflict shows its
-  conflicted files on the card. While a conflict is being resolved the card
-  says so and hides approve/merge; if resolution fails it says manual
-  resolution is required, and the resolver task appears as a blocked task to
-  retry.
+  `task_attach_image`, and actions: queue a draft, retry, approve,
+  approve + merge, merge, cancel. A draft task blocks landing until it is
+  queued or cancelled, so it always appears here. Review notes render as
+  Markdown. A merge conflict shows its conflicted files on the card. While a
+  conflict is being resolved the card says so and hides approve/merge; if
+  resolution fails it says manual resolution is required, and the resolver
+  task appears as a blocked task to retry.
 - **Agents** — a live network graph of active agents and inter-agent message
   links, with a pulse when a new message is sent, plus recent sessions.
 - **Usage** — spend by repository, run counts, and broker request/error

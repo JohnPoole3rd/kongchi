@@ -65,7 +65,8 @@ cleanup if a worktree could not be removed.
 
 The console’s **Runs** tab shows each run’s target branch, landing readiness,
 and the exact tasks blocking landing. Approve and merge in the Inbox until the
-blocker list is empty, then land from Runs.
+blocker list is empty, then land from Runs. Draft tasks block landing and
+appear in the Inbox with **Queue task** and **Cancel** actions.
 
 Auto-land is not enabled. It would need a policy engine for risk/approval/
 red-team gates, rebase-and-reverify when the target branch moves, a rollback

@@ -541,7 +541,7 @@ async function renderInbox(seq) {
   if (unchanged("inbox", data)) return;
   const items = data.tasks || [];
   const decisions = data.runs || [];
-  const waiting = items.filter((item) => ["changes_requested", "blocked", "approved"].includes(item.task.state));
+  const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "approved"].includes(item.task.state));
   const groups = new Map();
   for (const item of items) {
     const key = item.repo || "unknown repo";
@@ -549,11 +549,12 @@ async function renderInbox(seq) {
     groups.get(key).push(item);
   }
   const priority = {
-    changes_requested: 0,
-    blocked: 1,
-    approved: 2,
-    submitted: 3,
-    reviewing: 4,
+    draft: 0,
+    changes_requested: 1,
+    blocked: 2,
+    approved: 3,
+    submitted: 4,
+    reviewing: 5,
   };
   const sortedGroups = [...groups.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
@@ -603,6 +604,7 @@ async function renderInbox(seq) {
 
 function nextStep(stateName) {
   return {
+    draft: "Not queued. Queue it to start, or cancel it so the run can land.",
     changes_requested: "The reviewer requested changes. Retry the implementer, or cancel the task.",
     blocked: "A decision is needed. Resolve the cause, then retry or cancel.",
     submitted: "Submitted. Verification and review run automatically.",
@@ -625,6 +627,7 @@ function taskCard(item) {
   const currentReview = reviewMatchesHead ? review : null;
   const approved = currentReview?.verdict === "approve";
   const verified = item.verification === "passed";
+  const canQueue = task.state === "draft";
   const canRetry = ["changes_requested", "blocked"].includes(task.state);
   const canApprove = !mergeConflict && Boolean(changeset) && verified && !approved && !reviewerActive && !["merged", "cancelled"].includes(task.state);
   const canMerge = !mergeConflict && Boolean(changeset) && (approved || task.state === "approved") && task.state !== "merged";
@@ -647,15 +650,19 @@ function taskCard(item) {
             ? { tone: "warn", title: "Changes requested", hint: "Retry the implementer or cancel." }
             : task.state === "blocked"
               ? { tone: "bad", title: "Task blocked", hint: "Resolve the cause, retry, or cancel." }
-              : task.state === "approved"
-                ? { tone: "good", title: "Approved", hint: state.autoMerge ? "Merging automatically." : "Ready to merge." }
-                : { tone: "info", title: task.state, hint: nextStep(task.state) };
+              : task.state === "draft"
+                ? { tone: "warn", title: "Draft task", hint: "Queue it to start, or cancel it so the run can land." }
+                : task.state === "approved"
+                  ? { tone: "good", title: "Approved", hint: state.autoMerge ? "Merging automatically." : "Ready to merge." }
+                  : { tone: "info", title: task.state, hint: nextStep(task.state) };
 
-  const primary = canRetry
-    ? button("Retry", (event) => taskAction(task.id, "retry", null, event.currentTarget), "btn orange", busy)
-    : canMerge
-      ? button("Merge", (event) => taskAction(task.id, "merge", null, event.currentTarget), "btn orange", busy)
-      : h("span", { class: "dim", text: status.hint });
+  const primary = canQueue
+    ? button("Queue task", (event) => taskAction(task.id, "queue", null, event.currentTarget), "btn orange", busy)
+    : canRetry
+      ? button("Retry", (event) => taskAction(task.id, "retry", null, event.currentTarget), "btn orange", busy)
+      : canMerge
+        ? button("Merge", (event) => taskAction(task.id, "merge", null, event.currentTarget), "btn orange", busy)
+        : h("span", { class: "dim", text: status.hint });
 
   const reviewBody = currentReview
     ? h("details", { class: "review" },
@@ -740,9 +747,9 @@ async function taskAction(taskId, action, head, buttonNode) {
     buttonNode.textContent = "Working…";
   }
   try {
-    if (action === "retry") {
+    if (action === "queue" || action === "retry") {
       await api(`/api/v1/tasks/${taskId}`, { method: "PATCH", body: JSON.stringify({ state: "ready" }) });
-      toast("Task queued for retry");
+      toast(action === "queue" ? "Task queued" : "Task queued for retry");
     } else if (action === "cancel") {
       await api(`/api/v1/tasks/${taskId}`, { method: "PATCH", body: JSON.stringify({ state: "cancelled" }) });
       toast("Task cancelled");

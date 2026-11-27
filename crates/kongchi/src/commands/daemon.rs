@@ -3712,6 +3712,32 @@ mod tests {
         assert!(item["landing"]["blockers"].as_array().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn inbox_includes_draft_tasks() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("draft inbox", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "not queued yet".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        assert_eq!(task.state, "draft");
+
+        let value = get_json(state, "/api/v1/ui/inbox").await;
+        assert_eq!(value["count"], 1);
+        assert_eq!(value["tasks"][0]["task"]["id"], task.id);
+        assert_eq!(value["tasks"][0]["task"]["state"], "draft");
+    }
+
     #[test]
     fn landing_cleanup_removes_run_branches_and_worktrees() {
         let dir = std::env::temp_dir().join(format!("kongchi-cleanup-{}", Uuid::new_v4()));
