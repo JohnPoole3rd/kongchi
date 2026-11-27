@@ -18,8 +18,12 @@ layer.
 - **Overview** — active agents, tasks needing attention, recent runs and
   tasks, spend, and broker activity. Plan approvals are available here.
 - **Runs** — every run for the selected repository with its target branch,
-  landing readiness, and blocking tasks. A run whose tasks are all merged or
-  cancelled has a **Land to main** button. Landing updates the target branch,
+  landing readiness, and blocking tasks. **New run** creates a run without the
+  CLI (goal, base branch, mode, risk, budget). Each open run has **Add task**
+  (title, role, risk, priority, budget, optional immediate queue), and task
+  cards expose **Details** with the change set, evidence, reviews, and agent
+  messages. A run whose tasks are all merged or cancelled has a **Land to main**
+  button. Landing updates the target branch,
   writes the landing record, then deletes the run’s task branches, its run
   branch, and its worktrees. Landed runs show **Clean up branches (N)** only
   while that run still has branches; after cleanup the action is replaced by
@@ -28,9 +32,10 @@ layer.
   refused while any of that run's agents are active. Branches left by runs
   that no longer exist in the database are listed as orphan branches and can
   be removed from the same tab.
-- **Notes** — the repository playbook plus shared agent notes. The playbook is
-  the only notes-derived content injected into agent prompts; operator
+- **Notes** — the repository playbook plus shared agent notes. Operator
   proposals appear here and require explicit human **Approve** or **Reject**.
+  Worker and reviewer prompts automatically receive `plans/<run-id>`,
+  `tasks/<task-id>/spec`, pinned note metadata, and the approved playbook.
   Shared notes use implicit folders in the note path (`build/commands`,
   `tasks/tsk_…/handoff`). Agents write non-pinned notes; the operator and human
   can pin, edit, move, and delete any note. Notes never enter the repository.

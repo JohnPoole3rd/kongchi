@@ -537,10 +537,14 @@ function renderRunCard(item) {
     h("span", { class: "label", text: label }),
     h("span", { text: value }),
   );
+  const addTaskButton = landed
+    ? null
+    : button("Add task", () => openAddTask(run), "btn small ghost", state.actionBusy);
   const children = [
     h("div", { class: "run-meta" },
       h("span", { class: `chip ${status.key}`, text: status.label }),
       h("span", { class: "mono dim", text: run.id }),
+      addTaskButton,
       deleteButton,
     ),
     h("div", { class: "run-stats" },
@@ -562,6 +566,142 @@ function renderRunCard(item) {
     ));
   }
   return section(run.goal, children, actions, short(run.id, 20));
+}
+
+async function openNewRun() {
+  if (!state.repo) {
+    toast("Select a repository first", true);
+    return;
+  }
+  let settings = { base_branch: "main" };
+  try {
+    const data = await api(`/api/v1/ui/repos/settings?path=${encodeURIComponent(state.repo)}`);
+    settings = data.settings || settings;
+  } catch (_error) {
+    /* use defaults */
+  }
+  openModal("New run", [
+    h("div", { class: "field" },
+      h("label", { text: "Repository" }),
+      h("div", { class: "mono dim", text: state.repo }),
+    ),
+    fieldText("run-goal", "Goal (one short sentence)", ""),
+    fieldText("run-base", "Base branch", settings.base_branch || "main"),
+    fieldSelect("run-mode", "Mode", "auto", [["auto", "automatic"], ["plan_approval", "plan approval"]]),
+    fieldSelect("run-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
+    fieldText("run-budget", "Budget (USD)", "2", "number"),
+  ], async () => {
+    const run = await api("/api/v1/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        repo: state.repo,
+        goal: val("run-goal").trim(),
+        base_branch: val("run-base").trim() || "main",
+        mode: val("run-mode"),
+        risk: val("run-risk"),
+        budget_usd: Number(val("run-budget")) || 0,
+      }),
+    });
+    toast(`Run created: ${short(run.id, 18)}`);
+    state.renderedTab = "";
+    await refresh({ silent: true });
+  });
+}
+
+function openAddTask(run) {
+  openModal(`Add task to ${short(run.id, 18)}`, [
+    fieldText("task-title", "Title (short directive, file scope, acceptance)", ""),
+    fieldSelect("task-role", "Role", "implementer", [["implementer", "implementer"], ["architect", "architect"], ["integrator", "integrator"]]),
+    fieldSelect("task-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
+    fieldText("task-priority", "Priority (higher first)", "50", "number"),
+    fieldText("task-budget", "Budget (USD)", "0.25", "number"),
+    fieldText("task-queue", "Queue immediately", true, "checkbox"),
+  ], async () => {
+    const task = await api(`/api/v1/runs/${run.id}/tasks`, {
+      method: "POST",
+      body: JSON.stringify({
+        title: val("task-title").trim(),
+        role: val("task-role"),
+        risk: val("task-risk"),
+        priority: Number(val("task-priority")) || 50,
+        budget_usd: Number(val("task-budget")) || 0,
+      }),
+    });
+    if ($("task-queue")?.checked) {
+      await api(`/api/v1/tasks/${task.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ state: "ready" }),
+      });
+    }
+    toast($("task-queue")?.checked ? "Task queued" : "Task created as draft");
+    await refresh({ silent: true });
+  });
+}
+
+async function openTaskDetails(taskId) {
+  try {
+    const [packet, changeset, evidence, reviews] = await Promise.all([
+      api(`/api/v1/tasks/${taskId}/packet`),
+      api(`/api/v1/tasks/${taskId}/changeset`).catch(() => null),
+      api(`/api/v1/tasks/${taskId}/evidence`).catch(() => []),
+      api(`/api/v1/tasks/${taskId}/reviews`).catch(() => []),
+    ]);
+    const task = packet.task || {};
+    const row = (label, value) => h("div", { class: "detail-row" },
+      h("span", { class: "label", text: label }),
+      h("span", { text: value ?? "—" }),
+    );
+    const nodes = [
+      h("div", { class: "detail-block" },
+        row("Task", task.id),
+        row("Title", task.title),
+        row("Role", task.role),
+        row("State", task.state),
+        row("Spend", `${fmtUSD(task.spent_usd)} / ${fmtUSD(task.budget_usd)}`),
+      ),
+    ];
+    if (changeset) {
+      nodes.push(h("div", { class: "detail-section" },
+        h("strong", { text: "Change set" }),
+        row("Head", changeset.head_sha),
+        row("Summary", changeset.summary),
+        row("Files", (changeset.files || []).join(", ")),
+      ));
+    }
+    if (evidence.length) {
+      nodes.push(h("div", { class: "detail-section" },
+        h("strong", { text: `Evidence (${evidence.length})` }),
+        ...evidence.map((item) => h("details", { class: "review" },
+          h("summary", { text: `${item.name} — exit ${item.exit_code ?? "—"}` }),
+          h("pre", { class: "detail-pre", text: item.output || "(no output)" }),
+        )),
+      ));
+    }
+    if (reviews.length) {
+      nodes.push(h("div", { class: "detail-section" },
+        h("strong", { text: `Reviews (${reviews.length})` }),
+        ...reviews.map((review) => h("details", { class: "review" },
+          h("summary", { text: `${review.verdict} · ${fmtTime(review.created_at)}` }),
+          h("div", { class: "review-note markdown" }, renderMarkdown(review.notes || "(no notes)")),
+          (review.findings || []).length
+            ? h("pre", { class: "detail-pre", text: JSON.stringify(review.findings, null, 2) })
+            : null,
+        )),
+      ));
+    }
+    if ((packet.messages || []).length) {
+      nodes.push(h("div", { class: "detail-section" },
+        h("strong", { text: `Messages (${packet.messages.length})` }),
+        ...packet.messages.map((message) => h("div", { class: "detail-row" },
+          h("span", { class: "label", text: message.kind }),
+          h("span", { text: message.body }),
+        )),
+      ));
+    }
+    openInfoModal(`Task ${short(taskId, 18)}`, nodes);
+  } catch (error) {
+    toast(error.message, true);
+  }
 }
 
 async function renderRuns(seq) {
@@ -591,7 +731,12 @@ async function renderRuns(seq) {
       short(orphans.join(", "), 80),
     ));
   }
-  view.replaceChildren(...children);
+  view.replaceChildren(
+    h("div", { class: "view-toolbar" },
+      button("New run", openNewRun, "btn orange", state.actionBusy || !state.repo),
+    ),
+    ...children,
+  );
 }
 
 async function cleanupOrphans() {
@@ -1325,6 +1470,7 @@ function taskCard(item) {
         : null,
       h("div", { class: "actions" },
         primary,
+        button("Details", () => openTaskDetails(task.id), "btn small ghost"),
         canRetryReview ? button("Retry review", (event) => taskAction(task.id, "retry-review", null, event.currentTarget), "btn small", busy) : null,
         manualOverride,
         canCancel ? button("Cancel", (event) => taskAction(task.id, "cancel", null, event.currentTarget), "btn small danger", busy) : null,
@@ -1932,6 +2078,7 @@ function generalPanel(settings) {
           fieldText("scheduler-auto-review", "Automatic review", scheduler.auto_review, "checkbox"),
           fieldText("scheduler-auto-merge", "Automatic merge into run branch", scheduler.auto_merge, "checkbox"),
           fieldText("scheduler-redteam", "Require red-team before landing", scheduler.require_redteam_for_landing, "checkbox"),
+          fieldText("scheduler-integration", "Require final integration before landing", scheduler.require_integration_for_landing, "checkbox"),
         ]),
       ),
       h("div", { class: "form-actions" },
@@ -2097,6 +2244,7 @@ function repoSettingsPanel(repoSettings) {
     ));
   }
   const current = repoSettings.settings || {};
+  const checks = Array.isArray(current.checks) ? current.checks : [];
   return section(`Repository settings · ${state.repos.find((repo) => repo.path === state.repo)?.name || state.repo}`, h("div", {},
     h("div", { class: "form-grid one" },
       fieldText("repo-base", "Base branch", current.base_branch),
@@ -2104,6 +2252,12 @@ function repoSettingsPanel(repoSettings) {
       fieldText("repo-paths", "Writable paths (one per line)", toLines(current.paths), "textarea"),
       fieldText("repo-deny", "Denied paths (one per line)", toLines(current.deny_paths), "textarea"),
     ),
+    checks.length === 0
+      ? h("div", { class: "task-status warn" },
+        h("strong", { text: "No checks configured" }),
+        h("span", { text: "Verification will pass without running anything. Add at least one check command." }),
+      )
+      : null,
     h("div", { class: "form-actions" },
       button("Save repository settings", saveRepoSettings, "btn orange"),
       button("Remove repository", removeRepo, "btn small danger"),
@@ -2136,6 +2290,20 @@ function fieldText(id, label, value, type = "text") {
   return h("div", { class: "field" },
     h("label", { for: id, text: label }),
     h("input", { id, type, value: value ?? "", min: type === "number" ? "0" : undefined, step: type === "number" ? "1" : undefined }),
+  );
+}
+
+function fieldSelect(id, label, value, options) {
+  return h("div", { class: "field" },
+    h("label", { for: id, text: label }),
+    h("select", { id },
+      ...options.map(([optionValue, optionLabel]) =>
+        h("option", {
+          value: optionValue,
+          selected: String(value ?? "") === optionValue,
+          text: optionLabel,
+        })),
+    ),
   );
 }
 
@@ -2235,6 +2403,7 @@ async function saveGeneralSettings() {
       auto_review: checked("scheduler-auto-review"),
       auto_merge: checked("scheduler-auto-merge"),
       require_redteam_for_landing: checked("scheduler-redteam"),
+      require_integration_for_landing: checked("scheduler-integration"),
     },
   }, "General settings saved. Parallel agent limit applies immediately; other scheduler changes apply on restart.");
 }
@@ -2499,6 +2668,22 @@ function openModal(title, fields, onSubmit, after = null) {
   };
   $("modal").showModal();
   if (after) after(form);
+}
+
+function openInfoModal(title, nodes) {
+  const form = $("modal-form");
+  form.replaceChildren(
+    h("h2", { text: title }),
+    h("div", { class: "form-grid one" }, ...nodes),
+    h("div", { class: "form-actions" },
+      h("button", { class: "btn ghost", value: "cancel", text: "Close" }),
+    ),
+  );
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    $("modal").close();
+  };
+  $("modal").showModal();
 }
 
 /* -------------------------------------------------------------------- chat */

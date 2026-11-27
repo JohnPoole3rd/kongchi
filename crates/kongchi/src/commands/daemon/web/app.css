@@ -428,6 +428,24 @@ tr:hover td { background: #111315; }
   overflow: auto;
 }
 .files { color: var(--dim); font-size: 11px; }
+.view-toolbar { display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 12px; }
+.detail-block, .detail-section { display: flex; flex-direction: column; gap: 6px; }
+.detail-section { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 4px; }
+.detail-row { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 10px; font-size: 12px; }
+.detail-row .label { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; padding-top: 2px; }
+.detail-row span:last-child { overflow-wrap: anywhere; }
+.detail-pre {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  background: #0b0c0d;
+  border-left: 2px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow: auto;
+}
 
 /* playbook proposal diff */
 .playbook-diff {

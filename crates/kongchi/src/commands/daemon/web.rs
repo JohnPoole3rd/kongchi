@@ -385,6 +385,8 @@ async fn overview(
             "max_concurrent": state.max_concurrent.load(std::sync::atomic::Ordering::Relaxed),
             "auto_review": state.config.scheduler.auto_review,
             "auto_merge": state.config.scheduler.auto_merge,
+            "require_redteam_for_landing": state.config.scheduler.require_redteam_for_landing,
+            "require_integration_for_landing": state.config.scheduler.require_integration_for_landing,
         },
         "host": super::host_settings(&state).map(|(server, _)| server),
         "opencode": opencode_status(&state),
@@ -1577,6 +1579,7 @@ struct SchedulerSettings {
     auto_review: Option<bool>,
     auto_merge: Option<bool>,
     require_redteam_for_landing: Option<bool>,
+    require_integration_for_landing: Option<bool>,
     max_worktree_bytes: Option<u64>,
     worktree_check_secs: Option<u64>,
 }
@@ -1643,6 +1646,9 @@ async fn put_settings(
         }
         if let Some(value) = scheduler.require_redteam_for_landing {
             config.scheduler.require_redteam_for_landing = value;
+        }
+        if let Some(value) = scheduler.require_integration_for_landing {
+            config.scheduler.require_integration_for_landing = value;
         }
         if let Some(value) = scheduler.max_worktree_bytes {
             config.scheduler.max_worktree_bytes = value;
