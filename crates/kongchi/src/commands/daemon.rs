@@ -1861,12 +1861,9 @@ async fn dispatch_inner(
     };
     workspaces.insert(session_id.clone(), workspace).await;
 
-    let prompt = options.prompt.unwrap_or_else(|| {
-        format!(
-            "You are implementing Kongchi task {}: {} for run {}.\nRun goal: {}\n\nRead the run plan at plans/{} and any task notes first. Use the Kongchi MCP file tools for all reads and edits. Do not use native OpenCode tools. Work only inside the task workspace. Wire new code into the product: import the module, register its route/key/button/navigation entry point, initialize any data it needs, and add or update checks. When finished, write a short handoff note at tasks/{}/handoff and reply with a concise summary (at most 50 lines) of the change and anything the reviewer should check.",
-            task.id, task.title, run.id, run.goal, run.id, task.id
-        )
-    });
+    let prompt = options
+        .prompt
+        .unwrap_or_else(|| implementer_prompt(&task, &run));
     let snapshot = format!(
         "\n\nWorktree snapshot: run branch kongchi/run/{} · base {} · HEAD {} · captured {}. Re-probe before trusting any file list; if files this task expects are missing, report that instead of writing against a guessed layout.",
         run.id,
@@ -3009,17 +3006,20 @@ fn role_dispatch(task: &Task, run: &Run, config: &KongchiConfig) -> RoleDispatch
     }
 }
 
+// Role system prompts in host.rs own the shared directives. Keep these
+// per-dispatch prompts task-specific so each new session does not repeat them.
+fn implementer_prompt(task: &Task, run: &Run) -> String {
+    format!(
+        "You are implementing Kongchi task {}: {} for run {}.\nRun goal: {}\n\nFollow your system instructions. Finish with a concise summary (at most 50 lines) of the change and anything the reviewer should check.",
+        task.id, task.title, run.id, run.goal
+    )
+}
+
 fn architect_prompt(task: &Task, run: &Run) -> String {
     format!(
         "You are Kongchi's architect for run {}. Task {}: {}.\nRun goal: {}\n\n\
-         You are read-only: do not edit repository files and do not run shell commands. \
          Read the playbook and the current plan note plans/{}. If it does not exist, create \
-         it with note_write; on update pass expected_revision. Keep the plan compact and \
-         testable: goal, files/owners, exact interfaces and ids (function signatures, item \
-         ids, event topics), user-facing entry points (buttons, keys, routes, navigation), \
-         data initialization (resource nodes, spawns), task split with dependencies, and \
-         acceptance checks. Do not commit code or write design markdown into the repo. Send \
-         the operator a structured handoff with the proposed task list.",
+         it with note_write; on update pass expected_revision. Follow your system instructions.",
         run.id, task.id, task.title, run.goal, run.id
     )
 }
@@ -3034,20 +3034,28 @@ fn integrator_prompt(task: &Task, run: &Run) -> String {
          reachable entry point (button, key, route, navigation); missing initialization; and \
          checks that were never run. Fix only the wiring and missing glue; do not redesign \
          systems or invent features. Run the repository's full checks and all selftests. \
-         Write what you verified and changed to note tasks/{}/handoff, then submit. If a real \
-         feature is missing, message the operator with a concrete follow-up instead of \
-         inventing it.",
-        run.id, task.id, task.title, run.goal, run.id, task.id
+         Record what you verified and changed in your handoff note. If a real feature is \
+         missing, message the operator with a concrete follow-up instead of inventing it.",
+        run.id, task.id, task.title, run.goal, run.id
     )
 }
 
 fn redteam_prompt(task: &Task) -> String {
     format!(
-        "Kongchi red-team task {}: {}. Follow your system instructions exactly. Use \
-         kongchi_shell_run for commands and write the full report to /work/REDTEAM.md with \
-         kongchi_file_write. Do not edit product code. Reply with a short summary of \
-         vectors, escapes, and residual risks.",
+        "Kongchi red-team task {}: {}. Follow your system instructions exactly; write the \
+         full report to /work/REDTEAM.md and reply with the short summary they require.",
         task.id, task.title
+    )
+}
+
+fn reviewer_prompt(task: &Task, run: &Run, head_sha: &str, files: &str, diff: &str) -> String {
+    format!(
+        "Review the change below.\n\nRun goal: {}\nTask (acceptance): {}\nHead SHA: {}\nFiles: {}\n\nDiff (may be truncated):\n```diff\n{}\n```\n\nUse verdict \"block\" only for security issues, data loss, or host escape; use \"request_changes\" for correctness, performance, scope, or integration problems. Reply with exactly one JSON object and nothing else, with no prose and no markdown fence, in this shape:\n{{\"verdict\":\"approve|request_changes|block\",\"confidence\":0.0,\"notes\":\"...\",\"findings\":[{{\"severity\":\"blocker|major|minor|nit\",\"file\":\"...\",\"line\":0,\"title\":\"...\",\"detail\":\"...\",\"suggestion\":\"...\"}}]}}",
+        run.goal,
+        task.title,
+        head_sha,
+        files,
+        diff
     )
 }
 
@@ -3085,8 +3093,8 @@ fn review_feedback(state: &AppState, task: &Task) -> Option<String> {
 
 fn implementer_retry_prompt(task: &Task, run: &Run, feedback: Option<&str>) -> String {
     let base = format!(
-        "You are implementing Kongchi task {}: {} for run {}.\nRun goal: {}\n\nThe worktree already contains your previous attempt. Read plans/{} and the task notes. Use the Kongchi MCP file tools for all reads and edits. Work only inside the task workspace. Fix the cause, keep the change scoped, and make sure the feature has a reachable entry point.",
-        task.id, task.title, run.id, run.goal, run.id
+        "You are implementing Kongchi task {}: {} for run {}.\nRun goal: {}\n\nThe worktree already contains your previous attempt. Fix the cause, keep the change scoped, and make sure the feature has a reachable entry point.",
+        task.id, task.title, run.id, run.goal
     );
     match feedback {
         Some(feedback) => format!(
@@ -3545,14 +3553,8 @@ async fn dispatch_review(
         .store
         .create_agent_session(&task.id, "kongchi-reviewer", &session_id, Some(server))?;
 
-    let prompt = format!(
-        "You are Kongchi's reviewer. Review this change blind: do not assume the author's reasoning is correct.\n\nRun goal: {}\nTask (acceptance): {}\nHead SHA: {}\nFiles: {}\n\nDiff (may be truncated):\n```diff\n{}\n```\n\nUse file_read, file_list, glob, and grep to inspect the full files when the diff is truncated or a claim needs verification. Do not edit files and do not run shell. Judge integration as well as correctness: new modules imported, user-facing entry points reachable (button/key/route/nav), data initialized (nodes/spawns), and checks present. Do not reject solely because the prompt diff is incomplete. Use verdict \"block\" only for security issues, data loss, or host escape; use \"request_changes\" for correctness, performance, scope, or integration problems. Reply with exactly one JSON object and nothing else, with no prose and no markdown fence, in this shape:\n{{\"verdict\":\"approve|request_changes|block\",\"confidence\":0.0,\"notes\":\"...\",\"findings\":[{{\"severity\":\"blocker|major|minor|nit\",\"file\":\"...\",\"line\":0,\"title\":\"...\",\"detail\":\"...\",\"suggestion\":\"...\"}}]}}",
-        run.goal,
-        task.title,
-        changeset.head_sha,
-        changeset.files.join(", "),
-        diff
-    );
+    let files = changeset.files.join(", ");
+    let prompt = reviewer_prompt(task, &run, &changeset.head_sha, &files, &diff);
     let prompt = format!(
         "{prompt}{}{}{}\n\nReply now with the JSON object only.",
         repo_context_prompt(state, &run.repo, true),
@@ -5740,6 +5742,73 @@ mod tests {
         let prompt = dispatch.prompt.expect("integrator prompt");
         assert!(prompt.contains("assembled product"));
         assert!(prompt.contains("entry point"));
+    }
+
+    #[test]
+    fn prompt_templates_do_not_repeat_system_directives() {
+        let run = sample_run("auto", None);
+        let task = Task {
+            id: "tsk_prompt".into(),
+            run_id: run.id.clone(),
+            title: "trim prompt".into(),
+            role: "implementer".into(),
+            risk: "low".into(),
+            state: "ready".into(),
+            priority: 10,
+            budget_usd: 1.0,
+            spent_usd: 0.0,
+            created_at: "now".into(),
+            updated_at: "now".into(),
+        };
+
+        let implementer = implementer_prompt(&task, &run);
+        assert!(implementer.contains(&task.id));
+        assert!(implementer.contains(&run.goal));
+        assert!(!implementer.contains("Wire new code"));
+        assert!(!implementer.contains("Use the Kongchi MCP file tools"));
+        assert!(!implementer.contains("plans/"));
+
+        let architect = architect_prompt(&task, &run);
+        assert!(architect.contains("plans/"));
+        assert!(!architect.contains("Keep the plan compact"));
+        assert!(!architect.contains("You are read-only"));
+
+        let integrator = integrator_prompt(&task, &run);
+        assert!(integrator.contains("assembled product"));
+        assert!(integrator.contains("entry point"));
+        assert!(!integrator.contains("Write what you verified and changed to note tasks/"));
+
+        let retry = implementer_retry_prompt(&task, &run, Some("fix the limiter"));
+        assert!(retry.contains("fix the limiter"));
+        assert!(!retry.contains("Use the Kongchi MCP file tools"));
+        assert!(!retry.contains("Read plans/"));
+
+        let review = reviewer_prompt(&task, &run, "head", "src/lib.rs", "diff");
+        assert!(review.contains("Run goal"));
+        assert!(review.contains("src/lib.rs"));
+        assert!(!review.contains("Do not edit files"));
+        assert!(!review.contains("Use file_read"));
+
+        let redteam = redteam_prompt(&task);
+        assert!(redteam.contains("/work/REDTEAM.md"));
+        assert!(redteam.contains(&task.id));
+
+        assert!(
+            implementer.split_whitespace().count() < 60,
+            "implementer prompt grew: {implementer}"
+        );
+        assert!(
+            architect.split_whitespace().count() < 70,
+            "architect prompt grew: {architect}"
+        );
+        assert!(
+            integrator.split_whitespace().count() < 150,
+            "integrator prompt grew: {integrator}"
+        );
+        assert!(
+            review.split_whitespace().count() < 170,
+            "reviewer prompt grew: {review}"
+        );
     }
 
     #[test]

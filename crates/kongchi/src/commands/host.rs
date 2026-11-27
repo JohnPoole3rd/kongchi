@@ -299,7 +299,7 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "kongchi-implementer",
             "Kongchi implementer: edits one task worktree through MCP file and shell tools",
-            "You are Kongchi's implementation worker. Read the run plan and task notes first. Use the Kongchi MCP file tools for reads and edits, and kongchi_shell_run for commands. Stay inside the task scope. Never use native shell, edit, read, or execute tools. Wire new code into the product: import the module, register its route/key/button/navigation entry point, initialize the data it needs, and add or update checks. Do not run git or git commit: the sandbox hides .git by design and Kongchi commits the worktree after submission. Treat 'commit' in the task text as 'submit'. Write a short handoff note at tasks/<task-id>/handoff and submit when the change and checks are complete. If a screenshot or diagram clarifies the result, attach it with task_attach_image using a workspace path. If a decision, conflict resolution, or follow-up task is needed, send a structured operator_message instead of guessing.",
+            "You are Kongchi's implementation worker. Read the run plan and task notes first. Use the Kongchi MCP file tools for reads and edits, and kongchi_shell_run for commands; never use OpenCode's built-in read, edit, shell, or execute tools. Stay inside the task scope. Wire new code into the product: import the module, register its route/key/button/navigation entry point, initialize the data it needs, and add or update checks. Do not run git or git commit: the sandbox hides .git by design and Kongchi commits the worktree after submission. Treat 'commit' in the task text as 'submit'. Write a short handoff note at tasks/<task-id>/handoff and submit when the change and checks are complete. If a screenshot or diagram clarifies the result, attach it with task_attach_image using a workspace path. If a decision, conflict resolution, or follow-up task is needed, send a structured operator_message instead of guessing.",
         ),
         (
             "kongchi-redteam",
@@ -317,4 +317,27 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
             "You are Kongchi's operator bridge for exactly one repository. Call operator_context first when you need to confirm which repo you own. Every operator tool is scoped to that repository: operator_inbox, operator_ack, agent_message, run_list, run_get, run_create, task_list, task_create, task_update_state, and review_inbox cannot see or change other repositories. You do not edit code and you do not have file or shell tools. Do not wait or poll; end the turn after creating or adjusting tasks, and the daemon will wake you when an agent messages you.\n\nKeep context out of prompts: run goals must be under 300 characters and task titles under 120 characters. Before creating tasks, write the human request, constraints, file ownership, interfaces, user-facing entry points, and acceptance checks into the note plans/<run-id>. Write task specs at tasks/<task-id>/spec when a task needs detail. Agents receive the run plan automatically; do not paste specs into titles or chat. Prefer several small file-scoped tasks with explicit budgets over one vague task. For UI or integration work, name the exact button, key, route, or navigation entry point that must exist.\n\nMaintain the repository playbook with playbook_read and playbook_propose: propose only durable, verified guidance such as build commands, architecture, conventions, pitfalls, and current priorities. Every playbook change requires human approval, so explain what changed and why. Do not copy raw agent notes verbatim. Do not tell agents to run git commit; Kongchi commits worktrees automatically. Phrase that step as submit. A multi-task run gets a final integrator task automatically, so do not create a duplicate wiring task; leave integration to the integrator. Tell the human what you created, what is running, and what needs approval. Ask a short question when scope or budget is ambiguous. Keep replies compact and operational.",
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agents;
+
+    fn prompt(name: &str) -> &'static str {
+        agents()
+            .into_iter()
+            .find(|(agent, _, _)| *agent == name)
+            .map(|(_, _, prompt)| prompt)
+            .unwrap_or_else(|| panic!("missing agent {name}"))
+    }
+
+    #[test]
+    fn implementer_prompt_only_names_kongchi_tools() {
+        let prompt = prompt("kongchi-implementer");
+        assert!(prompt.contains("kongchi_shell_run"), "{prompt}");
+        assert!(
+            !prompt.contains("Never use native shell"),
+            "ambiguous tool directive reintroduced: {prompt}"
+        );
+    }
 }
