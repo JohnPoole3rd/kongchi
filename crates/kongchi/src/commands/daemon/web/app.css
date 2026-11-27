@@ -265,13 +265,13 @@ small { font-size: 11px; }
   display: grid;
   grid-template-columns: 300px minmax(0, 1fr);
   gap: 14px;
-  align-items: start;
+  align-items: stretch;
 }
 .note-tree {
   border: 1px solid var(--line);
   background: var(--panel-2);
   padding: 8px;
-  max-height: 70vh;
+  max-height: 60vh;
   overflow: auto;
   display: flex;
   flex-direction: column;
@@ -309,16 +309,16 @@ small { font-size: 11px; }
   border: 1px solid var(--line);
   background: var(--panel-2);
   padding: 14px;
-  min-height: 260px;
+  min-height: 0;
   overflow-x: auto;
 }
-.note-detail.empty { display: flex; flex-direction: column; justify-content: center; }
+.note-detail.empty { display: flex; flex-direction: column; justify-content: center; min-height: 140px; }
 .note-detail-head { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
 .note-detail-head h3 { color: var(--orange-soft); font-size: 14px; }
 .note-meta { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin: 10px 0 12px; color: var(--muted); font-size: 11px; }
-.note-body { margin-top: 10px; }
-.note-divider { border-top: 1px solid var(--line); margin: 14px 0 10px; }
-.proposal { border: 1px solid var(--line); background: var(--panel); padding: 10px; margin-top: 8px; }
+.note-body { margin-top: 8px; }
+.note-divider { border-top: 1px solid var(--line); margin: 10px 0 8px; }
+.proposal { border: 1px solid var(--line); background: var(--panel); padding: 8px; margin-top: 6px; }
 .proposal-head { display: flex; gap: 10px; justify-content: space-between; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; font-size: 12px; }
 .proposal-row { display: flex; gap: 10px; align-items: center; padding: 5px 0; border-top: 1px solid var(--line); font-size: 12px; }
 .proposal-row .btn { margin-left: auto; }
