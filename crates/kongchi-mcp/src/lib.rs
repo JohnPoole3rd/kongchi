@@ -295,6 +295,14 @@ impl KongchiMcp {
             .get(SESSION_META_KEY)
             .and_then(|value| value.as_str());
         if let Some(session_id) = session_id {
+            if let Some(store) = &self.store {
+                if store.is_operator_session(session_id).unwrap_or(false) {
+                    return Err(McpError::invalid_params(
+                        "file and shell tools are not available to the operator bridge",
+                        None,
+                    ));
+                }
+            }
             if let Some(workspace) = self.workspaces.get(session_id).await {
                 return Ok(workspace);
             }

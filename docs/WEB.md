@@ -46,7 +46,9 @@ layer.
   session list is paged at 20 sessions per page.
 - **Usage** — spend by repository, run counts, and broker request/error
   counts. Kongchi records model spend in USD; token counts are not stored.
-- **Operator** — the repo-scoped operator chat.
+- **Operator** — the repo-scoped operator chat. The operator plans and
+  delegates but has no file or shell tools; it ends its turn after acting and
+  is woken when an agent messages it.
 - **Settings** — sub-tabs for **General**, **Models**, **Providers**,
   **Broker clients**, **Repository**, and **Advanced**. General covers the
   managed OpenCode restart, automation toggles, parallel agent sessions, and a
