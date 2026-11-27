@@ -141,6 +141,21 @@ impl Repo {
         self.run_in(worktree, &["diff", "--name-status", base])
     }
 
+    /// Files with unmerged conflict entries in a worktree.
+    pub fn conflicted_files(&self, worktree: &Path) -> Result<Vec<String>> {
+        let status = self.status_porcelain(worktree)?;
+        Ok(status
+            .lines()
+            .filter_map(|line| {
+                let code = line.get(0..2)?;
+                if !matches!(code, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU") {
+                    return None;
+                }
+                line.get(3..).map(str::to_owned)
+            })
+            .collect())
+    }
+
     pub fn diff(&self, worktree: &Path, base: &str) -> Result<String> {
         self.run_in(worktree, &["diff", base])
     }

@@ -7,9 +7,9 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence, NewAgentMessage,
-    NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask, OperatorMessage, RepoEntry,
-    Review, Run, Task, Worktree,
+    AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence, MergeConflict,
+    NewAgentMessage, NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask, OperatorMessage,
+    RepoEntry, Review, Run, Task, Worktree,
 };
 
 const SCHEMA: &str = r#"
@@ -152,6 +152,22 @@ CREATE TABLE IF NOT EXISTS operator_messages (
 
 CREATE INDEX IF NOT EXISTS operator_messages_repo_idx
     ON operator_messages(repo, read_at, created_at);
+
+CREATE TABLE IF NOT EXISTS merge_conflicts (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    resolution_task_id TEXT,
+    run_head TEXT NOT NULL,
+    task_head TEXT NOT NULL,
+    files TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS merge_conflicts_task_idx
+    ON merge_conflicts(task_id, status);
 
 CREATE TABLE IF NOT EXISTS broker_leases (
     id TEXT PRIMARY KEY,
@@ -816,6 +832,106 @@ impl Store {
         Ok(changed > 0)
     }
 
+    pub fn create_merge_conflict(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        run_head: &str,
+        task_head: &str,
+        files: &[String],
+    ) -> Result<MergeConflict> {
+        let id = format!("mcf_{}", Uuid::new_v4().simple());
+        let now = now();
+        let files = serde_json::to_string(files)?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO merge_conflicts
+             (id, run_id, task_id, resolution_task_id, run_head, task_head, files, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, 'resolving', ?7, ?7)",
+            params![id, run_id, task_id, run_head, task_head, files, now],
+        )?;
+        drop(conn);
+        self.get_merge_conflict(&id)?
+            .ok_or_else(|| StoreError::NotFound(format!("merge conflict {id}")))
+    }
+
+    pub fn get_merge_conflict(&self, id: &str) -> Result<Option<MergeConflict>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, run_id, task_id, resolution_task_id, run_head, task_head,
+                    files, status, created_at, updated_at
+             FROM merge_conflicts WHERE id = ?1",
+            params![id],
+            map_merge_conflict,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn active_merge_conflict_for_task(&self, task_id: &str) -> Result<Option<MergeConflict>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, run_id, task_id, resolution_task_id, run_head, task_head,
+                    files, status, created_at, updated_at
+             FROM merge_conflicts
+             WHERE task_id = ?1 AND status IN ('resolving', 'manual')
+             ORDER BY created_at DESC LIMIT 1",
+            params![task_id],
+            map_merge_conflict,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn merge_conflict_for_resolution(
+        &self,
+        resolution_task_id: &str,
+    ) -> Result<Option<MergeConflict>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, run_id, task_id, resolution_task_id, run_head, task_head,
+                    files, status, created_at, updated_at
+             FROM merge_conflicts
+             WHERE resolution_task_id = ?1 AND status IN ('resolving', 'manual')
+             ORDER BY created_at DESC LIMIT 1",
+            params![resolution_task_id],
+            map_merge_conflict,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_resolving_merge_conflicts(&self) -> Result<Vec<MergeConflict>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, run_id, task_id, resolution_task_id, run_head, task_head,
+                    files, status, created_at, updated_at
+             FROM merge_conflicts WHERE status IN ('resolving', 'manual')
+             ORDER BY created_at ASC",
+        )?;
+        let rows = statement.query_map([], map_merge_conflict)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn set_merge_conflict_resolution(&self, id: &str, resolution_task_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE merge_conflicts SET resolution_task_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![resolution_task_id, now(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_merge_conflict_status(&self, id: &str, status: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE merge_conflicts SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now(), id],
+        )?;
+        Ok(())
+    }
+
     pub fn create_broker_lease(
         &self,
         host: &str,
@@ -1347,6 +1463,22 @@ fn map_broker_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerRequest
         status: row.get(4)?,
         latency_ms: row.get(5)?,
         created_at: row.get(6)?,
+    })
+}
+
+fn map_merge_conflict(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeConflict> {
+    let files: String = row.get(6)?;
+    Ok(MergeConflict {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        task_id: row.get(2)?,
+        resolution_task_id: row.get(3)?,
+        run_head: row.get(4)?,
+        task_head: row.get(5)?,
+        files: serde_json::from_str(&files).unwrap_or_default(),
+        status: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 

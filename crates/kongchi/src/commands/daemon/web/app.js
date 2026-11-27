@@ -499,17 +499,22 @@ function taskCard(item) {
   const changeset = item.changeset;
   const attachments = item.attachments || [];
   const reviewerActive = Boolean(item.reviewer_active);
+  const mergeConflict = item.merge_conflict;
   const reviewMatchesHead = Boolean(review && changeset && review.head_sha === changeset.head_sha);
   const currentReview = reviewMatchesHead ? review : null;
   const approved = currentReview?.verdict === "approve";
   const verified = item.verification === "passed";
   const canRetry = ["changes_requested", "blocked"].includes(task.state);
-  const canApprove = Boolean(changeset) && verified && !approved && !reviewerActive && !["merged", "cancelled"].includes(task.state);
-  const canMerge = Boolean(changeset) && (approved || task.state === "approved") && task.state !== "merged";
+  const canApprove = !mergeConflict && Boolean(changeset) && verified && !approved && !reviewerActive && !["merged", "cancelled"].includes(task.state);
+  const canMerge = !mergeConflict && Boolean(changeset) && (approved || task.state === "approved") && task.state !== "merged";
   const canCancel = !["merged", "cancelled"].includes(task.state);
   const busy = state.actionBusy;
 
-  const status = reviewerActive && task.state === "reviewing"
+  const status = mergeConflict
+    ? mergeConflict.status === "manual"
+      ? { tone: "bad", title: "Merge conflict — manual resolution required", hint: "The resolver failed or was cancelled." }
+      : { tone: "warn", title: "Merge conflict — resolver is working", hint: "No action needed." }
+    : reviewerActive && task.state === "reviewing"
     ? { tone: "info", title: "Reviewer is reviewing the current change", hint: "No action needed." }
     : task.state === "submitted" && item.verification === "pending"
       ? { tone: "info", title: "Verification is running", hint: "No action needed." }
@@ -576,6 +581,10 @@ function taskCard(item) {
         h("span", { text: status.hint }),
       ),
       reviewBody,
+      mergeConflict
+        ? h("div", { class: "files", title: (mergeConflict.files || []).join("\n") },
+          `conflict files: ${(mergeConflict.files || []).join(", ")}`)
+        : null,
       changeset
         ? h("div", { class: "files", title: (changeset.files || []).join("\n") },
           `head ${short(changeset.head_sha, 10)} · ${short((changeset.files || []).join(", "), 120)}`)

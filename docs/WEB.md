@@ -21,7 +21,11 @@ layer.
   submitted/reviewing, and approved tasks. Each card shows the latest review,
   the change-set head and files, images attached by agents with
   `task_attach_image`, and actions: retry, approve, approve + merge, merge,
-  cancel. Review notes render as Markdown.
+  cancel. Review notes render as Markdown. A merge conflict shows its
+  conflicted files on the card. While a conflict is being resolved the card
+  says so and hides approve/merge; if resolution fails it says manual
+  resolution is required, and the resolver task appears as a blocked task to
+  retry.
 - **Agents** — a live network graph of active agents and inter-agent message
   links, with a pulse when a new message is sent, plus recent sessions.
 - **Usage** — spend by repository, run counts, and broker request/error

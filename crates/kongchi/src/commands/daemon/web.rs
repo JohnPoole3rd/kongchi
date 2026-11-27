@@ -548,6 +548,7 @@ fn task_items(
         let changeset = state.store.get_changeset(&task.id)?;
         let latest_review = state.store.list_reviews(&task.id)?.into_iter().last();
         let reviewer_active = state.store.has_active_agent(&task.id, "kongchi-reviewer")?;
+        let merge_conflict = state.store.active_merge_conflict_for_task(&task.id)?;
         let evidence = state.store.list_evidence(&task.id)?;
         let verification = verification_label(
             &evidence,
@@ -569,6 +570,7 @@ fn task_items(
             "changeset": changeset,
             "latest_review": latest_review,
             "reviewer_active": reviewer_active,
+            "merge_conflict": merge_conflict,
             "verification": verification,
             "attachments": attachments,
         }));

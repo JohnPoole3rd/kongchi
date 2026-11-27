@@ -1009,6 +1009,76 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
     }
 }
 
+fn create_conflict_resolution(
+    state: &AppState,
+    run: &Run,
+    task: &Task,
+    run_head: &str,
+    task_head: &str,
+    task_branch: &str,
+) -> Result<kongchi_store::MergeConflict, ApiError> {
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let run_branch = format!("kongchi/run/{}", run.id);
+    let token = Uuid::new_v4().simple().to_string();
+    let branch = format!("kongchi/{}/resolve_{token}", run.id);
+    let path = state
+        .paths
+        .worktrees_dir()
+        .join(&run.id)
+        .join(format!("resolve_{token}"));
+    repo.ensure_worktree(&branch, &path, run_head)
+        .map_err(|error| ApiError::internal(format!("creating conflict worktree: {error}")))?;
+    let merge_result = repo.merge_no_ff(
+        &path,
+        task_branch,
+        &format!("Merge task {} for conflict resolution", task.id),
+    );
+    let conflicted = repo
+        .conflicted_files(&path)
+        .map_err(|error| ApiError::internal(format!("reading conflict files: {error}")))?;
+    if conflicted.is_empty() {
+        let _ = repo.merge_abort(&path);
+        let _ = repo.remove_worktree(&path, true);
+        return Err(ApiError::internal(match merge_result {
+            Ok(_) => "merge no longer conflicts; no resolver needed".to_owned(),
+            Err(error) => format!("preparing conflict worktree: {error}"),
+        }));
+    }
+    let resolution = state.store.create_task(NewTask {
+        run_id: run.id.clone(),
+        title: format!(
+            "Resolve the merge conflict between task {} and {}.\n\nThe worktree already contains conflict markers from merging {} into {}. Conflict files: {}. Combine both changes correctly, remove every conflict marker, run the repository tests, and submit. Do not run git or commit; Kongchi handles commits. Original task: {}",
+            task.id,
+            run_branch,
+            task_branch,
+            run_branch,
+            conflicted.join(", "),
+            truncate_text(&task.title, 300),
+        ),
+        role: "conflict".into(),
+        risk: "medium".into(),
+        priority: 90,
+        budget_usd: 1.0,
+    })?;
+    state.store.create_worktree_record(
+        &resolution.id,
+        &path.to_string_lossy(),
+        &branch,
+        Some(run_head),
+    )?;
+    let mut conflict =
+        state
+            .store
+            .create_merge_conflict(&run.id, &task.id, run_head, task_head, &conflicted)?;
+    state
+        .store
+        .set_merge_conflict_resolution(&conflict.id, &resolution.id)?;
+    conflict.resolution_task_id = Some(resolution.id.clone());
+    state.store.update_task_state(&resolution.id, "ready")?;
+    Ok(conflict)
+}
+
 #[derive(Clone)]
 struct McpSessionState {
     workspaces: McpWorkspaces,
@@ -1884,12 +1954,44 @@ impl Drop for VerifyGuard {
     }
 }
 
+fn reconcile_merge_conflicts(state: &AppState) -> Result<(), ApiError> {
+    for conflict in state.store.list_resolving_merge_conflicts()? {
+        let Some(resolution_id) = &conflict.resolution_task_id else {
+            continue;
+        };
+        let Some(resolution) = state.store.get_task(resolution_id)? else {
+            let _ = state
+                .store
+                .set_merge_conflict_status(&conflict.id, "manual");
+            let _ = state.store.update_task_state(&conflict.task_id, "blocked");
+            continue;
+        };
+        match resolution.state.as_str() {
+            "blocked" | "cancelled" => {
+                let _ = state
+                    .store
+                    .set_merge_conflict_status(&conflict.id, "manual");
+                let _ = state.store.update_task_state(&conflict.task_id, "blocked");
+            }
+            "merged" => {
+                let _ = state.store.update_task_state(&conflict.task_id, "merged");
+                let _ = state
+                    .store
+                    .set_merge_conflict_status(&conflict.id, "resolved");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
     let host = host_settings(state);
     let max = state
         .max_concurrent
         .load(std::sync::atomic::Ordering::Relaxed)
         .max(1);
+    reconcile_merge_conflicts(state)?;
     let active = state.store.count_active_agents()?;
     let mut slots = max.saturating_sub(active);
     if slots == 0 {
@@ -2016,8 +2118,29 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
 
         if state.config.scheduler.auto_merge {
             for task in state.store.list_tasks_by_state(&run.id, "approved")? {
+                if state
+                    .store
+                    .active_merge_conflict_for_task(&task.id)?
+                    .is_some()
+                {
+                    continue;
+                }
                 match merge_task_inner(state, &task).await {
                     Ok(result) => {
+                        if let Some(conflict) =
+                            state.store.merge_conflict_for_resolution(&task.id)?
+                        {
+                            let _ = state.store.update_task_state(&conflict.task_id, "merged");
+                            let _ = state
+                                .store
+                                .set_merge_conflict_status(&conflict.id, "resolved");
+                            tracing::info!(
+                                conflict = %conflict.id,
+                                original = %conflict.task_id,
+                                resolution = %task.id,
+                                "conflict resolution merged"
+                            );
+                        }
                         tracing::info!(
                             task = %task.id,
                             run = %run.id,
@@ -2032,7 +2155,64 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                             "scheduler auto-merge failed"
                         );
                         if error.message.contains("merge conflict") {
-                            let _ = state.store.update_task_state(&task.id, "blocked");
+                            if task.role == "conflict" {
+                                // One automatic resolution attempt: a resolver that
+                                // conflicts again becomes a manual decision instead of
+                                // spawning another resolver.
+                                if let Some(conflict) =
+                                    state.store.merge_conflict_for_resolution(&task.id)?
+                                {
+                                    let _ = state
+                                        .store
+                                        .set_merge_conflict_status(&conflict.id, "manual");
+                                    let _ =
+                                        state.store.update_task_state(&conflict.task_id, "blocked");
+                                }
+                                let _ = state.store.update_task_state(&task.id, "blocked");
+                                continue;
+                            }
+                            if state
+                                .store
+                                .active_merge_conflict_for_task(&task.id)?
+                                .is_some()
+                            {
+                                continue;
+                            }
+                            let worktree = state.store.get_worktree(&task.id)?;
+                            let repo = Repo::discover(&run.repo);
+                            if let (Some(worktree), Ok(repo)) = (worktree, repo) {
+                                let run_branch = format!("kongchi/run/{}", run.id);
+                                let run_head = repo.branch_head(&run_branch).unwrap_or_default();
+                                let task_head =
+                                    repo.branch_head(&worktree.branch).unwrap_or_default();
+                                match create_conflict_resolution(
+                                    state,
+                                    &run,
+                                    &task,
+                                    &run_head,
+                                    &task_head,
+                                    &worktree.branch,
+                                ) {
+                                    Ok(conflict) => {
+                                        tracing::info!(
+                                            task = %task.id,
+                                            conflict = %conflict.id,
+                                            resolution = ?conflict.resolution_task_id,
+                                            "created conflict resolution task"
+                                        );
+                                    }
+                                    Err(create_error) => {
+                                        tracing::warn!(
+                                            task = %task.id,
+                                            error = %create_error.message,
+                                            "could not create conflict resolution task"
+                                        );
+                                        let _ = state.store.update_task_state(&task.id, "blocked");
+                                    }
+                                }
+                            } else {
+                                let _ = state.store.update_task_state(&task.id, "blocked");
+                            }
                         }
                     }
                 }
@@ -3131,6 +3311,187 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(value["status"], "ok");
         assert_eq!(value["name"], "kongchi");
+    }
+
+    #[test]
+    fn conflict_resolution_creates_a_resolver_worktree() {
+        let dir = std::env::temp_dir().join(format!("kongchi-conflict-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("conflict.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+        let base = repo.head_sha().unwrap();
+
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            runtime_dir: dir.join("run"),
+        };
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let run = store
+            .create_run(NewRun::new("conflict run", dir.to_string_lossy()))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "original work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree("task-branch", &task_wt, &base)
+            .unwrap();
+        std::fs::write(task_wt.join("conflict.txt"), "task\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let run_wt = dir.join("run-wt");
+        repo.create_worktree(&run_branch, &run_wt, &base).unwrap();
+        std::fs::write(run_wt.join("conflict.txt"), "run\n").unwrap();
+        let run_head = repo
+            .commit_all(&run_wt, "run change", "Kongchi-Run: test")
+            .unwrap();
+
+        let state = AppState {
+            config: Arc::new(KongchiConfig::default()),
+            paths,
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+        };
+        let conflict =
+            create_conflict_resolution(&state, &run, &task, &run_head, &task_head, "task-branch")
+                .expect("create conflict resolution");
+        let resolution_id = conflict.resolution_task_id.expect("resolution task");
+        let resolution = store.get_task(&resolution_id).unwrap().unwrap();
+        assert_eq!(resolution.state, "ready");
+        assert_eq!(resolution.role, "conflict");
+        assert!(conflict.files.contains(&"conflict.txt".to_string()));
+        let worktree = store.get_worktree(&resolution_id).unwrap().unwrap();
+        let contents =
+            std::fs::read_to_string(std::path::Path::new(&worktree.path).join("conflict.txt"))
+                .unwrap();
+        assert!(contents.contains("<<<<<<<"));
+        assert!(store
+            .active_merge_conflict_for_task(&task.id)
+            .unwrap()
+            .is_some());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn conflict_reconciliation_handles_resolver_outcomes() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let run = store
+            .create_run(NewRun::new("reconcile run", "/tmp/reconcile"))
+            .unwrap();
+        let original = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "original work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let resolution = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "resolve conflict".into(),
+                role: "conflict".into(),
+                risk: "medium".into(),
+                priority: 90,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let conflict = store
+            .create_merge_conflict(
+                &run.id,
+                &original.id,
+                "run-head",
+                "task-head",
+                &["README.md".to_string()],
+            )
+            .unwrap();
+        store
+            .set_merge_conflict_resolution(&conflict.id, &resolution.id)
+            .unwrap();
+        store.update_task_state(&original.id, "approved").unwrap();
+
+        let dir = std::env::temp_dir().join(format!("kongchi-reconcile-{}", Uuid::new_v4()));
+        let state = AppState {
+            config: Arc::new(KongchiConfig::default()),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+        };
+
+        store.update_task_state(&resolution.id, "blocked").unwrap();
+        reconcile_merge_conflicts(&state).unwrap();
+        assert_eq!(
+            store
+                .get_merge_conflict(&conflict.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "manual"
+        );
+        assert_eq!(
+            store.get_task(&original.id).unwrap().unwrap().state,
+            "blocked"
+        );
+
+        // Retrying the resolver and merging it closes the conflict and the
+        // original task together.
+        store.update_task_state(&resolution.id, "ready").unwrap();
+        store.update_task_state(&resolution.id, "merged").unwrap();
+        reconcile_merge_conflicts(&state).unwrap();
+        assert_eq!(
+            store
+                .get_merge_conflict(&conflict.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "resolved"
+        );
+        assert_eq!(
+            store.get_task(&original.id).unwrap().unwrap().state,
+            "merged"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

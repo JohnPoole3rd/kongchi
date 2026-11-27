@@ -285,6 +285,20 @@ pub struct ChangeSet {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeConflict {
+    pub id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub resolution_task_id: Option<String>,
+    pub run_head: String,
+    pub task_head: String,
+    pub files: Vec<String>,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Worktree {
     pub id: String,
     pub task_id: String,

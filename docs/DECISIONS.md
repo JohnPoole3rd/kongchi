@@ -9,6 +9,7 @@ Status of the product and architecture decisions discussed for Kongchi.
 | 1 | **NixOS-only sandbox** | The launcher keeps the `/nix/store` system view and rejects non-NixOS hosts. The generic-rootfs item is deferred, not abandoned; see `docs/FUTURE.md`. |
 | 2 | **Local credential broker inside Kongchi is mandatory** | The broker is part of Kongchi, not a separate service. It always runs with the daemon and is a provider API proxy; hosts cannot reach a model provider any other way. The only exception is the developer-only `--auth-from-default` fallback. See below. |
 | 3 | **Auto-merge into the run branch, manual land** | Approved tasks are merged into the run branch by the scheduler. Landing the run branch onto the target branch stays an explicit human/operator action, and is refused while any task is not `merged` or `cancelled`. |
+| 3a | **Merge conflicts become resolver tasks** | A conflict is treated as a separate repair step, not a failed task. Kongchi persists the conflict, creates a worktree that already contains the conflict markers, and dispatches a `conflict` task. The original task stays approved. See below. |
 | 4 | **Budget is a hard block** | A task or run that exceeds its budget is stopped and marked blocked. No automatic override. |
 | 5 | **Red-team cadence** | Reviewing agents can request a red-team run when they see fit; landing also requires a completed red-team task by default, queuing one if missing. |
 | 6 | **Denylist is the seccomp default** | The denylist remains the chosen default. The allowlist stays opt-in/experimental and is not on the path to becoming the default without a new decision. |
@@ -58,6 +59,39 @@ explicit `POST /runs/{id}/land` or `kongchi land`.
 Auto-land is not enabled. It would need a policy engine for risk/approval/
 red-team gates, rebase-and-reverify when the target branch moves, a rollback
 plan, and an audit trail of who/what approved the landing.
+
+### 3a. Merge conflicts (confirmed)
+
+A merge conflict is a repair step, not an implementation failure. Kongchi does
+not rerun the original implementer: the approved commits are already valid and
+a retry would usually reproduce the same conflict.
+
+When `merge_task_inner` fails with a conflict:
+
+1. The half-finished merge in the integration worktree is aborted. The run
+   branch is unchanged.
+2. Kongchi records a `merge_conflicts` row with the run head, the task head,
+   and the conflicted files.
+3. It creates a dedicated worktree and branch from the current run head, merges
+   the approved task branch into it, and leaves the conflict markers in place.
+4. It creates a task with role `conflict` and only that task is dispatched. The
+   task text lists the conflicted files, says to combine both sides and remove
+   every marker, and repeats that agents must not run git or commit. The
+   original task remains `approved`.
+5. The resolver edits files like any other task. Kongchi commits its worktree,
+   reviews/verifies it through the normal path, and merges the resolver branch
+   into the run branch.
+6. When that merge succeeds, the original task becomes `merged` and the
+   conflict becomes `resolved`.
+
+If the resolver is blocked or cancelled, the conflict becomes `manual` and the
+original task becomes `blocked`. Retrying the resolver task from the inbox is
+the manual recovery path; the same conflict worktree and markers are reused.
+While a conflict is active or manual, the original task is skipped by
+auto-merge and its inbox card offers no approve/merge action.
+
+A resolver that conflicts again does not spawn another resolver: the conflict
+becomes `manual` immediately, so automatic resolution is limited to one attempt.
 
 ### 8. Controller verification (confirmed)
 
