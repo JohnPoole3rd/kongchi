@@ -528,6 +528,24 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
 
 .settings-group { border: 1px solid var(--line); background: var(--panel); }
 .settings-stack { display: flex; flex-direction: column; gap: 12px; }
+.settings-action-row {
+  display: grid;
+  grid-template-columns: 92px auto 1fr;
+  align-items: center;
+  gap: 12px;
+}
+.settings-action-name {
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.settings-action-note { color: var(--dim); font-size: 10px; }
+.settings-action-note.below { padding-left: 104px; }
+@media (max-width: 700px) {
+  .settings-action-row { grid-template-columns: 1fr; gap: 5px; }
+  .settings-action-note.below { padding-left: 0; }
+}
 .settings-group-head {
   padding: 8px 12px;
   border-bottom: 1px solid var(--line);
@@ -593,8 +611,8 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
   overflow-wrap: anywhere;
   margin-bottom: 8px;
 }
-.setup { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
-.setup summary { cursor: pointer; color: var(--orange-soft); font-size: 12px; }
+.setup { margin: 14px 0 18px; border-top: 1px solid var(--line); padding: 12px 0 4px; }
+.setup summary { cursor: pointer; color: var(--orange-soft); font-size: 12px; padding: 4px 0; }
 .setup summary:hover { color: var(--text); }
 .setup[open] summary { margin-bottom: 8px; }
 .setup .label { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 6px; }

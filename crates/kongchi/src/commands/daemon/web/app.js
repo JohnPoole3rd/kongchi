@@ -1708,31 +1708,28 @@ function generalPanel(settings) {
   const opencode = settings.opencode || {};
   return section("General",
     h("div", {},
-      h("div", { class: "grid cols-2" },
-        h("div", { class: "settings-stack" },
-          settingsSection("OpenCode", [
-            h("div", { class: "actions" },
-              button("Restart OpenCode", restartOpencode, "btn small", state.actionBusy || !opencode.managed),
-            ),
-            opencode.stale
-              ? h("p", { class: "hint", text: "Provider or client changes are waiting for a restart." })
-              : null,
-            opencode.last_error
-              ? h("p", { class: "hint", text: `Last OpenCode error: ${opencode.last_error}` })
-              : null,
-            h("p", { class: "hint", text: "Kongchi starts and supervises this process." }),
-          ]),
-          settingsSection("Daemon", [
-            h("div", { class: "actions" },
-              button("Restart Kongchi", restartKongchi, "btn small danger", state.actionBusy || (state.overview?.counts?.active_agents ?? 0) > 0),
-            ),
-            h("p", { class: "hint", text: "Active agents and operator turns block restart." }),
-          ]),
-        ),
+      h("div", { class: "settings-stack" },
+        settingsSection("Runtime", [
+          h("div", { class: "settings-action-row" },
+            h("span", { class: "settings-action-name", text: "OpenCode" }),
+            button("Restart OpenCode", restartOpencode, "btn small", state.actionBusy || !opencode.managed),
+            h("span", { class: "settings-action-note", text: "Kongchi starts and supervises this process." }),
+          ),
+          opencode.stale
+            ? h("div", { class: "settings-action-note below", text: "Provider or client changes are waiting for a restart." })
+            : null,
+          opencode.last_error
+            ? h("div", { class: "settings-action-note below", text: `Last OpenCode error: ${opencode.last_error}` })
+            : null,
+          h("div", { class: "settings-action-row" },
+            h("span", { class: "settings-action-name", text: "Kongchi" }),
+            button("Restart Kongchi", restartKongchi, "btn small danger", state.actionBusy || (state.overview?.counts?.active_agents ?? 0) > 0),
+            h("span", { class: "settings-action-note", text: "Active agents and operator turns block restart." }),
+          ),
+        ]),
         settingsSection("Automation", [
           fieldText("scheduler-enabled", "Scheduler active", scheduler.enabled, "checkbox"),
           fieldText("scheduler-max", "Parallel agents", scheduler.max_concurrent, "number"),
-          h("p", { class: "hint", text: "Maximum agents working at once. Applies immediately." }),
           fieldText("scheduler-auto-review", "Automatic review", scheduler.auto_review, "checkbox"),
           fieldText("scheduler-auto-merge", "Automatic merge into run branch", scheduler.auto_merge, "checkbox"),
           fieldText("scheduler-redteam", "Require red-team before landing", scheduler.require_redteam_for_landing, "checkbox"),
