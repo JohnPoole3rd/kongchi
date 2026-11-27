@@ -41,7 +41,9 @@ layer.
   approve + merge, merge, cancel. A draft task blocks landing until it is
   queued or cancelled, so it always appears here. Pending operator playbook
   changes appear as cards with the proposed Markdown and **Approve playbook**
-  / **Reject** actions. Review notes render as Markdown. A merge conflict shows its conflicted files on the card. While a
+  / **Reject** actions. Blocked tasks with a change set also offer **Retry
+  review**, which requeues the existing change set without rerunning the
+  implementer. Review notes render as Markdown. A merge conflict shows its conflicted files on the card. While a
   conflict is being resolved the card says so and hides approve/merge; if
   resolution fails it says manual resolution is required, and the resolver
   task appears as a blocked task to retry.

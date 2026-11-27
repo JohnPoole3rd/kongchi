@@ -1110,6 +1110,7 @@ function taskCard(item) {
   const verified = item.verification === "passed";
   const canQueue = task.state === "draft";
   const canRetry = ["changes_requested", "blocked"].includes(task.state);
+  const canRetryReview = Boolean(changeset) && ["changes_requested", "blocked"].includes(task.state) && !mergeConflict;
   const canApprove = !mergeConflict && Boolean(changeset) && verified && !approved && !reviewerActive && !["merged", "cancelled"].includes(task.state);
   const canMerge = !mergeConflict && Boolean(changeset) && (approved || task.state === "approved") && task.state !== "merged";
   const canCancel = !["merged", "cancelled"].includes(task.state);
@@ -1207,6 +1208,7 @@ function taskCard(item) {
         : null,
       h("div", { class: "actions" },
         primary,
+        canRetryReview ? button("Retry review", (event) => taskAction(task.id, "retry-review", null, event.currentTarget), "btn small", busy) : null,
         manualOverride,
         canCancel ? button("Cancel", (event) => taskAction(task.id, "cancel", null, event.currentTarget), "btn small danger", busy) : null,
       ),
@@ -1231,6 +1233,9 @@ async function taskAction(taskId, action, head, buttonNode) {
     if (action === "queue" || action === "retry") {
       await api(`/api/v1/tasks/${taskId}`, { method: "PATCH", body: JSON.stringify({ state: "ready" }) });
       toast(action === "queue" ? "Task queued" : "Task queued for retry");
+    } else if (action === "retry-review") {
+      await api(`/api/v1/tasks/${taskId}/review/retry`, { method: "POST" });
+      toast("Review queued");
     } else if (action === "cancel") {
       await api(`/api/v1/tasks/${taskId}`, { method: "PATCH", body: JSON.stringify({ state: "cancelled" }) });
       toast("Task cancelled");

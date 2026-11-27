@@ -1493,6 +1493,15 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(id.clone()))
     }
 
+    pub fn discard_abstain_reviews(&self, task_id: &str, head_sha: &str) -> Result<usize> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "DELETE FROM reviews WHERE task_id = ?1 AND head_sha = ?2 AND verdict = 'abstain'",
+            params![task_id, head_sha],
+        )?;
+        Ok(changed)
+    }
+
     pub fn list_reviews(&self, task_id: &str) -> Result<Vec<Review>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(

@@ -237,6 +237,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             "/api/v1/tasks/{id}/reviews",
             get(list_reviews).post(create_review),
         )
+        .route("/api/v1/tasks/{id}/review/retry", post(retry_review))
         .route("/api/v1/tasks/{id}/packet", get(get_packet))
         .route("/api/v1/tasks/{id}/merge", post(merge_task))
         .route("/api/v1/tasks/{id}/dispatch", post(dispatch_task));
@@ -1202,6 +1203,37 @@ async fn create_review(
         findings: input.findings,
     })?;
     Ok((StatusCode::CREATED, Json(review)))
+}
+
+async fn retry_review(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Task>, ApiError> {
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    if task.state == "merged" {
+        return Err(ApiError::conflict("merged tasks cannot be re-reviewed"));
+    }
+    let changeset = state
+        .store
+        .get_changeset(&task.id)?
+        .ok_or_else(|| ApiError::conflict("task has no change set to review"))?;
+    let reviews = state.store.list_reviews(&task.id)?;
+    if reviews
+        .iter()
+        .any(|review| review.head_sha == changeset.head_sha && review.verdict != "abstain")
+    {
+        return Err(ApiError::conflict(
+            "the current change set already has a decisive review",
+        ));
+    }
+    state
+        .store
+        .discard_abstain_reviews(&task.id, &changeset.head_sha)?;
+    let task = state.store.update_task_state(&task.id, "submitted")?;
+    Ok(Json(task))
 }
 
 async fn list_reviews(
@@ -4415,6 +4447,61 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn retry_review_discards_abstains_and_requeues_the_changeset() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("review retry", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: "review retry".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head",
+                "work",
+                "hash",
+                &["src/main.js".into()],
+            )
+            .unwrap();
+        state
+            .store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: "head".into(),
+                reviewer: "kongchi-reviewer".into(),
+                verdict: "abstain".into(),
+                confidence: 0.0,
+                notes: Some("reviewer did not finish: Cancelled".into()),
+                findings: vec![],
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "blocked").unwrap();
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/tasks/{}/review/retry", task.id),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["state"], "submitted");
+        assert!(state.store.list_reviews(&task.id).unwrap().is_empty());
     }
 
     #[tokio::test]

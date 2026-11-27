@@ -629,6 +629,12 @@ pub struct TaskUpdateArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskRetryReviewArgs {
+    /// Task whose current change set should be reviewed again.
+    pub task_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct LimitArgs {
     /// Maximum results (default 50).
     #[serde(default)]
@@ -1691,6 +1697,62 @@ impl KongchiMcp {
         ok_json(
             &json!({ "count": tasks.len().min(limit), "tasks": tasks.into_iter().take(limit).collect::<Vec<_>>() }),
         )
+    }
+
+    #[tool(
+        description = "Requeue the current change set for review after a failed or abstained reviewer. Does not rerun the implementer. Operator bridge only."
+    )]
+    async fn task_retry_review(
+        &self,
+        Parameters(args): Parameters<TaskRetryReviewArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let task = store
+            .get_task(&args.task_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("task {} not found", args.task_id), None)
+            })?;
+        let run = store
+            .get_run(&task.run_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| McpError::invalid_params("task has no run", None))?;
+        if run.repo != repo {
+            return Err(McpError::invalid_params(
+                "task belongs to a different repository",
+                None,
+            ));
+        }
+        if task.state == "merged" {
+            return Err(McpError::invalid_params(
+                "merged tasks cannot be re-reviewed",
+                None,
+            ));
+        }
+        let changeset = store
+            .get_changeset(&task.id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| McpError::invalid_params("task has no change set to review", None))?;
+        let reviews = store
+            .list_reviews(&task.id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        if reviews
+            .iter()
+            .any(|review| review.head_sha == changeset.head_sha && review.verdict != "abstain")
+        {
+            return Err(McpError::invalid_params(
+                "the current change set already has a decisive review",
+                None,
+            ));
+        }
+        store
+            .discard_abstain_reviews(&task.id, &changeset.head_sha)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let task = store
+            .update_task_state(&task.id, "submitted")
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        ok_json(&task)
     }
 
     #[tool(
