@@ -348,8 +348,15 @@ async fn overview(
             }
         }
     }
+    let pending_proposals = match query.repo.as_deref() {
+        Some(repo) => state
+            .store
+            .list_repo_playbook_proposals(repo, Some("pending"), 20)?,
+        None => state.store.list_pending_playbook_proposals(20)?,
+    };
     let inbox = tasks.iter().filter(|task| needs_human(&task.state)).count()
-        + runs.iter().filter(|run| run.state == "plan_review").count();
+        + runs.iter().filter(|run| run.state == "plan_review").count()
+        + pending_proposals.len();
     let spend: f64 = tasks.iter().map(|task| task.spent_usd).sum();
     let broker: Vec<_> = state.store.list_broker_requests(200)?;
     let mut landable: HashMap<&str, (bool, usize)> = HashMap::new();
@@ -876,10 +883,17 @@ async fn inbox(
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
         .filter(|run| run.state == "plan_review")
         .collect::<Vec<_>>();
+    let proposals = match query.repo.as_deref() {
+        Some(repo) => state
+            .store
+            .list_repo_playbook_proposals(repo, Some("pending"), 20)?,
+        None => state.store.list_pending_playbook_proposals(20)?,
+    };
     Ok(Json(json!({
-        "count": items.len() + runs.len(),
+        "count": items.len() + runs.len() + proposals.len(),
         "tasks": items,
         "runs": runs,
+        "playbook_proposals": proposals,
     })))
 }
 

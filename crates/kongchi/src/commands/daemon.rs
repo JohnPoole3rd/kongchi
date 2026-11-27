@@ -4618,6 +4618,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inbox_includes_pending_playbook_proposals() {
+        let state = test_state();
+        let proposal = state
+            .store
+            .create_repo_playbook_proposal("/repo", "Use npm test.", 0, Some("operator"))
+            .unwrap();
+        let value = get_json(state.clone(), "/api/v1/ui/inbox").await;
+        assert_eq!(value["count"], 1);
+        let proposals = value["playbook_proposals"].as_array().unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0]["id"], proposal.id);
+        assert_eq!(proposals[0]["status"], "pending");
+        let overview = get_json(state, "/api/v1/ui/overview").await;
+        assert_eq!(overview["counts"]["inbox"], 1);
+    }
+
+    #[tokio::test]
     async fn inbox_includes_draft_tasks() {
         let state = test_state();
         let run = state

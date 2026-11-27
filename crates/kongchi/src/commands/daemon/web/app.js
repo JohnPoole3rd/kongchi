@@ -939,17 +939,26 @@ function promoteNote(note) {
 }
 
 async function playbookDecision(id, approve) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
   if (!approve && !confirm("Reject this playbook proposal?")) return;
+  state.actionBusy = true;
+  let ok = false;
   try {
     await api("/api/v1/ui/repos/playbook/decide", {
       method: "POST",
       body: JSON.stringify({ id, approve }),
     });
     toast(approve ? "Playbook proposal approved" : "Playbook proposal rejected");
-    await refresh({ silent: true });
+    ok = true;
   } catch (error) {
     toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
   }
+  if (ok) await refresh({ silent: true });
 }
 
 async function revertPlaybook(revision) {
@@ -968,12 +977,45 @@ async function revertPlaybook(revision) {
 
 /* ------------------------------------------------------------------ inbox */
 
+function playbookProposalCard(proposal) {
+  return h("article", { class: "task-card" },
+    h("div", { class: "task-head" },
+      h("div", { class: "task-main" },
+        h("div", { class: "task-title", text: "Playbook change proposal" }),
+        h("div", { class: "task-meta" },
+          h("span", { class: "chip ready", text: "operator proposal" }),
+          h("span", { class: "dim", text: `base revision ${proposal.base_revision}` }),
+          h("span", { class: "dim", text: repoName(proposal.repo) }),
+          h("span", { class: "mono", title: proposal.id, text: short(proposal.id, 18) }),
+        ),
+      ),
+      h("div", { class: "task-when dim", text: fmtTime(proposal.created_at) }),
+    ),
+    h("div", { class: "task-body" },
+      h("div", { class: "task-status warn" },
+        h("strong", { text: "Approval needed" }),
+        h("span", { text: "This playbook is injected into every agent prompt after approval." }),
+      ),
+      h("details", { class: "review", open: true },
+        h("summary", { text: "Proposed content" }),
+        h("div", { class: "review-note markdown" }, renderMarkdown(proposal.body)),
+      ),
+      h("div", { class: "actions" },
+        button("Approve playbook", () => playbookDecision(proposal.id, true), "btn orange", state.actionBusy),
+        button("Reject", () => playbookDecision(proposal.id, false), "btn small danger", state.actionBusy),
+        button("Open Notes", () => { location.hash = "notes"; }, "btn small ghost"),
+      ),
+    ),
+  );
+}
+
 async function renderInbox(seq) {
   const data = await api(`/api/v1/ui/inbox${repoQuery()}`);
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "inbox")) return;
   if (unchanged("inbox", data)) return;
   const items = data.tasks || [];
   const decisions = data.runs || [];
+  const proposals = data.playbook_proposals || [];
   const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "approved"].includes(item.task.state));
   const groups = new Map();
   for (const item of items) {
@@ -997,7 +1039,7 @@ async function renderInbox(seq) {
     )]);
   const body = h("div", { class: "view" },
     h("div", { class: "grid cols-4" },
-      card("Needs action", waiting.length + decisions.length, "human decision required", waiting.length + decisions.length > 0),
+      card("Needs action", waiting.length + decisions.length + proposals.length, "human decision required", waiting.length + decisions.length + proposals.length > 0),
       card("Changes requested", items.filter((item) => item.task.state === "changes_requested").length, "retry to continue"),
       card("Blocked", items.filter((item) => item.task.state === "blocked").length, "fix, retry, or cancel"),
       card("In review pipeline", items.filter((item) => ["submitted", "reviewing"].includes(item.task.state)).length, "automatic"),
@@ -1017,6 +1059,12 @@ async function renderInbox(seq) {
         ]),
       ), null, "Plan-approval runs waiting to start")
       : null,
+    proposals.length
+      ? section("Playbook changes",
+        h("div", { class: "repo-group-body" }, ...proposals.map(playbookProposalCard)),
+        null,
+        `${proposals.length} pending approval${proposals.length === 1 ? "" : "s"}`)
+      : null,
     items.length
       ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, group]) =>
         h("section", { class: "repo-group" },
@@ -1027,9 +1075,9 @@ async function renderInbox(seq) {
           h("div", { class: "repo-group-body" }, ...group.map(taskCard)),
         ),
       ))
-      : (decisions.length ? null : section("Needs human", h("div", { class: "empty" },
+      : (decisions.length || proposals.length ? null : section("Needs human", h("div", { class: "empty" },
         h("p", { text: "Nothing needs a decision right now." }),
-        h("p", { class: "dim", text: "Plan approvals, blocked tasks, requested changes, and approved tasks waiting to merge will appear here." }),
+        h("p", { class: "dim", text: "Plan approvals, playbook changes, blocked tasks, requested changes, and approved tasks waiting to merge will appear here." }),
       ))),
   );
   view.replaceChildren(body);

@@ -2095,6 +2095,25 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    pub fn list_pending_playbook_proposals(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RepoPlaybookProposal>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, repo, body, base_revision, status, proposed_by_kind, proposed_by_id,
+                    created_at, decided_at, decided_by, decision_note
+             FROM repo_playbook_proposals WHERE status = 'pending'
+             ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(
+            params![limit.clamp(1, 200) as i64],
+            map_repo_playbook_proposal,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     pub fn create_repo_playbook_proposal(
         &self,
         repo: &str,

@@ -39,8 +39,9 @@ layer.
   the change-set head and files, images attached by agents with
   `task_attach_image`, and actions: queue a draft, retry, approve,
   approve + merge, merge, cancel. A draft task blocks landing until it is
-  queued or cancelled, so it always appears here. Review notes render as
-  Markdown. A merge conflict shows its conflicted files on the card. While a
+  queued or cancelled, so it always appears here. Pending operator playbook
+  changes appear as cards with the proposed Markdown and **Approve playbook**
+  / **Reject** actions. Review notes render as Markdown. A merge conflict shows its conflicted files on the card. While a
   conflict is being resolved the card says so and hides approve/merge; if
   resolution fails it says manual resolution is required, and the resolver
   task appears as a blocked task to retry.
