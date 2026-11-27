@@ -244,6 +244,7 @@ small { font-size: 11px; }
 
 /* runs */
 .run-meta { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.run-meta .run-delete { margin-left: auto; }
 .run-stats { display: flex; gap: 22px; flex-wrap: wrap; margin-bottom: 4px; }
 .run-stat { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
 .run-stat .label { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.12em; }

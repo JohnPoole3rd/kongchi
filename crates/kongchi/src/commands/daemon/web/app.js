@@ -500,7 +500,7 @@ function renderRunCard(item) {
         ? { key: "ready", label: "ready to land" }
         : { key: "blocked", label: blockers.length ? `${blockers.length} open task${blockers.length === 1 ? "" : "s"}` : "in progress" };
   const deleteButton = h("button", {
-    class: "btn small danger",
+    class: "btn small danger run-delete",
     type: "button",
     title: `Delete run ${run.id}`,
     "aria-label": "Delete run",
@@ -514,12 +514,10 @@ function renderRunCard(item) {
       remaining > 0
         ? button(`Clean up branches (${remaining})`, () => runAction(run.id, "cleanup"), "btn small")
         : h("span", { class: "dim nowrap", text: "no branches left" }),
-      deleteButton,
     );
   } else if (run.state === "plan_review") {
     actions = h("div", { class: "actions" },
       button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small"),
-      deleteButton,
     );
   } else {
     actions = h("div", { class: "actions" },
@@ -533,7 +531,6 @@ function renderRunCard(item) {
             : "no tasks yet",
       }),
       !ready && blockers.length ? button("Open inbox", () => { location.hash = "inbox"; }, "btn small ghost") : null,
-      deleteButton,
     );
   }
   const stat = (label, value) => h("div", { class: "run-stat" },
@@ -544,6 +541,7 @@ function renderRunCard(item) {
     h("div", { class: "run-meta" },
       h("span", { class: `chip ${status.key}`, text: status.label }),
       h("span", { class: "mono dim", text: run.id }),
+      deleteButton,
     ),
     h("div", { class: "run-stats" },
       stat("Target", landing.target_branch || run.base_branch || "main"),
