@@ -35,7 +35,8 @@ layer.
   resolution fails it says manual resolution is required, and the resolver
   task appears as a blocked task to retry.
 - **Agents** — a live network graph of active agents and inter-agent message
-  links, with a pulse when a new message is sent, plus recent sessions.
+  links, with a pulse when a new message is sent, plus recent sessions. The
+  session list is paged at 20 sessions per page.
 - **Usage** — spend by repository, run counts, and broker request/error
   counts. Kongchi records model spend in USD; token counts are not stored.
 - **Operator** — the repo-scoped operator chat.

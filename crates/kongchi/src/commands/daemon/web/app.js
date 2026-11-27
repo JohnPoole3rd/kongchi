@@ -27,6 +27,7 @@ const state = {
   hostToken: null,
   refreshSeq: 0,
   agentsBusy: false,
+  agentPage: 0,
   renderDigest: "",
   renderedTab: "",
 };
@@ -314,6 +315,7 @@ function setRepoInUrl(path) {
 
 function selectRepo(path) {
   state.repo = path;
+  state.agentPage = 0;
   setRepoInUrl(path);
   renderRepoTabs();
   refresh();
@@ -1134,6 +1136,7 @@ async function renderAgents(seq) {
 }
 
 function renderAgentsData(data) {
+  const SESSIONS_PER_PAGE = 20;
   const sessions = data.sessions || [];
   const messages = data.messages || [];
   const pipeline = data.pipeline || [];
@@ -1145,6 +1148,24 @@ function renderAgentsData(data) {
   const inReview = pipeline
     .filter((item) => ["submitted", "reviewing"].includes(item.state))
     .reduce((sum, item) => sum + (item.count || 0), 0);
+  const pageCount = Math.max(1, Math.ceil(sessions.length / SESSIONS_PER_PAGE));
+  state.agentPage = Math.min(Math.max(state.agentPage, 0), pageCount - 1);
+  const pageStart = state.agentPage * SESSIONS_PER_PAGE;
+  const pageSessions = sessions.slice(pageStart, pageStart + SESSIONS_PER_PAGE);
+  const pageEnd = pageStart + pageSessions.length;
+  const pager = pageCount > 1
+    ? h("div", { class: "actions" },
+      button("Prev", () => {
+        state.agentPage = Math.max(0, state.agentPage - 1);
+        renderAgentsData(data);
+      }, "btn small", state.agentPage === 0),
+      h("span", { class: "dim", text: `Page ${state.agentPage + 1} of ${pageCount}` }),
+      button("Next", () => {
+        state.agentPage = Math.min(pageCount - 1, state.agentPage + 1);
+        renderAgentsData(data);
+      }, "btn small", state.agentPage >= pageCount - 1),
+    )
+    : null;
   if (!hasGraph) state.graphNodes = new Map();
   view.replaceChildren(
     h("div", { class: "grid cols-4" },
@@ -1165,14 +1186,14 @@ function renderAgentsData(data) {
     ),
     section("Agent sessions", table(
       ["Role", "Session state", "Task", "Task state", "Started"],
-      sessions.map((item) => [
+      pageSessions.map((item) => [
         h("span", { class: "nowrap", title: item.session.role, text: item.session.role }),
         chip(item.session.state),
         h("span", { class: "truncate", title: item.task?.title || item.session.task_id, text: short(item.task?.title || item.session.task_id, 52) }),
         item.task ? chip(item.task.state) : h("span", { class: "dim", text: "—" }),
         fmtTime(item.session.created_at),
       ]),
-    ), null, `${sessions.length} recent session${sessions.length === 1 ? "" : "s"}`),
+    ), pager, `${sessions.length} recent session${sessions.length === 1 ? "" : "s"}${pageCount > 1 ? ` · showing ${pageStart + 1}–${pageEnd}` : ""}`),
   );
   updateOpenAgentCard();
 }

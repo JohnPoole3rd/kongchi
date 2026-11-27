@@ -19,7 +19,11 @@
 }
 
 * { box-sizing: border-box; border-radius: 0 !important; }
-html, body { height: 100%; }
+/* The document must grow with its content: a fixed body height makes the
+   sticky top bar run out of containing block and detach after the first
+   viewport. */
+html { min-height: 100%; }
+body { min-height: 100vh; }
 body {
   margin: 0;
   background:
