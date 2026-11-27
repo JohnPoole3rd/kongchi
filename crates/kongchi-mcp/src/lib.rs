@@ -260,7 +260,7 @@ impl KongchiMcp {
             repo: run.repo,
             author_kind: "agent".into(),
             task_id: Some(task.id),
-            role: Some(agent.role),
+            role: Some(Self::normalized_role(&agent.role)),
         })
     }
 
@@ -287,6 +287,64 @@ impl KongchiMcp {
 
     pub fn workspaces(&self) -> McpWorkspaces {
         self.workspaces.clone()
+    }
+
+    /// Agent sessions store the OpenCode agent name (for example
+    /// `kongchi-architect`); reduce it to the semantic Kongchi role.
+    fn normalized_role(role: &str) -> String {
+        let role = role.trim();
+        role.strip_prefix("kongchi-")
+            .unwrap_or(role)
+            .to_ascii_lowercase()
+    }
+
+    /// Resolve the calling session's role without requiring a workspace.
+    fn session_role(&self, ctx: &RequestContext<RoleServer>) -> Option<String> {
+        let session_id = ctx
+            .meta
+            .get(SESSION_META_KEY)
+            .and_then(|value| value.as_str())?;
+        if let Some(store) = &self.store {
+            if store.is_operator_session(session_id).unwrap_or(false) {
+                return Some("operator".into());
+            }
+        }
+        self.messaging.as_ref().and_then(|messaging| {
+            messaging
+                .resolve(session_id)
+                .ok()
+                .map(|(agent, _task)| Self::normalized_role(&agent.role))
+        })
+    }
+
+    fn reject_read_only_role(&self, ctx: &RequestContext<RoleServer>) -> Result<(), McpError> {
+        match self.session_role(ctx).as_deref() {
+            Some("architect") => Err(McpError::invalid_params(
+                "architect sessions are read-only; write the plan to a note with note_write",
+                None,
+            )),
+            Some("reviewer") => Err(McpError::invalid_params(
+                "reviewer sessions are read-only; report findings in the review JSON",
+                None,
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    async fn write_workspace(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<Workspace, McpError> {
+        self.reject_read_only_role(ctx)?;
+        self.workspace(ctx).await
+    }
+
+    async fn shell_workspace(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<Workspace, McpError> {
+        self.reject_read_only_role(ctx)?;
+        self.workspace(ctx).await
     }
 
     async fn workspace(&self, ctx: &RequestContext<RoleServer>) -> Result<Workspace, McpError> {
@@ -587,9 +645,9 @@ pub struct RunCreateArgs {
 pub struct TaskCreateArgs {
     /// Run to add the task to.
     pub run_id: String,
-    /// Task title; this is the implementer's instruction.
+    /// Short directive (under 120 characters) naming the action, file scope, and acceptance.
     pub title: String,
-    /// implementer, architect, reviewer, or redteam.
+    /// implementer, architect, reviewer, redteam, or integrator.
     #[serde(default)]
     pub role: Option<String>,
     /// low, medium, or high.
@@ -719,7 +777,7 @@ impl KongchiMcp {
         Parameters(args): Parameters<WriteArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let workspace = self.workspace(&ctx).await?;
+        let workspace = self.write_workspace(&ctx).await?;
         let result = workspace
             .write(&args.path, &args.content)
             .map_err(tool_failure)?;
@@ -732,7 +790,7 @@ impl KongchiMcp {
         Parameters(args): Parameters<DeleteArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let workspace = self.workspace(&ctx).await?;
+        let workspace = self.write_workspace(&ctx).await?;
         workspace.delete(&args.path).map_err(tool_failure)?;
         ok_json(&json!({ "deleted": args.path }))
     }
@@ -743,7 +801,7 @@ impl KongchiMcp {
         Parameters(args): Parameters<MoveArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let workspace = self.workspace(&ctx).await?;
+        let workspace = self.write_workspace(&ctx).await?;
         workspace
             .move_path(&args.from, &args.to)
             .map_err(tool_failure)?;
@@ -756,7 +814,7 @@ impl KongchiMcp {
         Parameters(args): Parameters<ChmodArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let workspace = self.workspace(&ctx).await?;
+        let workspace = self.write_workspace(&ctx).await?;
         workspace
             .chmod(&args.path, args.mode)
             .map_err(tool_failure)?;
@@ -804,7 +862,7 @@ impl KongchiMcp {
         Parameters(args): Parameters<ShellArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let workspace = self.workspace(&ctx).await?;
+        let workspace = self.shell_workspace(&ctx).await?;
         let timeout_secs = args
             .timeout_secs
             .unwrap_or(self.shell_timeout_secs)
@@ -1060,6 +1118,12 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let scope = self.note_scope(&ctx)?;
+        if scope.role.as_deref() == Some("reviewer") {
+            return Err(McpError::invalid_params(
+                "reviewer sessions are read-only; report findings in the review JSON",
+                None,
+            ));
+        }
         if scope.author_kind == "agent" && args.pinned == Some(true) {
             return Err(McpError::invalid_params("agents cannot pin notes", None));
         }
@@ -1103,6 +1167,12 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let scope = self.note_scope(&ctx)?;
+        if scope.role.as_deref() == Some("reviewer") {
+            return Err(McpError::invalid_params(
+                "reviewer sessions are read-only; report findings in the review JSON",
+                None,
+            ));
+        }
         let note = scope
             .store
             .get_repo_note(&scope.repo, &args.from)
@@ -1141,6 +1211,12 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let scope = self.note_scope(&ctx)?;
+        if scope.role.as_deref() == Some("reviewer") {
+            return Err(McpError::invalid_params(
+                "reviewer sessions are read-only; report findings in the review JSON",
+                None,
+            ));
+        }
         if let Some(note) = scope
             .store
             .get_repo_note(&scope.repo, &args.path)
@@ -1560,7 +1636,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Create a run for a git repository. Use for a new human goal after clarifying scope and budget. Operator bridge only."
+        description = "Create a run for a git repository after clarifying scope and budget. Keep the goal under 300 characters; put the full request and acceptance in the plans/<run-id> note. Operator bridge only."
     )]
     async fn run_create(
         &self,
@@ -1611,7 +1687,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Add a task to a run and mark it ready. Provide a small, file-scoped instruction and a budget. Operator bridge only."
+        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters) naming the action, file scope, and acceptance; put the spec in a tasks/<task-id>/spec note. Operator bridge only."
     )]
     async fn task_create(
         &self,
@@ -1634,10 +1710,10 @@ impl KongchiMcp {
         let role = args.role.unwrap_or_else(|| "implementer".into());
         if !matches!(
             role.as_str(),
-            "implementer" | "architect" | "reviewer" | "redteam"
+            "implementer" | "architect" | "reviewer" | "redteam" | "integrator"
         ) {
             return Err(McpError::invalid_params(
-                "role must be implementer, architect, reviewer, or redteam",
+                "role must be implementer, architect, reviewer, redteam, or integrator",
                 None,
             ));
         }
@@ -1912,6 +1988,20 @@ mod tests {
     use super::*;
     use std::path::Path;
     use uuid::Uuid;
+
+    #[test]
+    fn agent_role_names_are_normalized_for_permissions() {
+        assert_eq!(
+            KongchiMcp::normalized_role("kongchi-architect"),
+            "architect"
+        );
+        assert_eq!(KongchiMcp::normalized_role("kongchi-reviewer"), "reviewer");
+        assert_eq!(
+            KongchiMcp::normalized_role("kongchi-implementer"),
+            "implementer"
+        );
+        assert_eq!(KongchiMcp::normalized_role("reviewer"), "reviewer");
+    }
 
     #[test]
     fn image_mime_sniffs_and_falls_back_to_extension() {

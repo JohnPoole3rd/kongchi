@@ -100,6 +100,8 @@ cargo run -- host config --dir /tmp/kongchi-host \
   --broker-token "$KONGCHI_BROKER_TOKEN" \
   --model-implementer deepseek/deepseek-flash \
   --model-reviewer deepseek/deepseek-flash \
+  --model-architect deepseek/deepseek-flash \
+  --model-redteam deepseek/deepseek-flash \
   --model-operator deepseek/deepseek-flash
 ```
 

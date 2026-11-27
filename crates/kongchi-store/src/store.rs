@@ -485,6 +485,15 @@ impl Store {
     }
 
     pub fn create_run(&self, input: NewRun) -> Result<Run> {
+        if input.goal.trim().is_empty() {
+            return Err(StoreError::Conflict("run goal must not be empty".into()));
+        }
+        if input.goal.chars().count() > 600 {
+            return Err(StoreError::Conflict(
+                "run goal must be 600 characters or fewer; put detail in a plans/<run-id> note"
+                    .into(),
+            ));
+        }
         let id = format!("run_{}", Uuid::new_v4().simple());
         let now = now();
         let state = if input.mode == "auto" {
@@ -626,6 +635,14 @@ impl Store {
     }
 
     pub fn create_task(&self, input: NewTask) -> Result<Task> {
+        if input.title.trim().is_empty() {
+            return Err(StoreError::Conflict("task title must not be empty".into()));
+        }
+        if input.title.chars().count() > 200 {
+            return Err(StoreError::Conflict(
+                "task title must be 200 characters or fewer; put the spec in a task note".into(),
+            ));
+        }
         if self.get_run(&input.run_id)?.is_none() {
             return Err(StoreError::NotFound(format!("run {}", input.run_id)));
         }

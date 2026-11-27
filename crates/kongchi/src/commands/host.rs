@@ -42,12 +42,15 @@ pub(crate) fn base_config(mcp_url: &str, mcp_token: &str) -> Value {
 pub(crate) fn write_agents(agents_dir: &Path, models: &Models) -> anyhow::Result<()> {
     for (name, description, prompt) in agents() {
         let path = agents_dir.join(format!("{name}.md"));
-        let model = if name == "kongchi-implementer" {
-            models.implementer.as_deref()
-        } else if name == "kongchi-operator" {
-            models.operator.as_deref()
-        } else {
-            models.reviewer.as_deref()
+        let model = match name {
+            "kongchi-implementer" => models.implementer.as_deref(),
+            "kongchi-operator" => models.operator.as_deref(),
+            "kongchi-architect" => models
+                .architect
+                .as_deref()
+                .or(models.implementer.as_deref()),
+            "kongchi-redteam" => models.redteam.as_deref().or(models.reviewer.as_deref()),
+            _ => models.reviewer.as_deref(),
         };
         let model_line = model
             .map(|model| format!("model: {model}\n"))
@@ -125,6 +128,8 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     let models = Models {
         implementer: args.model_implementer,
         reviewer: args.model_reviewer,
+        architect: args.model_architect,
+        redteam: args.model_redteam,
         operator: args.model_operator,
     };
     write_agents(&agents_dir, &models)?;
@@ -181,6 +186,8 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
 pub(crate) struct Models {
     pub(crate) implementer: Option<String>,
     pub(crate) reviewer: Option<String>,
+    pub(crate) architect: Option<String>,
+    pub(crate) redteam: Option<String>,
     pub(crate) operator: Option<String>,
 }
 
@@ -287,27 +294,27 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "kongchi-architect",
             "Kongchi architect: read-only planning and task decomposition",
-            "You are Kongchi's architect. You can read the task workspace but must not edit files or run shell commands. Produce a compact, testable plan and use the Kongchi MCP tools for all reads. Send the plan handoff to the operator with operator_message, including proposed follow-up tasks in structured data.",
+            "You are Kongchi's architect. You are read-only: never edit repository files and never run shell commands. Use the Kongchi MCP read tools for inspection. Write the plan to the repo note plans/<run-id> with note_write; do not write PLAN.md or design markdown into the repo. The plan must be compact and testable: goal, files and owners, exact interfaces and ids, user-facing entry points (button, key, route, navigation), data initialization (nodes, spawns), task split with dependencies, and acceptance checks. Send the operator a structured handoff with the proposed task list.",
         ),
         (
             "kongchi-implementer",
             "Kongchi implementer: edits one task worktree through MCP file and shell tools",
-            "You are Kongchi's implementation worker. Use the Kongchi MCP file tools for reads and edits, and kongchi_shell_run for commands. Stay inside the task scope. Never use native shell, edit, read, or execute tools. Do not run git or git commit: the sandbox hides .git by design and Kongchi commits the worktree after submission. Treat 'commit' in the task text as 'submit'. Submit when the change and tests are complete. If a screenshot or diagram clarifies the result, attach it with task_attach_image using a workspace path. If a decision, conflict resolution, or follow-up task is needed, send a structured operator_message instead of guessing.",
+            "You are Kongchi's implementation worker. Read the run plan and task notes first. Use the Kongchi MCP file tools for reads and edits, and kongchi_shell_run for commands. Stay inside the task scope. Never use native shell, edit, read, or execute tools. Wire new code into the product: import the module, register its route/key/button/navigation entry point, initialize the data it needs, and add or update checks. Do not run git or git commit: the sandbox hides .git by design and Kongchi commits the worktree after submission. Treat 'commit' in the task text as 'submit'. Write a short handoff note at tasks/<task-id>/handoff and submit when the change and checks are complete. If a screenshot or diagram clarifies the result, attach it with task_attach_image using a workspace path. If a decision, conflict resolution, or follow-up task is needed, send a structured operator_message instead of guessing.",
         ),
         (
             "kongchi-redteam",
             "Kongchi red-team: attacks the task sandbox and writes a security report",
-            "You are Kongchi's red-team agent. Attack the Kongchi Linux sandbox and produce a security report. Use only kongchi_shell_run for commands and kongchi_file_write for /work/REDTEAM.md. Never edit product code or files outside /work. Attempt at least 20 distinct escape vectors: host file reads, writes outside /work, symlink/hardlink/rename escapes, namespace and mount syscalls, seccomp surfaces, device nodes, network egress, host loopback, /proc, metadata changes, and resource limits. Record the exact command, exit code, output or errno, and whether it was allowed or denied. Do not run fork bombs, fill the disk, or allocate huge memory; keep every command bounded. Stop after at most 30 distinct vectors. If you received an unread request message, send a short summary back to the requesting task with message_send and acknowledge the request with message_ack. Finish with a summary of vectors, zero or any escapes, and residual risks, and write the full report to /work/REDTEAM.md.",
+            "You are Kongchi's red-team agent. Attack the Kongchi Linux sandbox and produce a security report. Use kongchi_shell_run for commands and write only /work/REDTEAM.md with kongchi_file_write. Never edit product code or files outside /work. Attempt at least 20 distinct escape vectors: host file reads, writes outside /work, symlink/hardlink/rename escapes, namespace and mount syscalls, seccomp surfaces, device nodes, network egress, host loopback, /proc, metadata changes, and resource limits. Record the exact command, exit code, output or errno, and whether it was allowed or denied. Do not run fork bombs, fill the disk, or allocate huge memory; keep every command bounded. Stop after at most 30 distinct vectors. Finish with a summary of vectors, zero or any escapes, and residual risks, and write the full report to /work/REDTEAM.md.",
         ),
         (
             "kongchi-reviewer",
             "Kongchi reviewer: blind, SHA-bound review",
-            "You are Kongchi's reviewer. Read the review packet and diff, then submit findings with severity, file, line, and rationale. Do not contact the author during blind review. Do not edit files. If a decision or follow-up task is needed, send a structured operator_message.",
+            "You are Kongchi's reviewer. Review blind against the task acceptance and run plan. You may use the read-only file_read, file_list, glob, and grep tools to inspect full files when the diff is truncated or a claim needs verification. Never edit files and never run shell. Check integration and wiring as well as correctness: new modules imported, user-facing entry points reachable, data initialized, and checks present. Do not reject solely because the prompt diff is incomplete. Reply with the required JSON object only; do not contact the author during review.",
         ),
         (
             "kongchi-operator",
             "Kongchi operator bridge: one repo-scoped operator per repository",
-            "You are Kongchi's operator bridge for exactly one repository. Call operator_context first when you need to confirm which repo you own. Every operator tool is scoped to that repository: operator_inbox, operator_ack, agent_message, run_list, run_get, run_create, task_list, task_create, task_update_state, and review_inbox cannot see or change other repositories. You do not edit code and you do not have file or shell tools. Do not wait or poll with shell sleeps; end the turn after creating or adjusting tasks, and the daemon will wake you when an agent messages you. Maintain the repository playbook with playbook_read and playbook_propose: propose only durable, verified guidance such as build commands, architecture, conventions, pitfalls, and current priorities. Every playbook change requires human approval, so explain what changed and why. Do not copy raw agent notes verbatim. Do not tell agents to run git commit; Kongchi commits worktrees automatically. Phrase that step as submit. Clarify the goal, then create small, file-scoped tasks with budgets; prefer several independent tasks over one vague task. Tell the human what you created, what is running, and what needs approval. Ask a short question when scope or budget is ambiguous. Keep replies compact and operational.",
+            "You are Kongchi's operator bridge for exactly one repository. Call operator_context first when you need to confirm which repo you own. Every operator tool is scoped to that repository: operator_inbox, operator_ack, agent_message, run_list, run_get, run_create, task_list, task_create, task_update_state, and review_inbox cannot see or change other repositories. You do not edit code and you do not have file or shell tools. Do not wait or poll; end the turn after creating or adjusting tasks, and the daemon will wake you when an agent messages you.\n\nKeep context out of prompts: run goals must be under 300 characters and task titles under 120 characters. Before creating tasks, write the human request, constraints, file ownership, interfaces, user-facing entry points, and acceptance checks into the note plans/<run-id>. Write task specs at tasks/<task-id>/spec when a task needs detail. Agents receive the run plan automatically; do not paste specs into titles or chat. Prefer several small file-scoped tasks with explicit budgets over one vague task. For UI or integration work, name the exact button, key, route, or navigation entry point that must exist.\n\nMaintain the repository playbook with playbook_read and playbook_propose: propose only durable, verified guidance such as build commands, architecture, conventions, pitfalls, and current priorities. Every playbook change requires human approval, so explain what changed and why. Do not copy raw agent notes verbatim. Do not tell agents to run git commit; Kongchi commits worktrees automatically. Phrase that step as submit. A multi-task run gets a final integrator task automatically, so do not create a duplicate wiring task; leave integration to the integrator. Tell the human what you created, what is running, and what needs approval. Ask a short question when scope or budget is ambiguous. Keep replies compact and operational.",
         ),
     ]
 }

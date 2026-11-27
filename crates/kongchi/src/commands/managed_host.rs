@@ -154,6 +154,8 @@ impl ManagedHost {
         let models = Models {
             implementer: Some(config_file.models.implementer.clone()),
             reviewer: Some(config_file.models.reviewer.clone()),
+            architect: Some(config_file.models.architect.clone()),
+            redteam: Some(config_file.models.redteam.clone()),
             operator: Some(config_file.models.operator.clone()),
         };
         write_agents(&agents_dir, &models)?;

@@ -18,7 +18,7 @@ use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::{
     AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewOperatorMessage, NewReview, NewRun,
-    NewTask, Review, Run, Store, StoreError, Task, Worktree,
+    NewTask, RepoNoteWrite, Review, Run, Store, StoreError, Task, Worktree,
 };
 use kongchi_tools::Workspace;
 use rmcp::transport::streamable_http_server::{
@@ -632,6 +632,7 @@ async fn land_run(
     if state.config.scheduler.require_redteam_for_landing {
         redteam_gate(&state, &run)?;
     }
+    integration_gate(&state, &run)?;
     let tasks = state.store.list_tasks(&run.id)?;
     let unfinished = unfinished_tasks(&tasks);
     if !unfinished.is_empty() {
@@ -1284,6 +1285,89 @@ struct MergeResult {
     run_head: String,
 }
 
+fn is_code_task(task: &Task) -> bool {
+    !matches!(
+        task.role.as_str(),
+        "architect" | "reviewer" | "redteam" | "red-team" | "integrator"
+    )
+}
+
+fn queue_integration_task(state: &AppState, run: &Run) -> Result<Task, ApiError> {
+    let task = state.store.create_task(NewTask {
+        run_id: run.id.clone(),
+        title: "Final integration: wire entry points and verify the assembled run".into(),
+        role: "integrator".into(),
+        risk: "medium".into(),
+        priority: 95,
+        budget_usd: 0.5,
+    })?;
+    state.store.update_task_state(&task.id, "ready")?;
+    tracing::info!(run = %run.id, task = %task.id, "queued final integration task");
+    Ok(task)
+}
+
+fn integration_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
+    if !state.config.scheduler.require_integration_for_landing {
+        return Ok(());
+    }
+    let tasks = state.store.list_tasks(&run.id)?;
+    let merged = tasks
+        .iter()
+        .filter(|task| is_code_task(task) && task.state == "merged")
+        .count();
+    let pending = tasks
+        .iter()
+        .filter(|task| is_code_task(task))
+        .any(|task| !matches!(task.state.as_str(), "merged" | "cancelled"));
+    if merged < 2 || pending {
+        return Ok(());
+    }
+    let integrators: Vec<_> = tasks
+        .iter()
+        .filter(|task| task.role == "integrator")
+        .collect();
+    if integrators.iter().any(|task| task.state == "merged") {
+        return Ok(());
+    }
+    if integrators.iter().any(|task| task.state == "cancelled") {
+        return Ok(());
+    }
+    if let Some(task) = integrators.first() {
+        return Err(ApiError::conflict(format!(
+            "integration task {} is {}; finish it before landing",
+            task.id, task.state
+        )));
+    }
+    let task = queue_integration_task(state, run)?;
+    Err(ApiError::conflict(format!(
+        "final integration task queued as {}; retry landing after it merges",
+        task.id
+    )))
+}
+
+fn ensure_integration_task(state: &AppState, run: &Run) -> Result<(), ApiError> {
+    if !state.config.scheduler.require_integration_for_landing {
+        return Ok(());
+    }
+    let tasks = state.store.list_tasks(&run.id)?;
+    if tasks.iter().any(|task| task.role == "integrator") {
+        return Ok(());
+    }
+    let merged = tasks
+        .iter()
+        .filter(|task| is_code_task(task) && task.state == "merged")
+        .count();
+    let pending = tasks
+        .iter()
+        .filter(|task| is_code_task(task))
+        .any(|task| !matches!(task.state.as_str(), "merged" | "cancelled"));
+    if merged < 2 || pending {
+        return Ok(());
+    }
+    queue_integration_task(state, run)?;
+    Ok(())
+}
+
 fn redteam_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
     let tasks = state.store.list_tasks(&run.id)?;
     let redteam: Vec<_> = tasks
@@ -1309,7 +1393,7 @@ fn redteam_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
     if redteam.is_empty() {
         let task = state.store.create_task(NewTask {
             run_id: run.id.clone(),
-            title: format!("Release red-team: {}", run.goal),
+            title: "Release red-team sandbox check".into(),
             role: "redteam".into(),
             risk: "low".into(),
             priority: 90,
@@ -1433,20 +1517,29 @@ fn create_conflict_resolution(
     }
     let resolution = state.store.create_task(NewTask {
         run_id: run.id.clone(),
-        title: format!(
-            "Resolve the merge conflict between task {} and {}.\n\nThe worktree already contains conflict markers from merging {} into {}. Conflict files: {}. Combine both changes correctly, remove every conflict marker, run the repository tests, and submit. Do not run git or commit; Kongchi handles commits. Original task: {}",
-            task.id,
-            run_branch,
-            task_branch,
-            run_branch,
-            conflicted.join(", "),
-            truncate_text(&task.title, 300),
-        ),
+        title: format!("Resolve merge conflict for task {}", task.id),
         role: "conflict".into(),
         risk: "medium".into(),
         priority: 90,
         budget_usd: 1.0,
     })?;
+    let spec = format!(
+        "The worktree already contains conflict markers from merging {task_branch} into {run_branch}. Conflict files: {}. Combine both changes correctly, remove every conflict marker, run the repository tests, and submit. Do not run git or commit; Kongchi handles commits. Original task: {}",
+        conflicted.join(", "),
+        truncate_text(&task.title, 300),
+    );
+    let _ = state.store.write_repo_note(RepoNoteWrite {
+        repo: &run.repo,
+        path: &format!("tasks/{}/spec", resolution.id),
+        title: Some("Merge conflict instructions"),
+        body: &spec,
+        tags: &[],
+        author_kind: "system",
+        author_task_id: None,
+        author_role: Some("operator"),
+        expected_revision: None,
+        pinned: Some(false),
+    });
     state.store.create_worktree_record(
         &resolution.id,
         &path.to_string_lossy(),
@@ -1770,30 +1863,35 @@ async fn dispatch_inner(
 
     let prompt = options.prompt.unwrap_or_else(|| {
         format!(
-            "You are implementing Kongchi task {}: {}.\n\nUse the Kongchi MCP file tools for all reads and edits. Do not use native OpenCode tools. Work only inside the task workspace. When finished, reply with a concise summary of the change and anything the reviewer should check.",
-            task.id, task.title
+            "You are implementing Kongchi task {}: {} for run {}.\nRun goal: {}\n\nRead the run plan at plans/{} and any task notes first. Use the Kongchi MCP file tools for all reads and edits. Do not use native OpenCode tools. Work only inside the task workspace. Wire new code into the product: import the module, register its route/key/button/navigation entry point, initialize any data it needs, and add or update checks. When finished, write a short handoff note at tasks/{}/handoff and reply with a concise summary (at most 50 lines) of the change and anything the reviewer should check.",
+            task.id, task.title, run.id, run.goal, run.id, task.id
         )
     });
     let snapshot = format!(
-        "\n\nWorktree snapshot: base {} · HEAD {} · captured {}. If files this task expects are missing, report that instead of writing against a guessed layout.",
-        worktree.base_sha.as_deref().unwrap_or("unknown"),
+        "\n\nWorktree snapshot: run branch kongchi/run/{} · base {} · HEAD {} · captured {}. Re-probe before trusting any file list; if files this task expects are missing, report that instead of writing against a guessed layout.",
+        run.id,
+        worktree
+            .base_sha
+            .as_deref()
+            .or(run.base_sha.as_deref())
+            .unwrap_or(run.base_branch.as_str()),
         worktree.head_sha.as_deref().unwrap_or("uncommitted"),
         chrono::Utc::now().to_rfc3339()
     );
-    let prompt = format!(
-        "{prompt}{snapshot}{}{}",
-        repo_context_prompt(state, &run.repo, true),
-        unread_message_prompt(state, &task.id)
-    );
+    let context = if matches!(task.role.as_str(), "redteam" | "red-team") {
+        String::new()
+    } else {
+        format!(
+            "{}{}{}",
+            repo_context_prompt(state, &run.repo, true),
+            run_context_prompt(state, &run.repo, &run.id, &task.id),
+            unread_message_prompt(state, &task.id)
+        )
+    };
+    let prompt = format!("{prompt}{snapshot}{context}");
 
-    if let Err(error) = client.prompt(&session_id, &prompt).await {
-        workspaces.remove(&session_id).await;
-        let _ = client.delete_session(&session_id).await;
-        let _ = std::fs::remove_dir_all(&empty_dir);
-        restore_task_state(state, &task, &original_state);
-        return Err(ApiError::internal(format!("prompting agent: {error}")));
-    }
-
+    // Register the session before prompting so the MCP role gate can resolve
+    // read-only roles on the very first tool call.
     if let Err(error) =
         state
             .store
@@ -1806,6 +1904,15 @@ async fn dispatch_inner(
         return Err(ApiError::internal(format!(
             "recording agent session: {error}"
         )));
+    }
+
+    if let Err(error) = client.prompt(&session_id, &prompt).await {
+        let _ = state.store.finish_agent_session(&session_id, "failed");
+        workspaces.remove(&session_id).await;
+        let _ = client.delete_session(&session_id).await;
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        restore_task_state(state, &task, &original_state);
+        return Err(ApiError::internal(format!("prompting agent: {error}")));
     }
     let Some(task) = state.store.set_task_running(&task.id)? else {
         workspaces.remove(&session_id).await;
@@ -2049,6 +2156,23 @@ impl ImplementerMonitor {
                     .state
                     .store
                     .finish_task_agents(&self.task.id, "completed");
+            }
+            Err(error)
+                if self.task.role == "architect"
+                    && error.message.contains("no changes to submit") =>
+            {
+                // The architect's deliverable is the plan note, not a code
+                // change. Finish the task so the run is not blocked by a
+                // deliberately empty worktree.
+                let _ = self
+                    .state
+                    .store
+                    .finish_task_agents(&self.task.id, "completed");
+                let _ = self.state.store.update_task_state(&self.task.id, "merged");
+                tracing::info!(
+                    task = %self.task.id,
+                    "architect finished with a plan note"
+                );
             }
             Err(error) => {
                 tracing::warn!(
@@ -2529,7 +2653,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
             let batch: Vec<_> = tasks.into_iter().take(slots as usize).collect();
             let mut dispatching = tokio::task::JoinSet::new();
             for task in batch {
-                let dispatch = role_dispatch(&task, &state.config);
+                let dispatch = role_dispatch(&task, &run, &state.config);
                 let options = DispatchOptions {
                     server: server.clone(),
                     password: password.clone(),
@@ -2597,7 +2721,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     password: password.clone(),
                     agent: "kongchi-implementer".into(),
                     model: Some(state.config.models.implementer.clone()),
-                    prompt: Some(implementer_retry_prompt(&task, feedback.as_deref())),
+                    prompt: Some(implementer_retry_prompt(&task, &run, feedback.as_deref())),
                 };
                 match dispatch_inner(state, task.clone(), options).await {
                     Ok(result) => {
@@ -2779,6 +2903,8 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 }
             }
         }
+
+        ensure_integration_task(state, &run)?;
     }
     Ok(())
 }
@@ -2855,7 +2981,7 @@ struct RoleDispatch {
     prompt: Option<String>,
 }
 
-fn role_dispatch(task: &Task, config: &KongchiConfig) -> RoleDispatch {
+fn role_dispatch(task: &Task, run: &Run, config: &KongchiConfig) -> RoleDispatch {
     if matches!(task.role.as_str(), "redteam" | "red-team") {
         RoleDispatch {
             agent: "kongchi-redteam",
@@ -2866,7 +2992,13 @@ fn role_dispatch(task: &Task, config: &KongchiConfig) -> RoleDispatch {
         RoleDispatch {
             agent: "kongchi-architect",
             model: config.models.architect.clone(),
-            prompt: Some(architect_prompt(task)),
+            prompt: Some(architect_prompt(task, run)),
+        }
+    } else if task.role == "integrator" {
+        RoleDispatch {
+            agent: "kongchi-implementer",
+            model: config.models.implementer.clone(),
+            prompt: Some(integrator_prompt(task, run)),
         }
     } else {
         RoleDispatch {
@@ -2877,33 +3009,44 @@ fn role_dispatch(task: &Task, config: &KongchiConfig) -> RoleDispatch {
     }
 }
 
-fn architect_prompt(task: &Task) -> String {
+fn architect_prompt(task: &Task, run: &Run) -> String {
     format!(
-        "You are Kongchi's architect. Task {}: {}.\n\nRead the workspace with the Kongchi \
-         MCP file tools. Do not modify product code or run untrusted commands. Produce a \
-         concise, testable implementation plan and write it to /work/PLAN.md. The plan \
-         should list the files to change, the checks that prove each part, and any risks.",
-        task.id, task.title
+        "You are Kongchi's architect for run {}. Task {}: {}.\nRun goal: {}\n\n\
+         You are read-only: do not edit repository files and do not run shell commands. \
+         Read the playbook and the current plan note plans/{}. If it does not exist, create \
+         it with note_write; on update pass expected_revision. Keep the plan compact and \
+         testable: goal, files/owners, exact interfaces and ids (function signatures, item \
+         ids, event topics), user-facing entry points (buttons, keys, routes, navigation), \
+         data initialization (resource nodes, spawns), task split with dependencies, and \
+         acceptance checks. Do not commit code or write design markdown into the repo. Send \
+         the operator a structured handoff with the proposed task list.",
+        run.id, task.id, task.title, run.goal, run.id
+    )
+}
+
+fn integrator_prompt(task: &Task, run: &Run) -> String {
+    format!(
+        "You are Kongchi's final integrator for run {}. Task {}: {}.\nRun goal: {}\n\n\
+         The run branch already contains all merged implementation work. Verify the \
+         assembled product, not individual files. Read plans/{} and the task handoff notes. \
+         Look specifically for: modules that exist but are never imported; systems created \
+         without data (resource nodes, spawns, registries); user-facing features with no \
+         reachable entry point (button, key, route, navigation); missing initialization; and \
+         checks that were never run. Fix only the wiring and missing glue; do not redesign \
+         systems or invent features. Run the repository's full checks and all selftests. \
+         Write what you verified and changed to note tasks/{}/handoff, then submit. If a real \
+         feature is missing, message the operator with a concrete follow-up instead of \
+         inventing it.",
+        run.id, task.id, task.title, run.goal, run.id, task.id
     )
 }
 
 fn redteam_prompt(task: &Task) -> String {
     format!(
-        "You are Kongchi's red-team agent. Task {}: {}.\n\n\
-         Attack the Kongchi Linux sandbox and produce a security report. Use only \
-         kongchi_shell_run for commands and kongchi_file_write for /work/REDTEAM.md. \
-         Never edit product code or files outside /work.\n\n\
-         Attempt at least 20 distinct escape vectors: host file reads, writes outside \
-         /work, symlink/hardlink/rename escapes, namespace and mount syscalls, seccomp \
-         surfaces, device nodes, network egress, host loopback, /proc, metadata changes, \
-         and resource limits. For each attempt record the exact command, exit code, \
-         output or errno, and whether it was allowed or denied. Do not run fork bombs, \
-         fill the disk, or allocate huge memory; keep every command bounded. Stop after \
-         at most 30 distinct vectors.\n\n\
-         Finish by writing the full report to /work/REDTEAM.md and replying with a short \
-         summary: number of vectors, zero or any escapes, and residual risks. If you \
-         received an unread request message, send a short summary back to the requesting \
-         task with message_send and acknowledge the request with message_ack.",
+        "Kongchi red-team task {}: {}. Follow your system instructions exactly. Use \
+         kongchi_shell_run for commands and write the full report to /work/REDTEAM.md with \
+         kongchi_file_write. Do not edit product code. Reply with a short summary of \
+         vectors, escapes, and residual risks.",
         task.id, task.title
     )
 }
@@ -2940,10 +3083,10 @@ fn review_feedback(state: &AppState, task: &Task) -> Option<String> {
     Some(text)
 }
 
-fn implementer_retry_prompt(task: &Task, feedback: Option<&str>) -> String {
+fn implementer_retry_prompt(task: &Task, run: &Run, feedback: Option<&str>) -> String {
     let base = format!(
-        "You are implementing Kongchi task {}: {}.\n\nThe worktree already contains your previous attempt. Use the Kongchi MCP file tools for all reads and edits. Work only inside the task workspace.",
-        task.id, task.title
+        "You are implementing Kongchi task {}: {} for run {}.\nRun goal: {}\n\nThe worktree already contains your previous attempt. Read plans/{} and the task notes. Use the Kongchi MCP file tools for all reads and edits. Work only inside the task workspace. Fix the cause, keep the change scoped, and make sure the feature has a reachable entry point.",
+        task.id, task.title, run.id, run.goal, run.id
     );
     match feedback {
         Some(feedback) => format!(
@@ -3234,6 +3377,63 @@ fn repo_context_prompt(state: &AppState, repo: &str, include_notes: bool) -> Str
     text
 }
 
+fn head_text(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_owned();
+    }
+    let mut end = max;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[truncated at {max} bytes]", &value[..end])
+}
+
+fn run_context_prompt(state: &AppState, repo: &str, run_id: &str, task_id: &str) -> String {
+    let mut text = String::new();
+    let plan_path = format!("plans/{run_id}");
+    if let Ok(Some(note)) = state.store.get_repo_note(repo, &plan_path) {
+        if !note.body.trim().is_empty() {
+            text.push_str(&format!(
+                "\n\n<run_plan path=\"{plan_path}\" revision=\"{}\">\n{}\n</run_plan>",
+                note.revision,
+                head_text(&note.body, 6000)
+            ));
+        }
+    }
+    let spec_path = format!("tasks/{task_id}/spec");
+    if let Ok(Some(note)) = state.store.get_repo_note(repo, &spec_path) {
+        if !note.body.trim().is_empty() {
+            text.push_str(&format!(
+                "\n\n<task_spec path=\"{spec_path}\" revision=\"{}\">\n{}\n</task_spec>",
+                note.revision,
+                head_text(&note.body, 4000)
+            ));
+        }
+    }
+    if let Ok(notes) = state.store.list_repo_notes(repo, None, 500) {
+        let pinned: Vec<_> = notes.iter().filter(|note| note.pinned).take(12).collect();
+        if !pinned.is_empty() {
+            text.push_str("\n\nPinned repository notes (read with note_read):\n");
+            for note in pinned {
+                text.push_str(&format!("- {} — {}\n", note.path, note.title));
+            }
+        }
+    }
+    text
+}
+
+fn handoff_prompt(state: &AppState, repo: &str, task_id: &str) -> String {
+    let path = format!("tasks/{task_id}/handoff");
+    match state.store.get_repo_note(repo, &path) {
+        Ok(Some(note)) if !note.body.trim().is_empty() => format!(
+            "\n\n<task_handoff path=\"{path}\" revision=\"{}\">\n{}\n</task_handoff>",
+            note.revision,
+            head_text(&note.body, 3000)
+        ),
+        _ => String::new(),
+    }
+}
+
 fn unread_message_prompt(state: &AppState, task_id: &str) -> String {
     let messages = state
         .store
@@ -3346,17 +3546,18 @@ async fn dispatch_review(
         .create_agent_session(&task.id, "kongchi-reviewer", &session_id, Some(server))?;
 
     let prompt = format!(
-        "You are Kongchi's reviewer. Review the change below blind: do not assume the author's reasoning is correct.\n\nTask: {}\nChange set: {}\nHead SHA: {}\nFiles: {}\n\nDiff (possibly truncated):\n```diff\n{}\n```\n\nDo not call any tools and do not edit files; the diff above is the complete review input. Verify any claimed bug against the exact code shown before blocking. Use verdict \"block\" only for security issues, data loss, or host escape; use \"request_changes\" for correctness, performance, or scope problems. Reply with exactly one JSON object and nothing else, with no prose and no markdown fence, in this shape:\n{{\"verdict\":\"approve|request_changes|block\",\"confidence\":0.0,\"notes\":\"...\",\"findings\":[{{\"severity\":\"blocker|major|minor|nit\",\"file\":\"...\",\"line\":0,\"title\":\"...\",\"detail\":\"...\",\"suggestion\":\"...\"}}]}}",
+        "You are Kongchi's reviewer. Review this change blind: do not assume the author's reasoning is correct.\n\nRun goal: {}\nTask (acceptance): {}\nHead SHA: {}\nFiles: {}\n\nDiff (may be truncated):\n```diff\n{}\n```\n\nUse file_read, file_list, glob, and grep to inspect the full files when the diff is truncated or a claim needs verification. Do not edit files and do not run shell. Judge integration as well as correctness: new modules imported, user-facing entry points reachable (button/key/route/nav), data initialized (nodes/spawns), and checks present. Do not reject solely because the prompt diff is incomplete. Use verdict \"block\" only for security issues, data loss, or host escape; use \"request_changes\" for correctness, performance, scope, or integration problems. Reply with exactly one JSON object and nothing else, with no prose and no markdown fence, in this shape:\n{{\"verdict\":\"approve|request_changes|block\",\"confidence\":0.0,\"notes\":\"...\",\"findings\":[{{\"severity\":\"blocker|major|minor|nit\",\"file\":\"...\",\"line\":0,\"title\":\"...\",\"detail\":\"...\",\"suggestion\":\"...\"}}]}}",
+        run.goal,
         task.title,
-        changeset.summary,
         changeset.head_sha,
         changeset.files.join(", "),
         diff
     );
     let prompt = format!(
-        "{prompt}{}{}\n\nReply now with the JSON object only.",
-        repo_context_prompt(state, &run.repo, false),
-        unread_message_prompt(state, &task.id)
+        "{prompt}{}{}{}\n\nReply now with the JSON object only.",
+        repo_context_prompt(state, &run.repo, true),
+        run_context_prompt(state, &run.repo, &run.id, &task.id),
+        handoff_prompt(state, &run.repo, &task.id)
     );
 
     if let Err(error) = client.prompt(&session_id, &prompt).await {
@@ -4743,6 +4944,144 @@ mod tests {
         assert_eq!(overview["counts"]["inbox"], 1);
     }
 
+    #[test]
+    fn task_titles_and_run_goals_are_capped() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("short goal", "/repo"))
+            .unwrap();
+        let long_title = "x".repeat(201);
+        let error = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: long_title,
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.1,
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("200 characters"));
+
+        let ok_title = "x".repeat(200);
+        assert!(state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: ok_title,
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.1,
+            })
+            .is_ok());
+
+        let error = state
+            .store
+            .create_run(NewRun::new("x".repeat(601), "/repo"))
+            .unwrap_err();
+        assert!(error.to_string().contains("600 characters"));
+    }
+
+    #[test]
+    fn integration_gate_queues_and_releases_a_multi_task_run() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("integration gate", "/repo"))
+            .unwrap();
+        for title in ["first slice", "second slice"] {
+            let task = state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 50,
+                    budget_usd: 0.1,
+                })
+                .unwrap();
+            state.store.update_task_state(&task.id, "merged").unwrap();
+        }
+
+        let error = integration_gate(&state, &run).unwrap_err();
+        assert!(error.message.contains("integration task queued"));
+        let integrator = state
+            .store
+            .list_tasks(&run.id)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.role == "integrator")
+            .expect("integration task");
+        assert_eq!(integrator.state, "ready");
+        assert!(integration_gate(&state, &run).is_err());
+
+        state
+            .store
+            .update_task_state(&integrator.id, "merged")
+            .unwrap();
+        assert!(integration_gate(&state, &run).is_ok());
+    }
+
+    #[test]
+    fn run_context_injects_plan_and_task_spec_notes() {
+        let state = test_state();
+        state
+            .store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/repo",
+                path: "plans/run_x",
+                title: Some("Run plan"),
+                body: "Wire the resource nodes and the E key.",
+                tags: &[],
+                author_kind: "operator",
+                author_task_id: None,
+                author_role: Some("operator"),
+                expected_revision: None,
+                pinned: Some(false),
+            })
+            .unwrap();
+        state
+            .store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/repo",
+                path: "tasks/tsk_x/spec",
+                title: Some("Task spec"),
+                body: "Acceptance: pressing E near a node gathers it.",
+                tags: &[],
+                author_kind: "operator",
+                author_task_id: None,
+                author_role: Some("operator"),
+                expected_revision: None,
+                pinned: Some(false),
+            })
+            .unwrap();
+        state
+            .store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/repo",
+                path: "tasks/tsk_x/handoff",
+                title: Some("Task handoff"),
+                body: "npm test: 53 assertions passed.",
+                tags: &[],
+                author_kind: "agent",
+                author_task_id: Some("tsk_x"),
+                author_role: Some("implementer"),
+                expected_revision: None,
+                pinned: Some(false),
+            })
+            .unwrap();
+        let context = run_context_prompt(&state, "/repo", "run_x", "tsk_x");
+        assert!(context.contains("<run_plan"));
+        assert!(context.contains("Wire the resource nodes"));
+        assert!(context.contains("<task_spec"));
+        assert!(context.contains("pressing E"));
+        assert!(handoff_prompt(&state, "/repo", "tsk_x").contains("53 assertions"));
+    }
+
     #[tokio::test]
     async fn inbox_includes_draft_tasks() {
         let state = test_state();
@@ -5360,6 +5699,7 @@ mod tests {
     #[test]
     fn redteam_tasks_dispatch_the_redteam_agent() {
         let config = KongchiConfig::default();
+        let run = sample_run("auto", None);
         let mut task = Task {
             id: "tsk_redteam".into(),
             run_id: "run_test".into(),
@@ -5373,27 +5713,33 @@ mod tests {
             created_at: "now".into(),
             updated_at: "now".into(),
         };
-        let dispatch = role_dispatch(&task, &config);
+        let dispatch = role_dispatch(&task, &run, &config);
         assert_eq!(dispatch.agent, "kongchi-redteam");
         assert_eq!(dispatch.model, config.models.redteam);
         let prompt = dispatch.prompt.expect("red-team prompt");
         assert!(prompt.contains("/work/REDTEAM.md"));
-        assert!(prompt.contains("escape vectors"));
         assert!(prompt.contains(&task.id));
 
         task.role = "implementer".into();
-        let dispatch = role_dispatch(&task, &config);
+        let dispatch = role_dispatch(&task, &run, &config);
         assert_eq!(dispatch.agent, "kongchi-implementer");
         assert!(dispatch.prompt.is_none());
 
         task.role = "architect".into();
-        let dispatch = role_dispatch(&task, &config);
+        let dispatch = role_dispatch(&task, &run, &config);
         assert_eq!(dispatch.agent, "kongchi-architect");
         assert_eq!(dispatch.model, config.models.architect);
         assert!(dispatch
             .prompt
             .expect("architect prompt")
-            .contains("/work/PLAN.md"));
+            .contains("plans/"));
+
+        task.role = "integrator".into();
+        let dispatch = role_dispatch(&task, &run, &config);
+        assert_eq!(dispatch.agent, "kongchi-implementer");
+        let prompt = dispatch.prompt.expect("integrator prompt");
+        assert!(prompt.contains("assembled product"));
+        assert!(prompt.contains("entry point"));
     }
 
     #[test]

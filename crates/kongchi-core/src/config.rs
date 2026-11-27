@@ -77,6 +77,8 @@ pub struct SchedulerConfig {
     pub auto_review: bool,
     pub auto_merge: bool,
     pub require_redteam_for_landing: bool,
+    /// Queue and require a final integration task for multi-task runs.
+    pub require_integration_for_landing: bool,
     /// Block a task when its worktree grows beyond this many bytes.
     /// `0` disables the guard. This is a detection fallback, not a quota.
     pub max_worktree_bytes: u64,
@@ -94,6 +96,7 @@ impl Default for SchedulerConfig {
             auto_review: true,
             auto_merge: true,
             require_redteam_for_landing: true,
+            require_integration_for_landing: true,
             max_worktree_bytes: 0,
             worktree_check_secs: 5,
         }

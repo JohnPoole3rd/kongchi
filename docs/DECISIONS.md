@@ -14,7 +14,7 @@ Status of the product and architecture decisions discussed for Kongchi.
 | 5 | **Red-team cadence** | Reviewing agents can request a red-team run when they see fit; landing also requires a completed red-team task by default, queuing one if missing. |
 | 6 | **Denylist is the seccomp default** | The denylist remains the chosen default. The allowlist stays opt-in/experimental and is not on the path to becoming the default without a new decision. |
 | 7 | **Resource limits** | Best-effort rlimits and cgroups are accepted for now. Cgroup v2 memory/pids/CPU limits, `memory.oom.group`, and `cgroup.kill` are implemented but optional: they degrade to rlimits when controllers are not delegated, and Kongchi never runs as root. Disk quota and cgroup delegation are not blocking. |
-| 8 | **Remove unused verifier/integrator agents** | Verification stays controller-run (the `kongchi` daemon, not an agent); landing stays explicit. The verifier and integrator agents were removed from the generated host config. |
+| 8 | **Remove unused verifier agent** | Verification stays controller-run (the `kongchi` daemon, not an agent); landing stays explicit. The standalone verifier agent was removed. The final integration task is an implementer task with a dedicated prompt, not a separate host agent. |
 | 9 | **Concurrency** | The scheduler default stays 8. A 60-task run against the Orbit Dodge clone reached **60 concurrent agent sessions** (held ~50 s), all 60 submitted in 163 s with 0 errors, ~$0.075 model spend, and ~1.45 GB host RSS on a 24 GB machine. That measurement predated parallel dispatch; `ready` tasks are now dispatched in parallel, and a post-change 60-task burst peaked at **59 concurrent** with all 60 submitted in 105 s. Raise `max_concurrent` per host after measuring that host. See `docs/CONCURRENCY.md`. |
 | 10 | **License** | GPL-3.0-or-later. Already set in `Cargo.toml` and `LICENSE`. |
 | 11 | **Data retention** | Keep local run/task/evidence/review/message records and landing records indefinitely by default. Do not auto-delete. Add an explicit `kongchi prune` later if privacy requirements demand it. Secrets are never stored by Kongchi; auth exports are deleted after import. |
@@ -28,6 +28,9 @@ Status of the product and architecture decisions discussed for Kongchi.
 | 19 | **Control-plane request guard** | The whole daemon API requires a loopback `Host`, a matching loopback `Origin` when present, same-origin/none fetch metadata, and JSON content type on mutations. MCP session workspaces must match the task worktree or an operator workspace. This blocks DNS-rebinding and cross-site simple requests on top of the loopback bind. |
 | 20 | **Managed OpenCode host** | The daemon starts and supervises a dedicated `opencode serve` process by default, with a broker-backed profile and an automatically enabled MCP server. The console exposes status and restart, not a server URL/password. External hosts remain available with `[opencode] external = true`. |
 | 21 | **MCP is always on** | The daemon mounts its MCP server unconditionally, like the broker. Managed hosts receive a generated token in their profile; no `--mcp-root`/`--mcp-token` is needed. External hosts can set a fixed token with `--mcp-token`. |
+| 32 | **Integration gate** | Multi-task runs (two or more merged code tasks) get a final `integrator` task automatically once the other code tasks are terminal. The integrator starts from the current run branch, checks assembled behaviour and user-facing entry points, fixes missing wiring, and writes a handoff note. Landing refuses to proceed until that task merges, unless the integration gate is disabled or the integrator was explicitly cancelled. |
+| 31 | **Read-only planning** | Architect sessions can read files and write notes, but cannot edit repository files or run shell. Reviewers can read files and grep to verify code, but cannot write or run shell. The plan is the note `plans/<run-id>`, not a committed PLAN.md. An architect task that finishes without repository changes is marked merged; its plan note is the deliverable. |
+| 30 | **Context discipline** | Run goals are capped at 600 characters and task titles at 200 (operators are told 300/120). The controller auto-injects `plans/<run-id>`, `tasks/<task-id>/spec`, and pinned note metadata into worker and reviewer prompts. Detailed specs belong in notes, not in titles; this keeps every re-dispatch from re-sending a multi-kilobyte title. |
 | 29 | **Review retry** | A blocked or cancelled task with a change set can be requeued for review without rerunning the implementer. Retry discards only abstain reviews for the current head, then sets the task to submitted. It refuses when a decisive review already exists. Available to the operator as `task_retry_review` and to the human from the inbox. |
 | 28 | **Run deletion** | The Runs tab exposes a remove action. Deleting a run first moves it out of the scheduler, removes its branches/worktrees, then deletes the run row; tasks and dependent records cascade. It removes the landing bundle too. Deletion is refused while any agent for that run is active. |
 | 27 | **Task state authority** | Only `ready` and `changes_requested` tasks dispatch. Dispatch claims the task atomically, rechecks state before sandbox creation and before the session prompt, and only then moves it to `running`. `cancelled` is terminal for automation: cancel is atomic, signals running sessions, stops the monitor, and rejects later submissions. Explicit `ready` from the operator/human is the only revive path. |
@@ -123,10 +126,12 @@ records evidence, dispatches OpenCode sessions, merges approved tasks, and
 exposes landing. Agents are OpenCode sessions with roles (implementer, reviewer,
 red-team, architect).
 
-Verification is deterministic and controller-run. The unused verifier and
-integrator agents were removed from the generated host config. If flaky checks
-become a real problem, a verifier adjudicator can be added later; it would not
-own the check execution.
+Verification is deterministic and controller-run. Reviewers may use read-only
+file tools to inspect a truncated diff, but they cannot edit files or run shell.
+The controller also queues a final integration task for multi-task runs; that
+task is an implementer agent with a dedicated prompt, not a separate host agent.
+Its job is to start from the assembled run branch, find code that was merged but
+never wired into the product, and fix only the missing glue before landing.
 
 ## Broker
 
