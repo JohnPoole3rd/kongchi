@@ -4413,6 +4413,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
 
     let launcher = sandbox_launcher(&state.config);
     let timeout = state.config.sandbox.shell_timeout_secs.clamp(1, 900);
+    let nix_timeout = state.config.scheduler.nix_timeout_secs.max(300);
     let limits = super::sandbox_limits(&state.config);
     let mut blocked = false;
 
@@ -4420,7 +4421,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         let started = std::time::Instant::now();
         let host_nix = check.trim_start().starts_with("nix ");
         let (code, stdout, stderr) = if host_nix {
-            match run_host_nix_check(&worktree_path(&state, &task), check, timeout).await {
+            match run_host_nix_check(&worktree_path(&state, &task), check, nix_timeout).await {
                 Ok(result) => result,
                 Err(detail) => {
                     blocking_evidence(&state, &task, &changeset.id, index, check, &detail, started);

@@ -276,6 +276,8 @@ A small user config:
 [scheduler]
 enabled = true
 max_concurrent = 8
+# Separate timeout for host Nix verification builds (cold builds can be slow).
+nix_timeout_secs = 1800
 auto_review = true
 auto_merge = true
 require_redteam_for_landing = true
