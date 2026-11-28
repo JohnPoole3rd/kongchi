@@ -663,6 +663,9 @@ pub struct TaskCreateArgs {
     /// tasks in the same run are rejected.
     #[serde(default)]
     pub files: Option<Vec<String>>,
+    /// Task ids in the same run that must be merged before this task can dispatch.
+    #[serde(default)]
+    pub depends_on: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1684,6 +1687,32 @@ impl KongchiMcp {
         if let Some(budget) = args.budget_usd {
             input.budget_usd = budget.max(0.0);
         }
+        let reference = format!("refs/heads/{}", input.base_branch);
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--verify", &reference])
+            .output()
+            .map_err(|error| {
+                McpError::invalid_params(format!("invalid_base: could not run git: {error}"), None)
+            })?;
+        if !output.status.success() {
+            return Err(McpError::invalid_params(
+                format!(
+                    "invalid_base: base_branch {} does not exist in {repo}",
+                    input.base_branch
+                ),
+                None,
+            ));
+        }
+        let base_sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if base_sha.is_empty() {
+            return Err(McpError::invalid_params(
+                "unresolved_base: git returned an empty commit sha",
+                None,
+            ));
+        }
+        input.base_sha = Some(base_sha);
         let run = store
             .create_run(input)
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
@@ -1750,6 +1779,12 @@ impl KongchiMcp {
                 &files,
             )
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        let depends_on = args.depends_on.unwrap_or_default();
+        if !depends_on.is_empty() {
+            store
+                .set_task_dependencies(&task.id, &depends_on)
+                .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        }
         let task = store
             .update_task_state(&task.id, "ready")
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
