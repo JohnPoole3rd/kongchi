@@ -19,7 +19,7 @@ use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::{
     AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewOperatorMessage, NewReview, NewRun,
-    NewTask, RepoNoteWrite, Review, Run, Store, StoreError, Task, Worktree,
+    NewTask, RepoNoteWrite, Review, Run, Store, StoreError, Task, TaskEdit, Worktree,
 };
 use kongchi_tools::Workspace;
 use rmcp::transport::streamable_http_server::{
@@ -265,7 +265,11 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/tasks/{id}/review/retry", post(retry_review))
         .route("/api/v1/tasks/{id}/packet", get(get_packet))
         .route("/api/v1/tasks/{id}/merge", post(merge_task))
-        .route("/api/v1/tasks/{id}/dispatch", post(dispatch_task));
+        .route("/api/v1/tasks/{id}/dispatch", post(dispatch_task))
+        .route("/api/v1/agent-sessions", get(list_agent_sessions))
+        .route("/api/v1/agent-sessions/{id}", get(get_agent_session))
+        .route("/api/v1/agent-sessions/{id}/stop", post(stop_agent_session))
+        .route("/api/v1/host-config", get(host_config));
 
     if let Some(mcp) = mcp {
         let workspaces = mcp.workspaces.clone();
@@ -929,21 +933,54 @@ async fn get_task(
 
 #[derive(Debug, serde::Deserialize)]
 struct UpdateTaskStateRequest {
-    state: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    budget_usd: Option<f64>,
+    #[serde(default)]
+    priority: Option<i64>,
+    #[serde(default)]
+    files: Option<Vec<String>>,
 }
 
 async fn update_task_state(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
     Json(input): Json<UpdateTaskStateRequest>,
 ) -> Result<Json<Task>, ApiError> {
+    let has_edit = input.title.is_some()
+        || input.budget_usd.is_some()
+        || input.priority.is_some()
+        || input.files.is_some();
+    let Some(state_value) = input.state.as_deref() else {
+        if !has_edit {
+            return Err(ApiError::bad_request(
+                "provide state or at least one editable task field",
+            ));
+        }
+        let outcome = state.store.edit_task(
+            &id,
+            query.repo.as_deref(),
+            "human",
+            TaskEdit {
+                title: input.title,
+                budget_usd: input.budget_usd,
+                priority: input.priority,
+                files: input.files,
+            },
+        )?;
+        return Ok(Json(outcome.task));
+    };
     const ALLOWED: &[&str] = &["draft", "ready", "blocked", "cancelled"];
-    if !ALLOWED.contains(&input.state.as_str()) {
+    if !ALLOWED.contains(&state_value) {
         return Err(ApiError::bad_request(format!(
             "state must be one of {ALLOWED:?}"
         )));
     }
-    if input.state == "cancelled" {
+    if state_value == "cancelled" {
         let current = state
             .store
             .get_task(&id)?
@@ -964,9 +1001,172 @@ async fn update_task_state(
     }
     state
         .store
-        .update_task_state(&id, &input.state)
+        .update_task_state(&id, state_value)
         .map(Json)
         .map_err(ApiError::from)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct HostConfigQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    daemon_url: Option<String>,
+    #[serde(default)]
+    broker_url: Option<String>,
+}
+
+fn find_agent_session(state: &AppState, id: &str) -> Result<Option<AgentSession>, ApiError> {
+    if let Some(session) = state.store.find_agent_session(id)? {
+        return Ok(Some(session));
+    }
+    Ok(state
+        .store
+        .list_recent_agent_sessions(1000)?
+        .into_iter()
+        .find(|session| session.id == id))
+}
+
+fn agent_session_payload(
+    state: &AppState,
+    session: &AgentSession,
+) -> Result<Option<Value>, ApiError> {
+    let Some(task) = state.store.get_task(&session.task_id)? else {
+        return Ok(None);
+    };
+    let Some(run) = state.store.get_run(&task.run_id)? else {
+        return Ok(None);
+    };
+    let mut session_value = serde_json::to_value(session).unwrap_or_else(|_| json!({}));
+    if let Some(object) = session_value.as_object_mut() {
+        // The console identifies a session by its OpenCode id; keep the
+        // internal agent-session row id alongside it for diagnostics.
+        object.insert("id".into(), json!(session.session_id));
+        object.insert("agent_id".into(), json!(session.id));
+    }
+    Ok(Some(json!({
+        "session": session_value,
+        "task": task,
+        "repo": run.repo,
+        "run": run,
+    })))
+}
+
+async fn list_agent_sessions(
+    State(state): State<AppState>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let mut sessions = Vec::new();
+    for session in state.store.list_recent_agent_sessions(200)? {
+        let Some(item) = agent_session_payload(&state, &session)? else {
+            continue;
+        };
+        if query
+            .repo
+            .as_deref()
+            .is_none_or(|repo| item["repo"].as_str() == Some(repo))
+        {
+            sessions.push(item);
+        }
+    }
+    Ok(Json(json!({
+        "count": sessions.len(),
+        "sessions": sessions,
+    })))
+}
+
+async fn get_agent_session(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(session) = find_agent_session(&state, &id)? else {
+        return Err(ApiError::not_found(format!("agent session {id} not found")));
+    };
+    let item = agent_session_payload(&state, &session)?
+        .ok_or_else(|| ApiError::not_found(format!("agent session {id} not found")))?;
+    if query
+        .repo
+        .as_deref()
+        .is_some_and(|repo| item["repo"].as_str() != Some(repo))
+    {
+        return Err(ApiError::not_found(format!("agent session {id} not found")));
+    }
+    Ok(Json(item))
+}
+
+async fn stop_agent_session(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(session) = find_agent_session(&state, &id)? else {
+        return Err(ApiError::not_found(format!("agent session {id} not found")));
+    };
+    let item = agent_session_payload(&state, &session)?
+        .ok_or_else(|| ApiError::not_found(format!("agent session {id} not found")))?;
+    if query
+        .repo
+        .as_deref()
+        .is_some_and(|repo| item["repo"].as_str() != Some(repo))
+    {
+        return Err(ApiError::not_found(format!("agent session {id} not found")));
+    }
+    if !matches!(session.state.as_str(), "starting" | "running") {
+        return Ok(Json(json!({
+            "already_stopped": true,
+            "state": session.state,
+        })));
+    }
+    let Some((server, password)) = host_settings(&state) else {
+        return Err(ApiError::conflict("the OpenCode host is not ready"));
+    };
+    let client = OpencodeClient::new(&Endpoint::new(
+        Url::parse(&server)
+            .map_err(|error| ApiError::internal(format!("invalid OpenCode host URL: {error}")))?,
+        password,
+    ))
+    .map_err(|error| ApiError::internal(format!("creating OpenCode client: {error}")))?;
+    let _ = client.delete_session(&session.session_id).await;
+    let _ = state
+        .store
+        .finish_agent_session(&session.session_id, "cancelled");
+    if let Some(workspaces) = &state.mcp_workspaces {
+        workspaces.remove(&session.session_id).await;
+    }
+    if let Some(task) = state.store.get_task(&session.task_id)? {
+        if matches!(task.state.as_str(), "running" | "reviewing") {
+            let _ = state.store.update_task_state(&task.id, "blocked");
+        }
+    }
+    Ok(Json(json!({
+        "already_stopped": false,
+        "state": "cancelled",
+        "session_id": session.session_id,
+    })))
+}
+
+async fn host_config(
+    State(state): State<AppState>,
+    Query(query): Query<HostConfigQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let daemon_url = query
+        .daemon_url
+        .unwrap_or_else(|| format!("http://{}", state.bind));
+    let mut spec = crate::host_config::HostConfigSpec::new(daemon_url);
+    spec.repo = query.repo.filter(|repo| !repo.trim().is_empty());
+    spec.broker_url = query.broker_url.filter(|url| !url.trim().is_empty());
+    match crate::host_config::build_host_config_document(&spec) {
+        Ok(document) => Ok(Json(document)),
+        Err(errors) => {
+            let detail = errors
+                .iter()
+                .map(|error| format!("{}: {}", error.field, error.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(ApiError::bad_request(format!("host config: {detail}")))
+        }
+    }
 }
 
 async fn cancel_task_sessions(state: &AppState, task: &Task) {
@@ -4560,6 +4760,76 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(value["status"], "ok");
         assert_eq!(value["name"], "kongchi");
+    }
+
+    #[tokio::test]
+    async fn task_edit_and_host_config_and_sessions_are_wired() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("wiring", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "before".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 0.2,
+                },
+                &["src/a.rs".into()],
+            )
+            .unwrap();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PATCH,
+            &format!("/api/v1/tasks/{}", task.id),
+            Some(json!({
+                "title": "after",
+                "budget_usd": 0.4,
+                "priority": 7,
+                "files": ["src/b.rs"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["title"], "after");
+        assert_eq!(value["budget_usd"], 0.4);
+        assert_eq!(value["priority"], 7);
+        assert_eq!(state.store.task_files(&task.id).unwrap(), vec!["src/b.rs"]);
+
+        let document = get_json(
+            state.clone(),
+            "/api/v1/host-config?repo=/repo&daemon_url=http://127.0.0.1:8787",
+        )
+        .await;
+        assert!(document["config"]["mcp"]["servers"]["kongchi"].is_object());
+
+        state
+            .store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_wired", None)
+            .unwrap();
+        let sessions = get_json(state.clone(), "/api/v1/agent-sessions?repo=/repo").await;
+        assert_eq!(sessions["count"], 1);
+        assert_eq!(sessions["sessions"][0]["session"]["id"], "ses_wired");
+        let detail = get_json(state.clone(), "/api/v1/agent-sessions/ses_wired").await;
+        assert_eq!(detail["session"]["role"], "kongchi-implementer");
+        state
+            .store
+            .finish_agent_session("ses_wired", "completed")
+            .unwrap();
+        let (status, value) = request_json(
+            state,
+            Method::POST,
+            "/api/v1/agent-sessions/ses_wired/stop",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["already_stopped"], true);
     }
 
     #[tokio::test]

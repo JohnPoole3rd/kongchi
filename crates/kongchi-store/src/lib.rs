@@ -9,6 +9,6 @@ pub use model::{
     AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence, Finding,
     MergeConflict, NewAgentMessage, NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask,
     OperatorMessage, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion,
-    Review, Run, Task, Worktree,
+    Review, Run, Task, TaskEdit, TaskEditOutcome, Worktree,
 };
 pub use store::{RepoNoteMove, RepoNoteWrite, Store};
