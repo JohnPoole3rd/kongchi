@@ -152,8 +152,9 @@ capability-bearing artifacts before they are consumed.
 
 Messaging is durable today. Messages are stored in `agent_messages`, exposed
 through `message_send` / `message_inbox` / `message_ack`, and unread messages
-are included in the next implementer or reviewer prompt. A running session is
-not interrupted with a live wakeup.
+are included in the next implementer prompt. Reviewer prompts do not include
+the unread-message block. A running session is not interrupted with a live
+wakeup.
 
 If live delivery is needed later, the scheduler can deliver pending messages to
 an idle session through the OpenCode prompt queue, with explicit delivery
