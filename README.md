@@ -194,7 +194,7 @@ For real parallelism, give features separate module files and give central files
 
 ### Verification
 
-Configured checks run first. If a repository has no checks, Kongchi looks for common project markers (`Cargo.toml`, `package.json`, `pyproject.toml`, `setup.py`, `go.mod`, `Gemfile`).
+Configured checks run first. If a repository has no checks, Kongchi looks for common project markers (`Cargo.toml`, `package.json`, `pyproject.toml`, `setup.py`, `go.mod`, `Gemfile`). Checks that invoke `nix` run through the host Nix daemon and Nix's build sandbox; all other checks stay inside the Kongchi sandbox.
 
 - checks pass → the change is verified
 - checks fail → the task goes back to the author
@@ -355,7 +355,7 @@ cargo test --workspace
 
 ## Roadmap
 
-- **Nix verification.** Use a declarative flake `checks` derivation so tests run in Nix's build sandbox without profiles or mutable toolchains.
+- **Nix verification rollout.** The flake now exposes a `checks` derivation and the verifier can run trusted `nix build` checks through the host Nix daemon; extend this to repos without flakes next.
 - **Modularize the core.** Split `daemon.rs`, `web.rs`, and `app.js` by feature so future tasks can run in parallel without serializing on central files.
 - **Console parity.** Diagnostics, broker history, host-config generation, task editing, and session controls belong in the web UI, not the CLI.
 - **Circuit breakers and telemetry.** Stop repeated no-op failures and measure prompt size, notes usage, scope waits, abandoned spend, and review churn.

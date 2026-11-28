@@ -3592,6 +3592,40 @@ fn verification_state(evidence: &[Evidence], changeset_id: &str) -> VerifyState 
     }
 }
 
+async fn run_host_nix_check(
+    worktree: &std::path::Path,
+    check: &str,
+    timeout_secs: u64,
+) -> Result<(i32, Vec<u8>, String), String> {
+    let mut parts = check.split_whitespace();
+    let program = parts.next().ok_or_else(|| "empty host check".to_owned())?;
+    if program != "nix" {
+        return Err(format!(
+            "host checks must invoke nix directly, got {program}"
+        ));
+    }
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(parts)
+        .current_dir(worktree)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = command
+        .spawn()
+        .map_err(|error| format!("could not start nix: {error}"))?;
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
+        Ok(Ok(output)) => Ok((
+            output.status.code().unwrap_or(1),
+            output.stdout,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )),
+        Ok(Err(error)) => Err(format!("waiting for nix: {error}")),
+        Err(_) => Err(format!("nix check timed out after {timeout_secs}s")),
+    }
+}
+
 async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet) {
     let _guard = VerifyGuard {
         state: state.clone(),
@@ -3657,47 +3691,62 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
 
     for (index, check) in checks.iter().enumerate() {
         let started = std::time::Instant::now();
-        let mut command = tokio::process::Command::new(&launcher);
-        command
-            .arg("run")
-            .arg("--root")
-            .arg(worktree_path(&state, &task))
-            .arg("--timeout")
-            .arg(timeout.to_string())
-            .args(limits.args())
-            .envs(super::sandbox_sizes(&state.config).env_pairs())
-            .arg("--")
-            .arg("/bin/sh")
-            .arg("-lc")
-            .arg(check)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-
-        let output = match command.output().await {
-            Ok(output) => output,
-            Err(error) => {
-                blocking_evidence(
-                    &state,
-                    &task,
-                    &changeset.id,
-                    index,
-                    check,
-                    &format!(
-                        "could not start sandbox launcher {}: {error}",
-                        launcher.display()
-                    ),
-                    started,
-                );
-                blocked = true;
-                break;
+        let host_nix = check.trim_start().starts_with("nix ");
+        let (code, stdout, stderr) = if host_nix {
+            match run_host_nix_check(&worktree_path(&state, &task), check, timeout).await {
+                Ok(result) => result,
+                Err(detail) => {
+                    blocking_evidence(&state, &task, &changeset.id, index, check, &detail, started);
+                    blocked = true;
+                    break;
+                }
             }
+        } else {
+            let mut command = tokio::process::Command::new(&launcher);
+            command
+                .arg("run")
+                .arg("--root")
+                .arg(worktree_path(&state, &task))
+                .arg("--timeout")
+                .arg(timeout.to_string())
+                .args(limits.args())
+                .envs(super::sandbox_sizes(&state.config).env_pairs())
+                .arg("--")
+                .arg("/bin/sh")
+                .arg("-lc")
+                .arg(check)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+
+            let output = match command.output().await {
+                Ok(output) => output,
+                Err(error) => {
+                    blocking_evidence(
+                        &state,
+                        &task,
+                        &changeset.id,
+                        index,
+                        check,
+                        &format!(
+                            "could not start sandbox launcher {}: {error}",
+                            launcher.display()
+                        ),
+                        started,
+                    );
+                    blocked = true;
+                    break;
+                }
+            };
+            (
+                output.status.code().unwrap_or(1),
+                output.stdout,
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
         };
 
-        let code = output.status.code().unwrap_or(1);
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let mut combined = output.stdout;
+        let mut combined = stdout;
         combined.extend_from_slice(stderr.as_bytes());
         let tail = tail_text(&String::from_utf8_lossy(&combined), 4000);
         let unavailable =

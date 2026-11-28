@@ -29,7 +29,26 @@
           version = "0.1.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = with pkgs; [ pkg-config ];
+          buildInputs = with pkgs; [ sqlite.out ];
           meta.mainProgram = "kongchi";
+        };
+      });
+
+      checks = forAll (pkgs: {
+        kongchi = pkgs.rustPlatform.buildRustPackage {
+          pname = "kongchi-check";
+          version = "0.1.0";
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = with pkgs; [ pkg-config git perl ];
+          buildInputs = with pkgs; [ sqlite.out ];
+          preBuild = ''
+            export PATH=${pkgs.lib.makeBinPath [ pkgs.cmake pkgs.ninja ]}:$PATH
+            unset AWS_LC_SYS_USE_SYSTEM
+          '';
+          doCheck = true;
+          checkPhase = "cargo test --workspace";
         };
       });
     };

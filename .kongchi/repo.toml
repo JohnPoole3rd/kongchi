@@ -1,5 +1,5 @@
 base_branch = "main"
-checks = []
+checks = ["nix build --no-link .#checks.x86_64-linux.kongchi"]
 paths = ["**"]
 deny_paths = [
     ".git/**",
