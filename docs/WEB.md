@@ -15,8 +15,9 @@ layer.
 
 ## Tabs
 
-- **Overview** — active agents, tasks needing attention, recent runs and
-  tasks, spend, and broker activity. Plan approvals are available here.
+- **Overview** — active agents, tasks needing attention, a compact run digest
+  (up to eight runs with open/merged task counts and spend), task-state counts,
+  spend, and broker activity. Plan approvals are available here.
 - **Runs** — every run for the selected repository with its target branch,
   landing readiness, and blocking tasks. **New run** creates a run without the
   CLI (goal, base branch, mode, risk, budget). Each open run has **Add task**
@@ -39,11 +40,14 @@ layer.
   be removed from the same tab.
 - **Notes** — the repository playbook plus shared agent notes. Operator
   proposals appear here and require explicit human **Approve** or **Reject**.
-  Worker and reviewer prompts automatically receive `plans/<run-id>`,
-  `tasks/<task-id>/spec`, pinned note metadata, and the approved playbook.
-  Shared notes use implicit folders in the note path (`build/commands`,
-  `tasks/tsk_…/handoff`). Agents write non-pinned notes; the operator and human
-  can pin, edit, move, and delete any note. Notes never enter the repository.
+  Worker and reviewer prompts automatically receive bounded slices of
+  `plans/<run-id>`, `tasks/<task-id>/spec`, a pinned-note index, the current
+  task's handoff, and the approved playbook; worker prompts also receive
+  sibling task handoffs. Long notes are cut at a byte cap and marked as
+  truncated. Shared notes use implicit folders in the note path
+  (`build/commands`, `tasks/tsk_…/handoff`). Agents write non-pinned notes; the
+  operator and human can pin, edit, move, and delete any note. Notes never
+  enter the repository.
 - **Inbox** — plan-approval runs and draft, changes requested, blocked,
   submitted/reviewing, and approved tasks. Each card shows the latest review,
   the change-set head and files, images attached by agents with
@@ -60,9 +64,16 @@ layer.
   task appears as a blocked task to retry.
 - **Agents** — a live network graph of active agents and inter-agent message
   links, with a pulse when a new message is sent, plus recent sessions. The
-  session list is paged at 20 sessions per page.
-- **Usage** — spend by repository, run counts, and broker request/error
-  counts. Kongchi records model spend in USD; token counts are not stored.
+  session list defaults to active sessions (`starting`/`running`); **Show all
+  sessions** includes finished ones, and the list is paged at 20 sessions per
+  page.
+- **Usage** — spend by repository, run counts, broker request/error counts,
+  and telemetry. A window selector (All retained / 24 h / 7 d / 30 d) drives
+  prompt-size totals (bytes and estimated tokens), task-title lengths, notes
+  counts and bytes, scope waits, abandoned spend, review churn, retained-event
+  count, telemetry by run, and provider traffic. Model spend is recorded in
+  USD. Provider-reported token counts are not stored; prompt tokens are a
+  one-token-per-four-bytes estimate.
 - **Operator** — the repo-scoped operator chat. The operator plans and
   delegates but has no file or shell tools; it ends its turn after acting and
   is woken when an agent messages it or a task becomes `blocked`. Blocked-task
@@ -88,8 +99,13 @@ layer.
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
 The header shows whether managed OpenCode is ready (it shows
 “host restart needed” when provider changes are waiting), broker state, a
-live-refresh timestamp, and the inbox count. The console refreshes every five seconds except
-while a modal, an action, or the operator chat is active.
+clickable live-refresh timestamp, and the inbox count. One five-second cycle
+refreshes the data views (Overview, Runs, Notes, Inbox, Agents, Usage). It
+pauses while the page is hidden, an action or chat is busy, or a modal is open;
+Settings, Diagnostics, and Operator are excluded from that cycle. The Operator
+activity panel has its own five-second poll while that tab is open. Returning
+to the tab, clicking the refresh-status pill, or using the Refresh button on
+Overview, Runs, or Usage refreshes immediately.
 
 ## Agent activity
 

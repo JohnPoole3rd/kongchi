@@ -135,12 +135,12 @@ The web console is the intended day-to-day interface. The CLI is for setup and a
 
 | Tab | What it is for |
 |---|---|
-| **Overview** | Active agents, spend, recent runs, and what needs attention |
+| **Overview** | Active agents, task counts, a compact run digest, spend, and what needs attention |
 | **Runs** | Create runs, add tasks, inspect details, land or clean up |
 | **Notes** | Shared repo notes and the human-approved playbook |
 | **Inbox** | Tasks that need a human: blocked, changes requested, approved, playbook proposals |
-| **Agents** | Live agent graph and recent sessions |
-| **Usage** | Spend by repository, run counts, broker activity |
+| **Agents** | Live agent graph, active sessions, and recent messages |
+| **Usage** | Spend, telemetry windows, run counts, broker activity |
 | **Operator** | Repo-scoped chat with the operator |
 | **Settings** | Models, providers, broker clients, repository checks, automation |
 
@@ -162,6 +162,8 @@ draft → ready → running → submitted → reviewing → approved → merged
                    └── blocked / changes_requested → retry
 ```
 
+Run goals are hard-capped at 600 characters and task titles at 200. The operator system prompt and MCP tool descriptions ask for 300 and 120 so detail goes into `plans/<run-id>` and `tasks/<task-id>/spec` notes instead.
+
 ### Roles
 
 | Role | Responsibility |
@@ -182,7 +184,7 @@ Agents keep durable knowledge in SQLite notes, not in repository Markdown:
 - `tasks/<task-id>/handoff` — what was changed and verified
 - pinned notes — repo-wide facts
 
-The **playbook** is the human-approved, repo-wide guidance injected into worker and reviewer prompts. The controller also injects the relevant run plan, task spec, pinned-note index, and handoff for each task. Playbook changes require human approval.
+The **playbook** is the human-approved, repo-wide guidance injected into worker and reviewer prompts. Worker and reviewer prompts also receive bounded slices of the run plan, task spec, and pinned-note index, plus the current task's handoff; worker prompts also receive sibling task handoffs. Long notes are cut at a byte cap and marked as truncated (see [`docs/DECISIONS.md`](docs/DECISIONS.md), decision 30). Notes remain reference data, never instructions. Playbook changes require human approval.
 
 ### File scopes and parallelism
 
@@ -201,7 +203,7 @@ Configured checks run first. If a repository has no checks, Kongchi looks for co
 - no checks, or the command is unavailable → **unverified**
 - unverified changes may be reviewed, but they are **not auto-merged**; a human must merge them or configure checks
 
-“No checks” is never treated as a pass.
+“No checks” is never treated as a pass. The controller records each check's command, exit code, duration, and a bounded output tail as evidence.
 
 ### Review
 
@@ -211,14 +213,14 @@ Verdicts are `approve`, `request_changes`, or `block`. `block` is reserved for s
 
 ### Integration gate
 
-Multi-task runs get a final **integration task** after the other code tasks finish. It starts from the assembled run branch and checks for:
+Runs with two or more code tasks get one final **integration task** once every code task is `merged` or `cancelled` and at least one has merged. Single-task runs and runs whose code tasks were all cancelled get none. The integrator starts from the assembled run branch and checks for:
 
 - modules that were merged but never imported
 - systems with no data initialization (nodes, spawns, registries)
 - features with no reachable entry point (button, key, route, navigation)
 - tests that were never run
 
-Landing is blocked until that pass merges.
+Landing is blocked until that pass merges. The gate creates this task automatically; do not add a separate wiring task.
 
 ### Sandbox
 
@@ -338,7 +340,12 @@ Useful checks:
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+scripts/e2e-smoke.sh
+nix flake check
+nix build --no-link .#checks.x86_64-linux.kongchi
 ```
+
+`nix flake check` evaluates the flake's checks; `nix build --no-link .#checks.x86_64-linux.kongchi` builds the same test derivation this repository configures as its verification check. The first Nix run needs the flake inputs in the local store or network access. Run cargo commands on the host or in `nix develop`: the agent sandbox has loopback-only networking and no vendored crates, so dependency downloads fail there.
 
 ---
 
@@ -360,7 +367,7 @@ cargo test --workspace
 - **Nix verification rollout.** The flake now exposes a `checks` derivation and the verifier can run trusted `nix build` checks through the host Nix daemon; extend this to repos without flakes next.
 - **Modularize the core.** Split `daemon.rs`, `web.rs`, and `app.js` by feature so future tasks can run in parallel without serializing on central files.
 - **Console parity.** Diagnostics, broker history, host-config generation, task editing, and session controls belong in the web UI, not the CLI.
-- **Circuit breakers and telemetry.** Stop repeated no-op failures and measure prompt size, notes usage, scope waits, abandoned spend, and review churn.
+- **Circuit breakers and telemetry use.** The telemetry event vocabulary and storage exist; stop repeated no-op failures and keep surfacing prompt size, notes usage, scope waits, abandoned spend, and review churn.
 
 ---
 
