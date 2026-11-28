@@ -274,7 +274,7 @@ pub struct RunAddTaskArgs {
     #[arg(long)]
     pub title: String,
     /// Task role.
-    #[arg(long, default_value = "implementer", value_parser = ["implementer", "reviewer", "redteam"])]
+    #[arg(long, default_value = "implementer", value_parser = ["implementer", "architect", "reviewer", "redteam", "integrator"])]
     pub role: String,
     /// Task risk.
     #[arg(long, default_value = "medium", value_parser = ["low", "medium", "high"])]
@@ -285,6 +285,9 @@ pub struct RunAddTaskArgs {
     /// Task budget in USD; 0 disables the cap.
     #[arg(long, default_value_t = 0.5)]
     pub budget: f64,
+    /// Relative file or directory this task owns; repeat for multiple paths.
+    #[arg(long = "file")]
+    pub files: Vec<String>,
     /// Leave the task in draft instead of marking it ready for the scheduler.
     #[arg(long)]
     pub draft: bool,

@@ -98,6 +98,7 @@ async fn add_task(config: &KongchiConfig, args: RunAddTaskArgs) -> anyhow::Resul
         "risk": args.risk,
         "priority": args.priority,
         "budget_usd": args.budget,
+        "files": args.files,
     });
     let url = format!("{base}/api/v1/runs/{}/tasks", args.run);
     let task = request(reqwest::Method::POST, &url, Some(&body)).await?;

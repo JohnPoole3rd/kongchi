@@ -20,9 +20,10 @@ layer.
 - **Runs** — every run for the selected repository with its target branch,
   landing readiness, and blocking tasks. **New run** creates a run without the
   CLI (goal, base branch, mode, risk, budget). Each open run has **Add task**
-  (title, role, risk, priority, budget, optional immediate queue), and task
-  cards expose **Details** with the change set, evidence, reviews, and agent
-  messages. A run whose tasks are all merged or cancelled has a **Land**
+  (title, files/scope, role, risk, priority, budget, optional immediate queue),
+  and task cards expose **Details** with the change set, evidence, reviews,
+  agent messages, and the task's owned files. Overlapping file scopes in the
+  same run are rejected. A run whose tasks are all merged or cancelled has a **Land**
   button. Landing updates the target branch,
   writes the landing record, then deletes the run’s task branches, its run
   branch, and its worktrees. Landed runs show **Clean up branches (N)** only

@@ -659,6 +659,10 @@ pub struct TaskCreateArgs {
     /// Task budget in USD; 0 disables the cap.
     #[serde(default)]
     pub budget_usd: Option<f64>,
+    /// Relative files or directories this task owns. Overlapping active
+    /// tasks in the same run are rejected.
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1687,7 +1691,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters) naming the action, file scope, and acceptance; put the spec in a tasks/<task-id>/spec note. Operator bridge only."
+        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters); pass files for the exact paths the task owns so overlapping active tasks are rejected; put the spec in a tasks/<task-id>/spec note. Operator bridge only."
     )]
     async fn task_create(
         &self,
@@ -1732,15 +1736,19 @@ impl KongchiMcp {
                 None,
             ));
         }
+        let files = args.files.unwrap_or_default();
         let task = store
-            .create_task(NewTask {
-                run_id: args.run_id,
-                title: args.title,
-                role,
-                risk: args.risk.unwrap_or_else(|| "medium".into()),
-                priority: args.priority.unwrap_or(50),
-                budget_usd: args.budget_usd.unwrap_or(0.25).max(0.0),
-            })
+            .create_task_with_files(
+                NewTask {
+                    run_id: args.run_id,
+                    title: args.title,
+                    role,
+                    risk: args.risk.unwrap_or_else(|| "medium".into()),
+                    priority: args.priority.unwrap_or(50),
+                    budget_usd: args.budget_usd.unwrap_or(0.25).max(0.0),
+                },
+                &files,
+            )
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
         let task = store
             .update_task_state(&task.id, "ready")

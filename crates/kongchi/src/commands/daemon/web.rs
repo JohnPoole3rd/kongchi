@@ -998,6 +998,7 @@ fn task_items(
             .collect();
         items.push(json!({
             "task": task,
+            "files": state.store.task_files(&task.id)?,
             "repo": run.map(|run| run.repo.clone()),
             "run_goal": run.map(|run| run.goal.clone()),
             "changeset": changeset,

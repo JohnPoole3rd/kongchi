@@ -801,6 +801,10 @@ struct CreateTaskRequest {
     priority: i64,
     #[serde(default = "default_task_budget")]
     budget_usd: f64,
+    /// Relative files or directories this task owns. Overlapping active
+    /// tasks in the same run are rejected.
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 fn default_task_role() -> String {
@@ -877,14 +881,17 @@ async fn create_task(
                 integrator.id, integrator.state
             )));
         }
-        state.store.create_task(NewTask {
-            run_id,
-            title: input.title,
-            role: input.role,
-            risk: input.risk,
-            priority: input.priority,
-            budget_usd: input.budget_usd,
-        })?
+        state.store.create_task_with_files(
+            NewTask {
+                run_id,
+                title: input.title,
+                role: input.role,
+                risk: input.risk,
+                priority: input.priority,
+                budget_usd: input.budget_usd,
+            },
+            &input.files,
+        )?
     };
     Ok((StatusCode::CREATED, Json(task)))
 }
@@ -1383,6 +1390,7 @@ async fn list_reviews(
 #[derive(Debug, serde::Serialize)]
 struct Packet {
     task: Task,
+    files: Vec<String>,
     changeset: Option<ChangeSet>,
     evidence: Vec<Evidence>,
     reviews: Vec<Review>,
@@ -1410,6 +1418,7 @@ async fn get_packet(
     let messages = state.store.list_agent_messages(&id, false, 100)?;
     Ok(Json(Packet {
         task,
+        files: state.store.task_files(&id)?,
         changeset,
         evidence,
         reviews,
@@ -2043,9 +2052,10 @@ async fn dispatch_inner(
             String::new()
         };
         format!(
-            "{}{}{}{}",
+            "{}{}{}{}{}",
             repo_context_prompt(state, &run.repo, Some(NoteGuidance::ReadWrite)),
             run_context_prompt(state, &run.repo, &run.id, &task.id),
+            task_scope_prompt(state, &task.id),
             integrator_handoffs,
             unread_message_prompt(state, &task.id)
         )
@@ -3640,6 +3650,17 @@ fn open_code_fence(text: &str) -> Option<String> {
     open.map(|(prefix, ch, count)| format!("{prefix}{}", (ch as char).to_string().repeat(count)))
 }
 
+fn task_scope_prompt(state: &AppState, task_id: &str) -> String {
+    let files = state.store.task_files(task_id).unwrap_or_default();
+    if files.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n<task_scope>\nThis task owns only these paths: {}\nDo not edit outside this scope. If another area must change, message its owner or the operator.\n</task_scope>",
+        files.join(", ")
+    )
+}
+
 fn run_context_prompt(state: &AppState, repo: &str, run_id: &str, task_id: &str) -> String {
     let mut text = String::new();
     let plan_path = format!("plans/{run_id}");
@@ -3851,9 +3872,10 @@ async fn dispatch_review(
     let files = changeset.files.join(", ");
     let prompt = reviewer_prompt(task, &run, &changeset.head_sha, &files, &diff);
     let prompt = format!(
-        "{prompt}{}{}{}\n\nReply now with the JSON object only.",
+        "{prompt}{}{}{}{}\n\nReply now with the JSON object only.",
         repo_context_prompt(state, &run.repo, Some(NoteGuidance::ReadOnly)),
         run_context_prompt(state, &run.repo, &run.id, &task.id),
+        task_scope_prompt(state, &task.id),
         handoff_prompt(state, &run.repo, &task.id)
     );
 
@@ -5830,6 +5852,74 @@ mod tests {
         assert!(text.contains("first handoff"));
         assert!(!text.contains("second handoff"));
         assert!(text.contains(&first.id));
+    }
+
+    #[tokio::test]
+    async fn add_task_rejects_overlapping_file_scope() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("scope", "/repo"))
+            .unwrap();
+        let (status, _) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/tasks", run.id),
+            Some(json!({ "title": "first", "files": ["src/a.js"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/tasks", run.id),
+            Some(json!({ "title": "overlap", "files": ["./src/a.js"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already owns src/a.js"));
+
+        let (status, task) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/tasks", run.id),
+            Some(json!({ "title": "disjoint", "files": ["src/b.js"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let task_id = task["id"].as_str().unwrap();
+        let packet = get_json(state, &format!("/api/v1/tasks/{task_id}/packet")).await;
+        assert_eq!(packet["files"], json!(["src/b.js"]));
+    }
+
+    #[test]
+    fn task_scope_prompt_names_the_owned_paths() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("scope prompt", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id,
+                    title: "scoped task".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 50,
+                    budget_usd: 0.1,
+                },
+                &["src/a.js".into(), "tests/a.rs".into()],
+            )
+            .unwrap();
+        let prompt = task_scope_prompt(&state, &task.id);
+        assert!(prompt.contains("src/a.js"));
+        assert!(prompt.contains("tests/a.rs"));
+        assert!(prompt.contains("Do not edit outside this scope"));
     }
 
     #[tokio::test]

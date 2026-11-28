@@ -176,6 +176,12 @@ CREATE INDEX IF NOT EXISTS tasks_run_idx ON tasks(run_id, state);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_integrator_unique
     ON tasks(run_id) WHERE role = 'integrator' AND state != 'cancelled';
 
+CREATE TABLE IF NOT EXISTS task_files (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    files_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS worktrees (
     id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
@@ -637,6 +643,10 @@ impl Store {
     }
 
     pub fn create_task(&self, input: NewTask) -> Result<Task> {
+        self.create_task_with_files(input, &[])
+    }
+
+    pub fn create_task_with_files(&self, input: NewTask, files: &[String]) -> Result<Task> {
         if input.title.trim().is_empty() {
             return Err(StoreError::Conflict("task title must not be empty".into()));
         }
@@ -666,10 +676,58 @@ impl Store {
                 run.id
             )));
         }
+        let files = normalize_task_files(files)?;
         let id = format!("tsk_{}", Uuid::new_v4().simple());
         let now = now();
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        if !files.is_empty() {
+            let conflict = {
+                let mut statement = conn.prepare(
+                    "SELECT tf.task_id, tf.files_json, t.title
+                     FROM task_files tf JOIN tasks t ON t.id = tf.task_id
+                     WHERE t.run_id = ?1 AND t.state NOT IN ('merged', 'cancelled')",
+                )?;
+                let rows = statement.query_map(params![run.id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut conflict = None;
+                for row in rows {
+                    let (existing_id, existing_json, existing_title) = row?;
+                    let existing: Vec<String> =
+                        serde_json::from_str(&existing_json).unwrap_or_default();
+                    for requested in &files {
+                        for owned in &existing {
+                            if task_files_overlap(requested, owned) {
+                                conflict = Some((
+                                    existing_id.clone(),
+                                    existing_title.clone(),
+                                    owned.clone(),
+                                ));
+                                break;
+                            }
+                        }
+                        if conflict.is_some() {
+                            break;
+                        }
+                    }
+                    if conflict.is_some() {
+                        break;
+                    }
+                }
+                conflict
+            };
+            if let Some((existing_id, existing_title, owned)) = conflict {
+                return Err(StoreError::Conflict(format!(
+                    "task {existing_id} ({existing_title}) already owns {owned}; choose a non-overlapping file scope"
+                )));
+            }
+        }
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO tasks
              (id, run_id, title, role, risk, state, priority, budget_usd, spent_usd, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 'draft', ?6, ?7, 0, ?8, ?8)",
@@ -684,9 +742,34 @@ impl Store {
                 now,
             ],
         )?;
+        if !files.is_empty() {
+            tx.execute(
+                "INSERT INTO task_files (task_id, files_json, created_at) VALUES (?1, ?2, ?3)",
+                params![
+                    id,
+                    serde_json::to_string(&files).unwrap_or_else(|_| "[]".into()),
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
         drop(conn);
         self.get_task(&id)?
             .ok_or_else(|| StoreError::NotFound(id.clone()))
+    }
+
+    pub fn task_files(&self, task_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let files_json: Option<String> = conn
+            .query_row(
+                "SELECT files_json FROM task_files WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(files_json
+            .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
+            .unwrap_or_default())
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
@@ -2640,6 +2723,60 @@ fn map_worktree(row: &rusqlite::Row<'_>) -> rusqlite::Result<Worktree> {
     })
 }
 
+fn normalize_task_files(files: &[String]) -> Result<Vec<String>> {
+    let mut normalized = Vec::new();
+    for raw in files {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('/') || trimmed.split(['/', '\\']).any(|segment| segment == "..") {
+            return Err(StoreError::Conflict(format!(
+                "task file scope {trimmed:?} must be relative and must not contain .."
+            )));
+        }
+        let mut value = trimmed
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_owned();
+        while value.contains("//") {
+            value = value.replace("//", "/");
+        }
+        if value.is_empty() {
+            continue;
+        }
+        if !normalized.contains(&value) {
+            normalized.push(value);
+        }
+    }
+    Ok(normalized)
+}
+
+fn scope_prefix(path: &str) -> &str {
+    match path.find(['*', '?']) {
+        Some(index) => &path[..index],
+        None => path,
+    }
+}
+
+fn task_files_overlap(left: &str, right: &str) -> bool {
+    let left = left.trim_end_matches('/');
+    let right = right.trim_end_matches('/');
+    if left.contains(['*', '?']) || right.contains(['*', '?']) {
+        let left_prefix = scope_prefix(left).trim_end_matches('/');
+        let right_prefix = scope_prefix(right).trim_end_matches('/');
+        if left_prefix.is_empty() || right_prefix.is_empty() {
+            return false;
+        }
+        return left_prefix == right_prefix
+            || left_prefix.starts_with(&format!("{right_prefix}/"))
+            || right_prefix.starts_with(&format!("{left_prefix}/"));
+    }
+    left == right
+        || left.starts_with(&format!("{right}/"))
+        || right.starts_with(&format!("{left}/"))
+}
+
 fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
         id: row.get(0)?,
@@ -2659,6 +2796,48 @@ fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_file_scopes_reject_overlap_and_allow_disjoint_work() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("scope test", "/repo"))
+            .unwrap();
+        let create = |title: &str, files: &[&str]| {
+            let files: Vec<String> = files.iter().map(|file| (*file).to_owned()).collect();
+            store.create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.2,
+                },
+                &files,
+            )
+        };
+        let first = create("first", &["src/a.js"]).unwrap();
+        assert_eq!(store.task_files(&first.id).unwrap(), vec!["src/a.js"]);
+
+        let overlap = create("overlap", &["./src/a.js"]).unwrap_err();
+        assert!(overlap.to_string().contains("already owns src/a.js"));
+        let dir_overlap = create("dir overlap", &["src/"]).unwrap_err();
+        assert!(dir_overlap.to_string().contains("already owns src/a.js"));
+        let glob_overlap = create("glob overlap", &["src/*.js"]).unwrap_err();
+        assert!(glob_overlap.to_string().contains("already owns src/a.js"));
+
+        create("disjoint", &["src/b.js"]).unwrap();
+        create("empty scope", &[]).unwrap();
+
+        let absolute = create("absolute", &["/etc/passwd"]).unwrap_err();
+        assert!(absolute.to_string().contains("must be relative"));
+        let parent = create("parent", &["src/../x"]).unwrap_err();
+        assert!(parent.to_string().contains("must not contain .."));
+
+        store.update_task_state(&first.id, "merged").unwrap();
+        create("after merge", &["src/a.js"]).unwrap();
+    }
 
     #[test]
     fn creates_and_lists_runs() {

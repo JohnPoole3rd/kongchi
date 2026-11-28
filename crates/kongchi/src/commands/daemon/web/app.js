@@ -633,6 +633,7 @@ function openAddTask(run) {
   let createdTask = state.pendingTasks.get(run.id) || null;
   openModal(`Add task to ${short(run.id, 18)}`, [
     fieldText("task-title", "Title (short directive, file scope, acceptance)", "", "text", undefined, 200),
+    fieldText("task-files", "Files / scope (one per line)", "", "textarea"),
     fieldSelect("task-role", "Role", "implementer", [["implementer", "implementer"], ["architect", "architect"], ["integrator", "integrator"], ["redteam", "redteam"]]),
     fieldSelect("task-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
     fieldText("task-priority", "Priority (higher first)", "50", "number"),
@@ -649,6 +650,7 @@ function openAddTask(run) {
             risk: val("task-risk"),
             priority: Number(val("task-priority")) || 50,
             budget_usd: Number(val("task-budget")) || 0,
+            files: lines("task-files"),
           }),
         });
         state.pendingTasks.set(run.id, createdTask);
@@ -744,6 +746,7 @@ async function openTaskDetails(taskId) {
         row("Role", task.role),
         row("State", task.state),
         row("Spend", `${fmtUSD(task.spent_usd)} / ${fmtUSD(task.budget_usd)}`),
+        row("Files", (packet.files || []).join(", ")),
       ),
     ];
     if (changeset) {
@@ -1554,6 +1557,10 @@ function taskCard(item) {
       mergeConflict
         ? h("div", { class: "files", title: (mergeConflict.files || []).join("\n") },
           `conflict files: ${(mergeConflict.files || []).join(", ")}`)
+        : null,
+      (item.files || []).length
+        ? h("div", { class: "files", title: (item.files || []).join("\n") },
+          `owns: ${short((item.files || []).join(", "), 120)}`)
         : null,
       changeset
         ? h("div", { class: "files", title: (changeset.files || []).join("\n") },
