@@ -1,4 +1,5 @@
 mod broker;
+mod check_commands;
 mod cli;
 mod commands;
 mod output;
