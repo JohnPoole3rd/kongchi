@@ -198,6 +198,15 @@ impl Repo {
         self.run_in(worktree, &["status", "--porcelain"])
     }
 
+    /// Repository-relative paths tracked in a worktree.
+    pub fn list_files(&self, worktree: &Path) -> Result<Vec<String>> {
+        Ok(self
+            .run_in(worktree, &["ls-files"])?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
     pub fn tracked_file_count(&self, worktree: &Path) -> Result<usize> {
         Ok(self
             .run_in(worktree, &["ls-files"])?

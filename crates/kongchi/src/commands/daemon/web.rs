@@ -1025,10 +1025,15 @@ fn verification_label(
         .collect();
     if relevant.is_empty() {
         "pending"
-    } else if relevant.iter().any(|item| item.exit_code != Some(0)) {
+    } else if relevant
+        .iter()
+        .any(|item| item.exit_code.is_some_and(|code| code != 0))
+    {
         "failed"
-    } else {
+    } else if relevant.iter().any(|item| item.exit_code == Some(0)) {
         "passed"
+    } else {
+        "unverified"
     }
 }
 

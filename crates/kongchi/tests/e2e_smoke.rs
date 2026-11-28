@@ -673,7 +673,7 @@ fn make_repo(root: &Path) -> PathBuf {
     fs::write(repo.join("README.md"), "smoke repo\n").expect("write readme");
     fs::write(
         repo.join(".kongchi/repo.toml"),
-        "base_branch = \"smoke-base\"\nchecks = []\npaths = [\"**\"]\ndeny_paths = [\".git/**\", \".kongchi/**\"]\n",
+        "base_branch = \"smoke-base\"\nchecks = [\"true\"]\npaths = [\"**\"]\ndeny_paths = [\".git/**\", \".kongchi/**\"]\n",
     )
     .expect("write repo config");
     git(&repo, &["add", "-A"]);

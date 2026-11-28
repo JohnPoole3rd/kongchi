@@ -1470,7 +1470,7 @@ function taskCard(item) {
   const reviewMatchesHead = Boolean(review && changeset && review.head_sha === changeset.head_sha);
   const currentReview = reviewMatchesHead ? review : null;
   const approved = currentReview?.verdict === "approve";
-  const verified = item.verification === "passed";
+  const verified = ["passed", "unverified"].includes(item.verification);
   const canQueue = task.state === "draft";
   const canRetry = ["changes_requested", "blocked"].includes(task.state);
   const canRetryReview = Boolean(changeset) && ["changes_requested", "blocked"].includes(task.state) && !mergeConflict;
@@ -1487,6 +1487,8 @@ function taskCard(item) {
     ? { tone: "info", title: "Reviewer is reviewing the current change", hint: "No action needed." }
     : task.state === "submitted" && item.verification === "pending"
       ? { tone: "info", title: "Verification is running", hint: "No action needed." }
+      : item.verification === "unverified" && ["submitted", "reviewing", "approved"].includes(task.state)
+        ? { tone: "warn", title: "Unverified change set", hint: "No checks ran. Review may continue; merging requires a human decision." }
       : task.state === "submitted"
         ? { tone: "info", title: "Waiting for the reviewer to start", hint: "No action needed." }
         : task.state === "reviewing"

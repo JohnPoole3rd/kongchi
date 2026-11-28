@@ -676,7 +676,14 @@ impl Store {
                 run.id
             )));
         }
-        let files = normalize_task_files(files)?;
+        let files = if matches!(
+            input.role.as_str(),
+            "architect" | "reviewer" | "redteam" | "red-team"
+        ) {
+            Vec::new()
+        } else {
+            normalize_task_files(files)?
+        };
         let id = format!("tsk_{}", Uuid::new_v4().simple());
         let now = now();
         let mut conn = self.lock()?;
@@ -2730,6 +2737,16 @@ fn normalize_task_files(files: &[String]) -> Result<Vec<String>> {
         if trimmed.is_empty() {
             continue;
         }
+        if trimmed.chars().count() > 256 {
+            return Err(StoreError::Conflict(
+                "task file scope entries must be 256 characters or fewer".into(),
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(StoreError::Conflict(
+                "task file scope entries must not contain control characters".into(),
+            ));
+        }
         if trimmed.starts_with('/') || trimmed.split(['/', '\\']).any(|segment| segment == "..") {
             return Err(StoreError::Conflict(format!(
                 "task file scope {trimmed:?} must be relative and must not contain .."
@@ -2745,9 +2762,34 @@ fn normalize_task_files(files: &[String]) -> Result<Vec<String>> {
         if value.is_empty() {
             continue;
         }
+        if value == ".git"
+            || value.starts_with(".git/")
+            || value == ".kongchi"
+            || value.starts_with(".kongchi/")
+            || value == ".env"
+            || value.starts_with(".env.")
+        {
+            return Err(StoreError::Conflict(format!(
+                "task file scope {value:?} is always denied"
+            )));
+        }
         if !normalized.contains(&value) {
             normalized.push(value);
         }
+    }
+    if normalized.len() > 64 {
+        return Err(StoreError::Conflict(
+            "task file scope may list at most 64 paths".into(),
+        ));
+    }
+    if serde_json::to_string(&normalized)
+        .map(|value| value.len())
+        .unwrap_or(0)
+        > 8192
+    {
+        return Err(StoreError::Conflict(
+            "task file scope must be 8 KiB or smaller".into(),
+        ));
     }
     Ok(normalized)
 }
@@ -2834,6 +2876,29 @@ mod tests {
         assert!(absolute.to_string().contains("must be relative"));
         let parent = create("parent", &["src/../x"]).unwrap_err();
         assert!(parent.to_string().contains("must not contain .."));
+        let denied = create("denied", &[".git/config"]).unwrap_err();
+        assert!(denied.to_string().contains("always denied"));
+        let control = create("control", &["src/\u{7}"]).unwrap_err();
+        assert!(control.to_string().contains("control characters"));
+        let long_value = "a".repeat(257);
+        let long = create("long", &[long_value.as_str()]).unwrap_err();
+        assert!(long.to_string().contains("256 characters"));
+
+        let architect = store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "architect".into(),
+                    role: "architect".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.2,
+                },
+                &["src/a.js".into()],
+            )
+            .unwrap();
+        assert!(store.task_files(&architect.id).unwrap().is_empty());
+        create("implementer claims it", &["src/a.js"]).unwrap_err();
 
         store.update_task_state(&first.id, "merged").unwrap();
         create("after merge", &["src/a.js"]).unwrap();

@@ -2937,6 +2937,18 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 {
                     continue;
                 }
+                let Some(changeset) = state.store.get_changeset(&task.id)? else {
+                    continue;
+                };
+                if verification_state(&state.store.list_evidence(&task.id)?, &changeset.id)
+                    != VerifyState::Passed
+                {
+                    tracing::warn!(
+                        task = %task.id,
+                        "auto-merge skipped: change set is not verified"
+                    );
+                    continue;
+                }
                 match merge_task_inner(state, &task).await {
                     Ok(result) => {
                         if let Some(conflict) =
@@ -3043,9 +3055,10 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     let Some(changeset) = state.store.get_changeset(&task.id)? else {
                         continue;
                     };
-                    if verification_state(&state.store.list_evidence(&task.id)?, &changeset.id)
-                        != VerifyState::Passed
-                    {
+                    if !matches!(
+                        verification_state(&state.store.list_evidence(&task.id)?, &changeset.id),
+                        VerifyState::Passed | VerifyState::Unverified
+                    ) {
                         continue;
                     }
                     let reviews = state.store.list_reviews(&task.id)?;
@@ -3152,7 +3165,7 @@ async fn run_verification(state: &AppState, run: &Run, slots: &mut u32) -> Resul
                     .update_task_state(&task.id, "changes_requested")?;
                 tracing::info!(task = %task.id, "verification failed; task returned to author");
             }
-            VerifyState::Passed => {}
+            VerifyState::Passed | VerifyState::Unverified => {}
         }
     }
     Ok(())
@@ -3314,6 +3327,7 @@ enum VerifyState {
     Pending,
     Passed,
     Failed,
+    Unverified,
 }
 
 fn verification_state(evidence: &[Evidence], changeset_id: &str) -> VerifyState {
@@ -3323,10 +3337,15 @@ fn verification_state(evidence: &[Evidence], changeset_id: &str) -> VerifyState 
         .collect();
     if relevant.is_empty() {
         VerifyState::Pending
-    } else if relevant.iter().any(|item| item.exit_code != Some(0)) {
+    } else if relevant
+        .iter()
+        .any(|item| item.exit_code.is_some_and(|code| code != 0))
+    {
         VerifyState::Failed
-    } else {
+    } else if relevant.iter().any(|item| item.exit_code == Some(0)) {
         VerifyState::Passed
+    } else {
+        VerifyState::Unverified
     }
 }
 
@@ -3337,7 +3356,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     };
 
     let repo_config_path = Paths::repo_config(std::path::Path::new(&run.repo));
-    let checks = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
+    let mut checks = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
         Ok((config, _)) => config.checks,
         Err(error) => {
             tracing::warn!(task = %task.id, path = %repo_config_path.display(), error = %error, "reading repo checks");
@@ -3360,20 +3379,32 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     };
 
     if checks.is_empty() {
-        let _ = record_verify_evidence(
-            &state,
-            VerifyEvidence {
-                task: &task,
-                changeset_id: &changeset.id,
-                name: "no checks configured",
-                command: None,
-                exit_code: Some(0),
-                duration_ms: None,
-                output: "repository has no [checks] entries; verification is trivially satisfied",
-            },
-        );
-        tracing::info!(task = %task.id, "no repository checks configured");
-        return;
+        let detected = Repo::discover(&run.repo)
+            .ok()
+            .and_then(|repo| repo.list_files(&worktree_path(&state, &task)).ok())
+            .map(|files| {
+                let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+                crate::check_commands::detect_check_commands(&refs)
+            })
+            .unwrap_or_default();
+        if detected.is_empty() {
+            let _ = record_verify_evidence(
+                &state,
+                VerifyEvidence {
+                    task: &task,
+                    changeset_id: &changeset.id,
+                    name: "unverified: no checks configured or detected",
+                    command: None,
+                    exit_code: None,
+                    duration_ms: None,
+                    output: "Add [checks] entries to .kongchi/repo.toml or add a supported project marker (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile). Review may continue, but automatic merging is blocked until a human merges it.",
+                },
+            );
+            tracing::warn!(task = %task.id, "verification is unverified: no checks configured or detected");
+            return;
+        }
+        tracing::info!(task = %task.id, checks = ?detected, "using autodetected repository checks");
+        checks = detected;
     }
 
     let launcher = sandbox_launcher(&state.config);
@@ -3426,7 +3457,13 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         let mut combined = output.stdout;
         combined.extend_from_slice(stderr.as_bytes());
         let tail = tail_text(&String::from_utf8_lossy(&combined), 4000);
-        let name = format!("check {}", index + 1);
+        let unavailable =
+            code == 127 && (stderr.contains("not found") || stderr.contains("command not found"));
+        let name = if unavailable {
+            format!("unverified check {}: {check}", index + 1)
+        } else {
+            format!("check {}", index + 1)
+        };
         let _ = record_verify_evidence(
             &state,
             VerifyEvidence {
@@ -3434,7 +3471,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 changeset_id: &changeset.id,
                 name: &name,
                 command: Some(check.clone()),
-                exit_code: Some(code as i64),
+                exit_code: if unavailable { None } else { Some(code as i64) },
                 duration_ms: Some(started.elapsed().as_millis() as i64),
                 output: &tail,
             },
@@ -3444,7 +3481,9 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             blocked = true;
             break;
         }
-        if code != 0 {
+        if unavailable {
+            tracing::warn!(task = %task.id, check = %check, "verification command is unavailable; marking unverified");
+        } else if code != 0 {
             tracing::info!(task = %task.id, check = %check, code, "verification check failed");
         }
     }
@@ -3455,6 +3494,8 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         let _ = state.store.update_task_state(&task.id, "blocked");
     } else if outcome == VerifyState::Failed {
         let _ = state.store.update_task_state(&task.id, "changes_requested");
+    } else if outcome == VerifyState::Unverified {
+        tracing::warn!(task = %task.id, "verification unverified; review allowed, auto-merge blocked");
     } else {
         tracing::info!(task = %task.id, "verification passed; eligible for review");
     }
@@ -7331,6 +7372,10 @@ mod tests {
         assert_eq!(
             verification_state(&[sample_evidence("verify", Some("chg"), Some(1))], "chg"),
             VerifyState::Failed
+        );
+        assert_eq!(
+            verification_state(&[sample_evidence("verify", Some("chg"), None)], "chg"),
+            VerifyState::Unverified
         );
         assert_eq!(
             verification_state(&[sample_evidence("verify", Some("other"), Some(1))], "chg"),
