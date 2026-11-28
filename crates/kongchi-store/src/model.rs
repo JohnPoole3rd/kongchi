@@ -270,6 +270,14 @@ pub struct Finding {
     pub confidence: Option<f64>,
 }
 
+/// Stable review verdict vocabulary shared by the store and telemetry.
+pub mod review_verdicts {
+    pub const APPROVE: &str = "approve";
+    pub const REQUEST_CHANGES: &str = "request_changes";
+    pub const BLOCK: &str = "block";
+    pub const ABSTAIN: &str = "abstain";
+}
+
 /// Task states added by review/merge hardening. Kept as strings because
 /// `tasks.state` is already free-form and older rows must stay readable.
 pub mod task_states {
@@ -305,7 +313,7 @@ impl Review {
     pub fn is_decisive(&self) -> bool {
         matches!(
             self.verdict.as_str(),
-            "approve" | "request_changes" | "block"
+            review_verdicts::APPROVE | review_verdicts::REQUEST_CHANGES | review_verdicts::BLOCK
         )
     }
 }

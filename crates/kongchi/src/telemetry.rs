@@ -41,6 +41,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use kongchi_store::model::review_verdicts::REQUEST_CHANGES;
 use serde::{Deserialize, Serialize};
 
 /// Bounded retention for the in-memory log (and the documented store cap).
@@ -417,7 +418,7 @@ impl RunUsage {
                 {
                     self.review_verdict_changes = self.review_verdict_changes.saturating_add(1);
                 }
-                if verdict.as_str() == "changes_requested" {
+                if verdict.as_str() == REQUEST_CHANGES {
                     self.review_changes_requested = self.review_changes_requested.saturating_add(1);
                 }
             }
@@ -739,22 +740,22 @@ mod tests {
             "task",
             "changeset",
             None,
-            "changes_requested",
+            "request_changes",
         ));
         accumulator.record(&TelemetryEvent::review_churn(
             "t2",
             "run",
             "task",
             "changeset",
-            Some("changes_requested".into()),
-            "changes_requested",
+            Some("request_changes".into()),
+            "request_changes",
         ));
         accumulator.record(&TelemetryEvent::review_churn(
             "t3",
             "run",
             "task",
             "changeset",
-            Some("changes_requested".into()),
+            Some("request_changes".into()),
             "approved",
         ));
         let totals = accumulator.summary().totals;

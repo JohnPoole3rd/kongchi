@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    task_states, telemetry_kinds, AgentMessage, AgentSession, ArchiveCounts, ArchivedRun,
+    review_verdicts, task_states, telemetry_kinds, AgentMessage, AgentSession, ArchiveCounts, ArchivedRun,
     ArchivedTask, BrokerLease, BrokerRequest, ChangeSet, Evidence, MergeConflict, NewAgentMessage,
     NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent, OperatorMessage,
     RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope,
@@ -846,9 +846,10 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    /// Soft-delete a run by archiving it. History (tasks, change sets,
-    /// evidence, reviews, usage) is preserved; default reads hide the run.
-    /// Idempotent: a second call still reports `true` for an existing run.
+    /// Soft-delete a run by archiving it. Tasks, change sets, evidence, and
+    /// reviews stay readable, and the run's usage events are exempt from live
+    /// retention pruning. Default reads hide the run. Idempotent: a second call
+    /// still reports `true` for an existing run.
     pub fn delete_run(&self, id: &str) -> Result<bool> {
         if self.get_run_including_archived(id)?.is_none() {
             return Ok(false);
@@ -860,7 +861,8 @@ impl Store {
     /* ------------------------------------------------------------- archive */
 
     /// Archive a run. Idempotent: the original archive timestamp and actor are
-    /// returned when the run is already archived.
+    /// returned when the run is already archived. Refuses with `Conflict`
+    /// while any agent session for the run is `starting` or `running`.
     pub fn archive_run(&self, run_id: &str, actor: &str) -> Result<ArchivedRun> {
         let actor = if actor.trim().is_empty() {
             "operator"
@@ -877,6 +879,27 @@ impl Store {
         )?;
         if !exists {
             return Err(StoreError::NotFound(format!("run {run_id}")));
+        }
+        let already_archived: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM archived_runs WHERE run_id = ?1)",
+            params![run_id],
+            |row| row.get(0),
+        )?;
+        if !already_archived {
+            let active_agents: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM agent_sessions s
+                     JOIN tasks t ON t.id = s.task_id
+                     WHERE t.run_id = ?1 AND s.state IN ('starting', 'running')
+                 )",
+                params![run_id],
+                |row| row.get(0),
+            )?;
+            if active_agents {
+                return Err(StoreError::Conflict(format!(
+                    "run {run_id} has active agents; finish or cancel them before archiving"
+                )));
+            }
         }
         tx.execute(
             "INSERT INTO archived_runs (run_id, archived_at, archived_by)
@@ -957,7 +980,8 @@ impl Store {
     }
 
     /// Archive a task. Idempotent, and its scope/change sets/evidence stay
-    /// readable. Default task lists hide archived tasks.
+    /// readable. Refuses with `Conflict` while an agent session for the task is
+    /// `starting` or `running`. Default task lists hide archived tasks.
     pub fn archive_task(&self, task_id: &str, actor: &str) -> Result<ArchivedTask> {
         let actor = if actor.trim().is_empty() {
             "operator"
@@ -974,6 +998,26 @@ impl Store {
         )?;
         if !exists {
             return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        let already_archived: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM archived_tasks WHERE task_id = ?1)",
+            params![task_id],
+            |row| row.get(0),
+        )?;
+        if !already_archived {
+            let active_agents: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM agent_sessions
+                     WHERE task_id = ?1 AND state IN ('starting', 'running')
+                 )",
+                params![task_id],
+                |row| row.get(0),
+            )?;
+            if active_agents {
+                return Err(StoreError::Conflict(format!(
+                    "task {task_id} has active agents; finish or cancel them before archiving"
+                )));
+            }
         }
         tx.execute(
             "INSERT INTO archived_tasks (task_id, archived_at, archived_by)
@@ -1529,6 +1573,7 @@ impl Store {
         let now = now();
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        ensure_task_mutable(&tx, id)?;
         let changed = tx.execute(
             "UPDATE tasks SET state = 'submitted', updated_at = ?1
              WHERE id = ?2 AND state NOT IN ('cancelled', 'merged')",
@@ -1543,7 +1588,7 @@ impl Store {
         )?;
         tx.commit()?;
         drop(conn);
-        self.get_task(id)
+        self.get_task_including_archived(id)
     }
 
     /// Requeue only a review blocked by budget exhaustion. Conditional on
@@ -1552,6 +1597,7 @@ impl Store {
         let now = now();
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        ensure_task_mutable(&tx, id)?;
         let changed = tx.execute(
             "UPDATE tasks SET state = 'submitted', updated_at = ?1
              WHERE id = ?2 AND state = ?3",
@@ -1566,7 +1612,7 @@ impl Store {
         )?;
         tx.commit()?;
         drop(conn);
-        self.get_task(id)
+        self.get_task_including_archived(id)
     }
 
     /// Move an approved task to the explicit human-merge state.
@@ -1575,6 +1621,7 @@ impl Store {
     /// instead of being overwritten. Idempotent: a second call is `None`.
     pub fn mark_awaiting_human_merge(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock()?;
+        ensure_task_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE tasks SET state = ?1, updated_at = ?2
              WHERE id = ?3 AND state = 'approved'",
@@ -1584,7 +1631,7 @@ impl Store {
         if changed == 0 {
             return Ok(None);
         }
-        self.get_task(id)
+        self.get_task_including_archived(id)
     }
 
     /// Finish an approved merge only if the task is still awaiting a merge.
@@ -1595,6 +1642,7 @@ impl Store {
     /// returns `None` instead of resurrecting a cancelled task as merged.
     pub fn finalize_task_merge(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock()?;
+        ensure_task_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE tasks SET state = 'merged', updated_at = ?1
              WHERE id = ?2 AND state IN ('approved', 'awaiting_human_merge')",
@@ -1604,7 +1652,7 @@ impl Store {
         if changed == 0 {
             return Ok(None);
         }
-        self.get_task(id)
+        self.get_task_including_archived(id)
     }
 
     /// Apply a partial edit to a task in one transaction.
@@ -1686,6 +1734,7 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+        ensure_task_mutable(&tx, task_id)?;
         let run_repo: String = tx
             .query_row(
                 "SELECT repo FROM runs WHERE id = ?1",
@@ -1807,7 +1856,7 @@ impl Store {
         tx.commit()?;
         drop(conn);
         let task = self
-            .get_task(task_id)?
+            .get_task_including_archived(task_id)?
             .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
         Ok(TaskEditOutcome {
             task,
@@ -2741,7 +2790,8 @@ impl Store {
     ///
     /// The event value is the exact wire JSON (`at`, optional `run_id`/
     /// `task_id`, `kind` tag, kind fields). Events are append-only and pruned
-    /// to the newest [`USAGE_EVENT_RETENTION`] rows on every insert.
+    /// to the newest [`USAGE_EVENT_RETENTION`] live rows on every insert;
+    /// explicitly archived rows and rows of archived runs are exempt.
     pub fn record_usage_event(&self, input: NewUsageEvent) -> Result<UsageEvent> {
         let NewUsageEvent { mut event } = input;
         let now = now();
@@ -2809,14 +2859,22 @@ impl Store {
         let id = tx.last_insert_rowid();
         // Keep the newest N active rows by count, not by an id offset; ids are
         // not guaranteed to be contiguous, so an offset can over-prune.
-        // Archived rows are intentionally exempt so archiving preserves
-        // history beyond the live retention cap.
+        // Archived rows and rows belonging to archived runs are intentionally
+        // exempt so archiving preserves history beyond the live retention cap.
         tx.execute(
             "DELETE FROM usage_events
              WHERE archived_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_runs a
+                   WHERE a.run_id = usage_events.run_id
+               )
                AND id NOT IN (
                    SELECT id FROM usage_events
                    WHERE archived_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM archived_runs a
+                         WHERE a.run_id = usage_events.run_id
+                     )
                    ORDER BY id DESC LIMIT ?1
                )",
             params![USAGE_EVENT_RETENTION],
@@ -2936,8 +2994,15 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Newest live events. The cap applies to non-archived rows.
+    /// Newest live events. The cap applies to rows that are neither explicitly
+    /// archived nor part of an archived run.
     pub fn retained_usage_event_count(&self) -> Result<i64> {
+        self.active_usage_event_count()
+    }
+
+    /// Every stored usage row, including explicitly archived events and events
+    /// of archived runs.
+    pub fn total_usage_event_count(&self) -> Result<i64> {
         let conn = self.lock()?;
         conn.query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))
             .map_err(StoreError::from)
@@ -2957,10 +3022,14 @@ impl Store {
         .map_err(StoreError::from)
     }
 
+    /// Rows hidden by archiving, either explicitly or because their run is
+    /// archived. Excludes live rows of active runs.
     pub fn archived_usage_event_count(&self) -> Result<i64> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT COUNT(*) FROM usage_events WHERE archived_at IS NOT NULL",
+            "SELECT COUNT(*) FROM usage_events e
+             WHERE e.archived_at IS NOT NULL
+                OR EXISTS (SELECT 1 FROM archived_runs a WHERE a.run_id = e.run_id)",
             [],
             |row| row.get(0),
         )
@@ -2972,7 +3041,9 @@ impl Store {
         let runs = conn.query_row("SELECT COUNT(*) FROM archived_runs", [], |row| row.get(0))?;
         let tasks = conn.query_row("SELECT COUNT(*) FROM archived_tasks", [], |row| row.get(0))?;
         let usage_events = conn.query_row(
-            "SELECT COUNT(*) FROM usage_events WHERE archived_at IS NOT NULL",
+            "SELECT COUNT(*) FROM usage_events e
+             WHERE e.archived_at IS NOT NULL
+                OR EXISTS (SELECT 1 FROM archived_runs a WHERE a.run_id = e.run_id)",
             [],
             |row| row.get(0),
         )?;
@@ -3087,10 +3158,15 @@ impl Store {
                 include_archived,
             )?
         };
+        let retained_events = if include_archived {
+            self.total_usage_event_count()?
+        } else {
+            self.retained_usage_event_count()?
+        };
         Ok(UsageReport {
             since: since.map(str::to_owned),
             repo: repo.map(str::to_owned),
-            retained_events: self.retained_usage_event_count()?,
+            retained_events,
             totals: aggregate_usage(&events),
             runs: group_usage_runs(&events, run_limit.clamp(1, 200)),
         })
@@ -3155,7 +3231,7 @@ impl Store {
                 current_changeset = Some(changeset);
                 previous_verdict = None;
             }
-            if verdict == "request_changes" {
+            if verdict == review_verdicts::REQUEST_CHANGES {
                 churn.changes_requested_rounds += 1;
             }
             if previous_verdict
@@ -3376,7 +3452,10 @@ impl Store {
         }
         if !matches!(
             input.verdict.as_str(),
-            "approve" | "request_changes" | "block" | "abstain"
+            review_verdicts::APPROVE
+                | review_verdicts::REQUEST_CHANGES
+                | review_verdicts::BLOCK
+                | review_verdicts::ABSTAIN
         ) {
             return Err(StoreError::Conflict(format!(
                 "invalid verdict {}",
@@ -3406,9 +3485,9 @@ impl Store {
             ],
         )?;
         let next_state = match input.verdict.as_str() {
-            "approve" => "approved",
-            "request_changes" => "changes_requested",
-            "block" => "blocked",
+            review_verdicts::APPROVE => "approved",
+            review_verdicts::REQUEST_CHANGES => "changes_requested",
+            review_verdicts::BLOCK => "blocked",
             _ => "reviewing",
         };
         conn.execute(
@@ -3659,6 +3738,7 @@ impl Store {
     pub fn update_run_state(&self, id: &str, state: &str) -> Result<Run> {
         let now = now();
         let conn = self.lock()?;
+        ensure_run_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE runs SET state = ?1, updated_at = ?2 WHERE id = ?3",
             params![state, now, id],
@@ -3667,13 +3747,14 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::NotFound(format!("run {id}")));
         }
-        self.get_run(id)?
+        self.get_run_including_archived(id)?
             .ok_or_else(|| StoreError::NotFound(format!("run {id}")))
     }
 
     pub fn update_task_state(&self, id: &str, state: &str) -> Result<Task> {
         let now = now();
         let conn = self.lock()?;
+        ensure_task_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE tasks SET state = ?1, updated_at = ?2 WHERE id = ?3",
             params![state, now, id],
@@ -3682,13 +3763,14 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::NotFound(format!("task {id}")));
         }
-        self.get_task(id)?
+        self.get_task_including_archived(id)?
             .ok_or_else(|| StoreError::NotFound(format!("task {id}")))
     }
 
     pub fn cancel_task(&self, id: &str) -> Result<Option<Task>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        ensure_task_mutable(&tx, id)?;
         let changed = tx.execute(
             "UPDATE tasks SET state = 'cancelled', updated_at = ?1
              WHERE id = ?2 AND state NOT IN ('merged', 'cancelled')",
@@ -3703,11 +3785,12 @@ impl Store {
         )?;
         tx.commit()?;
         drop(conn);
-        self.get_task(id)
+        self.get_task_including_archived(id)
     }
 
     pub fn assign_task(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock()?;
+        ensure_task_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE tasks SET state = 'assigned', updated_at = ?1
              WHERE id = ?2 AND state IN ('ready', 'changes_requested')",
@@ -3717,11 +3800,12 @@ impl Store {
         if changed == 0 {
             return Ok(None);
         }
-        self.get_task(id)
+        self.get_task_including_archived(id)
     }
 
     pub fn set_task_running(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock()?;
+        ensure_task_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE tasks SET state = 'running', updated_at = ?1
              WHERE id = ?2 AND state IN ('assigned', 'ready', 'changes_requested')",
@@ -3731,7 +3815,7 @@ impl Store {
         if changed == 0 {
             return Ok(None);
         }
-        self.get_task(id)
+        self.get_task_including_archived(id)
     }
 
     pub fn list_tasks(&self, run_id: &str) -> Result<Vec<Task>> {
@@ -4929,14 +5013,17 @@ fn canonical_task_file(raw: &str) -> Result<String> {
         )));
     }
     validate_task_glob(&value)?;
-    if value == ".git"
-        || value.starts_with(".git/")
-        || value == ".kongchi"
-        || value.starts_with(".kongchi/")
-        || value == ".env"
-        || value.starts_with(".env.")
-        || value.starts_with(".env*")
+    let segments: Vec<&str> = value.split('/').collect();
+    if segments
+        .iter()
+        .any(|segment| matches!(*segment, ".git" | ".kongchi"))
     {
+        return Err(StoreError::Invalid(format!(
+            "task scope {value:?} is always denied"
+        )));
+    }
+    let basename = segments.last().copied().unwrap_or_default();
+    if basename == ".env" || basename.starts_with(".env.") || basename.starts_with(".env*") {
         return Err(StoreError::Invalid(format!(
             "task scope {value:?} is always denied"
         )));
@@ -5014,6 +5101,37 @@ fn task_files_overlap(left: &str, right: &str) -> bool {
         || right.starts_with(&format!("{left}/"))
 }
 
+fn ensure_task_mutable(conn: &Connection, task_id: &str) -> Result<()> {
+    let archived: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM tasks t
+             WHERE t.id = ?1
+               AND (
+                   EXISTS (SELECT 1 FROM archived_tasks a WHERE a.task_id = t.id)
+                   OR EXISTS (SELECT 1 FROM archived_runs a WHERE a.run_id = t.run_id)
+               )
+         )",
+        params![task_id],
+        |row| row.get(0),
+    )?;
+    if archived {
+        return Err(StoreError::Conflict(format!("task {task_id} is archived")));
+    }
+    Ok(())
+}
+
+fn ensure_run_mutable(conn: &Connection, run_id: &str) -> Result<()> {
+    let archived: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM archived_runs a WHERE a.run_id = ?1)",
+        params![run_id],
+        |row| row.get(0),
+    )?;
+    if archived {
+        return Err(StoreError::Conflict(format!("run {run_id} is archived")));
+    }
+    Ok(())
+}
+
 fn usage_events_query(
     conn: &Connection,
     run_id: Option<&str>,
@@ -5022,22 +5140,31 @@ fn usage_events_query(
     limit: i64,
     include_archived: bool,
 ) -> Result<Vec<UsageEvent>> {
+    // Select the newest `limit` matching rows, then re-sort ascending for
+    // stable aggregation. With archive-inclusive reads the union of archived
+    // and live rows can exceed the retention cap, so an ascending LIMIT would
+    // silently drop the newest live events.
     let mut statement = conn.prepare(
-        "SELECT e.id, e.at, e.run_id, e.task_id, e.kind, e.event_json, e.created_at,
-                e.archived_at, e.archived_by
-         FROM usage_events e
-         LEFT JOIN runs r ON r.id = e.run_id
-         WHERE (?1 IS NULL OR e.run_id = ?1)
-           AND (?2 IS NULL OR e.at >= ?2)
-           AND (?3 IS NULL OR r.repo = ?3)
-           AND (?5 = 1 OR (
-               e.archived_at IS NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM archived_runs a WHERE a.run_id = e.run_id
-               )
-           ))
-         ORDER BY e.id ASC
-         LIMIT ?4",
+        "SELECT id, at, run_id, task_id, kind, event_json, created_at,
+                archived_at, archived_by
+         FROM (
+             SELECT e.id, e.at, e.run_id, e.task_id, e.kind, e.event_json,
+                    e.created_at, e.archived_at, e.archived_by
+             FROM usage_events e
+             LEFT JOIN runs r ON r.id = e.run_id
+             WHERE (?1 IS NULL OR e.run_id = ?1)
+               AND (?2 IS NULL OR e.at >= ?2)
+               AND (?3 IS NULL OR r.repo = ?3)
+               AND (?5 = 1 OR (
+                   e.archived_at IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM archived_runs a WHERE a.run_id = e.run_id
+                   )
+               ))
+             ORDER BY e.id DESC
+             LIMIT ?4
+         )
+         ORDER BY id ASC",
     )?;
     let rows = statement.query_map(
         params![run_id, since, repo, limit, include_archived as i64],
@@ -5093,7 +5220,7 @@ where
                 if previous.is_some_and(|previous| previous != verdict) {
                     totals.review_verdict_changes += 1;
                 }
-                if verdict == "request_changes" {
+                if verdict == review_verdicts::REQUEST_CHANGES {
                     totals.review_changes_requested += 1;
                 }
             }
@@ -5330,6 +5457,18 @@ mod tests {
         assert!(parent.to_string().contains("must not contain . or .. segments"));
         let denied = create("denied", &[".git/config"]).unwrap_err();
         assert!(denied.to_string().contains("always denied"));
+        for denied_path in [
+            "vendor/.git/config",
+            "sub/.kongchi/repo.toml",
+            "config/.env.local",
+            "config/.env*",
+        ] {
+            let denied = create("nested denied", &[denied_path]).unwrap_err();
+            assert!(
+                denied.to_string().contains("always denied"),
+                "{denied_path}: {denied}"
+            );
+        }
         let control = create("control", &["src/\u{7}"]).unwrap_err();
         assert!(control.to_string().contains("control characters"));
         let long_value = "a".repeat(257);
@@ -7249,9 +7388,29 @@ mod tests {
         assert_eq!(store.archived_usage_event_count().unwrap(), 1);
         assert_eq!(store.archive_counts().unwrap().usage_events, 1);
 
+        // The default report's retained count must describe the same rows as
+        // its totals; the archive-inclusive report counts every stored row.
+        let report = store.usage_report(None, Some("/repo"), 10).unwrap();
+        assert_eq!(report.retained_events, 2);
+        assert_eq!(report.retained_events, report.totals.events);
+        let archived_report = store
+            .usage_report_including_archived(None, Some("/repo"), 10)
+            .unwrap();
+        assert_eq!(archived_report.retained_events, 3);
+        assert_eq!(archived_report.totals.events, 3);
+
         // Archiving the run hides its remaining events by default too.
         store.archive_run(&run.id, "operator").unwrap();
         assert_eq!(store.usage_totals(None, Some("/repo")).unwrap().events, 0);
+        assert_eq!(store.active_usage_event_count().unwrap(), 0);
+        assert_eq!(store.archived_usage_event_count().unwrap(), 3);
+        let report = store.usage_report(None, Some("/repo"), 10).unwrap();
+        assert_eq!(report.retained_events, 0);
+        assert_eq!(report.retained_events, report.totals.events);
+        let archived_report = store
+            .usage_report_including_archived(None, Some("/repo"), 10)
+            .unwrap();
+        assert_eq!(archived_report.retained_events, 3);
         assert_eq!(store.list_usage_events(Some(&run.id), 10).unwrap().len(), 0);
         assert_eq!(
             store
@@ -7436,4 +7595,167 @@ mod tests {
         assert!(!store.task_retains_blocked_scope(&cancelled.id).unwrap());
         assert!(store.scope_blocker(&cancel_waiter.id).unwrap().is_none());
     }
+
+
+    #[test]
+    fn backfill_preserves_but_never_canonicalizes_denied_nested_paths() {
+        let files = vec![
+            "./vendor/.git/config".to_owned(),
+            "sub/.kongchi/repo.toml".to_owned(),
+            "config/.env.local".to_owned(),
+        ];
+        for file in &files {
+            assert!(canonical_task_file(file).is_err(), "{file}");
+        }
+        // Legacy rows are preserved verbatim rather than dropped, so a backfill
+        // never makes a denied path canonical or silently weakens a scope.
+        assert_eq!(canonicalize_legacy_task_files(&files), files);
+    }
+
+    #[test]
+    fn usage_including_archived_reads_newest_events_and_keeps_archived_run_history() {
+        let store = Store::open_in_memory().unwrap();
+        let archived_run = store
+            .create_run(NewRun::new("archived usage", "/repo"))
+            .unwrap();
+        let archived_task = create_scoped_task(&store, &archived_run.id, "archived task", &[]);
+        store
+            .record_usage_event(NewUsageEvent {
+                event: serde_json::json!({
+                    "run_id": archived_run.id.as_str(),
+                    "task_id": archived_task.id.as_str(),
+                    "kind": telemetry_kinds::SCOPE_WAIT,
+                    "waited_ms": 7_u64
+                }),
+            })
+            .unwrap();
+        store.archive_run(&archived_run.id, "operator").unwrap();
+
+        let live_run = store.create_run(NewRun::new("live usage", "/repo")).unwrap();
+        let live_task = create_scoped_task(&store, &live_run.id, "live task", &[]);
+        let oldest_live_id = store
+            .record_usage_event(NewUsageEvent {
+                event: serde_json::json!({
+                    "run_id": live_run.id.as_str(),
+                    "task_id": live_task.id.as_str(),
+                    "kind": telemetry_kinds::SCOPE_WAIT,
+                    "waited_ms": 0_u64
+                }),
+            })
+            .unwrap()
+            .id;
+        for waited in 1..USAGE_EVENT_RETENTION {
+            store
+                .record_usage_event(NewUsageEvent {
+                    event: serde_json::json!({
+                        "run_id": live_run.id.as_str(),
+                        "task_id": live_task.id.as_str(),
+                        "kind": telemetry_kinds::SCOPE_WAIT,
+                        "waited_ms": waited
+                    }),
+                })
+                .unwrap();
+        }
+        store
+            .archive_usage_event(oldest_live_id, "operator")
+            .unwrap();
+        store
+            .record_usage_event(NewUsageEvent {
+                event: serde_json::json!({
+                    "run_id": live_run.id.as_str(),
+                    "task_id": live_task.id.as_str(),
+                    "kind": telemetry_kinds::SCOPE_WAIT,
+                    "waited_ms": 999_999_u64
+                }),
+            })
+            .unwrap();
+
+        // The newest live event survives the archive-inclusive window; reading
+        // the oldest N rows would drop it behind the archived/older rows.
+        let including = store.usage_totals_including_archived(None, None).unwrap();
+        assert_eq!(including.events, USAGE_EVENT_RETENTION);
+        assert_eq!(including.scope_wait_max_ms, 999_999);
+        let default = store.usage_totals(None, None).unwrap();
+        assert_eq!(default.events, USAGE_EVENT_RETENTION);
+        assert_eq!(default.scope_wait_max_ms, 999_999);
+
+        // Archiving the run exempts its events from the live retention prune.
+        assert_eq!(
+            store
+                .list_usage_events_including_archived(Some(&archived_run.id), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn archived_rows_reject_state_mutations() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("archived mutations", "/repo"))
+            .unwrap();
+        let task = create_scoped_task(&store, &run.id, "task", &[]);
+        store.archive_task(&task.id, "operator").unwrap();
+
+        let err = store.update_task_state(&task.id, "running").unwrap_err();
+        assert!(matches!(&err, StoreError::Conflict(_)), "{err}");
+        assert_eq!(
+            store
+                .get_task_including_archived(&task.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "draft"
+        );
+        assert!(store.cancel_task(&task.id).is_err());
+        store.unarchive_task(&task.id).unwrap();
+
+        store.archive_run(&run.id, "operator").unwrap();
+        let err = store.update_run_state(&run.id, "paused").unwrap_err();
+        assert!(matches!(&err, StoreError::Conflict(_)), "{err}");
+        assert_eq!(
+            store
+                .get_run_including_archived(&run.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "running"
+        );
+        let err = store.update_task_state(&task.id, "running").unwrap_err();
+        assert!(matches!(&err, StoreError::Conflict(_)), "{err}");
+    }
+
+    #[test]
+    fn archive_refuses_runs_and_tasks_with_active_agents() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("active", "/repo")).unwrap();
+        let task = create_scoped_task(&store, &run.id, "task", &[]);
+        let agent = store
+            .create_agent_session(&task.id, "implementer", "ses_active_task", None)
+            .unwrap();
+
+        let err = store.archive_task(&task.id, "operator").unwrap_err();
+        assert!(matches!(&err, StoreError::Conflict(_)), "{err}");
+        assert!(store.task_archived_at(&task.id).unwrap().is_none());
+
+        store
+            .finish_agent_session(&agent.session_id, "completed")
+            .unwrap();
+        assert!(store.archive_task(&task.id, "operator").is_ok());
+        assert!(store.unarchive_task(&task.id).unwrap());
+
+        let agent = store
+            .create_agent_session(&task.id, "implementer", "ses_active_run", None)
+            .unwrap();
+        let err = store.archive_run(&run.id, "operator").unwrap_err();
+        assert!(matches!(&err, StoreError::Conflict(_)), "{err}");
+        assert!(store.run_archived_at(&run.id).unwrap().is_none());
+
+        store
+            .finish_agent_session(&agent.session_id, "completed")
+            .unwrap();
+        assert!(store.archive_run(&run.id, "operator").is_ok());
+    }
 }
+
