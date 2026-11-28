@@ -756,6 +756,7 @@ impl Store {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        ensure_run_mutable(&tx, run_id)?;
         let current: Option<Option<String>> = tx
             .query_row(
                 "SELECT base_sha FROM runs WHERE id = ?1",
@@ -770,7 +771,7 @@ impl Store {
                 drop(tx);
                 drop(conn);
                 return self
-                    .get_run(run_id)?
+                    .get_run_including_archived(run_id)?
                     .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")));
             }
             if !existing.is_empty() {
@@ -785,7 +786,7 @@ impl Store {
         )?;
         tx.commit()?;
         drop(conn);
-        self.get_run(run_id)?
+        self.get_run_including_archived(run_id)?
             .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))
     }
 
@@ -1062,14 +1063,21 @@ impl Store {
         .map_err(StoreError::from)
     }
 
+    /// Tasks hidden from default reads, using the same predicate as
+    /// [`Store::archive_counts`]: explicitly archived tasks plus tasks whose
+    /// run is archived. Explicit task archive metadata wins when both apply.
     pub fn list_archived_tasks(&self) -> Result<Vec<ArchivedTask>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT t.id, t.run_id, t.title, t.role, t.risk, t.state, t.priority,
                     t.budget_usd, t.spent_usd, t.created_at, t.updated_at,
-                    a.archived_at, a.archived_by
-             FROM archived_tasks a JOIN tasks t ON t.id = a.task_id
-             ORDER BY a.archived_at DESC, t.id DESC",
+                    COALESCE(at.archived_at, ar.archived_at) AS archived_at,
+                    COALESCE(at.archived_by, ar.archived_by) AS archived_by
+             FROM tasks t
+             LEFT JOIN archived_tasks at ON at.task_id = t.id
+             LEFT JOIN archived_runs ar ON ar.run_id = t.run_id
+             WHERE at.task_id IS NOT NULL OR ar.run_id IS NOT NULL
+             ORDER BY archived_at DESC, t.id DESC",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(ArchivedTask {
@@ -1084,8 +1092,12 @@ impl Store {
 
     pub fn approve_plan(&self, run_id: &str) -> Result<Run> {
         let now = now();
-        let conn = self.lock()?;
-        let changed = conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        // Reject before any side effect: an archived run must not be flipped
+        // to running or release its draft tasks.
+        ensure_run_mutable(&tx, run_id)?;
+        let changed = tx.execute(
             "UPDATE runs SET state = 'running', plan_approved_at = ?1, updated_at = ?1
              WHERE id = ?2 AND state = 'plan_review'",
             params![now, run_id],
@@ -1095,13 +1107,16 @@ impl Store {
                 "run {run_id} is not awaiting plan approval"
             )));
         }
-        conn.execute(
+        tx.execute(
             "UPDATE tasks SET state = 'ready', updated_at = ?1
              WHERE run_id = ?2 AND state = 'draft'",
             params![now, run_id],
         )?;
+        tx.commit()?;
         drop(conn);
-        self.get_run(run_id)?
+        // Return the committed row even if a concurrent archive lands between
+        // commit and re-read; the write already succeeded.
+        self.get_run_including_archived(run_id)?
             .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))
     }
 
@@ -2201,6 +2216,7 @@ impl Store {
 
     pub fn add_task_spend(&self, task_id: &str, usd: f64) -> Result<f64> {
         let conn = self.lock()?;
+        ensure_task_mutable(&conn, task_id)?;
         let changed = conn.execute(
             "UPDATE tasks SET spent_usd = spent_usd + ?1, updated_at = ?2 WHERE id = ?3",
             params![usd, now(), task_id],
@@ -2218,6 +2234,7 @@ impl Store {
 
     pub fn add_run_spend(&self, run_id: &str, usd: f64) -> Result<f64> {
         let conn = self.lock()?;
+        ensure_run_mutable(&conn, run_id)?;
         let changed = conn.execute(
             "UPDATE runs SET spent_usd = spent_usd + ?1, updated_at = ?2 WHERE id = ?3",
             params![usd, now(), run_id],
@@ -2257,6 +2274,7 @@ impl Store {
             ));
         }
         let conn = self.lock()?;
+        ensure_run_mutable(&conn, run_id)?;
         let changed = conn.execute(
             "UPDATE run_reviewer_spend SET budget_usd = ?1, updated_at = ?2 WHERE run_id = ?3",
             params![budget_usd, now(), run_id],
@@ -2277,6 +2295,7 @@ impl Store {
             ));
         }
         let conn = self.lock()?;
+        ensure_run_mutable(&conn, run_id)?;
         let changed = conn.execute(
             "UPDATE run_reviewer_spend
              SET spent_usd = spent_usd + ?1, updated_at = ?2
@@ -2943,15 +2962,19 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Rows hidden by archiving, using the same predicate as
+    /// [`Store::archived_usage_event_count`]: explicitly archived events plus
+    /// live events whose run is archived. Ordered newest first.
     pub fn list_archived_usage_events(&self, limit: usize) -> Result<Vec<UsageEvent>> {
         let limit = limit.clamp(1, 1000) as i64;
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT id, at, run_id, task_id, kind, event_json, created_at,
                     archived_at, archived_by
-             FROM usage_events
-             WHERE archived_at IS NOT NULL
-             ORDER BY id DESC LIMIT ?1",
+             FROM usage_events e
+             WHERE e.archived_at IS NOT NULL
+                OR EXISTS (SELECT 1 FROM archived_runs a WHERE a.run_id = e.run_id)
+             ORDER BY e.id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit], map_usage_event)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -3039,7 +3062,13 @@ impl Store {
     pub fn archive_counts(&self) -> Result<ArchiveCounts> {
         let conn = self.lock()?;
         let runs = conn.query_row("SELECT COUNT(*) FROM archived_runs", [], |row| row.get(0))?;
-        let tasks = conn.query_row("SELECT COUNT(*) FROM archived_tasks", [], |row| row.get(0))?;
+        let tasks = conn.query_row(
+            "SELECT COUNT(*) FROM tasks t
+             WHERE EXISTS (SELECT 1 FROM archived_tasks a WHERE a.task_id = t.id)
+                OR EXISTS (SELECT 1 FROM archived_runs a WHERE a.run_id = t.run_id)",
+            [],
+            |row| row.get(0),
+        )?;
         let usage_events = conn.query_row(
             "SELECT COUNT(*) FROM usage_events e
              WHERE e.archived_at IS NOT NULL
@@ -3158,11 +3187,11 @@ impl Store {
                 include_archived,
             )?
         };
-        let retained_events = if include_archived {
-            self.total_usage_event_count()?
-        } else {
-            self.retained_usage_event_count()?
-        };
+        // Describe exactly the rows that produced `totals`/`runs`: the same
+        // `since`/`repo` filter, archive mode, and retention window. Global
+        // row counts would diverge whenever a filter is present or archived
+        // runs preserve rows beyond `USAGE_EVENT_RETENTION`.
+        let retained_events = events.len() as i64;
         Ok(UsageReport {
             since: since.map(str::to_owned),
             repo: repo.map(str::to_owned),
@@ -5635,6 +5664,29 @@ mod tests {
         assert_eq!(task.state, "draft");
         assert!(store.ready_tasks(&run.id).unwrap().is_empty());
 
+        // Archiving an unapproved plan must fail before any side effect, not
+        // commit state then report NotFound on the re-read.
+        store.archive_run(&run.id, "operator").unwrap();
+        let err = store.approve_plan(&run.id).unwrap_err();
+        assert!(matches!(&err, StoreError::Conflict(_)), "{err}");
+        assert_eq!(
+            store
+                .get_run_including_archived(&run.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "plan_review"
+        );
+        assert_eq!(
+            store
+                .get_task_including_archived(&task.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "draft"
+        );
+        store.unarchive_run(&run.id).unwrap();
+
         let approved = store.approve_plan(&run.id).unwrap();
         assert_eq!(approved.state, "running");
         assert!(approved.plan_approved_at.is_some());
@@ -7316,6 +7368,10 @@ mod tests {
         assert!(store.list_tasks(&run.id).unwrap().is_empty());
         assert_eq!(store.list_archived_runs().unwrap().len(), 1);
         assert_eq!(store.archive_counts().unwrap().runs, 1);
+        // Tasks hidden only because their run is archived must be counted and
+        // listed the same way default reads hide them.
+        assert_eq!(store.archive_counts().unwrap().tasks, 1);
+        assert_eq!(store.list_archived_tasks().unwrap().len(), 1);
         assert_eq!(
             store.run_archived_at(&run.id).unwrap(),
             Some(archived_run.archived_at.clone())
@@ -7327,6 +7383,10 @@ mod tests {
         assert!(store.unarchive_run(&run.id).unwrap());
         assert_eq!(store.list_runs().unwrap().len(), 1);
         assert_eq!(store.list_tasks(&run.id).unwrap().len(), 1);
+        assert_eq!(store.archive_counts().unwrap().tasks, 0);
+        assert!(store.list_archived_tasks().unwrap().is_empty());
+
+        // The legacy delete route is now a soft delete
 
         // The legacy delete route is now a soft delete: rows stay readable
         // through the including-archived accessors only.
@@ -7389,7 +7449,7 @@ mod tests {
         assert_eq!(store.archive_counts().unwrap().usage_events, 1);
 
         // The default report's retained count must describe the same rows as
-        // its totals; the archive-inclusive report counts every stored row.
+        // its totals; the archive-inclusive report describes its own window.
         let report = store.usage_report(None, Some("/repo"), 10).unwrap();
         assert_eq!(report.retained_events, 2);
         assert_eq!(report.retained_events, report.totals.events);
@@ -7404,6 +7464,7 @@ mod tests {
         assert_eq!(store.usage_totals(None, Some("/repo")).unwrap().events, 0);
         assert_eq!(store.active_usage_event_count().unwrap(), 0);
         assert_eq!(store.archived_usage_event_count().unwrap(), 3);
+        assert_eq!(store.list_archived_usage_events(10).unwrap().len(), 3);
         let report = store.usage_report(None, Some("/repo"), 10).unwrap();
         assert_eq!(report.retained_events, 0);
         assert_eq!(report.retained_events, report.totals.events);
@@ -7421,6 +7482,7 @@ mod tests {
         );
         store.unarchive_run(&run.id).unwrap();
         assert_eq!(store.usage_totals(None, Some("/repo")).unwrap().events, 2);
+        assert_eq!(store.list_archived_usage_events(10).unwrap().len(), 1);
         assert!(store.unarchive_usage_event(events[0].id).unwrap());
         assert_eq!(store.usage_totals(None, Some("/repo")).unwrap().events, 3);
     }
@@ -7679,6 +7741,62 @@ mod tests {
         assert_eq!(default.events, USAGE_EVENT_RETENTION);
         assert_eq!(default.scope_wait_max_ms, 999_999);
 
+        // A second live repo pushes global live rows above the filtered
+        // window, and archived-run history pushes total rows above the
+        // retention cap. `retained_events` must still describe the rows that
+        // produced `totals`, not the global row count.
+        let other_run = store
+            .create_run(NewRun::new("other usage", "/other"))
+            .unwrap();
+        let other_task = create_scoped_task(&store, &other_run.id, "other task", &[]);
+        for waited in 0..5_u64 {
+            store
+                .record_usage_event(NewUsageEvent {
+                    event: serde_json::json!({
+                        "run_id": other_run.id.as_str(),
+                        "task_id": other_task.id.as_str(),
+                        "kind": telemetry_kinds::SCOPE_WAIT,
+                        "waited_ms": waited
+                    }),
+                })
+                .unwrap();
+        }
+
+        assert!(store.total_usage_event_count().unwrap() > USAGE_EVENT_RETENTION);
+        assert!(
+            store.retained_usage_event_count().unwrap()
+                > store.usage_totals(None, Some("/repo")).unwrap().events
+        );
+
+        let filtered = store.usage_report(None, Some("/repo"), 10).unwrap();
+        assert_eq!(filtered.retained_events, filtered.totals.events);
+        assert_eq!(
+            filtered.retained_events,
+            store.usage_totals(None, Some("/repo")).unwrap().events
+        );
+
+        let filtered_archived = store
+            .usage_report_including_archived(None, Some("/repo"), 10)
+            .unwrap();
+        assert_eq!(filtered_archived.retained_events, filtered_archived.totals.events);
+        assert_eq!(
+            filtered_archived.retained_events,
+            store
+                .usage_totals_including_archived(None, Some("/repo"))
+                .unwrap()
+                .events
+        );
+        assert!(
+            filtered_archived.retained_events < store.total_usage_event_count().unwrap()
+        );
+
+        let capped = store
+            .usage_report_including_archived(None, None, 10)
+            .unwrap();
+        assert_eq!(capped.retained_events, USAGE_EVENT_RETENTION);
+        assert_eq!(capped.retained_events, capped.totals.events);
+        assert!(store.total_usage_event_count().unwrap() > capped.retained_events);
+
         // Archiving the run exempts its events from the live retention prune.
         assert_eq!(
             store
@@ -7709,9 +7827,33 @@ mod tests {
             "draft"
         );
         assert!(store.cancel_task(&task.id).is_err());
+        assert!(matches!(
+            store.add_task_spend(&task.id, 0.1),
+            Err(StoreError::Conflict(_))
+        ));
         store.unarchive_task(&task.id).unwrap();
 
         store.archive_run(&run.id, "operator").unwrap();
+        assert!(matches!(
+            store.add_task_spend(&task.id, 0.1),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.add_run_spend(&run.id, 0.1),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.set_run_base_sha(&run.id, "abc123"),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.set_reviewer_budget(&run.id, 1.0),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.add_reviewer_spend(&run.id, 0.1),
+            Err(StoreError::Conflict(_))
+        ));
         let err = store.update_run_state(&run.id, "paused").unwrap_err();
         assert!(matches!(&err, StoreError::Conflict(_)), "{err}");
         assert_eq!(

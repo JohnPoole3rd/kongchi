@@ -409,6 +409,8 @@ pub struct ReviewChurn {
 pub struct UsageReport {
     pub since: Option<String>,
     pub repo: Option<String>,
+    /// Number of events in the same filtered window used for `totals` and
+    /// `runs`; always equals `totals.events`.
     pub retained_events: i64,
     pub totals: UsageTotals,
     pub runs: Vec<UsageRunSummary>,
