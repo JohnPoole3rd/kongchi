@@ -15,9 +15,9 @@ layer.
 
 ## Tabs
 
-- **Overview** — active agents, tasks needing attention, a compact run digest
-  (up to eight runs with open/merged task counts and spend), task-state counts,
-  spend, and broker activity. Plan approvals are available here.
+- **Overview** — counts for active agents, inbox, tasks, and spend; an active
+  agent table; up to eight recent runs with status, spend, and land/plan
+  actions; and up to twelve recent tasks. Plan approvals are available here.
 - **Runs** — every run for the selected repository with its target branch,
   landing readiness, and blocking tasks. **New run** creates a run without the
   CLI (goal, base branch, mode, risk, budget). Each open run has **Add task**
@@ -40,11 +40,13 @@ layer.
   be removed from the same tab.
 - **Notes** — the repository playbook plus shared agent notes. Operator
   proposals appear here and require explicit human **Approve** or **Reject**.
-  Worker and reviewer prompts automatically receive bounded slices of
-  `plans/<run-id>`, `tasks/<task-id>/spec`, a pinned-note index, the current
-  task's handoff, and the approved playbook; worker prompts also receive
-  sibling task handoffs. Long notes are cut at a byte cap and marked as
-  truncated. Shared notes use implicit folders in the note path
+  Worker and reviewer prompts automatically receive the approved playbook and
+  bounded slices of `plans/<run-id>`, `tasks/<task-id>/spec`, and a
+  pinned-note index; worker prompts also receive unread agent messages.
+  Reviewer prompts additionally receive the current task's handoff, and an
+  integrator additionally receives sibling task handoffs. Red-team prompts
+  receive none of these. Injected note slices are cut at a byte cap and marked
+  as truncated. Shared notes use implicit folders in the note path
   (`build/commands`, `tasks/tsk_…/handoff`). Agents write non-pinned notes; the
   operator and human can pin, edit, move, and delete any note. Notes never
   enter the repository.
@@ -64,16 +66,10 @@ layer.
   task appears as a blocked task to retry.
 - **Agents** — a live network graph of active agents and inter-agent message
   links, with a pulse when a new message is sent, plus recent sessions. The
-  session list defaults to active sessions (`starting`/`running`); **Show all
-  sessions** includes finished ones, and the list is paged at 20 sessions per
-  page.
-- **Usage** — spend by repository, run counts, broker request/error counts,
-  and telemetry. A window selector (All retained / 24 h / 7 d / 30 d) drives
-  prompt-size totals (bytes and estimated tokens), task-title lengths, notes
-  counts and bytes, scope waits, abandoned spend, review churn, retained-event
-  count, telemetry by run, and provider traffic. Model spend is recorded in
-  USD. Provider-reported token counts are not stored; prompt tokens are a
-  one-token-per-four-bytes estimate.
+  session list shows recent sessions for the selected repository, paged at 20
+  per page.
+- **Usage** — total spend, run and task counts, spend by repository, broker
+  request/error counts, and provider traffic. Model spend is recorded in USD.
 - **Operator** — the repo-scoped operator chat. The operator plans and
   delegates but has no file or shell tools; it ends its turn after acting and
   is woken when an agent messages it or a task becomes `blocked`. Blocked-task
@@ -97,15 +93,23 @@ layer.
   still exist.
 
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
-The header shows whether managed OpenCode is ready (it shows
-“host restart needed” when provider changes are waiting), broker state, a
-clickable live-refresh timestamp, and the inbox count. One five-second cycle
-refreshes the data views (Overview, Runs, Notes, Inbox, Agents, Usage). It
-pauses while the page is hidden, an action or chat is busy, or a modal is open;
-Settings, Diagnostics, and Operator are excluded from that cycle. The Operator
-activity panel has its own five-second poll while that tab is open. Returning
-to the tab, clicking the refresh-status pill, or using the Refresh button on
-Overview, Runs, or Usage refreshes immediately.
+The header shows managed OpenCode status (including “restart needed”), broker
+and MCP state, a live-refresh timestamp, and the inbox count. A five-second
+cycle refreshes Overview, Runs, Notes, Inbox, and Usage only; it skips Agents,
+Settings, Diagnostics, and Operator. The cycle pauses while the page is hidden,
+an action or chat turn is busy, or a modal is open. Agents has its own
+one-second poll while that tab is open, and the Operator activity panel polls
+once a second while its tab is open. Selecting a tab (or clicking the active
+tab) refreshes immediately. The refresh timestamp is display-only: there is no
+click-to-refresh control and no dedicated Refresh button on Overview, Runs, or
+Usage.
+
+> **In flight:** two changes are not in this tree yet. Prompt-cap work (lane A)
+> will replace full plan/spec slices with changed slices on re-dispatch and cap
+> playbook and review-feedback injection. UI-efficiency work (lane C) will move
+> the console to a five-second/on-demand refresh contract and add active-only
+> Agents defaults, Usage telemetry windows and archive views, and a compact
+> Overview digest. Re-verify this page when those merge.
 
 ## Agent activity
 

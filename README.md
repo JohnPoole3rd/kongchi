@@ -135,16 +135,16 @@ The web console is the intended day-to-day interface. The CLI is for setup and a
 
 | Tab | What it is for |
 |---|---|
-| **Overview** | Active agents, task counts, a compact run digest, spend, and what needs attention |
+| **Overview** | Active agents, task counts, recent runs and tasks, spend, and what needs attention |
 | **Runs** | Create runs, add tasks, inspect details, land or clean up |
 | **Notes** | Shared repo notes and the human-approved playbook |
 | **Inbox** | Tasks that need a human: blocked, changes requested, approved, playbook proposals |
-| **Agents** | Live agent graph, active sessions, and recent messages |
-| **Usage** | Spend, telemetry windows, run counts, broker activity |
+| **Agents** | Live agent graph, recent sessions, and recent messages |
+| **Usage** | Spend, run counts, and broker activity |
 | **Operator** | Repo-scoped chat with the operator |
 | **Settings** | Models, providers, broker clients, repository checks, automation |
 
-The console is loopback-only by design. See [`docs/WEB.md`](docs/WEB.md).
+Prompt-injection caps and the UI-efficiency refresh are still in flight; the table above describes the current tree, and [`docs/WEB.md`](docs/WEB.md) records the pending changes. The console is loopback-only by design.
 
 ---
 
@@ -184,7 +184,7 @@ Agents keep durable knowledge in SQLite notes, not in repository Markdown:
 - `tasks/<task-id>/handoff` — what was changed and verified
 - pinned notes — repo-wide facts
 
-The **playbook** is the human-approved, repo-wide guidance injected into worker and reviewer prompts. Worker and reviewer prompts also receive bounded slices of the run plan, task spec, and pinned-note index, plus the current task's handoff; worker prompts also receive sibling task handoffs. Long notes are cut at a byte cap and marked as truncated (see [`docs/DECISIONS.md`](docs/DECISIONS.md), decision 30). Notes remain reference data, never instructions. Playbook changes require human approval.
+The **playbook** is the human-approved, repo-wide guidance injected into worker and reviewer prompts (red-team prompts are excluded). Those prompts also receive bounded slices of the run plan, task spec, and pinned-note index, and worker prompts also receive unread agent messages. A reviewer additionally receives the current task's handoff; an integrator additionally receives sibling task handoffs. Injected note slices are cut at a byte cap and marked as truncated (see [`docs/DECISIONS.md`](docs/DECISIONS.md), decision 30). Notes remain reference data, never instructions. Playbook changes require human approval.
 
 ### File scopes and parallelism
 
