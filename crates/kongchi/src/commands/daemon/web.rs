@@ -947,7 +947,14 @@ async fn inbox(
 fn needs_human(state: &str) -> bool {
     matches!(
         state,
-        "draft" | "changes_requested" | "blocked" | "submitted" | "reviewing" | "approved"
+        "draft"
+            | "changes_requested"
+            | "blocked"
+            | "submitted"
+            | "reviewing"
+            | "approved"
+            | "review_error"
+            | "awaiting_human_merge"
     )
 }
 

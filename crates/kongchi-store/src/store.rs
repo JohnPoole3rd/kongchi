@@ -7,11 +7,12 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    telemetry_kinds, AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence,
-    MergeConflict, NewAgentMessage, NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask,
-    NewUsageEvent, OperatorMessage, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
-    RepoPlaybookVersion, Review, ReviewChurn, Run, Task, TaskEdit, TaskEditOutcome,
-    TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals, Worktree,
+    task_states, telemetry_kinds, AgentMessage, AgentSession, BrokerLease, BrokerRequest,
+    ChangeSet, Evidence, MergeConflict, NewAgentMessage, NewEvidence, NewOperatorMessage,
+    NewReview, NewRun, NewTask, NewUsageEvent, OperatorMessage, RepoEntry, RepoNote, RepoPlaybook,
+    RepoPlaybookProposal, RepoPlaybookVersion, Review, ReviewChurn, ReviewerSpend, Run, Task,
+    TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome, TaskFailureState, UsageEvent,
+    UsageReport, UsageRunSummary, UsageTotals, Worktree, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -49,6 +50,8 @@ const TELEMETRY_EVENT_KINDS: &[&str] = &[
     telemetry_kinds::REVIEW_CHURN,
 ];
 const MAX_FAILURE_CLASS_CHARS: usize = 64;
+/// Longest accepted git object id (SHA-1 or SHA-256, plus a safety margin).
+const MAX_BASE_SHA_CHARS: usize = 128;
 const MAX_FAILURE_FINGERPRINT_CHARS: usize = 128;
 
 pub fn normalize_note_path(raw: &str) -> Result<String> {
@@ -187,6 +190,13 @@ CREATE TABLE IF NOT EXISTS runs (
 
 CREATE INDEX IF NOT EXISTS runs_state_idx ON runs(state);
 
+CREATE TABLE IF NOT EXISTS run_reviewer_spend (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    budget_usd REAL NOT NULL DEFAULT 0,
+    spent_usd REAL NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -210,6 +220,30 @@ CREATE TABLE IF NOT EXISTS task_files (
     files_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    depends_on_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (task_id, depends_on_task_id),
+    CHECK (task_id != depends_on_task_id)
+);
+
+CREATE INDEX IF NOT EXISTS task_dependencies_dep_idx
+    ON task_dependencies(depends_on_task_id);
+
+CREATE TABLE IF NOT EXISTS task_dispatch_state (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error_class TEXT,
+    reason TEXT,
+    next_attempt_at TEXT,
+    retryable INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS task_dispatch_state_due_idx
+    ON task_dispatch_state(next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS worktrees (
     id TEXT PRIMARY KEY,
@@ -530,6 +564,7 @@ impl Store {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        ensure_column(&conn, "runs", "base_sha", "TEXT")?;
         ensure_column(&conn, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
         ensure_column(&conn, "runs", "plan_approved_at", "TEXT")?;
         ensure_column(
@@ -537,6 +572,16 @@ impl Store {
             "agent_messages",
             "from_operator",
             "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        // Additive, idempotent backfill for runs created before reviewer spend
+        // was tracked. A missing row means zero reviewer budget/spend.
+        conn.execute(
+            "INSERT INTO run_reviewer_spend (run_id, budget_usd, spent_usd, updated_at)
+             SELECT id, 0, 0, updated_at FROM runs
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM run_reviewer_spend s WHERE s.run_id = runs.id
+             )",
+            [],
         )?;
         Ok(())
     }
@@ -562,17 +607,38 @@ impl Store {
         } else {
             "plan_review"
         };
-        let conn = self.lock()?;
-        conn.execute(
+        let base_sha = match input.base_sha.as_deref().map(str::trim) {
+            Some("") => {
+                return Err(StoreError::Invalid(
+                    "base_sha must not be empty once resolved".into(),
+                ))
+            }
+            Some(sha) if sha.len() > MAX_BASE_SHA_CHARS => {
+                return Err(StoreError::Invalid(format!(
+                    "base_sha must be {MAX_BASE_SHA_CHARS} characters or fewer"
+                )))
+            }
+            Some(sha) if sha.chars().any(|ch| ch.is_whitespace() || ch.is_control()) => {
+                return Err(StoreError::Invalid(
+                    "base_sha must not contain whitespace or control characters".into(),
+                ))
+            }
+            Some(sha) => Some(sha.to_owned()),
+            None => None,
+        };
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO runs
              (id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at,
               risk, budget_usd, spent_usd, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL, ?7, ?8, 0, ?9, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, 0, ?10, ?10)",
             params![
                 id,
                 input.goal,
                 input.repo,
                 input.base_branch,
+                base_sha,
                 state,
                 input.mode,
                 input.risk,
@@ -580,6 +646,13 @@ impl Store {
                 now,
             ],
         )?;
+        // Reviewer spend is a separate ledger row from run/task spend.
+        tx.execute(
+            "INSERT INTO run_reviewer_spend (run_id, budget_usd, spent_usd, updated_at)
+             VALUES (?1, 0, 0, ?2)",
+            params![id, now],
+        )?;
+        tx.commit()?;
         drop(conn);
         self.get_run(&id)?
             .ok_or_else(|| StoreError::NotFound(id.clone()))
@@ -596,6 +669,87 @@ impl Store {
         )
         .optional()
         .map_err(StoreError::from)
+    }
+
+    /// Read the pinned base SHA for a run. `None` means it was never resolved.
+    pub fn run_base_sha(&self, run_id: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT base_sha FROM runs WHERE id = ?1",
+            params![run_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(StoreError::from)?
+        .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))
+    }
+
+    /// Pin a run's base SHA. Once resolved the value is immutable so every
+    /// worktree and change set in the run shares the same base commit.
+    pub fn set_run_base_sha(&self, run_id: &str, base_sha: &str) -> Result<Run> {
+        let base_sha = base_sha.trim();
+        if base_sha.is_empty() {
+            return Err(StoreError::Invalid(
+                "base_sha must not be empty once resolved".into(),
+            ));
+        }
+        if base_sha.len() > MAX_BASE_SHA_CHARS {
+            return Err(StoreError::Invalid(format!(
+                "base_sha must be {MAX_BASE_SHA_CHARS} characters or fewer"
+            )));
+        }
+        if base_sha
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(StoreError::Invalid(
+                "base_sha must not contain whitespace or control characters".into(),
+            ));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let current: Option<Option<String>> = tx
+            .query_row(
+                "SELECT base_sha FROM runs WHERE id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current = current.ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+        if let Some(existing) = current {
+            let existing = existing.trim();
+            if existing == base_sha {
+                drop(tx);
+                drop(conn);
+                return self
+                    .get_run(run_id)?
+                    .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")));
+            }
+            if !existing.is_empty() {
+                return Err(StoreError::Conflict(format!(
+                    "run {run_id} base sha is already pinned to {existing}"
+                )));
+            }
+        }
+        tx.execute(
+            "UPDATE runs SET base_sha = ?1, updated_at = ?2 WHERE id = ?3",
+            params![base_sha, now(), run_id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.get_run(run_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))
+    }
+
+    /// Return the pinned base SHA or a stable conflict error when the run has
+    /// not resolved its base yet. Worktree creation and dispatch must call this.
+    pub fn require_run_base_sha(&self, run_id: &str) -> Result<String> {
+        match self.run_base_sha(run_id)? {
+            Some(sha) if !sha.trim().is_empty() => Ok(sha),
+            _ => Err(StoreError::Conflict(format!(
+                "run {run_id} has no resolved base sha"
+            ))),
+        }
     }
 
     pub fn list_runs(&self) -> Result<Vec<Run>> {
@@ -784,6 +938,403 @@ impl Store {
         Ok(files_json
             .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
             .unwrap_or_default())
+    }
+
+    /// Add an explicit dependency edge. Both tasks must exist in the same run,
+    /// a task cannot depend on itself, and the edge must not create a cycle.
+    /// Re-adding the same edge is idempotent.
+    pub fn add_task_dependency(
+        &self,
+        task_id: &str,
+        depends_on_task_id: &str,
+    ) -> Result<TaskDependency> {
+        if task_id == depends_on_task_id {
+            return Err(StoreError::Invalid(format!(
+                "task {task_id} cannot depend on itself"
+            )));
+        }
+        let now = now();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let task_run: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let task_run = task_run.ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+        let dependency_run: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM tasks WHERE id = ?1",
+                params![depends_on_task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let dependency_run = dependency_run
+            .ok_or_else(|| StoreError::NotFound(format!("task {depends_on_task_id}")))?;
+        if task_run != dependency_run {
+            return Err(StoreError::Conflict(
+                "task dependencies must stay inside one run".into(),
+            ));
+        }
+        // Adding A -> B closes a cycle when B already reaches A.
+        let creates_cycle: bool = tx.query_row(
+            "WITH RECURSIVE reachable(id) AS (
+                 SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?1
+                 UNION
+                 SELECT d.depends_on_task_id
+                 FROM task_dependencies d JOIN reachable r ON d.task_id = r.id
+             )
+             SELECT EXISTS(SELECT 1 FROM reachable WHERE id = ?2)",
+            params![depends_on_task_id, task_id],
+            |row| row.get(0),
+        )?;
+        if creates_cycle {
+            return Err(StoreError::Conflict(format!(
+                "task dependency would create a cycle: {task_id} -> {depends_on_task_id}"
+            )));
+        }
+        tx.execute(
+            "INSERT INTO task_dependencies (task_id, depends_on_task_id, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(task_id, depends_on_task_id) DO NOTHING",
+            params![task_id, depends_on_task_id, now],
+        )?;
+        let created_at: String = tx.query_row(
+            "SELECT created_at FROM task_dependencies
+             WHERE task_id = ?1 AND depends_on_task_id = ?2",
+            params![task_id, depends_on_task_id],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        drop(conn);
+        Ok(TaskDependency {
+            task_id: task_id.to_owned(),
+            depends_on_task_id: depends_on_task_id.to_owned(),
+            created_at,
+        })
+    }
+
+    /// Direct dependency edges for a task, oldest first.
+    pub fn task_dependencies(&self, task_id: &str) -> Result<Vec<TaskDependency>> {
+        if self.get_task(task_id)?.is_none() {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT task_id, depends_on_task_id, created_at
+             FROM task_dependencies WHERE task_id = ?1
+             ORDER BY created_at ASC, depends_on_task_id ASC",
+        )?;
+        let rows = statement.query_map(params![task_id], map_task_dependency)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Direct dependency task ids for a task, oldest first.
+    pub fn task_dependency_ids(&self, task_id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .task_dependencies(task_id)?
+            .into_iter()
+            .map(|dependency| dependency.depends_on_task_id)
+            .collect())
+    }
+
+    /// True only when every dependency (transitively) is `merged`. No
+    /// dependencies means true. Cancelled, blocked, failed, and in-flight
+    /// dependencies do not satisfy an edge: only a landed change does.
+    pub fn dependencies_met(&self, task_id: &str) -> Result<bool> {
+        if self.get_task(task_id)?.is_none() {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        let conn = self.lock()?;
+        let unmet: i64 = conn.query_row(
+            "WITH RECURSIVE prerequisites(id) AS (
+                 SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?1
+                 UNION
+                 SELECT d.depends_on_task_id
+                 FROM task_dependencies d JOIN prerequisites p ON d.task_id = p.id
+             )
+             SELECT COUNT(*)
+             FROM prerequisites p
+             JOIN tasks t ON t.id = p.id
+             WHERE t.state != 'merged'",
+            params![task_id],
+            |row| row.get(0),
+        )?;
+        Ok(unmet == 0)
+    }
+
+    /// Replace a task's dependency set in one transaction.
+    ///
+    /// Validation matches `add_task_dependency`: same-run only, no self edge,
+    /// and no cycles. An invalid replacement rolls back the whole set. Task
+    /// creation uses this to apply `depends_on` atomically with the task.
+    pub fn set_task_dependencies(
+        &self,
+        task_id: &str,
+        depends_on: &[String],
+    ) -> Result<Vec<String>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let task_run: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let task_run = task_run.ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+        tx.execute(
+            "DELETE FROM task_dependencies WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        for dependency in depends_on {
+            if task_id == dependency {
+                return Err(StoreError::Invalid(format!(
+                    "task {task_id} cannot depend on itself"
+                )));
+            }
+            if !seen.insert(dependency.clone()) {
+                continue;
+            }
+            let dependency_run: Option<String> = tx
+                .query_row(
+                    "SELECT run_id FROM tasks WHERE id = ?1",
+                    params![dependency],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let dependency_run =
+                dependency_run.ok_or_else(|| StoreError::NotFound(format!("task {dependency}")))?;
+            if task_run != dependency_run {
+                return Err(StoreError::Conflict(
+                    "task dependencies must stay inside one run".into(),
+                ));
+            }
+            let creates_cycle: bool = tx.query_row(
+                "WITH RECURSIVE reachable(id) AS (
+                     SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?1
+                     UNION
+                     SELECT d.depends_on_task_id
+                     FROM task_dependencies d JOIN reachable r ON d.task_id = r.id
+                 )
+                 SELECT EXISTS(SELECT 1 FROM reachable WHERE id = ?2)",
+                params![dependency, task_id],
+                |row| row.get(0),
+            )?;
+            if creates_cycle {
+                return Err(StoreError::Conflict(format!(
+                    "task dependency would create a cycle: {task_id} -> {dependency}"
+                )));
+            }
+            tx.execute(
+                "INSERT INTO task_dependencies (task_id, depends_on_task_id, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(task_id, depends_on_task_id) DO NOTHING",
+                params![task_id, dependency, now()],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        self.task_dependency_ids(task_id)
+    }
+
+    /// Scheduler retry state for a task, if a dispatch has failed before.
+    pub fn task_dispatch_state(&self, task_id: &str) -> Result<Option<TaskDispatchState>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT task_id, attempts, error_class, reason, next_attempt_at, retryable, updated_at
+             FROM task_dispatch_state WHERE task_id = ?1",
+            params![task_id],
+            map_task_dispatch_state,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Record a failed dispatch attempt and persist the earliest retry time.
+    /// `retryable = false` keeps a permanent failure from being retried until
+    /// an explicit state change clears the row.
+    pub fn record_task_dispatch_failure(
+        &self,
+        task_id: &str,
+        error_class: &str,
+        reason: &str,
+        next_attempt_at: Option<&str>,
+        retryable: bool,
+    ) -> Result<TaskDispatchState> {
+        let now = now();
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "INSERT INTO task_dispatch_state
+                (task_id, attempts, error_class, reason, next_attempt_at, retryable, updated_at)
+             VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(task_id) DO UPDATE SET
+                attempts = task_dispatch_state.attempts + 1,
+                error_class = excluded.error_class,
+                reason = excluded.reason,
+                next_attempt_at = excluded.next_attempt_at,
+                retryable = excluded.retryable,
+                updated_at = excluded.updated_at",
+            params![
+                task_id,
+                error_class,
+                reason,
+                next_attempt_at,
+                retryable,
+                now
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        conn.query_row(
+            "SELECT task_id, attempts, error_class, reason, next_attempt_at, retryable, updated_at
+             FROM task_dispatch_state WHERE task_id = ?1",
+            params![task_id],
+            map_task_dispatch_state,
+        )
+        .map_err(StoreError::from)
+    }
+
+    /// Persist the current block reason without consuming a retry attempt.
+    /// Used for dependency waits, which are re-evaluated on every tick until
+    /// an external state change satisfies them.
+    pub fn set_task_dispatch_reason(
+        &self,
+        task_id: &str,
+        error_class: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO task_dispatch_state
+                (task_id, attempts, error_class, reason, next_attempt_at, retryable, updated_at)
+             VALUES (?1, 0, ?2, ?3, NULL, 1, ?4)
+             ON CONFLICT(task_id) DO UPDATE SET
+                error_class = excluded.error_class,
+                reason = excluded.reason,
+                next_attempt_at = NULL,
+                retryable = 1,
+                updated_at = excluded.updated_at",
+            params![task_id, error_class, reason, now],
+        )?;
+        Ok(())
+    }
+
+    /// Clear retry state after a successful dispatch or an explicit task
+    /// state change, allowing the task to become due immediately again.
+    pub fn clear_task_dispatch_state(&self, task_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM task_dispatch_state WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        Ok(())
+    }
+
+    /// True when the scheduler may attempt this task at `at` (RFC 3339).
+    /// Missing state is due; a non-retryable failure stays blocked until an
+    /// explicit state change clears the row.
+    pub fn task_dispatch_due(&self, task_id: &str, at: &str) -> Result<bool> {
+        let Some(state) = self.task_dispatch_state(task_id)? else {
+            return Ok(true);
+        };
+        if !state.retryable {
+            return Ok(false);
+        }
+        Ok(state
+            .next_attempt_at
+            .as_deref()
+            .is_none_or(|next| next <= at))
+    }
+
+    /// Requeue a task for review without ever resurrecting a cancelled or
+    /// merged task. Used by the explicit review-retry endpoint.
+    pub fn requeue_for_review(&self, id: &str) -> Result<Option<Task>> {
+        let now = now();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE tasks SET state = 'submitted', updated_at = ?1
+             WHERE id = ?2 AND state NOT IN ('cancelled', 'merged')",
+            params![now, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "DELETE FROM task_dispatch_state WHERE task_id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.get_task(id)
+    }
+
+    /// Requeue only a review blocked by budget exhaustion. Conditional on
+    /// `review_error`, so a cancellation or a newer review state wins.
+    pub fn requeue_budget_blocked_review(&self, id: &str) -> Result<Option<Task>> {
+        let now = now();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE tasks SET state = 'submitted', updated_at = ?1
+             WHERE id = ?2 AND state = ?3",
+            params![now, id, task_states::REVIEW_ERROR],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "DELETE FROM task_dispatch_state WHERE task_id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.get_task(id)
+    }
+
+    /// Move an approved task to the explicit human-merge state.
+    ///
+    /// Conditional on `approved`, so a cancellation or a concurrent merge wins
+    /// instead of being overwritten. Idempotent: a second call is `None`.
+    pub fn mark_awaiting_human_merge(&self, id: &str) -> Result<Option<Task>> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE tasks SET state = ?1, updated_at = ?2
+             WHERE id = ?3 AND state = 'approved'",
+            params![task_states::AWAITING_HUMAN_MERGE, now(), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_task(id)
+    }
+
+    /// Finish an approved merge only if the task is still awaiting a merge.
+    ///
+    /// Both `approved` (the normal auto-merge path) and
+    /// `awaiting_human_merge` (the explicit human path) are mergeable. A
+    /// cancellation that wins the race leaves the row `cancelled`, so this
+    /// returns `None` instead of resurrecting a cancelled task as merged.
+    pub fn finalize_task_merge(&self, id: &str) -> Result<Option<Task>> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE tasks SET state = 'merged', updated_at = ?1
+             WHERE id = ?2 AND state IN ('approved', 'awaiting_human_merge')",
+            params![now(), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_task(id)
     }
 
     /// Apply a partial edit to a task in one transaction.
@@ -1130,6 +1681,34 @@ impl Store {
         Ok(count as u32)
     }
 
+    /// Active reviewer sessions across all tasks. Used to cap reviewer
+    /// concurrency independently of implementer slots.
+    pub fn count_active_reviewers(&self) -> Result<u32> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_sessions
+             WHERE state IN ('starting','running')
+               AND role IN ('reviewer', 'kongchi-reviewer')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as u32)
+    }
+
+    /// Number of implementer dispatch attempts for a task. Integrator and
+    /// reviewer sessions are deliberately excluded from the retry counter.
+    pub fn count_implementer_attempts(&self, task_id: &str) -> Result<u32> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_sessions
+             WHERE task_id = ?1
+               AND role IN ('implementer', 'kongchi-implementer')",
+            params![task_id],
+            |row| row.get(0),
+        )?;
+        Ok(count as u32)
+    }
+
     pub fn list_agents(&self, task_id: &str) -> Result<Vec<AgentSession>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
@@ -1187,6 +1766,84 @@ impl Store {
             |row| row.get(0),
         )
         .map_err(StoreError::from)
+    }
+
+    /// Reviewer spend for a run. Runs get a ledger row at creation; rows for
+    /// older runs are backfilled on open.
+    pub fn reviewer_spend(&self, run_id: &str) -> Result<ReviewerSpend> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT run_id, budget_usd, spent_usd, updated_at
+             FROM run_reviewer_spend WHERE run_id = ?1",
+            params![run_id],
+            map_reviewer_spend,
+        )
+        .optional()
+        .map_err(StoreError::from)?
+        .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))
+    }
+
+    /// Set the run-level reviewer cap. `0` means uncapped, matching the run
+    /// budget convention. Implementer task budgets are never modified.
+    pub fn set_reviewer_budget(&self, run_id: &str, budget_usd: f64) -> Result<ReviewerSpend> {
+        if !budget_usd.is_finite() || budget_usd < 0.0 {
+            return Err(StoreError::Invalid(
+                "reviewer budget must be a finite number greater than or equal to 0".into(),
+            ));
+        }
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE run_reviewer_spend SET budget_usd = ?1, updated_at = ?2 WHERE run_id = ?3",
+            params![budget_usd, now(), run_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("run {run_id}")));
+        }
+        drop(conn);
+        self.reviewer_spend(run_id)
+    }
+
+    /// Add reviewer spend without touching `tasks.spent_usd` or `runs.spent_usd`.
+    /// Returns the accumulated reviewer spend.
+    pub fn add_reviewer_spend(&self, run_id: &str, usd: f64) -> Result<f64> {
+        if !usd.is_finite() || usd < 0.0 {
+            return Err(StoreError::Invalid(
+                "reviewer spend must be a finite number greater than or equal to 0".into(),
+            ));
+        }
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE run_reviewer_spend
+             SET spent_usd = spent_usd + ?1, updated_at = ?2
+             WHERE run_id = ?3",
+            params![usd, now(), run_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("run {run_id}")));
+        }
+        conn.query_row(
+            "SELECT spent_usd FROM run_reviewer_spend WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+    }
+
+    /// `None` when the reviewer budget is uncapped (`0`).
+    pub fn reviewer_budget_remaining(&self, run_id: &str) -> Result<Option<f64>> {
+        let spend = self.reviewer_spend(run_id)?;
+        if spend.budget_usd <= 0.0 {
+            Ok(None)
+        } else {
+            Ok(Some((spend.budget_usd - spend.spent_usd).max(0.0)))
+        }
+    }
+
+    /// True when a positive reviewer cap has been reached. A reviewer cap
+    /// blocks reviews; it is never charged against the implementer budget.
+    pub fn reviewer_budget_exhausted(&self, run_id: &str) -> Result<bool> {
+        let spend = self.reviewer_spend(run_id)?;
+        Ok(spend.budget_usd > 0.0 && spend.spent_usd >= spend.budget_usd)
     }
 
     pub fn find_agent_session(&self, session_id: &str) -> Result<Option<AgentSession>> {
@@ -1847,6 +2504,7 @@ impl Store {
              JOIN tasks t ON t.id = rv.task_id
              JOIN runs r ON r.id = t.run_id
              WHERE (?1 IS NULL OR r.repo = ?1)
+               AND rv.verdict != 'review_error'
              ORDER BY rv.changeset_id ASC, rv.created_at ASC, rv.rowid ASC",
         )?;
         let rows = statement.query_map(params![repo], |row| {
@@ -1951,8 +2609,22 @@ impl Store {
         let id = format!("chg_{}", Uuid::new_v4().simple());
         let now = now();
         let files_json = serde_json::to_string(files).unwrap_or_else(|_| "[]".into());
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if matches!(state.as_deref(), Some("cancelled") | Some("merged")) {
+            return Err(StoreError::Conflict(format!(
+                "task {task_id} is {}; submissions are closed",
+                state.as_deref().unwrap_or("missing")
+            )));
+        }
+        tx.execute(
             "INSERT INTO changesets
              (id, task_id, base_sha, head_sha, summary, diff_sha256, files_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1967,10 +2639,21 @@ impl Store {
                 now
             ],
         )?;
-        conn.execute(
-            "UPDATE tasks SET state = 'submitted', updated_at = ?1 WHERE id = ?2",
+        let changed = tx.execute(
+            "UPDATE tasks SET state = 'submitted', updated_at = ?1
+             WHERE id = ?2 AND state NOT IN ('cancelled', 'merged')",
             params![now, task_id],
         )?;
+        if changed == 0 {
+            return Err(StoreError::Conflict(format!(
+                "task {task_id} was cancelled before its change set was recorded"
+            )));
+        }
+        tx.execute(
+            "DELETE FROM task_dispatch_state WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        tx.commit()?;
         drop(conn);
         self.get_changeset(task_id)?
             .ok_or_else(|| StoreError::NotFound(format!("changeset for task {task_id}")))
@@ -2100,6 +2783,85 @@ impl Store {
         self.list_reviews(&task.id)?
             .into_iter()
             .find(|review| review.id == id)
+            .ok_or_else(|| StoreError::NotFound(id.clone()))
+    }
+
+    /// Record a failed review as a distinct non-decisive outcome.
+    ///
+    /// The verdict is `review_error` (never `abstain`), the task transitions to
+    /// `review_error` only from `reviewing`/`submitted` (or stays there), and no
+    /// approval or merge state is ever produced. Returns `None` when a
+    /// cancellation or another transition already moved the task, so the caller
+    /// can leave that state untouched.
+    pub fn record_review_error(
+        &self,
+        task_id: &str,
+        head_sha: &str,
+        code: &str,
+        notes: &str,
+    ) -> Result<Option<Review>> {
+        let code = code.trim();
+        if code.is_empty() || code.chars().count() > 128 {
+            return Err(StoreError::Invalid(
+                "review error code must be 1-128 characters".into(),
+            ));
+        }
+        let task = self
+            .get_task(task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+        let changeset = self
+            .get_changeset(&task.id)?
+            .ok_or_else(|| StoreError::Conflict("no submitted change set".into()))?;
+        if changeset.head_sha != head_sha {
+            return Err(StoreError::Conflict(format!(
+                "review SHA {head_sha} does not match change set {}",
+                changeset.head_sha
+            )));
+        }
+        let id = format!("rev_{}", Uuid::new_v4().simple());
+        let now = now();
+        let text = if notes.trim().is_empty() {
+            code.to_owned()
+        } else {
+            format!("{code}: {notes}")
+        };
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE tasks SET state = ?1, updated_at = ?2
+             WHERE id = ?3 AND state IN ('reviewing', 'submitted', ?4)",
+            params![
+                task_states::REVIEW_ERROR,
+                now,
+                task.id,
+                task_states::REVIEW_ERROR
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO reviews
+             (id, task_id, changeset_id, head_sha, reviewer, verdict, confidence,
+              notes, findings_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, '[]', ?8)",
+            params![
+                id,
+                task.id,
+                changeset.id,
+                head_sha,
+                "kongchi-reviewer",
+                REVIEW_ERROR_VERDICT,
+                text,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.list_reviews(&task.id)?
+            .into_iter()
+            .find(|review| review.id == id)
+            .map(Some)
             .ok_or_else(|| StoreError::NotFound(id.clone()))
     }
 
@@ -2289,16 +3051,22 @@ impl Store {
     }
 
     pub fn cancel_task(&self, id: &str) -> Result<Option<Task>> {
-        let conn = self.lock()?;
-        let changed = conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE tasks SET state = 'cancelled', updated_at = ?1
              WHERE id = ?2 AND state NOT IN ('merged', 'cancelled')",
             params![now(), id],
         )?;
-        drop(conn);
         if changed == 0 {
             return Ok(None);
         }
+        tx.execute(
+            "DELETE FROM task_dispatch_state WHERE task_id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        drop(conn);
         self.get_task(id)
     }
 
@@ -3775,6 +4543,35 @@ fn map_usage_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageEvent> {
     })
 }
 
+fn map_task_dependency(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskDependency> {
+    Ok(TaskDependency {
+        task_id: row.get(0)?,
+        depends_on_task_id: row.get(1)?,
+        created_at: row.get(2)?,
+    })
+}
+
+fn map_task_dispatch_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskDispatchState> {
+    Ok(TaskDispatchState {
+        task_id: row.get(0)?,
+        attempts: row.get(1)?,
+        error_class: row.get(2)?,
+        reason: row.get(3)?,
+        next_attempt_at: row.get(4)?,
+        retryable: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+fn map_reviewer_spend(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewerSpend> {
+    Ok(ReviewerSpend {
+        run_id: row.get(0)?,
+        budget_usd: row.get(1)?,
+        spent_usd: row.get(2)?,
+        updated_at: row.get(3)?,
+    })
+}
+
 fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
         id: row.get(0)?,
@@ -3928,6 +4725,7 @@ mod tests {
         );
         assert_eq!(store.get_task(&task.id).unwrap().unwrap().state, "assigned");
 
+        store.set_task_running(&task.id).unwrap();
         store
             .create_changeset(
                 &task.id,
@@ -5058,6 +5856,7 @@ mod tests {
                 budget_usd: 1.0,
             })
             .unwrap();
+        store.update_task_state(&reviewed.id, "running").unwrap();
         store
             .create_changeset(
                 &reviewed.id,
@@ -5220,5 +6019,429 @@ mod tests {
             .unwrap()
             .iter()
             .all(|session| session.state == "cancelled"));
+    }
+
+    fn test_task(store: &Store, run_id: &str, title: &str) -> Task {
+        store
+            .create_task(NewTask {
+                run_id: run_id.into(),
+                title: title.into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn task_dependencies_validate_run_self_cycle_and_merged_state() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("deps", "/repo")).unwrap();
+        let other_run = store.create_run(NewRun::new("other", "/repo")).unwrap();
+        let a = test_task(&store, &run.id, "a");
+        let b = test_task(&store, &run.id, "b");
+        let c = test_task(&store, &run.id, "c");
+        let outside = test_task(&store, &other_run.id, "outside");
+
+        // No dependencies is vacuously satisfied.
+        assert!(store.dependencies_met(&a.id).unwrap());
+
+        store.add_task_dependency(&a.id, &b.id).unwrap();
+        // Re-adding the same edge is idempotent.
+        store.add_task_dependency(&a.id, &b.id).unwrap();
+        assert_eq!(
+            store.task_dependency_ids(&a.id).unwrap(),
+            vec![b.id.clone()]
+        );
+        assert!(!store.dependencies_met(&a.id).unwrap());
+
+        // Same-run only, no self edges, and cycles are rejected.
+        assert!(matches!(
+            store.add_task_dependency(&b.id, &outside.id),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.add_task_dependency(&b.id, &b.id),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.add_task_dependency(&b.id, &a.id),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // Longer chain: a -> b -> c is fine, c -> a would close the cycle.
+        store.add_task_dependency(&b.id, &c.id).unwrap();
+        store.add_task_dependency(&a.id, &c.id).unwrap();
+        assert!(matches!(
+            store.add_task_dependency(&c.id, &a.id),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.task_dependencies("tsk_missing"),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // Only a merged dependency satisfies an edge; terminal failures do not.
+        for state in ["ready", "running", "reviewing", "cancelled", "blocked"] {
+            store.update_task_state(&b.id, state).unwrap();
+            store.update_task_state(&c.id, state).unwrap();
+            assert!(
+                !store.dependencies_met(&a.id).unwrap(),
+                "{state} must not satisfy a dependency"
+            );
+        }
+        store.update_task_state(&b.id, "merged").unwrap();
+        assert!(!store.dependencies_met(&a.id).unwrap());
+        store.update_task_state(&c.id, "merged").unwrap();
+        assert!(store.dependencies_met(&a.id).unwrap());
+    }
+
+    #[test]
+    fn run_base_sha_is_pinned_and_required() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("base", "/repo")).unwrap();
+        assert_eq!(store.run_base_sha(&run.id).unwrap(), None);
+        assert!(matches!(
+            store.require_run_base_sha(&run.id),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.set_run_base_sha(&run.id, "   "),
+            Err(StoreError::Invalid(_))
+        ));
+
+        let pinned = store.set_run_base_sha(&run.id, "abc123").unwrap();
+        assert_eq!(pinned.base_sha.as_deref(), Some("abc123"));
+        assert_eq!(store.require_run_base_sha(&run.id).unwrap(), "abc123");
+        // Re-pinning the same commit is idempotent; a different one conflicts.
+        store.set_run_base_sha(&run.id, "abc123").unwrap();
+        assert!(matches!(
+            store.set_run_base_sha(&run.id, "def456"),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // A resolved base can be supplied atomically at creation.
+        let mut input = NewRun::new("atomic", "/repo");
+        input.base_sha = Some("feedface".into());
+        let created = store.create_run(input).unwrap();
+        assert_eq!(created.base_sha.as_deref(), Some("feedface"));
+        assert_eq!(store.require_run_base_sha(&created.id).unwrap(), "feedface");
+
+        let mut empty = NewRun::new("empty", "/repo");
+        empty.base_sha = Some("  ".into());
+        assert!(matches!(
+            store.create_run(empty),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.require_run_base_sha("run_missing"),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn reviewer_spend_is_isolated_from_implementer_budgets() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("review budget", "/repo"))
+            .unwrap();
+        let task = test_task(&store, &run.id, "work");
+        assert_eq!(store.reviewer_spend(&run.id).unwrap().budget_usd, 0.0);
+        assert_eq!(store.reviewer_budget_remaining(&run.id).unwrap(), None);
+        assert!(!store.reviewer_budget_exhausted(&run.id).unwrap());
+
+        store.set_reviewer_budget(&run.id, 1.0).unwrap();
+        store.add_task_spend(&task.id, 0.4).unwrap();
+        store.add_run_spend(&run.id, 0.4).unwrap();
+        assert_eq!(store.add_reviewer_spend(&run.id, 0.25).unwrap(), 0.25);
+        assert_eq!(store.add_reviewer_spend(&run.id, 0.5).unwrap(), 0.75);
+
+        // Reviewer spend never charges the task or the implementer run budget.
+        assert_eq!(store.get_task(&task.id).unwrap().unwrap().spent_usd, 0.4);
+        assert_eq!(store.get_run(&run.id).unwrap().unwrap().spent_usd, 0.4);
+        assert_eq!(store.reviewer_spend(&run.id).unwrap().spent_usd, 0.75);
+        assert_eq!(
+            store.reviewer_budget_remaining(&run.id).unwrap(),
+            Some(0.25)
+        );
+        assert!(!store.reviewer_budget_exhausted(&run.id).unwrap());
+
+        store.add_reviewer_spend(&run.id, 0.25).unwrap();
+        assert!(store.reviewer_budget_exhausted(&run.id).unwrap());
+        assert_eq!(store.reviewer_budget_remaining(&run.id).unwrap(), Some(0.0));
+        // Over-cap spend is still recorded; remaining clamps at zero.
+        store.add_reviewer_spend(&run.id, 5.0).unwrap();
+        assert_eq!(store.reviewer_budget_remaining(&run.id).unwrap(), Some(0.0));
+        assert_eq!(store.get_run(&run.id).unwrap().unwrap().spent_usd, 0.4);
+
+        assert!(matches!(
+            store.set_reviewer_budget(&run.id, f64::NAN),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.add_reviewer_spend(&run.id, -1.0),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.reviewer_spend("run_missing"),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn attempt_and_reviewer_counts_use_roles() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("counts", "/repo")).unwrap();
+        let task = test_task(&store, &run.id, "work");
+        store
+            .create_agent_session(&task.id, "kongchi-implementer", "s1", None)
+            .unwrap();
+        store.finish_agent_session("s1", "finished").unwrap();
+        store
+            .create_agent_session(&task.id, "kongchi-implementer", "s2", None)
+            .unwrap();
+        // Integrator and reviewer sessions must not count as implementer retries.
+        store
+            .create_agent_session(&task.id, "integrator", "s3", None)
+            .unwrap();
+        store
+            .create_agent_session(&task.id, "kongchi-reviewer", "s4", None)
+            .unwrap();
+        assert_eq!(store.count_implementer_attempts(&task.id).unwrap(), 2);
+
+        let other = test_task(&store, &run.id, "other");
+        store
+            .create_agent_session(&other.id, "kongchi-reviewer", "s5", None)
+            .unwrap();
+        assert_eq!(store.count_active_reviewers().unwrap(), 2);
+        store.finish_agent_session("s4", "finished").unwrap();
+        store.finish_agent_session("s5", "finished").unwrap();
+        assert_eq!(store.count_active_reviewers().unwrap(), 0);
+    }
+
+    #[test]
+    fn reviewer_spend_backfills_for_runs_created_before_the_table() {
+        let dir = std::env::temp_dir().join(format!("kongchi-store-reviewer-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        let run_id = {
+            let store = Store::open(&path).unwrap();
+            store.create_run(NewRun::new("legacy", "/repo")).unwrap().id
+        };
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TABLE run_reviewer_spend;")
+                .unwrap();
+        }
+        // Reopening recreates the table and backfills one row per old run.
+        let store = Store::open(&path).unwrap();
+        let spend = store.reviewer_spend(&run_id).unwrap();
+        assert_eq!(spend.budget_usd, 0.0);
+        assert_eq!(spend.spent_usd, 0.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dependency_replacement_validates_cycles_and_keeps_rows_unchanged_on_error() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("deps", "/repo")).unwrap();
+        let make = |title: &str| {
+            store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 1.0,
+                })
+                .unwrap()
+        };
+        let a = make("a");
+        let b = make("b");
+        let c = make("c");
+        store
+            .set_task_dependencies(&a.id, std::slice::from_ref(&b.id))
+            .unwrap();
+        assert_eq!(
+            store.task_dependency_ids(&a.id).unwrap(),
+            vec![b.id.clone()]
+        );
+        store
+            .set_task_dependencies(&a.id, std::slice::from_ref(&c.id))
+            .unwrap();
+        assert_eq!(
+            store.task_dependency_ids(&a.id).unwrap(),
+            vec![c.id.clone()]
+        );
+        // b -> a is fine, but a -> b would close a cycle and must roll back.
+        store
+            .set_task_dependencies(&b.id, std::slice::from_ref(&a.id))
+            .unwrap();
+        assert!(matches!(
+            store.set_task_dependencies(&a.id, std::slice::from_ref(&b.id)),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(store.task_dependency_ids(&a.id).unwrap(), vec![c.id]);
+    }
+
+    #[test]
+    fn dispatch_backoff_state_is_due_after_next_attempt_and_cancel_clears_it() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("backoff", "/repo")).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        assert!(store
+            .task_dispatch_due(&task.id, "2026-01-01T00:00:00.000Z")
+            .unwrap());
+        let state = store
+            .record_task_dispatch_failure(
+                &task.id,
+                "transient",
+                "lock contention",
+                Some("2026-01-01T00:00:10.000Z"),
+                true,
+            )
+            .unwrap();
+        assert_eq!(state.attempts, 1);
+        assert!(!store
+            .task_dispatch_due(&task.id, "2026-01-01T00:00:05.000Z")
+            .unwrap());
+        assert!(store
+            .task_dispatch_due(&task.id, "2026-01-01T00:00:10.000Z")
+            .unwrap());
+        store
+            .set_task_dispatch_reason(&task.id, "blocked", "dependency_unmet")
+            .unwrap();
+        let state = store.task_dispatch_state(&task.id).unwrap().unwrap();
+        assert_eq!(state.attempts, 1);
+        store.cancel_task(&task.id).unwrap().unwrap();
+        assert!(store.task_dispatch_state(&task.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn review_error_is_distinct_and_never_merges() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("review error", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "review failure".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .create_changeset(&task.id, "base", "head", "work", "hash", &[])
+            .unwrap();
+        store.update_task_state(&task.id, "reviewing").unwrap();
+        let review = store
+            .record_review_error(&task.id, "head", "review_transport", "poll failed")
+            .unwrap()
+            .expect("review error recorded");
+        assert_eq!(review.verdict, "review_error");
+        assert!(!review.is_decisive());
+        assert!(review
+            .notes
+            .as_deref()
+            .unwrap_or("")
+            .contains("review_transport"));
+        let task = store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(task.state, "review_error");
+        // A later failure can replace the reason while staying in review_error.
+        assert!(store
+            .record_review_error(&task.id, "head", "review_budget_exhausted", "cap")
+            .unwrap()
+            .is_some());
+        // review_error is not approved, so no merge can follow.
+        assert!(store.finalize_task_merge(&task.id).unwrap().is_none());
+
+        // A cancellation that wins the race is left untouched.
+        store.cancel_task(&task.id).unwrap().unwrap();
+        assert!(store
+            .record_review_error(&task.id, "head", "review_cancelled", "cancelled")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.get_task(&task.id).unwrap().unwrap().state,
+            "cancelled"
+        );
+        // An explicit review retry never resurrects a cancelled task.
+        assert!(store.requeue_for_review(&task.id).unwrap().is_none());
+        assert_eq!(
+            store.get_task(&task.id).unwrap().unwrap().state,
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn finalize_merge_requires_an_approved_task() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("merge", "/repo")).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        assert!(store.finalize_task_merge(&task.id).unwrap().is_none());
+        store.update_task_state(&task.id, "approved").unwrap();
+        let merged = store.finalize_task_merge(&task.id).unwrap().unwrap();
+        assert_eq!(merged.state, "merged");
+
+        // Auto-merge skipped: an approved task can wait explicitly for a human,
+        // then merge without ever being resurrected from cancelled.
+        let awaiting = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "awaiting".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store.update_task_state(&awaiting.id, "approved").unwrap();
+        assert!(store
+            .mark_awaiting_human_merge(&awaiting.id)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .mark_awaiting_human_merge(&awaiting.id)
+            .unwrap()
+            .is_none());
+        let merged = store.finalize_task_merge(&awaiting.id).unwrap().unwrap();
+        assert_eq!(merged.state, "merged");
+        // A cancelled task is never resurrected as merged.
+        let other = store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: "other".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store.update_task_state(&other.id, "approved").unwrap();
+        store.cancel_task(&other.id).unwrap().unwrap();
+        assert!(store.finalize_task_merge(&other.id).unwrap().is_none());
     }
 }

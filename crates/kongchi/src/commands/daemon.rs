@@ -17,6 +17,7 @@ use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
 use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_opencode::{Endpoint, OpencodeClient};
+use kongchi_store::model::{task_states, ReviewerSpend};
 use kongchi_store::{
     AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewOperatorMessage, NewReview, NewRun,
     NewTask, RepoNoteWrite, Review, Run, Store, StoreError, Task, TaskEdit, Worktree,
@@ -44,6 +45,25 @@ static RESTARTING: AtomicBool = AtomicBool::new(false);
 /// Serializes task admission with the integration gate. Area C uses the same
 /// lock around its check-and-create so a late add cannot race a new integrator.
 static INTEGRATION_TASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Per-task operation locks serialize dispatch, cancellation, and merge for the
+/// same task in-process. Combined with the store's conditional updates, two
+/// scheduler ticks (or a cancel racing a merge) cannot both take effect.
+static TASK_OPERATION_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+fn task_operation_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = TASK_OPERATION_LOCKS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .entry(task_id.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -243,6 +263,10 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         )
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{id}", get(get_run).delete(delete_run))
+        .route(
+            "/api/v1/runs/{id}/reviewer-budget",
+            get(get_reviewer_budget).post(set_reviewer_budget),
+        )
         .route("/api/v1/runs/{id}/plan/approve", post(approve_plan))
         .route("/api/v1/runs/{id}/land", post(land_run))
         .route("/api/v1/runs/{id}/cleanup", post(cleanup_run))
@@ -422,16 +446,36 @@ async fn create_run(
     // Store the normalized values. The old handler validated a trimmed copy
     // but persisted the raw value, so `" main "` reached later git commands as
     // an invalid ref; it also accepted paths that were not git repositories.
-    let repo = Repo::discover(&repo_path)
-        .map_err(|_| ApiError::bad_request(format!("repo {repo_path} is not a git repository")))?;
+    let repo = Repo::discover(&repo_path).map_err(|error| {
+        ApiError::bad_request(format!("repo {repo_path} is not a git repository: {error}"))
+    })?;
     if !repo
         .branch_exists(&branch)
         .map_err(|error| ApiError::internal(format!("checking base_branch {branch}: {error}")))?
     {
-        return Err(ApiError::bad_request(format!(
-            "base_branch {branch} does not exist in {repo_path}"
-        )));
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_base",
+            format!("base_branch {branch} does not exist in {repo_path}"),
+        ));
     }
+    // Pin the base commit before the run exists. A missing branch, non-git
+    // repository, or empty resolution creates nothing and returns a typed 400.
+    let base_sha = repo.branch_head(&branch).map_err(|error| {
+        ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_base",
+            format!("could not resolve base_branch {branch} to a commit: {error}"),
+        )
+    })?;
+    if base_sha.trim().is_empty() {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "unresolved_base",
+            format!("base_branch {branch} resolved to an empty commit sha"),
+        ));
+    }
+    input.base_sha = Some(base_sha);
     input.base_branch = branch;
     input.repo = repo.root().to_string_lossy().into_owned();
 
@@ -465,6 +509,67 @@ async fn get_run(
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
     ensure_details_repo(&query, &run)?;
     Ok(Json(run))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ReviewerBudgetRequest {
+    budget_usd: f64,
+}
+
+/// Read the run-level reviewer cap and accumulated reviewer spend. The ledger
+/// is separate from implementer task and run budgets.
+async fn get_reviewer_budget(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ReviewerSpend>, ApiError> {
+    state
+        .store
+        .reviewer_spend(&id)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Set the run-level reviewer cap. `0` means uncapped. Raising the cap is the
+/// explicit operator action that releases reviews blocked by budget exhaustion.
+async fn set_reviewer_budget(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<ReviewerBudgetRequest>,
+) -> Result<Json<ReviewerSpend>, ApiError> {
+    if !input.budget_usd.is_finite() || input.budget_usd < 0.0 {
+        return Err(ApiError::bad_request(
+            "budget_usd must be a non-negative number",
+        ));
+    }
+    let spend = state.store.set_reviewer_budget(&id, input.budget_usd)?;
+    if !state.store.reviewer_budget_exhausted(&id)? {
+        // The explicit budget change is an event: requeue reviews that were
+        // blocked only because the previous cap was exhausted.
+        for task in state
+            .store
+            .list_tasks_by_state(&id, task_states::REVIEW_ERROR)?
+        {
+            let blocked_by_budget =
+                state
+                    .store
+                    .task_dispatch_state(&task.id)?
+                    .is_some_and(|state| {
+                        state
+                            .reason
+                            .as_deref()
+                            .is_some_and(|reason| reason.contains("review_budget_exhausted"))
+                    });
+            if blocked_by_budget
+                && state
+                    .store
+                    .requeue_budget_blocked_review(&task.id)?
+                    .is_some()
+            {
+                tracing::info!(task = %task.id, run = %id, "reviewer budget raised; review requeued");
+            }
+        }
+    }
+    Ok(Json(spend))
 }
 
 async fn list_tasks(
@@ -829,6 +934,9 @@ struct CreateTaskRequest {
     /// tasks in the same run are rejected.
     #[serde(default)]
     files: Vec<String>,
+    /// Explicit task dependencies. Only merged dependencies satisfy an edge.
+    #[serde(default)]
+    depends_on: Vec<String>,
 }
 
 fn default_task_role() -> String {
@@ -889,6 +997,13 @@ async fn create_task(
             .store
             .get_run(&run_id)?
             .ok_or_else(|| ApiError::not_found(format!("run {run_id} not found")))?;
+        state.store.require_run_base_sha(&run.id).map_err(|_| {
+            ApiError::with_code(
+                StatusCode::CONFLICT,
+                "unresolved_base",
+                format!("run {run_id} has no resolved base sha; create it again"),
+            )
+        })?;
         if matches!(run.state.as_str(), "done" | "deleting") {
             return Err(ApiError::integration_closed(format!(
                 "run {run_id} is closed for new tasks: the run is {}",
@@ -905,7 +1020,17 @@ async fn create_task(
                 integrator.id, integrator.state
             )));
         }
-        state.store.create_task_with_files(
+        for dependency in &input.depends_on {
+            if !tasks.iter().any(|task| &task.id == dependency) {
+                return Err(ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_dependency",
+                    format!("dependency {dependency} is not a task in run {run_id}"),
+                ));
+            }
+        }
+        let depends_on = input.depends_on.clone();
+        let task = state.store.create_task_with_files(
             NewTask {
                 run_id,
                 title: input.title,
@@ -915,7 +1040,14 @@ async fn create_task(
                 budget_usd: input.budget_usd,
             },
             &input.files,
-        )?
+        )?;
+        if !depends_on.is_empty() {
+            if let Err(error) = state.store.set_task_dependencies(&task.id, &depends_on) {
+                let _ = state.store.cancel_task(&task.id);
+                return Err(ApiError::from(error));
+            }
+        }
+        task
     };
     Ok((StatusCode::CREATED, Json(task)))
 }
@@ -943,6 +1075,8 @@ struct UpdateTaskStateRequest {
     priority: Option<i64>,
     #[serde(default)]
     files: Option<Vec<String>>,
+    #[serde(default)]
+    depends_on: Option<Vec<String>>,
 }
 
 async fn update_task_state(
@@ -955,24 +1089,40 @@ async fn update_task_state(
         || input.budget_usd.is_some()
         || input.priority.is_some()
         || input.files.is_some();
+    let has_dependencies = input.depends_on.is_some();
     let Some(state_value) = input.state.as_deref() else {
-        if !has_edit {
+        if !has_edit && !has_dependencies {
             return Err(ApiError::bad_request(
                 "provide state or at least one editable task field",
             ));
         }
-        let outcome = state.store.edit_task(
-            &id,
-            query.repo.as_deref(),
-            "human",
-            TaskEdit {
-                title: input.title,
-                budget_usd: input.budget_usd,
-                priority: input.priority,
-                files: input.files,
-            },
-        )?;
-        return Ok(Json(outcome.task));
+        let mut task = if has_edit {
+            let outcome = state.store.edit_task(
+                &id,
+                query.repo.as_deref(),
+                "human",
+                TaskEdit {
+                    title: input.title,
+                    budget_usd: input.budget_usd,
+                    priority: input.priority,
+                    files: input.files,
+                },
+            )?;
+            outcome.task
+        } else {
+            state
+                .store
+                .get_task(&id)?
+                .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?
+        };
+        if let Some(depends_on) = input.depends_on {
+            state.store.set_task_dependencies(&id, &depends_on)?;
+            task = state
+                .store
+                .get_task(&id)?
+                .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+        }
+        return Ok(Json(task));
     };
     const ALLOWED: &[&str] = &["draft", "ready", "blocked", "cancelled"];
     if !ALLOWED.contains(&state_value) {
@@ -981,31 +1131,27 @@ async fn update_task_state(
         )));
     }
     if state_value == "cancelled" {
-        let current = state
-            .store
-            .get_task(&id)?
-            .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
-        if current.state == "cancelled" {
-            return Ok(Json(current));
+        if has_dependencies {
+            return Err(ApiError::bad_request(
+                "dependencies cannot be edited while cancelling a task",
+            ));
         }
-        if current.state == "merged" {
-            return Err(ApiError::conflict("merged tasks cannot be cancelled"));
-        }
-        let Some(task) = state.store.cancel_task(&id)? else {
-            return Err(ApiError::conflict(format!(
-                "task {id} can no longer be cancelled"
-            )));
-        };
-        cancel_task_sessions(&state, &task).await;
+        let task = cancel_task_atomic(&state, &id).await?;
         return Ok(Json(task));
     }
-    state
+    let task = state.store.update_task_state(&id, state_value)?;
+    // Any explicit state change is an event: retry immediately and re-evaluate
+    // dependency/backoff state instead of waiting out an old backoff window.
+    let _ = state.store.clear_task_dispatch_state(&id);
+    if let Some(depends_on) = input.depends_on {
+        state.store.set_task_dependencies(&id, &depends_on)?;
+    }
+    let task = state
         .store
-        .update_task_state(&id, state_value)
-        .map(Json)
-        .map_err(ApiError::from)
+        .get_task(&task.id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    Ok(Json(task))
 }
-
 #[derive(Debug, serde::Deserialize)]
 struct HostConfigQuery {
     #[serde(default)]
@@ -1169,32 +1315,83 @@ async fn host_config(
     }
 }
 
+/// Cancel a task through one serialized transition: task state, active agent
+/// sessions, and worktree cleanup. Repeating the call is idempotent; a merged
+/// task is never cancelled.
+async fn cancel_task_atomic(state: &AppState, id: &str) -> Result<Task, ApiError> {
+    let operation = task_operation_lock(id);
+    let _guard = operation.lock().await;
+    let current = state
+        .store
+        .get_task(id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    if current.state == "merged" {
+        return Err(ApiError::conflict("merged tasks cannot be cancelled"));
+    }
+    if current.state == "cancelled" {
+        // Idempotent repeat: finish any orphaned session/worktree left by a
+        // crash between the state write and cleanup.
+        cancel_task_sessions(state, &current).await;
+        cleanup_cancelled_task_worktree(state, &current);
+        return Ok(current);
+    }
+    let Some(task) = state.store.cancel_task(id)? else {
+        return Err(ApiError::conflict(format!(
+            "task {id} can no longer be cancelled"
+        )));
+    };
+    let _ = state.store.clear_task_dispatch_state(id);
+    cancel_task_sessions(state, &task).await;
+    cleanup_cancelled_task_worktree(state, &task);
+    Ok(task)
+}
+
 async fn cancel_task_sessions(state: &AppState, task: &Task) {
     let Ok(sessions) = state.store.list_agents(&task.id) else {
         return;
     };
-    let Some((server, password)) = host_settings(state) else {
-        tracing::warn!(task = %task.id, "cancelled task has no host to signal");
-        return;
-    };
-    let Ok(url) = Url::parse(&server) else {
-        return;
-    };
-    let Ok(client) = OpencodeClient::new(&Endpoint::new(url, password)) else {
-        return;
-    };
+    let client = host_settings(state).and_then(|(server, password)| {
+        Url::parse(&server)
+            .ok()
+            .and_then(|url| OpencodeClient::new(&Endpoint::new(url, password)).ok())
+    });
     for session in sessions {
         if !matches!(session.state.as_str(), "starting" | "running") {
             continue;
         }
-        let _ = client.delete_session(&session.session_id).await;
+        if let Some(client) = &client {
+            let _ = client.delete_session(&session.session_id).await;
+        }
         if let Some(workspaces) = &state.mcp_workspaces {
             workspaces.remove(&session.session_id).await;
         }
+        // Mark the row even when no host is configured, so a later recovery
+        // pass cannot revive a cancelled session.
         let _ = state
             .store
             .finish_agent_session(&session.session_id, "cancelled");
     }
+}
+
+fn cleanup_cancelled_task_worktree(state: &AppState, task: &Task) {
+    let Ok(Some(worktree)) = state.store.get_worktree(&task.id) else {
+        return;
+    };
+    let path = std::path::Path::new(&worktree.path);
+    let repo = state
+        .store
+        .get_run(&task.run_id)
+        .ok()
+        .flatten()
+        .and_then(|run| Repo::discover(&run.repo).ok());
+    if let Some(repo) = repo {
+        if path.exists() {
+            let _ = repo.remove_worktree(path, true);
+        }
+        let _ = repo.delete_branch(&worktree.branch);
+        let _ = repo.prune_worktrees();
+    }
+    let _ = state.store.remove_worktree_record(&task.id);
 }
 
 async fn get_worktree(
@@ -1240,6 +1437,9 @@ async fn ensure_task_worktree(
     task: &Task,
     run: &Run,
 ) -> Result<Worktree, ApiError> {
+    // Fail closed: never create or hand out a worktree for a run whose base
+    // commit was not pinned. Do not silently fall back to main or HEAD.
+    state.store.require_run_base_sha(&run.id)?;
     let existing = state.store.get_worktree(&task.id)?;
     let repo = match Repo::discover(&run.repo) {
         Ok(repo) => repo,
@@ -1553,6 +1753,16 @@ async fn create_review(
     AxumPath(id): AxumPath<String>,
     Json(input): Json<ReviewRequest>,
 ) -> Result<(StatusCode, Json<Review>), ApiError> {
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    if matches!(task.state.as_str(), "cancelled" | "merged") {
+        return Err(ApiError::conflict(format!(
+            "task {id} is {}; reviews are no longer accepted",
+            task.state
+        )));
+    }
     let review = state.store.create_review(NewReview {
         task_id: id,
         head_sha: input.head_sha,
@@ -1576,23 +1786,36 @@ async fn retry_review(
     if task.state == "merged" {
         return Err(ApiError::conflict("merged tasks cannot be re-reviewed"));
     }
+    if task.state == "cancelled" {
+        return Err(ApiError::conflict("cancelled tasks cannot be re-reviewed"));
+    }
     let changeset = state
         .store
         .get_changeset(&task.id)?
         .ok_or_else(|| ApiError::conflict("task has no change set to review"))?;
     let reviews = state.store.list_reviews(&task.id)?;
-    if reviews
-        .iter()
-        .any(|review| review.head_sha == changeset.head_sha && review.verdict != "abstain")
-    {
+    if review_is_decisive(&reviews, &changeset.head_sha) {
         return Err(ApiError::conflict(
             "the current change set already has a decisive review",
+        ));
+    }
+    if state.store.reviewer_budget_exhausted(&task.run_id)? {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "review_budget_exhausted",
+            "reviewer budget is exhausted; raise it before retrying the review",
         ));
     }
     state
         .store
         .discard_abstain_reviews(&task.id, &changeset.head_sha)?;
-    let task = state.store.update_task_state(&task.id, "submitted")?;
+    // Conditional requeue: a cancellation that wins the race is never
+    // resurrected as `submitted`.
+    let Some(task) = state.store.requeue_for_review(&task.id)? else {
+        return Err(ApiError::conflict(
+            "task changed state while retrying the review",
+        ));
+    };
     Ok(Json(task))
 }
 
@@ -1811,10 +2034,16 @@ async fn merge_task(
 }
 
 async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, ApiError> {
-    if task.state != "approved" {
+    let operation = task_operation_lock(&task.id);
+    let _guard = operation.lock().await;
+    let current = state
+        .store
+        .get_task(&task.id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {} not found", task.id)))?;
+    if !matches!(current.state.as_str(), "approved" | "awaiting_human_merge") {
         return Err(ApiError::conflict(format!(
-            "task {} is {}, expected approved",
-            task.id, task.state
+            "task {} is {}, expected approved or awaiting_human_merge",
+            current.id, current.state
         )));
     }
     if state.store.get_changeset(&task.id)?.is_none() {
@@ -1853,7 +2082,13 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
         &format!("Merge task {}: {}", task.id, task.title),
     ) {
         Ok(run_head) => {
-            let task = state.store.update_task_state(&task.id, "merged")?;
+            let Some(task) = state.store.finalize_task_merge(&task.id)? else {
+                return Err(ApiError::conflict(format!(
+                    "task {} was cancelled before the merge could finish",
+                    task.id
+                )));
+            };
+            let _ = state.store.clear_task_dispatch_state(&task.id);
             Ok(MergeResult {
                 task,
                 run_branch,
@@ -2083,6 +2318,78 @@ struct DispatchOptions {
     prompt: Option<String>,
 }
 
+/// Stable, fail-closed worktree preconditions checked immediately before an
+/// agent session is created.
+fn worktree_precondition_problem(
+    repo: &Repo,
+    worktree: &Worktree,
+    run: &Run,
+) -> Option<(&'static str, String)> {
+    let path = std::path::Path::new(&worktree.path);
+    if !path.exists() || std::fs::metadata(path.join(".git")).is_err() {
+        return Some((
+            "worktree_missing_git",
+            format!("worktree {} has no .git entry", path.display()),
+        ));
+    }
+    let head = match repo.head_sha_in(path) {
+        Ok(head) => head,
+        Err(error) => {
+            return Some((
+                "worktree_missing_git",
+                format!(
+                    "worktree {} is not a valid checkout: {error}",
+                    path.display()
+                ),
+            ))
+        }
+    };
+    let base = worktree
+        .base_sha
+        .clone()
+        .or_else(|| run.base_sha.clone())
+        .unwrap_or_default();
+    if base.trim().is_empty() {
+        return Some((
+            "worktree_head_mismatch",
+            format!("worktree {} has no expected base commit", path.display()),
+        ));
+    }
+    if head != base && !repo.is_ancestor(&base, &head).unwrap_or(false) {
+        return Some((
+            "worktree_head_mismatch",
+            format!(
+                "worktree {} HEAD {head} does not descend from expected base {base}",
+                path.display()
+            ),
+        ));
+    }
+    match repo.tracked_file_count(path) {
+        Ok(0) => Some((
+            "worktree_no_tracked_files",
+            format!("worktree {} has no tracked files", path.display()),
+        )),
+        Ok(_) => None,
+        Err(error) => Some((
+            "worktree_no_tracked_files",
+            format!(
+                "could not list tracked files in {}: {error}",
+                path.display()
+            ),
+        )),
+    }
+}
+
+fn block_task_with_reason(state: &AppState, task_id: &str, reason: &str, detail: &str) {
+    tracing::warn!(task = %task_id, reason, detail, "blocking task after dispatch precondition failure");
+    let _ = state
+        .store
+        .record_task_dispatch_failure(task_id, "permanent", reason, None, false);
+    if let Err(error) = state.store.update_task_state(task_id, "blocked") {
+        tracing::warn!(task = %task_id, error = %error, "recording blocked task state");
+    }
+}
+
 async fn dispatch_task(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -2110,6 +2417,10 @@ async fn dispatch_inner(
     task: Task,
     options: DispatchOptions,
 ) -> Result<DispatchResult, ApiError> {
+    // Single-flight per task. Concurrent scheduler ticks wait here; the store's
+    // conditional assign below then lets exactly one of them proceed.
+    let operation = task_operation_lock(&task.id);
+    let _guard = operation.lock().await;
     let current = state
         .store
         .get_task(&task.id)?
@@ -2120,10 +2431,20 @@ async fn dispatch_inner(
             task.id, current.state
         )));
     }
-    if task.budget_usd > 0.0 && task.spent_usd >= task.budget_usd {
+    if !state.store.dependencies_met(&current.id)? {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "dependency_unmet",
+            format!(
+                "task {} has unmet dependencies; only merged dependencies allow dispatch",
+                current.id
+            ),
+        ));
+    }
+    if current.budget_usd > 0.0 && current.spent_usd >= current.budget_usd {
         return Err(ApiError::conflict(format!(
             "task {} has exhausted its ${:.2} budget",
-            task.id, task.budget_usd
+            current.id, current.budget_usd
         )));
     }
     let workspaces = state
@@ -2134,9 +2455,16 @@ async fn dispatch_inner(
         .store
         .get_run(&task.run_id)?
         .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    state.store.require_run_base_sha(&run.id).map_err(|_| {
+        ApiError::with_code(
+            StatusCode::CONFLICT,
+            "unresolved_base",
+            format!("run {} has no resolved base sha; refusing dispatch", run.id),
+        )
+    })?;
     // Claim the task atomically before provisioning. This prevents a cancel
     // or a concurrent dispatch from slipping through.
-    let original_state = task.state.clone();
+    let original_state = current.state.clone();
     if state.store.assign_task(&task.id)?.is_none() {
         return Err(ApiError::conflict(format!(
             "task {} is no longer dispatchable",
@@ -2150,6 +2478,22 @@ async fn dispatch_inner(
             return Err(error);
         }
     };
+    let repo = match Repo::discover(&run.repo) {
+        Ok(repo) => repo,
+        Err(error) => {
+            let detail = format!("opening repo {}: {error}", run.repo);
+            block_task_with_reason(state, &task.id, "repo_unavailable", &detail);
+            return Err(ApiError::with_code(
+                StatusCode::CONFLICT,
+                "repo_unavailable",
+                detail,
+            ));
+        }
+    };
+    if let Some((reason, detail)) = worktree_precondition_problem(&repo, &worktree, &run) {
+        block_task_with_reason(state, &task.id, reason, &detail);
+        return Err(ApiError::with_code(StatusCode::CONFLICT, reason, detail));
+    }
     let current = state
         .store
         .get_task(&task.id)?
@@ -2159,6 +2503,14 @@ async fn dispatch_inner(
             "task {} left dispatchable state ({}) before sandbox creation",
             task.id, current.state
         )));
+    }
+    if !state.store.dependencies_met(&task.id)? {
+        restore_task_state(state, &task, &original_state);
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "dependency_unmet",
+            format!("task {} dependencies changed before dispatch", task.id),
+        ));
     }
 
     let url = Url::parse(&options.server)
@@ -2210,6 +2562,18 @@ async fn dispatch_inner(
             "task {} left dispatchable state ({}) before sandbox creation",
             task.id, current.state
         )));
+    }
+    if !state.store.dependencies_met(&task.id)? {
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        restore_task_state(state, &task, &original_state);
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "dependency_unmet",
+            format!(
+                "task {} dependencies changed before session creation",
+                task.id
+            ),
+        ));
     }
     let created = match client.create_session(&body).await {
         Ok(created) => created,
@@ -2317,6 +2681,7 @@ async fn dispatch_inner(
         )));
     };
 
+    let _ = state.store.clear_task_dispatch_state(&task.id);
     let monitor = ImplementerMonitor {
         state: state.clone(),
         client: client.clone(),
@@ -2375,6 +2740,8 @@ struct WaitSpec<'a> {
     worktree: Option<&'a std::path::Path>,
     max_worktree_bytes: u64,
     active_state: &'a str,
+    /// Charge the separate reviewer ledger instead of the task/run budgets.
+    reviewer: bool,
 }
 
 async fn wait_with_budget(
@@ -2391,7 +2758,16 @@ async fn wait_with_budget(
         worktree,
         max_worktree_bytes,
         active_state,
+        reviewer,
     } = spec;
+    if reviewer
+        && state
+            .store
+            .reviewer_budget_exhausted(&run.id)
+            .unwrap_or(false)
+    {
+        return WaitOutcome::BudgetExceeded;
+    }
     let started = std::time::Instant::now();
     let mut last_cost = initial_cost;
     let mut next_size_check = Duration::ZERO;
@@ -2436,16 +2812,29 @@ async fn wait_with_budget(
                 let delta = (cost - last_cost).max(0.0);
                 last_cost = cost;
                 if delta > 0.0 {
-                    let task_spent = state
-                        .store
-                        .add_task_spend(&task.id, delta)
-                        .unwrap_or(task.spent_usd);
-                    let run_spent = state
-                        .store
-                        .add_run_spend(&run.id, delta)
-                        .unwrap_or(run.spent_usd);
-                    if budget_exceeded(task_spent, task.budget_usd, run_spent, run.budget_usd) {
-                        return WaitOutcome::BudgetExceeded;
+                    if reviewer {
+                        // Reviewer spend is its own ledger; it never consumes
+                        // the implementer task or run budget.
+                        let _ = state.store.add_reviewer_spend(&run.id, delta);
+                        if state
+                            .store
+                            .reviewer_budget_exhausted(&run.id)
+                            .unwrap_or(false)
+                        {
+                            return WaitOutcome::BudgetExceeded;
+                        }
+                    } else {
+                        let task_spent = state
+                            .store
+                            .add_task_spend(&task.id, delta)
+                            .unwrap_or(task.spent_usd);
+                        let run_spent = state
+                            .store
+                            .add_run_spend(&run.id, delta)
+                            .unwrap_or(run.spent_usd);
+                        if budget_exceeded(task_spent, task.budget_usd, run_spent, run.budget_usd) {
+                            return WaitOutcome::BudgetExceeded;
+                        }
                     }
                 }
                 let idle = value.pointer("/data/time/idle").and_then(Value::as_i64);
@@ -2494,6 +2883,7 @@ impl ImplementerMonitor {
                 worktree: Some(std::path::Path::new(&self.worktree.path)),
                 max_worktree_bytes: self.state.config.scheduler.max_worktree_bytes,
                 active_state: "running",
+                reviewer: false,
             },
         )
         .await;
@@ -3007,15 +3397,204 @@ fn reconcile_merge_conflicts(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
+const DISPATCH_MAX_ATTEMPTS: i64 = 6;
+const DISPATCH_BACKOFF_CAP_SECS: u64 = 300;
+/// Reviewer sessions are capped independently of implementer slots so a burst
+/// of submitted tasks cannot spawn every reviewer at once. Override with
+/// `KONGCHI_MAX_CONCURRENT_REVIEWERS`; the default stays small.
+const DEFAULT_MAX_CONCURRENT_REVIEWERS: u32 = 2;
+
+fn max_concurrent_reviewers() -> u32 {
+    std::env::var("KONGCHI_MAX_CONCURRENT_REVIEWERS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_REVIEWERS)
+}
+
+fn reviewer_capacity_reached(active: u32, limit: u32) -> bool {
+    active >= limit
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchErrorClass {
+    Transient,
+    Permanent,
+    Blocked,
+}
+
+fn classify_dispatch_error(error: &ApiError) -> DispatchErrorClass {
+    match error.code.as_str() {
+        "dependency_unmet" | "dispatch_in_flight" | "invalid_dependency" => {
+            DispatchErrorClass::Blocked
+        }
+        "unresolved_base"
+        | "repo_unavailable"
+        | "worktree_missing_git"
+        | "worktree_head_mismatch"
+        | "worktree_no_tracked_files"
+        | "invalid_request"
+        | "not_found"
+        | "integration_closed" => DispatchErrorClass::Permanent,
+        _ => match error.status {
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
+                DispatchErrorClass::Permanent
+            }
+            _ => DispatchErrorClass::Transient,
+        },
+    }
+}
+
+/// Exponential backoff with deterministic jitter, capped so a broken host
+/// cannot cause a tight retry loop. Attempt 1 waits at least 2s.
+fn dispatch_backoff_delay(attempts: i64, task_id: &str) -> Duration {
+    let exponent = attempts.clamp(1, 16) as u32;
+    let base = (1u64 << (exponent - 1)).max(2);
+    let capped = base.min(DISPATCH_BACKOFF_CAP_SECS);
+    let hash = task_id
+        .bytes()
+        .fold(1_469_598_103_934_665_603u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211)
+        });
+    let jitter = if capped > 2 {
+        hash % (capped / 4 + 1)
+    } else {
+        0
+    };
+    Duration::from_secs(capped + jitter)
+}
+
+fn record_scheduler_dispatch_failure(
+    state: &AppState,
+    task_id: &str,
+    error: &ApiError,
+) -> DispatchErrorClass {
+    let class = classify_dispatch_error(error);
+    match class {
+        DispatchErrorClass::Blocked => {
+            let _ = state.store.set_task_dispatch_reason(
+                task_id,
+                "blocked",
+                &format!("{}: {}", error.code, error.message),
+            );
+        }
+        DispatchErrorClass::Permanent => {
+            let _ = state.store.record_task_dispatch_failure(
+                task_id,
+                "permanent",
+                &format!("{}: {}", error.code, error.message),
+                None,
+                false,
+            );
+            block_ready_task_with_reason(state, task_id, &error.message);
+        }
+        DispatchErrorClass::Transient => {
+            let previous = state
+                .store
+                .task_dispatch_state(task_id)
+                .ok()
+                .flatten()
+                .map(|state| state.attempts)
+                .unwrap_or(0);
+            let attempts = previous + 1;
+            if attempts >= DISPATCH_MAX_ATTEMPTS {
+                let _ = state.store.record_task_dispatch_failure(
+                    task_id,
+                    "permanent",
+                    "dispatch_retries_exhausted",
+                    None,
+                    false,
+                );
+                block_ready_task_with_reason(state, task_id, "dispatch retries exhausted");
+            } else {
+                let delay = dispatch_backoff_delay(attempts, task_id);
+                let next = chrono::Utc::now()
+                    + chrono::Duration::from_std(delay)
+                        .unwrap_or_else(|_| chrono::Duration::zero());
+                let next = next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let _ = state.store.record_task_dispatch_failure(
+                    task_id,
+                    "transient",
+                    &format!("{}: {}", error.code, error.message),
+                    Some(&next),
+                    true,
+                );
+            }
+        }
+    }
+    class
+}
+
+fn block_ready_task_with_reason(state: &AppState, task_id: &str, detail: &str) {
+    match state.store.get_task(task_id) {
+        Ok(Some(task))
+            if matches!(
+                task.state.as_str(),
+                "ready" | "changes_requested" | "assigned"
+            ) =>
+        {
+            tracing::warn!(task = %task_id, detail, "blocking task after dispatch failure");
+            if let Err(error) = state.store.update_task_state(task_id, "blocked") {
+                tracing::warn!(task = %task_id, error = %error, "recording blocked task state");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(task = %task_id, error = %error, "reading task for block decision");
+        }
+    }
+}
+
+/// Hand an approved task to a human exactly once. The conditional store update
+/// is the idempotence boundary, so the skip log fires once per task rather than
+/// once per scheduler tick.
+fn mark_awaiting_human_merge(
+    state: &AppState,
+    task_id: &str,
+    reason: &str,
+) -> Result<bool, ApiError> {
+    if state.store.mark_awaiting_human_merge(task_id)?.is_none() {
+        return Ok(false);
+    }
+    let _ =
+        state
+            .store
+            .set_task_dispatch_reason(task_id, task_states::AWAITING_HUMAN_MERGE, reason);
+    tracing::warn!(
+        task = %task_id,
+        reason,
+        "auto-merge skipped; awaiting human merge"
+    );
+    Ok(true)
+}
+
 fn dispatchable_tasks(
     state: &AppState,
     tasks: Vec<Task>,
     slots: u32,
+    now: &str,
 ) -> Result<Vec<Task>, ApiError> {
     let mut batch = Vec::new();
     for task in tasks {
         if batch.len() >= slots as usize {
             break;
+        }
+        if !state.store.dependencies_met(&task.id)? {
+            let dependencies = state.store.task_dependency_ids(&task.id)?;
+            let _ = state.store.set_task_dispatch_reason(
+                &task.id,
+                "blocked",
+                &format!("dependency_unmet: waiting on {}", dependencies.join(", ")),
+            );
+            tracing::debug!(
+                task = %task.id,
+                dependencies = %dependencies.join(","),
+                "task is waiting on unmerged dependencies"
+            );
+            continue;
+        }
+        if !state.store.task_dispatch_due(&task.id, now)? {
+            continue;
         }
         if let Some(blocker) = state.store.scope_blocker(&task.id)? {
             tracing::debug!(
@@ -3065,8 +3644,9 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         }
 
         if let Some((server, password)) = &host {
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let tasks = state.store.ready_tasks(&run.id)?;
-            let batch = dispatchable_tasks(state, tasks, slots)?;
+            let batch = dispatchable_tasks(state, tasks, slots, &now)?;
             let mut dispatching = tokio::task::JoinSet::new();
             for task in batch {
                 let dispatch = role_dispatch(&task, &run, &state.config);
@@ -3094,8 +3674,10 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                         );
                     }
                     Ok((task, Err(error))) => {
+                        let class = record_scheduler_dispatch_failure(state, &task.id, &error);
                         tracing::warn!(
                             task = %task.id,
+                            class = ?class,
                             error = %error.message,
                             "scheduler dispatch failed"
                         );
@@ -3116,17 +3698,32 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 if slots == 0 {
                     break;
                 }
-                let attempts = state
-                    .store
-                    .list_agents(&task.id)?
-                    .iter()
-                    .filter(|session| session.role == "kongchi-implementer")
-                    .count();
+                if !state.store.dependencies_met(&task.id)? {
+                    let dependencies = state.store.task_dependency_ids(&task.id)?;
+                    let _ = state.store.set_task_dispatch_reason(
+                        &task.id,
+                        "blocked",
+                        &format!("dependency_unmet: waiting on {}", dependencies.join(", ")),
+                    );
+                    continue;
+                }
+                let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                if !state.store.task_dispatch_due(&task.id, &now)? {
+                    continue;
+                }
+                let attempts = state.store.count_implementer_attempts(&task.id)?;
                 if attempts >= 3 {
                     tracing::warn!(
                         task = %task.id,
                         attempts,
                         "review retries exhausted; blocking task"
+                    );
+                    let _ = state.store.record_task_dispatch_failure(
+                        &task.id,
+                        "permanent",
+                        "review_retries_exhausted",
+                        None,
+                        false,
                     );
                     let _ = state.store.update_task_state(&task.id, "blocked");
                     continue;
@@ -3159,8 +3756,10 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                         );
                     }
                     Err(error) => {
+                        let class = record_scheduler_dispatch_failure(state, &task.id, &error);
                         tracing::warn!(
                             task = %task.id,
+                            class = ?class,
                             error = %error.message,
                             "scheduler review retry failed"
                         );
@@ -3171,7 +3770,13 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
 
         run_verification(state, &run, &mut slots).await?;
 
-        if state.config.scheduler.auto_merge {
+        if !state.config.scheduler.auto_merge {
+            // Auto-merge is disabled: approval is an event that hands the task
+            // to a human exactly once. Do not retry this every tick.
+            for task in state.store.list_tasks_by_state(&run.id, "approved")? {
+                mark_awaiting_human_merge(state, &task.id, "auto_merge_disabled")?;
+            }
+        } else {
             for task in state.store.list_tasks_by_state(&run.id, "approved")? {
                 if state
                     .store
@@ -3186,10 +3791,13 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 if verification_state(&state.store.list_evidence(&task.id)?, &changeset.id)
                     != VerifyState::Passed
                 {
-                    tracing::warn!(
-                        task = %task.id,
-                        "auto-merge skipped: change set is not verified"
-                    );
+                    // A skipped auto-merge is a human decision, not a per-tick
+                    // retry. The explicit merge endpoint is the retry event.
+                    mark_awaiting_human_merge(
+                        state,
+                        &task.id,
+                        "auto_merge_skipped: verification_not_passed",
+                    )?;
                     continue;
                 }
                 match merge_task_inner(state, &task).await {
@@ -3221,6 +3829,14 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                             error = %error.message,
                             "scheduler auto-merge failed"
                         );
+                        if !error.message.contains("merge conflict") {
+                            mark_awaiting_human_merge(
+                                state,
+                                &task.id,
+                                &format!("auto_merge_failed: {}", error.message),
+                            )?;
+                            continue;
+                        }
                         if error.message.contains("merge conflict") {
                             if task.role == "conflict" {
                                 // One automatic resolution attempt: a resolver that
@@ -3274,11 +3890,19 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                                             error = %create_error.message,
                                             "could not create conflict resolution task"
                                         );
-                                        let _ = state.store.update_task_state(&task.id, "blocked");
+                                        mark_awaiting_human_merge(
+                                            state,
+                                            &task.id,
+                                            "auto_merge_failed: conflict_resolution_unavailable",
+                                        )?;
                                     }
                                 }
                             } else {
-                                let _ = state.store.update_task_state(&task.id, "blocked");
+                                mark_awaiting_human_merge(
+                                    state,
+                                    &task.id,
+                                    "auto_merge_failed: missing_worktree_or_repo",
+                                )?;
                             }
                         }
                     }
@@ -3288,12 +3912,37 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
 
         if state.config.scheduler.auto_review {
             if let Some((server, password)) = &host {
-                for task in state.store.list_tasks_by_state(&run.id, "submitted")? {
+                let reviewer_limit = max_concurrent_reviewers();
+                let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let mut review_tasks = state.store.list_tasks_by_state(&run.id, "submitted")?;
+                // review_error retries are event/backoff driven; a permanent
+                // failure (budget, cancellation) is not due and stays queued
+                // for a human.
+                for task in state
+                    .store
+                    .list_tasks_by_state(&run.id, task_states::REVIEW_ERROR)?
+                {
+                    if state.store.task_dispatch_due(&task.id, &now)? {
+                        review_tasks.push(task);
+                    }
+                }
+                for task in review_tasks {
                     if slots == 0 {
                         break;
                     }
                     if state.store.has_active_agent(&task.id, "kongchi-reviewer")? {
                         continue;
+                    }
+                    if reviewer_capacity_reached(
+                        state.store.count_active_reviewers()?,
+                        reviewer_limit,
+                    ) {
+                        tracing::debug!(
+                            run = %run.id,
+                            limit = reviewer_limit,
+                            "reviewer concurrency cap reached; reviews queued"
+                        );
+                        break;
                     }
                     let Some(changeset) = state.store.get_changeset(&task.id)? else {
                         continue;
@@ -3305,19 +3954,51 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                         continue;
                     }
                     let reviews = state.store.list_reviews(&task.id)?;
-                    if review_is_settled(&reviews, &changeset.head_sha) {
+                    if task.state == "submitted" && review_is_settled(&reviews, &changeset.head_sha)
+                    {
                         // Two abstains settle the review, but nothing approved
                         // the change. Without this the task would sit in
                         // `submitted` forever and never merge or report a
                         // problem.
-                        if task.state == "submitted"
-                            && !review_is_decisive(&reviews, &changeset.head_sha)
-                        {
+                        if !review_is_decisive(&reviews, &changeset.head_sha) {
                             tracing::warn!(
                                 task = %task.id,
                                 "reviewer abstained twice; blocking task"
                             );
                             let _ = state.store.update_task_state(&task.id, "blocked");
+                        }
+                        continue;
+                    }
+                    if state.store.reviewer_budget_exhausted(&run.id)? {
+                        // The cap blocks the review without charging the
+                        // implementer budget. This is permanent until a human
+                        // raises the reviewer budget.
+                        match state.store.record_review_error(
+                            &task.id,
+                            &changeset.head_sha,
+                            "review_budget_exhausted",
+                            "run reviewer budget is exhausted",
+                        ) {
+                            Ok(Some(_)) => {
+                                let _ = state.store.record_task_dispatch_failure(
+                                    &task.id,
+                                    "permanent",
+                                    "review_budget_exhausted",
+                                    None,
+                                    false,
+                                );
+                                tracing::warn!(
+                                    task = %task.id,
+                                    run = %run.id,
+                                    "review blocked: reviewer budget exhausted"
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(error) => tracing::warn!(
+                                task = %task.id,
+                                error = %error,
+                                "recording reviewer budget block"
+                            ),
                         }
                         continue;
                     }
@@ -3332,8 +4013,23 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                             );
                         }
                         Err(error) => {
+                            let retryable = error.status != StatusCode::BAD_REQUEST;
+                            let code = if retryable {
+                                "review_transport"
+                            } else {
+                                "review_invalid_request"
+                            };
+                            record_review_error_with_backoff(
+                                state,
+                                &task.id,
+                                &changeset.head_sha,
+                                code,
+                                &error.message,
+                                retryable,
+                            );
                             tracing::warn!(
                                 task = %task.id,
+                                code,
                                 error = %error.message,
                                 "scheduler review dispatch failed"
                             );
@@ -3551,7 +4247,7 @@ fn review_is_settled(reviews: &[Review], head_sha: &str) -> bool {
         .iter()
         .filter(|review| review.head_sha == head_sha)
         .collect();
-    let decisive = for_head.iter().any(|review| review.verdict != "abstain");
+    let decisive = for_head.iter().any(|review| review.is_decisive());
     let abstains = for_head
         .iter()
         .filter(|review| review.verdict == "abstain")
@@ -3562,7 +4258,7 @@ fn review_is_settled(reviews: &[Review], head_sha: &str) -> bool {
 fn review_is_decisive(reviews: &[Review], head_sha: &str) -> bool {
     reviews
         .iter()
-        .any(|review| review.head_sha == head_sha && review.verdict != "abstain")
+        .any(|review| review.head_sha == head_sha && review.is_decisive())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4302,6 +4998,7 @@ async fn monitor_review(
                     worktree: None,
                     max_worktree_bytes: 0,
                     active_state: "reviewing",
+                    reviewer: true,
                 },
             )
             .await
@@ -4353,6 +5050,7 @@ async fn monitor_review(
                             worktree: None,
                             max_worktree_bytes: 0,
                             active_state: "reviewing",
+                            reviewer: true,
                         },
                     )
                     .await
@@ -4376,37 +5074,55 @@ async fn monitor_review(
         }
     }
 
-    let review = if outcome == WaitOutcome::BudgetExceeded {
-        state.store.create_review(NewReview {
-            task_id: task_id.clone(),
-            head_sha: changeset.head_sha.clone(),
-            reviewer: "kongchi-reviewer".into(),
-            verdict: "abstain".into(),
-            confidence: 0.0,
-            notes: Some("reviewer exceeded the task or run budget".into()),
-            findings: vec![],
-        })
-    } else if outcome != WaitOutcome::Completed {
-        state.store.create_review(NewReview {
-            task_id: task_id.clone(),
-            head_sha: changeset.head_sha.clone(),
-            reviewer: "kongchi-reviewer".into(),
-            verdict: "abstain".into(),
-            confidence: 0.0,
-            notes: Some(format!("reviewer did not finish: {outcome:?}")),
-            findings: vec![],
-        })
+    // Transport, cancellation, timeout, and budget failures must produce a
+    // distinct `review_error` outcome. They must never become `abstain`, which
+    // the scheduler could otherwise treat as a settled review.
+    let failure = match outcome {
+        WaitOutcome::Completed => None,
+        WaitOutcome::BudgetExceeded => Some((
+            "review_budget_exhausted",
+            false,
+            "reviewer budget exhausted",
+        )),
+        WaitOutcome::Cancelled => {
+            Some(("review_cancelled", false, "reviewer session was cancelled"))
+        }
+        WaitOutcome::TimedOut => Some(("review_timeout", true, "reviewer timed out")),
+        WaitOutcome::Error => Some(("review_transport", true, "reviewer transport failed")),
+        WaitOutcome::DiskExceeded => Some((
+            "review_transport",
+            true,
+            "reviewer stopped at the worktree disk limit",
+        )),
+    };
+    if let Some((code, retryable, detail)) = failure {
+        tracing::warn!(task = %task_id, code, "review did not produce a verdict");
+        record_review_error_with_backoff(
+            &state,
+            &task_id,
+            &changeset.head_sha,
+            code,
+            detail,
+            retryable,
+        );
     } else {
-        match text.as_deref().map(parse_review) {
-            Some(Ok(output)) => state.store.create_review(NewReview {
-                task_id: task_id.clone(),
-                head_sha: changeset.head_sha.clone(),
-                reviewer: "kongchi-reviewer".into(),
-                verdict: output.verdict,
-                confidence: output.confidence,
-                notes: output.notes,
-                findings: output.findings,
-            }),
+        let review = match text.as_deref().map(parse_review) {
+            Some(Ok(output))
+                if matches!(
+                    output.verdict.as_str(),
+                    "approve" | "request_changes" | "block"
+                ) =>
+            {
+                state.store.create_review(NewReview {
+                    task_id: task_id.clone(),
+                    head_sha: changeset.head_sha.clone(),
+                    reviewer: "kongchi-reviewer".into(),
+                    verdict: output.verdict,
+                    confidence: output.confidence,
+                    notes: output.notes,
+                    findings: output.findings,
+                })
+            }
             Some(Err(error)) => {
                 tracing::warn!(
                     task = %task_id,
@@ -4424,6 +5140,18 @@ async fn monitor_review(
                     findings: vec![],
                 })
             }
+            Some(Ok(output)) => state.store.create_review(NewReview {
+                task_id: task_id.clone(),
+                head_sha: changeset.head_sha.clone(),
+                reviewer: "kongchi-reviewer".into(),
+                verdict: "abstain".into(),
+                confidence: 0.0,
+                notes: Some(format!(
+                    "reviewer returned an unsupported verdict: {}",
+                    output.verdict
+                )),
+                findings: vec![],
+            }),
             None => state.store.create_review(NewReview {
                 task_id: task_id.clone(),
                 head_sha: changeset.head_sha.clone(),
@@ -4433,22 +5161,21 @@ async fn monitor_review(
                 notes: Some("reviewer produced no assistant text".into()),
                 findings: vec![],
             }),
-        }
-    };
+        };
 
-    match review {
-        Ok(review) => {
-            tracing::info!(task = %task_id, verdict = %review.verdict, "review recorded");
-            if review.verdict == "abstain" {
-                if outcome == WaitOutcome::BudgetExceeded {
-                    let _ = state.store.update_task_state(&task_id, "blocked");
-                } else {
-                    // Let the scheduler retry an unparsable review, up to two abstains.
+        match review {
+            Ok(review) => {
+                tracing::info!(task = %task_id, verdict = %review.verdict, "review recorded");
+                if review.verdict == "abstain" {
+                    // Let the scheduler retry an unparsable review, up to two
+                    // abstains. Transport/cancel/budget failures never land here.
                     let _ = state.store.update_task_state(&task_id, "submitted");
                 }
             }
+            Err(error) => {
+                tracing::warn!(task = %task_id, error = %error, "failed to record review")
+            }
         }
-        Err(error) => tracing::warn!(task = %task_id, error = %error, "failed to record review"),
     }
 
     let _ = state.store.finish_agent_session(&session_id, "completed");
@@ -4458,6 +5185,76 @@ async fn monitor_review(
     let _ = client.delete_session(&session_id).await;
     if let Some(empty_dir) = &empty_dir {
         let _ = std::fs::remove_dir_all(empty_dir);
+    }
+}
+
+/// Record a review failure and persist retry bookkeeping. Transient failures
+/// use the same exponential backoff as dispatch; permanent failures (budget,
+/// cancellation) stay in `review_error` until an explicit human/operator action.
+fn record_review_error_with_backoff(
+    state: &AppState,
+    task_id: &str,
+    head_sha: &str,
+    code: &str,
+    detail: &str,
+    retryable: bool,
+) {
+    match state
+        .store
+        .record_review_error(task_id, head_sha, code, detail)
+    {
+        Ok(Some(_)) => {
+            if retryable {
+                let previous = state
+                    .store
+                    .task_dispatch_state(task_id)
+                    .ok()
+                    .flatten()
+                    .map(|state| state.attempts)
+                    .unwrap_or(0);
+                let attempts = previous + 1;
+                if attempts >= DISPATCH_MAX_ATTEMPTS {
+                    let _ = state.store.record_task_dispatch_failure(
+                        task_id,
+                        "permanent",
+                        "review_retries_exhausted",
+                        None,
+                        false,
+                    );
+                } else {
+                    let delay = dispatch_backoff_delay(attempts, task_id);
+                    let next = chrono::Utc::now()
+                        + chrono::Duration::from_std(delay)
+                            .unwrap_or_else(|_| chrono::Duration::zero());
+                    let next = next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    let _ = state.store.record_task_dispatch_failure(
+                        task_id,
+                        "transient",
+                        &format!("{code}: {detail}"),
+                        Some(&next),
+                        true,
+                    );
+                }
+            } else {
+                let _ = state.store.record_task_dispatch_failure(
+                    task_id,
+                    "permanent",
+                    &format!("{code}: {detail}"),
+                    None,
+                    false,
+                );
+            }
+        }
+        Ok(None) => {
+            tracing::info!(
+                task = %task_id,
+                code,
+                "review failure did not override the task's current state"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(task = %task_id, code, error = %error, "recording review error");
+        }
     }
 }
 
@@ -5508,6 +6305,10 @@ mod tests {
             .store
             .create_run(NewRun::new("base test", dir.to_string_lossy()))
             .unwrap();
+        state
+            .store
+            .set_run_base_sha(&run.id, &repo.head_sha().unwrap())
+            .unwrap();
         let task = state
             .store
             .create_task(NewTask {
@@ -6530,6 +7331,7 @@ mod tests {
             .store
             .create_run(NewRun::new("scope", "/repo"))
             .unwrap();
+        state.store.set_run_base_sha(&run.id, "base").unwrap();
         let (status, first) = request_json(
             state.clone(),
             Method::POST,
@@ -6633,16 +7435,26 @@ mod tests {
             state.store.update_task_state(&task.id, "ready").unwrap();
         }
 
-        let batch =
-            dispatchable_tasks(&state, state.store.ready_tasks(&run.id).unwrap(), 10).unwrap();
+        let batch = dispatchable_tasks(
+            &state,
+            state.store.ready_tasks(&run.id).unwrap(),
+            10,
+            "9999-12-31T23:59:59.999Z",
+        )
+        .unwrap();
         assert_eq!(batch.len(), 2);
         assert!(batch.iter().any(|task| task.id == first.id));
         assert!(batch.iter().any(|task| task.id == disjoint.id));
         assert!(!batch.iter().any(|task| task.id == second.id));
 
         state.store.update_task_state(&first.id, "merged").unwrap();
-        let batch =
-            dispatchable_tasks(&state, state.store.ready_tasks(&run.id).unwrap(), 10).unwrap();
+        let batch = dispatchable_tasks(
+            &state,
+            state.store.ready_tasks(&run.id).unwrap(),
+            10,
+            "9999-12-31T23:59:59.999Z",
+        )
+        .unwrap();
         assert!(batch.iter().any(|task| task.id == second.id));
         assert!(batch.iter().any(|task| task.id == disjoint.id));
     }
@@ -7510,7 +8322,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
-        assert_eq!(value["error"]["code"], "invalid_request");
+        assert_eq!(value["error"]["code"], "invalid_base");
         assert!(
             value["error"]["message"]
                 .as_str()
@@ -7545,6 +8357,7 @@ mod tests {
             .store
             .create_run(NewRun::new("late add", "/repo"))
             .unwrap();
+        state.store.set_run_base_sha(&run.id, "base").unwrap();
         let uri = format!("/api/v1/runs/{}/tasks", run.id);
         let integrator = state
             .store
@@ -7598,6 +8411,7 @@ mod tests {
             .store
             .create_run(NewRun::new("landed", "/repo"))
             .unwrap();
+        state.store.set_run_base_sha(&landed.id, "base").unwrap();
         state.store.update_run_state(&landed.id, "done").unwrap();
         let (status, value) = request_json(
             state,
@@ -7943,6 +8757,14 @@ mod tests {
             &[sample_review("abstain", "head")],
             "head"
         ));
+        assert!(!review_is_settled(
+            &[sample_review("review_error", "head")],
+            "head"
+        ));
+        assert!(!review_is_decisive(
+            &[sample_review("review_error", "head")],
+            "head"
+        ));
         assert!(!review_is_decisive(
             &[sample_review("approve", "other")],
             "head"
@@ -8203,6 +9025,7 @@ mod tests {
             .store
             .create_run(NewRun::new("recovery run", "/repo"))
             .unwrap();
+        state.store.set_run_base_sha(&run.id, "base").unwrap();
         let task = state
             .store
             .create_task(NewTask {
@@ -8367,13 +9190,20 @@ mod tests {
     }
 
     fn seed_ready_tasks(state: &AppState, count: usize) -> String {
-        let run = state
-            .store
-            .create_run(NewRun::new("load run", "/repo"))
+        let dir = std::env::temp_dir().join(format!("kongchi-load-repo-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("load repo");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
             .unwrap();
-        let worktree = std::env::temp_dir().join(format!("kongchi-load-wt-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&worktree).expect("load worktree");
-        let worktree_path = worktree.to_string_lossy().to_string();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+        let mut input = NewRun::new("load run", dir.to_string_lossy());
+        input.base_sha = Some(base);
+        let run = state.store.create_run(input).unwrap();
         for index in 0..count {
             let task = state
                 .store
@@ -8385,10 +9215,6 @@ mod tests {
                     priority: 50,
                     budget_usd: 1.0,
                 })
-                .unwrap();
-            state
-                .store
-                .create_worktree_record(&task.id, &worktree_path, "branch", Some("base"))
                 .unwrap();
             state.store.update_task_state(&task.id, "ready").unwrap();
         }
@@ -8433,6 +9259,7 @@ mod tests {
                 worktree: None,
                 max_worktree_bytes: 0,
                 active_state: "reviewing",
+                reviewer: true,
             },
         )
         .await;
@@ -8450,10 +9277,325 @@ mod tests {
                 worktree: None,
                 max_worktree_bytes: 0,
                 active_state: "running",
+                reviewer: true,
             },
         )
         .await;
         assert_eq!(wrong_state, WaitOutcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn reviewer_wait_charges_reviewer_ledger_only() {
+        let busy = json!({ "data": { "cost": 0.5, "time": { "idle": 20, "updated": 10 } } });
+        let (_mock, host) = start_mock_host(Some(busy)).await;
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("reviewer ledger", "/repo"))
+            .unwrap();
+        state.store.set_reviewer_budget(&run.id, 1.0).unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "review work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "reviewing")
+            .unwrap();
+        let client =
+            OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
+        let outcome = wait_with_budget(
+            &state,
+            &client,
+            "ses_review",
+            &task,
+            &run,
+            WaitSpec {
+                timeout: Duration::from_secs(5),
+                initial_cost: 0.0,
+                worktree: None,
+                max_worktree_bytes: 0,
+                active_state: "reviewing",
+                reviewer: true,
+            },
+        )
+        .await;
+        assert_eq!(outcome, WaitOutcome::Completed);
+        // Reviewer spend is isolated from the implementer task and run budgets.
+        assert_eq!(
+            state.store.get_task(&task.id).unwrap().unwrap().spent_usd,
+            0.0
+        );
+        assert_eq!(
+            state.store.get_run(&run.id).unwrap().unwrap().spent_usd,
+            0.0
+        );
+        assert_eq!(state.store.reviewer_spend(&run.id).unwrap().spent_usd, 0.5);
+    }
+
+    #[tokio::test]
+    async fn reviewer_wait_stops_at_the_reviewer_cap() {
+        let busy = json!({ "data": { "cost": 0.5, "time": { "idle": 20, "updated": 10 } } });
+        let (_mock, host) = start_mock_host(Some(busy)).await;
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("reviewer cap", "/repo"))
+            .unwrap();
+        state.store.set_reviewer_budget(&run.id, 0.25).unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "review work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "reviewing")
+            .unwrap();
+        let client =
+            OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
+        let outcome = wait_with_budget(
+            &state,
+            &client,
+            "ses_review",
+            &task,
+            &run,
+            WaitSpec {
+                timeout: Duration::from_secs(5),
+                initial_cost: 0.0,
+                worktree: None,
+                max_worktree_bytes: 0,
+                active_state: "reviewing",
+                reviewer: true,
+            },
+        )
+        .await;
+        assert_eq!(outcome, WaitOutcome::BudgetExceeded);
+        assert!(state.store.reviewer_budget_exhausted(&run.id).unwrap());
+        // The cap never spends or blocks on the implementer budget.
+        assert_eq!(
+            state.store.get_task(&task.id).unwrap().unwrap().spent_usd,
+            0.0
+        );
+        assert_eq!(
+            state.store.get_run(&run.id).unwrap().unwrap().spent_usd,
+            0.0
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_merge_disabled_hands_approved_tasks_to_a_human_once() {
+        let mut state = test_state();
+        let mut config = (*state.config).clone();
+        config.scheduler.enabled = true;
+        config.scheduler.auto_merge = false;
+        state.config = Arc::new(config);
+        let run = state
+            .store
+            .create_run(NewRun::new("human merge", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "merge me".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "approved").unwrap();
+
+        scheduler_tick(&state).await.unwrap();
+        let task = state.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(task.state, "awaiting_human_merge");
+        let dispatch = state.store.task_dispatch_state(&task.id).unwrap().unwrap();
+        assert!(dispatch
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("auto_merge_disabled"));
+
+        // The transition is the idempotence boundary: a second tick/log is a no-op.
+        scheduler_tick(&state).await.unwrap();
+        assert_eq!(
+            state.store.get_task(&task.id).unwrap().unwrap().state,
+            "awaiting_human_merge"
+        );
+        assert!(!mark_awaiting_human_merge(&state, &task.id, "again").unwrap());
+    }
+
+    #[tokio::test]
+    async fn reviewer_budget_endpoint_requeues_blocked_reviews() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("review budget endpoint", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "review work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .create_changeset(&task.id, "base", "head", "work", "hash", &[])
+            .unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "reviewing")
+            .unwrap();
+        state.store.set_reviewer_budget(&run.id, 1.0).unwrap();
+        state.store.add_reviewer_spend(&run.id, 1.0).unwrap();
+        state
+            .store
+            .record_review_error(
+                &task.id,
+                "head",
+                "review_budget_exhausted",
+                "run reviewer budget is exhausted",
+            )
+            .unwrap()
+            .unwrap();
+        state
+            .store
+            .record_task_dispatch_failure(
+                &task.id,
+                "permanent",
+                "review_budget_exhausted",
+                None,
+                false,
+            )
+            .unwrap();
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/tasks/{}/review/retry", task.id),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(value["error"]["code"], "review_budget_exhausted");
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/reviewer-budget", run.id),
+            Some(json!({ "budget_usd": 2.0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["budget_usd"], 2.0);
+        assert_eq!(value["spent_usd"], 1.0);
+        assert_eq!(
+            state.store.get_task(&task.id).unwrap().unwrap().state,
+            "submitted"
+        );
+        assert!(state.store.task_dispatch_state(&task.id).unwrap().is_none());
+        assert_eq!(
+            state.store.get_task(&task.id).unwrap().unwrap().spent_usd,
+            0.0
+        );
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/runs/{}/reviewer-budget", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["budget_usd"], 2.0);
+    }
+
+    #[test]
+    fn reviewer_concurrency_cap_is_independent_and_positive() {
+        assert!(max_concurrent_reviewers() >= 1);
+        assert!(reviewer_capacity_reached(2, 2));
+        assert!(!reviewer_capacity_reached(1, 2));
+    }
+
+    #[tokio::test]
+    async fn reviewer_budget_exhaustion_blocks_without_a_reviewer_session() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 8);
+        let run = state
+            .store
+            .create_run(NewRun::new("review budget block", "/repo"))
+            .unwrap();
+        state.store.set_reviewer_budget(&run.id, 1.0).unwrap();
+        state.store.add_reviewer_spend(&run.id, 1.0).unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "review work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let changeset = state
+            .store
+            .create_changeset(&task.id, "base", "head", "work", "hash", &[])
+            .unwrap();
+        state
+            .store
+            .create_evidence(NewEvidence {
+                task_id: task.id.clone(),
+                changeset_id: Some(changeset.id),
+                kind: "verify".into(),
+                name: "check".into(),
+                command: None,
+                cwd: None,
+                exit_code: Some(0),
+                duration_ms: None,
+                output_sha256: None,
+                output_tail: None,
+                attestation: json!({}),
+            })
+            .unwrap();
+
+        scheduler_tick(&state).await.unwrap();
+        let task = state.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(task.state, "review_error");
+        let dispatch = state.store.task_dispatch_state(&task.id).unwrap().unwrap();
+        assert!(!dispatch.retryable);
+        assert!(dispatch
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("review_budget_exhausted"));
+        // The cap blocks before any reviewer session or implementer spend.
+        assert_eq!(*mock.sessions.lock().unwrap(), 0);
+        assert_eq!(task.spent_usd, 0.0);
+        assert_eq!(
+            state.store.get_run(&run.id).unwrap().unwrap().spent_usd,
+            0.0
+        );
     }
 
     #[tokio::test]
@@ -8493,14 +9635,24 @@ mod tests {
     }
 
     fn prepare_changes_requested(state: &AppState, title: &str) -> Task {
-        let run = state
-            .store
-            .create_run(NewRun::new("retry run", "/repo"))
+        let dir = std::env::temp_dir().join(format!("kongchi-retry-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("retry repo");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
             .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+        let mut input = NewRun::new("retry run", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = state.store.create_run(input).unwrap();
         let task = state
             .store
             .create_task(NewTask {
-                run_id: run.id,
+                run_id: run.id.clone(),
                 title: title.into(),
                 role: "implementer".into(),
                 risk: "low".into(),
@@ -8508,18 +9660,19 @@ mod tests {
                 budget_usd: 1.0,
             })
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("kongchi-retry-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("retry worktree");
+        let branch = format!("kongchi/{}/{}", run.id, task.id);
+        let path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
+        repo.create_worktree(&branch, &path, &base).unwrap();
         state
             .store
-            .create_worktree_record(&task.id, &dir.to_string_lossy(), "branch", Some("base"))
+            .create_worktree_record(&task.id, &path.to_string_lossy(), &branch, Some(&base))
             .unwrap();
         state.store.update_task_state(&task.id, "ready").unwrap();
         state
             .store
             .create_changeset(
                 &task.id,
-                "base",
+                &base,
                 "head",
                 "initial",
                 "hash",
@@ -8620,5 +9773,385 @@ mod tests {
         let unfinished = unfinished_tasks(&tasks);
         assert_eq!(unfinished.len(), 1);
         assert_eq!(unfinished[0].id, submitted.id);
+    }
+
+    #[tokio::test]
+    async fn create_run_pins_the_base_sha_and_refuses_unresolved_bases() {
+        let repo = test_git_repo("pinned-base");
+        let state = test_state();
+        let expected = Repo::discover(&repo).unwrap().head_sha().unwrap();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({ "goal": "pin base", "repo": repo, "base_branch": "main" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["base_sha"], expected);
+
+        let before = state.store.count_runs().unwrap();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({ "goal": "bad base", "repo": repo, "base_branch": "does-not-exist" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_base");
+        assert_eq!(state.store.count_runs().unwrap(), before);
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[tokio::test]
+    async fn dispatch_requires_a_pinned_base() {
+        let mut state = test_state();
+        state.mcp_workspaces = Some(McpWorkspaces::new());
+        let run = state
+            .store
+            .create_run(NewRun::new("unpinned", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: "no base".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+        let error = dispatch_inner(
+            &state,
+            task,
+            DispatchOptions {
+                server: "http://127.0.0.1:9".into(),
+                password: None,
+                agent: "kongchi-implementer".into(),
+                model: None,
+                prompt: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "unresolved_base");
+    }
+
+    #[tokio::test]
+    async fn dispatchable_tasks_gate_on_merged_dependencies() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("dependency gate", "/repo"))
+            .unwrap();
+        let dependency = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "dependency".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 20,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let dependent = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "dependent".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .set_task_dependencies(&dependent.id, std::slice::from_ref(&dependency.id))
+            .unwrap();
+        state
+            .store
+            .update_task_state(&dependency.id, "ready")
+            .unwrap();
+        state
+            .store
+            .update_task_state(&dependent.id, "ready")
+            .unwrap();
+        let now = "2026-01-01T00:00:00.000Z";
+        let batch =
+            dispatchable_tasks(&state, state.store.ready_tasks(&run.id).unwrap(), 10, now).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, dependency.id);
+        let dispatch_state = state
+            .store
+            .task_dispatch_state(&dependent.id)
+            .unwrap()
+            .expect("dependency reason");
+        assert!(dispatch_state.reason.unwrap().contains("dependency_unmet"));
+
+        state
+            .store
+            .update_task_state(&dependency.id, "merged")
+            .unwrap();
+        let batch =
+            dispatchable_tasks(&state, state.store.ready_tasks(&run.id).unwrap(), 10, now).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, dependent.id);
+    }
+
+    #[test]
+    fn worktree_preconditions_report_stable_reasons() {
+        let repo_dir = test_git_repo("wt-precheck");
+        let repo = Repo::discover(&repo_dir).unwrap();
+        let base = repo.head_sha().unwrap();
+        let run = Run {
+            id: "run_precheck".into(),
+            goal: "precheck".into(),
+            repo: repo_dir.to_string_lossy().into_owned(),
+            base_branch: "main".into(),
+            base_sha: Some(base.clone()),
+            state: "running".into(),
+            mode: "auto".into(),
+            plan_approved_at: None,
+            risk: "low".into(),
+            budget_usd: 1.0,
+            spent_usd: 0.0,
+            created_at: "now".into(),
+            updated_at: "now".into(),
+        };
+        let missing_path =
+            std::env::temp_dir().join(format!("kongchi-empty-wt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&missing_path).unwrap();
+        let missing = Worktree {
+            id: "wt_missing".into(),
+            task_id: "tsk_missing".into(),
+            path: missing_path.to_string_lossy().into_owned(),
+            branch: "kongchi/run_precheck/tsk_missing".into(),
+            base_sha: Some(base.clone()),
+            head_sha: None,
+            state: "active".into(),
+            created_at: "now".into(),
+        };
+        assert_eq!(
+            worktree_precondition_problem(&repo, &missing, &run)
+                .expect("missing .git")
+                .0,
+            "worktree_missing_git"
+        );
+
+        let worktree_path = std::env::temp_dir().join(format!("kongchi-wt-{}", Uuid::new_v4()));
+        repo.create_worktree("kongchi/wt_precheck", &worktree_path, &base)
+            .unwrap();
+        let mismatched = Worktree {
+            id: "wt_mismatch".into(),
+            task_id: "tsk_mismatch".into(),
+            path: worktree_path.to_string_lossy().into_owned(),
+            branch: "kongchi/wt_precheck".into(),
+            base_sha: Some("deadbeef".into()),
+            head_sha: None,
+            state: "active".into(),
+            created_at: "now".into(),
+        };
+        assert_eq!(
+            worktree_precondition_problem(&repo, &mismatched, &run)
+                .expect("head mismatch")
+                .0,
+            "worktree_head_mismatch"
+        );
+
+        let empty_dir = std::env::temp_dir().join(format!("kongchi-empty-repo-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&empty_dir)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "empty",
+            ])
+            .current_dir(&empty_dir)
+            .status()
+            .unwrap()
+            .success());
+        let empty_repo = Repo::discover(&empty_dir).unwrap();
+        let empty_base = empty_repo.head_sha().unwrap();
+        let empty_wt = std::env::temp_dir().join(format!("kongchi-empty-wt2-{}", Uuid::new_v4()));
+        empty_repo
+            .create_worktree("kongchi/empty", &empty_wt, &empty_base)
+            .unwrap();
+        let empty_worktree = Worktree {
+            id: "wt_empty".into(),
+            task_id: "tsk_empty".into(),
+            path: empty_wt.to_string_lossy().into_owned(),
+            branch: "kongchi/empty".into(),
+            base_sha: Some(empty_base.clone()),
+            head_sha: None,
+            state: "active".into(),
+            created_at: "now".into(),
+        };
+        let empty_run = Run {
+            base_sha: Some(empty_base),
+            ..run
+        };
+        assert_eq!(
+            worktree_precondition_problem(&empty_repo, &empty_worktree, &empty_run)
+                .expect("no tracked files")
+                .0,
+            "worktree_no_tracked_files"
+        );
+        let _ = std::fs::remove_dir_all(repo_dir);
+        let _ = std::fs::remove_dir_all(empty_dir);
+    }
+
+    #[test]
+    fn dispatch_errors_classify_and_back_off_with_a_cap() {
+        assert_eq!(
+            dispatch_backoff_delay(1, "a"),
+            dispatch_backoff_delay(1, "a")
+        );
+        let first = dispatch_backoff_delay(1, "tsk_a");
+        let second = dispatch_backoff_delay(3, "tsk_a");
+        assert!(first >= Duration::from_secs(2));
+        assert!(second > first);
+        for attempts in 1..20 {
+            let delay = dispatch_backoff_delay(attempts, "tsk_cap");
+            assert!(
+                delay <= Duration::from_secs(DISPATCH_BACKOFF_CAP_SECS + 75),
+                "delay {delay:?} exceeded cap"
+            );
+        }
+
+        let transient = ApiError::internal("host unavailable");
+        let permanent =
+            ApiError::with_code(StatusCode::CONFLICT, "worktree_missing_git", "no .git");
+        let blocked = ApiError::with_code(StatusCode::CONFLICT, "dependency_unmet", "waiting");
+        assert_eq!(
+            classify_dispatch_error(&transient),
+            DispatchErrorClass::Transient
+        );
+        assert_eq!(
+            classify_dispatch_error(&permanent),
+            DispatchErrorClass::Permanent
+        );
+        assert_eq!(
+            classify_dispatch_error(&blocked),
+            DispatchErrorClass::Blocked
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_dispatch_attempts_create_one_session() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 2);
+        let repo_dir = test_git_repo("concurrent-dispatch");
+        let base = Repo::discover(&repo_dir).unwrap().head_sha().unwrap();
+        let mut input = NewRun::new("single flight", repo_dir.to_string_lossy());
+        input.base_sha = Some(base);
+        let run = state.store.create_run(input).unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: "one session".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+        let options = || DispatchOptions {
+            server: host.clone(),
+            password: None,
+            agent: "kongchi-implementer".into(),
+            model: Some("deepseek/test".into()),
+            prompt: None,
+        };
+        let (first, second) = tokio::join!(
+            dispatch_inner(&state, task.clone(), options()),
+            dispatch_inner(&state, task.clone(), options())
+        );
+        assert_ne!(first.is_ok(), second.is_ok(), "exactly one dispatch wins");
+        assert_eq!(state.store.count_active_agents().unwrap(), 1);
+        assert_eq!(*mock.sessions.lock().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(repo_dir);
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_atomic_idempotent_and_never_reopens_a_cancelled_task() {
+        let state = test_state();
+        for task_state in [
+            "ready",
+            "assigned",
+            "running",
+            "reviewing",
+            "submitted",
+            "approved",
+            "merging",
+        ] {
+            let run = state
+                .store
+                .create_run(NewRun::new("cancel states", "/repo"))
+                .unwrap();
+            let task = state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id,
+                    title: format!("cancel {task_state}"),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 1.0,
+                })
+                .unwrap();
+            state.store.update_task_state(&task.id, task_state).unwrap();
+            let cancelled = cancel_task_atomic(&state, &task.id).await.unwrap();
+            assert_eq!(cancelled.state, "cancelled");
+            let repeat = cancel_task_atomic(&state, &task.id).await.unwrap();
+            assert_eq!(repeat.state, "cancelled");
+            assert!(state
+                .store
+                .create_changeset(
+                    &task.id,
+                    "base",
+                    "head",
+                    "late",
+                    "hash",
+                    &["src/late.rs".into()],
+                )
+                .is_err());
+        }
+
+        let run = state
+            .store
+            .create_run(NewRun::new("cancel merged", "/repo"))
+            .unwrap();
+        let merged = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: "merged".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&merged.id, "merged").unwrap();
+        assert!(cancel_task_atomic(&state, &merged.id).await.is_err());
     }
 }

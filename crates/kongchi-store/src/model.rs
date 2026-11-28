@@ -23,6 +23,10 @@ pub struct NewRun {
     pub repo: String,
     #[serde(default = "default_base_branch")]
     pub base_branch: String,
+    /// Base commit resolved from `base_branch`. Persisted with the run so all
+    /// worktrees and change sets share one immutable base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
     #[serde(default = "default_risk")]
     pub risk: String,
     #[serde(default = "default_budget")]
@@ -53,6 +57,7 @@ impl NewRun {
             goal: goal.into(),
             repo: repo.into(),
             base_branch: "main".into(),
+            base_sha: None,
             risk: "medium".into(),
             budget_usd: 2.0,
             mode: "auto".into(),
@@ -265,6 +270,21 @@ pub struct Finding {
     pub confidence: Option<f64>,
 }
 
+/// Task states added by review/merge hardening. Kept as strings because
+/// `tasks.state` is already free-form and older rows must stay readable.
+pub mod task_states {
+    /// A review could not produce a verdict (transport, cancellation, timeout,
+    /// or reviewer-budget exhaustion). This state never approves or merges.
+    pub const REVIEW_ERROR: &str = "review_error";
+    /// Approval succeeded but auto-merge is disabled, skipped, or failed.
+    /// A human or an explicit merge request must finish the merge.
+    pub const AWAITING_HUMAN_MERGE: &str = "awaiting_human_merge";
+}
+
+/// Review verdict recorded by the daemon when a review fails before producing
+/// an approve/request_changes/block verdict. Not accepted from review clients.
+pub const REVIEW_ERROR_VERDICT: &str = "review_error";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Review {
     pub id: String,
@@ -277,6 +297,17 @@ pub struct Review {
     pub notes: Option<String>,
     pub findings: Vec<Finding>,
     pub created_at: String,
+}
+
+impl Review {
+    /// Only real verdicts settle a review. `abstain` and `review_error` never
+    /// count as a decision.
+    pub fn is_decisive(&self) -> bool {
+        matches!(
+            self.verdict.as_str(),
+            "approve" | "request_changes" | "block"
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,6 +436,43 @@ pub struct Worktree {
     pub head_sha: Option<String>,
     pub state: String,
     pub created_at: String,
+}
+
+/// One explicit dependency edge between two tasks in the same run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskDependency {
+    pub task_id: String,
+    pub depends_on_task_id: String,
+    pub created_at: String,
+}
+
+/// Reviewer spend tracked separately from implementer task and run budgets.
+///
+/// `budget_usd == 0` means uncapped, matching the run-budget convention. The
+/// spent amount is only incremented through reviewer-specific store calls, so
+/// it never consumes a task's `spent_usd` or a run's implementer spend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewerSpend {
+    pub run_id: String,
+    pub budget_usd: f64,
+    pub spent_usd: f64,
+    pub updated_at: String,
+}
+
+/// Scheduler retry bookkeeping for one task: the last failure class and
+/// reason plus the earliest time the scheduler may try again.
+///
+/// Kept in its own table so adding scheduler hardening does not change the
+/// `Task` shape that older rows and tests already construct.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskDispatchState {
+    pub task_id: String,
+    pub attempts: i64,
+    pub error_class: Option<String>,
+    pub reason: Option<String>,
+    pub next_attempt_at: Option<String>,
+    pub retryable: bool,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
