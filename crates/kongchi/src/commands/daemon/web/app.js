@@ -532,7 +532,7 @@ function renderRunCard(item) {
     );
   } else {
     actions = h("div", { class: "actions" },
-      button("Land to main", () => runAction(run.id, "land"), "btn orange", !ready || state.actionBusy),
+      button("Land", () => runAction(run.id, "land"), "btn orange", !ready || state.actionBusy),
       h("span", {
         class: "dim",
         text: ready

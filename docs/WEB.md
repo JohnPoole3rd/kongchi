@@ -22,7 +22,7 @@ layer.
   CLI (goal, base branch, mode, risk, budget). Each open run has **Add task**
   (title, role, risk, priority, budget, optional immediate queue), and task
   cards expose **Details** with the change set, evidence, reviews, and agent
-  messages. A run whose tasks are all merged or cancelled has a **Land to main**
+  messages. A run whose tasks are all merged or cancelled has a **Land**
   button. Landing updates the target branch,
   writes the landing record, then deletes the run’s task branches, its run
   branch, and its worktrees. Landed runs show **Clean up branches (N)** only
