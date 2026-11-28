@@ -270,6 +270,14 @@ pub struct Finding {
     pub confidence: Option<f64>,
 }
 
+/// Stable review verdict vocabulary shared by the store and telemetry.
+pub mod review_verdicts {
+    pub const APPROVE: &str = "approve";
+    pub const REQUEST_CHANGES: &str = "request_changes";
+    pub const BLOCK: &str = "block";
+    pub const ABSTAIN: &str = "abstain";
+}
+
 /// Task states added by review/merge hardening. Kept as strings because
 /// `tasks.state` is already free-form and older rows must stay readable.
 pub mod task_states {
@@ -305,7 +313,7 @@ impl Review {
     pub fn is_decisive(&self) -> bool {
         matches!(
             self.verdict.as_str(),
-            "approve" | "request_changes" | "block"
+            review_verdicts::APPROVE | review_verdicts::REQUEST_CHANGES | review_verdicts::BLOCK
         )
     }
 }
@@ -357,6 +365,12 @@ pub struct UsageEvent {
     pub kind: String,
     pub event: serde_json::Value,
     pub created_at: String,
+    /// Set when an operator archives this retained event. Archived events are
+    /// hidden from default aggregates but are never hard-deleted by archiving.
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub archived_by: Option<String>,
 }
 
 /// Aggregate field names match `kongchi::telemetry::RunUsage`/`UsageSummary`.
@@ -395,9 +409,49 @@ pub struct ReviewChurn {
 pub struct UsageReport {
     pub since: Option<String>,
     pub repo: Option<String>,
+    /// Number of events in the same filtered window used for `totals` and
+    /// `runs`; always equals `totals.events`.
     pub retained_events: i64,
     pub totals: UsageTotals,
     pub runs: Vec<UsageRunSummary>,
+}
+
+/// One archived run plus the archive metadata. Archive rows are additive and
+/// keep the underlying `runs` row readable forever.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchivedRun {
+    pub run: Run,
+    pub archived_at: String,
+    pub archived_by: String,
+}
+
+/// One archived task plus the archive metadata. Archiving a task never deletes
+/// its changesets, evidence, reviews, or scope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchivedTask {
+    pub task: Task,
+    pub archived_at: String,
+    pub archived_by: String,
+}
+
+/// Default-excluded archive counts for the console archive view.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveCounts {
+    pub runs: i64,
+    pub tasks: i64,
+    pub usage_events: i64,
+}
+
+/// A blocked task whose unmerged changeset still owns its normalized file
+/// scope. The scheduler/claim path must treat these files as busy until the
+/// task merges, is cancelled, or an explicit scope edit replaces the files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetainedScope {
+    pub task_id: String,
+    pub run_id: String,
+    pub title: String,
+    pub changeset_id: String,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

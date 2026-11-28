@@ -41,6 +41,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use kongchi_store::model::review_verdicts::REQUEST_CHANGES;
 use serde::{Deserialize, Serialize};
 
 /// Bounded retention for the in-memory log (and the documented store cap).
@@ -142,6 +143,15 @@ pub struct StoreUsageEvent {
     pub task_id: String,
     pub kind: String,
     pub event_json: serde_json::Value,
+}
+
+impl StoreUsageEvent {
+    /// Decode the exact `event_json` persisted by `kongchi-store` back into a
+    /// typed event. The indexed columns are intentionally not consulted so a
+    /// row and its wire payload can be validated against each other.
+    pub fn decode(&self) -> Result<TelemetryEvent, serde_json::Error> {
+        TelemetryEvent::from_store_json(&self.event_json)
+    }
 }
 
 impl TelemetryEvent {
@@ -408,7 +418,7 @@ impl RunUsage {
                 {
                     self.review_verdict_changes = self.review_verdict_changes.saturating_add(1);
                 }
-                if verdict.as_str() == "changes_requested" {
+                if verdict.as_str() == REQUEST_CHANGES {
                     self.review_changes_requested = self.review_changes_requested.saturating_add(1);
                 }
             }
@@ -730,22 +740,22 @@ mod tests {
             "task",
             "changeset",
             None,
-            "changes_requested",
+            "request_changes",
         ));
         accumulator.record(&TelemetryEvent::review_churn(
             "t2",
             "run",
             "task",
             "changeset",
-            Some("changes_requested".into()),
-            "changes_requested",
+            Some("request_changes".into()),
+            "request_changes",
         ));
         accumulator.record(&TelemetryEvent::review_churn(
             "t3",
             "run",
             "task",
             "changeset",
-            Some("changes_requested".into()),
+            Some("request_changes".into()),
             "approved",
         ));
         let totals = accumulator.summary().totals;
@@ -879,6 +889,13 @@ mod tests {
         assert!(text.contains("\"bytes\":300"), "{text}");
         let parsed: TelemetryEvent = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(parsed, event);
+    }
+
+    #[test]
+    fn store_row_decodes_typed_event() {
+        let event = TelemetryEvent::prompt_size("2026-01-01T00:00:00Z", "run", "task", 9);
+        let row = event.to_store_row();
+        assert_eq!(row.decode().expect("decode store row"), event);
     }
 
     #[test]
