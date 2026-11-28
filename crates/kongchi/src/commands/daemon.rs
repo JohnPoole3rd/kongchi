@@ -36,6 +36,7 @@ use uuid::Uuid;
 use crate::cli::DaemonArgs;
 use crate::commands::managed_host::ManagedHost;
 
+mod diagnostics;
 mod web;
 
 static RESTARTING: AtomicBool = AtomicBool::new(false);
@@ -61,6 +62,7 @@ struct AppState {
 
 pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     let paths = Paths::discover();
+    diagnostics::mark_started();
     let config_path = paths.config_file();
     let (config, existed) = KongchiConfig::load_or_default(&config_path)
         .with_context(|| format!("reading {}", config_path.display()))?;
@@ -221,6 +223,24 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
     let mut router = Router::new()
         .route("/health", get(health))
         .route("/api/v1/info", get(info))
+        .route("/api/v1/diagnostics/doctor", get(diagnostics::doctor))
+        .route("/api/v1/diagnostics/info", get(diagnostics::info))
+        .route("/api/v1/diagnostics/config", get(diagnostics::config))
+        .route("/api/v1/diagnostics/sandbox", get(diagnostics::sandbox))
+        .route(
+            "/api/v1/diagnostics/sandbox-probe",
+            post(diagnostics::sandbox_probe),
+        )
+        .route(
+            "/api/v1/broker/history",
+            get(diagnostics::broker_history).delete(diagnostics::clear_broker_history),
+        )
+        // Compatibility alias for console builds from before the history
+        // route was named after the broker.
+        .route(
+            "/api/v1/diagnostics/broker/requests",
+            get(diagnostics::broker_history).delete(diagnostics::clear_broker_history),
+        )
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{id}", get(get_run).delete(delete_run))
         .route("/api/v1/runs/{id}/plan/approve", post(approve_plan))
@@ -4540,6 +4560,219 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(value["status"], "ok");
         assert_eq!(value["name"], "kongchi");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_endpoints_are_available_and_redacted() {
+        let mut config = KongchiConfig::default();
+        config.opencode.password = Some("console-secret".into());
+        config.opencode.server = Some("http://127.0.0.1:9/api?token=url-query-secret".into());
+        config.broker.admin_token = Some("broker-secret".into());
+        let mut state = test_state();
+        state
+            .store
+            .create_run(NewRun::new("diagnostics history", "/repo-a"))
+            .unwrap();
+        state.config = Arc::new(config);
+
+        let doctor = get_json(state.clone(), "/api/v1/diagnostics/doctor").await;
+        assert!(doctor["ok"].is_boolean());
+        let names: Vec<&str> = doctor["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .filter_map(|check| check["name"].as_str())
+            .collect();
+        for required in ["daemon", "config", "store", "providers", "disk", "git"] {
+            assert!(
+                names.contains(&required),
+                "doctor missing {required}: {names:?}"
+            );
+        }
+
+        let info = get_json(state.clone(), "/api/v1/diagnostics/info").await;
+        assert_eq!(info["name"], "kongchi");
+        assert!(info["uptime_secs"].is_number());
+        assert!(info["build"]["profile"].is_string());
+        assert!(info["repo_root"].is_null() || info["repo_root"].is_string());
+        assert!(info["base_branch"].is_null() || info["base_branch"].is_string());
+        assert!(info["counts"]["runs"].is_number());
+        assert!(info["counts"]["active_agents"].is_number());
+
+        let config = get_json(state.clone(), "/api/v1/diagnostics/config").await;
+        let text = config.to_string();
+        assert!(!text.contains("console-secret"), "config leaked a password");
+        assert!(
+            !text.contains("broker-secret"),
+            "config leaked an admin token"
+        );
+        assert!(
+            !text.contains("url-query-secret"),
+            "config leaked a URL query secret"
+        );
+        assert_eq!(config["config"]["opencode"]["password"], "[redacted]");
+        assert_eq!(config["config"]["broker"]["admin_token"], "[redacted]");
+
+        let sandbox = get_json(state.clone(), "/api/v1/diagnostics/sandbox").await;
+        assert!(sandbox["probe"]["kernel"].is_string());
+        assert!(sandbox["checks"]
+            .as_array()
+            .is_some_and(|checks| !checks.is_empty()));
+
+        let probe = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/diagnostics/sandbox-probe",
+            None,
+        )
+        .await;
+        assert_eq!(probe.0, StatusCode::OK, "{probe:?}");
+        assert!(probe.1["ok"].is_boolean());
+        assert!(probe.1["timeout_ms"].is_number());
+        assert!(probe.1["checks"]
+            .as_array()
+            .is_some_and(|checks| !checks.is_empty()));
+
+        let history = get_json(state.clone(), "/api/v1/broker/history").await;
+        assert_eq!(history["requests"], json!([]));
+        assert_eq!(history["repo"], "/repo-a");
+        let alias = get_json(state.clone(), "/api/v1/diagnostics/broker/requests").await;
+        assert_eq!(alias["requests"], json!([]));
+        assert_eq!(alias["repo"], "/repo-a");
+        let (status, cleared) = request_json(
+            state.clone(),
+            Method::DELETE,
+            "/api/v1/broker/history",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cleared["cleared"], 0);
+
+        for uri in [
+            "/api/v1/broker/history?limit=abc",
+            "/api/v1/broker/history?limit=0",
+        ] {
+            let (status, error) = request_json(state.clone(), Method::GET, uri, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {error}");
+            assert_eq!(error["error"]["code"], "invalid_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_and_broker_history_honor_repo_scope() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("scoped diagnostics", "/repo-a"))
+            .unwrap();
+        state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "scoped task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+
+        let info = get_json(state.clone(), "/api/v1/diagnostics/info?repo=/repo-a").await;
+        assert_eq!(info["repo"], "/repo-a");
+        assert_eq!(info["repo_root"], "/repo-a");
+        assert_eq!(info["base_branch"], "main");
+        assert_eq!(info["counts"]["runs"], 1);
+
+        for uri in [
+            "/api/v1/diagnostics/doctor?repo=/repo-b",
+            "/api/v1/diagnostics/info?repo=/repo-b",
+            "/api/v1/diagnostics/config?repo=/repo-b",
+            "/api/v1/diagnostics/sandbox?repo=/repo-b",
+            "/api/v1/diagnostics/sandbox-probe?repo=/repo-b",
+            "/api/v1/broker/history?repo=/repo-b",
+        ] {
+            let method = if uri.contains("sandbox-probe") {
+                Method::POST
+            } else {
+                Method::GET
+            };
+            let (status, value) = request_json(state.clone(), method, uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {value}");
+            assert_eq!(value["error"]["code"], "not_found");
+        }
+
+        let (status, value) = request_json(
+            state,
+            Method::DELETE,
+            "/api/v1/broker/history?repo=/repo-b",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn broker_history_is_scoped_attributed_and_memory_only_on_clear() {
+        let dir = std::env::temp_dir().join(format!("kongchi-broker-history-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let mut state = test_state();
+        state.paths.config_dir = dir.join("config");
+        let broker_config = KongchiConfig::default().broker;
+        let broker =
+            crate::broker::BrokerState::load(&broker_config, &state.paths, state.store.clone())
+                .expect("broker state");
+        state
+            .store
+            .create_run(NewRun::new("repo a", "/repo-a"))
+            .unwrap();
+        state
+            .store
+            .create_run(NewRun::new("repo b", "/repo-b"))
+            .unwrap();
+        crate::broker::record_history_for_test(&broker, Some("/repo-a"));
+        crate::broker::record_history_for_test(&broker, Some("/repo-b"));
+        state
+            .store
+            .create_broker_request("host-a", "deepseek", Some("deepseek-flash"), 200, 1)
+            .unwrap();
+        state.broker = Some(broker);
+
+        let history = get_json(state.clone(), "/api/v1/broker/history?repo=/repo-a").await;
+        assert_eq!(history["requests"].as_array().expect("requests").len(), 1);
+        assert_eq!(history["requests"][0]["repo"], "/repo-a");
+
+        // Bare history is ambiguous with multiple repositories and must never
+        // return a cross-repository view.
+        let (status, error) =
+            request_json(state.clone(), Method::GET, "/api/v1/broker/history", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"]["code"], "invalid_request");
+
+        let (status, cleared) = request_json(
+            state.clone(),
+            Method::DELETE,
+            "/api/v1/broker/history?repo=/repo-a",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cleared["cleared"], 1);
+        assert_eq!(cleared["scope"], "memory");
+        assert_eq!(cleared["persisted_cleared"], false);
+
+        let history_b = get_json(state.clone(), "/api/v1/broker/history?repo=/repo-b").await;
+        assert_eq!(history_b["requests"].as_array().expect("requests").len(), 1);
+        assert_eq!(history_b["requests"][0]["repo"], "/repo-b");
+
+        // Persisted audit rows are deliberately out of scope for this clear;
+        // Overview/Usage keep reading them and the response says so.
+        assert_eq!(state.store.list_broker_requests(10).unwrap().len(), 1);
+
+        let history_a = get_json(state, "/api/v1/broker/history?repo=/repo-a").await;
+        assert_eq!(history_a["requests"], json!([]));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1,8 +1,11 @@
 mod broker;
 mod check_commands;
+mod circuit_breaker;
 mod cli;
 mod commands;
+mod host_config;
 mod output;
+mod telemetry;
 
 use std::process::ExitCode;
 

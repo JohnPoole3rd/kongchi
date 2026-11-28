@@ -7,10 +7,11 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence, MergeConflict,
-    NewAgentMessage, NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask, OperatorMessage,
-    RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, Review, Run,
-    Task, Worktree,
+    telemetry_kinds, AgentMessage, AgentSession, BrokerLease, BrokerRequest, ChangeSet, Evidence,
+    MergeConflict, NewAgentMessage, NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask,
+    NewUsageEvent, OperatorMessage, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
+    RepoPlaybookVersion, Review, ReviewChurn, Run, Task, TaskEdit, TaskEditOutcome,
+    TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals, Worktree,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -21,6 +22,34 @@ const NOTES_PER_REPO_MAX: usize = 200;
 const NOTE_TAGS_MAX: usize = 8;
 const PLAYBOOK_BODY_MAX_BYTES: usize = 16 * 1024;
 const PLAYBOOK_VERSIONS_KEPT: i64 = 50;
+
+/// Task-title limit shared with task creation and the console edit form.
+pub const MAX_TASK_TITLE_CHARS: usize = 200;
+/// Upper bound for an editable task budget, matching run-level guard rails.
+pub const MAX_TASK_BUDGET_USD: f64 = 1000.0;
+/// Editable task priority range (higher runs first).
+pub const TASK_PRIORITY_MIN: i64 = 0;
+pub const TASK_PRIORITY_MAX: i64 = 100;
+/// Task write-scope limits (also enforced at creation).
+pub const MAX_TASK_FILES: usize = 64;
+pub const MAX_TASK_FILE_CHARS: usize = 256;
+pub const MAX_TASK_FILES_BYTES: usize = 8192;
+/// Repeated non-productive outcomes that trip a task's circuit breaker.
+pub const CIRCUIT_BREAKER_DEFAULT_THRESHOLD: i64 = 3;
+pub const CIRCUIT_BREAKER_REASON: &str = "circuit_breaker_tripped";
+/// Per-event telemetry retention; aligns with `telemetry::DEFAULT_RETENTION_EVENTS`.
+pub const USAGE_EVENT_RETENTION: i64 = 2_000;
+const MAX_TELEMETRY_EVENT_BYTES: usize = 4096;
+const TELEMETRY_EVENT_KINDS: &[&str] = &[
+    telemetry_kinds::PROMPT_SIZE,
+    telemetry_kinds::TASK_TITLE_LENGTH,
+    telemetry_kinds::NOTES_USAGE,
+    telemetry_kinds::SCOPE_WAIT,
+    telemetry_kinds::ABANDONED_SPEND,
+    telemetry_kinds::REVIEW_CHURN,
+];
+const MAX_FAILURE_CLASS_CHARS: usize = 64;
+const MAX_FAILURE_FINGERPRINT_CHARS: usize = 128;
 
 pub fn normalize_note_path(raw: &str) -> Result<String> {
     let raw = raw.trim();
@@ -327,6 +356,30 @@ CREATE TABLE IF NOT EXISTS broker_requests (
 );
 
 CREATE INDEX IF NOT EXISTS broker_requests_host_idx ON broker_requests(host, created_at);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    run_id TEXT,
+    task_id TEXT,
+    kind TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS usage_events_kind_idx ON usage_events(kind, id);
+CREATE INDEX IF NOT EXISTS usage_events_run_idx ON usage_events(run_id, id);
+
+CREATE TABLE IF NOT EXISTS task_failure_state (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    failure_class TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    streak INTEGER NOT NULL DEFAULT 0,
+    tripped INTEGER NOT NULL DEFAULT 0,
+    reason TEXT,
+    last_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -650,10 +703,10 @@ impl Store {
         if input.title.trim().is_empty() {
             return Err(StoreError::Conflict("task title must not be empty".into()));
         }
-        if input.title.chars().count() > 200 {
-            return Err(StoreError::Conflict(
-                "task title must be 200 characters or fewer; put the spec in a task note".into(),
-            ));
+        if input.title.chars().count() > MAX_TASK_TITLE_CHARS {
+            return Err(StoreError::Conflict(format!(
+                "task title must be {MAX_TASK_TITLE_CHARS} characters or fewer; put the spec in a task note"
+            )));
         }
         let Some(run) = self.get_run(&input.run_id)? else {
             return Err(StoreError::NotFound(format!("run {}", input.run_id)));
@@ -731,6 +784,215 @@ impl Store {
         Ok(files_json
             .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
             .unwrap_or_default())
+    }
+
+    /// Apply a partial edit to a task in one transaction.
+    ///
+    /// Only supplied fields are written, so a partial edit never reverts a
+    /// concurrent change. Validation errors are `Invalid` (HTTP 400), including
+    /// a non-empty scope edit on a read-only role; an unknown task or a repo
+    /// mismatch is `NotFound` (404), and terminal tasks are `Conflict` (409).
+    /// The `events` audit row records actor + changed fields, and old/new
+    /// values only for budget and priority.
+    pub fn edit_task(
+        &self,
+        task_id: &str,
+        repo: Option<&str>,
+        actor: &str,
+        edit: TaskEdit,
+    ) -> Result<TaskEditOutcome> {
+        let TaskEdit {
+            title,
+            budget_usd,
+            priority,
+            files,
+        } = edit;
+        let title = match title {
+            Some(value) => {
+                let value = value.trim().to_owned();
+                if value.is_empty() {
+                    return Err(StoreError::Invalid("task title must not be empty".into()));
+                }
+                if value.chars().count() > MAX_TASK_TITLE_CHARS {
+                    return Err(StoreError::Invalid(format!(
+                        "task title must be {MAX_TASK_TITLE_CHARS} characters or fewer"
+                    )));
+                }
+                Some(value)
+            }
+            None => None,
+        };
+        if let Some(value) = budget_usd {
+            if !value.is_finite() || !(0.0..=MAX_TASK_BUDGET_USD).contains(&value) {
+                return Err(StoreError::Invalid(format!(
+                    "budget_usd must be a finite number between 0 and {MAX_TASK_BUDGET_USD}"
+                )));
+            }
+        }
+        if let Some(value) = priority {
+            if !(TASK_PRIORITY_MIN..=TASK_PRIORITY_MAX).contains(&value) {
+                return Err(StoreError::Invalid(format!(
+                    "priority must be between {TASK_PRIORITY_MIN} and {TASK_PRIORITY_MAX}"
+                )));
+            }
+        }
+        let files = files
+            .as_deref()
+            .map(normalize_task_edit_files)
+            .transpose()?;
+        if title.is_none() && budget_usd.is_none() && priority.is_none() && files.is_none() {
+            return Err(StoreError::Invalid(
+                "no editable task fields were supplied".into(),
+            ));
+        }
+
+        let actor = actor.trim();
+        let actor = if actor.is_empty() { "operator" } else { actor };
+        let now = now();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        // Re-read the task, run and scope while holding the write transaction.
+        // The UPDATE below only writes supplied fields, so concurrent partial
+        // edits cannot be reverted from a stale pre-lock snapshot.
+        let task = tx
+            .query_row(
+                "SELECT id, run_id, title, role, risk, state, priority,
+                        budget_usd, spent_usd, created_at, updated_at
+                 FROM tasks WHERE id = ?1",
+                params![task_id],
+                map_task,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+        let run_repo: String = tx
+            .query_row(
+                "SELECT repo FROM runs WHERE id = ?1",
+                params![task.run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("run {}", task.run_id)))?;
+        if let Some(repo) = repo {
+            if run_repo != repo {
+                return Err(StoreError::NotFound(format!(
+                    "task {task_id} not found in repository {repo}"
+                )));
+            }
+        }
+        if matches!(task.state.as_str(), "merged" | "cancelled") {
+            return Err(StoreError::Conflict(format!(
+                "task {task_id} is {} and can no longer be edited",
+                task.state
+            )));
+        }
+        // Architect/reviewer/redteam tasks claim no write scope at creation;
+        // mirror that here so the edit path cannot grant one after the fact.
+        let read_only_role = matches!(
+            task.role.as_str(),
+            "architect" | "reviewer" | "redteam" | "red-team"
+        );
+        if read_only_role && files.as_ref().is_some_and(|files| !files.is_empty()) {
+            return Err(StoreError::Invalid(format!(
+                "task {task_id} has read-only role {} and cannot own a write scope",
+                task.role
+            )));
+        }
+
+        let current_files = {
+            let files_json: Option<String> = tx
+                .query_row(
+                    "SELECT files_json FROM task_files WHERE task_id = ?1",
+                    params![task_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            files_json
+                .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
+                .unwrap_or_default()
+        };
+
+        let mut changed: Vec<String> = Vec::new();
+        if title
+            .as_deref()
+            .is_some_and(|value| value != task.title.as_str())
+        {
+            changed.push("title".into());
+        }
+        if budget_usd.is_some_and(|value| value != task.budget_usd) {
+            changed.push("budget_usd".into());
+        }
+        if priority.is_some_and(|value| value != task.priority) {
+            changed.push("priority".into());
+        }
+        if files.as_ref().is_some_and(|value| value != &current_files) {
+            changed.push("files".into());
+        }
+        let next_files = files.clone().unwrap_or(current_files);
+        if changed.is_empty() {
+            return Ok(TaskEditOutcome {
+                task,
+                files: next_files,
+                changed,
+            });
+        }
+
+        let updated = tx.execute(
+            "UPDATE tasks
+             SET title = COALESCE(?1, title),
+                 budget_usd = COALESCE(?2, budget_usd),
+                 priority = COALESCE(?3, priority),
+                 updated_at = ?4
+             WHERE id = ?5 AND state NOT IN ('merged', 'cancelled')",
+            params![title.as_deref(), budget_usd, priority, now, task_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::Conflict(format!(
+                "task {task_id} is {} and can no longer be edited",
+                task.state
+            )));
+        }
+        if let Some(files) = &files {
+            if files.is_empty() {
+                tx.execute(
+                    "DELETE FROM task_files WHERE task_id = ?1",
+                    params![task_id],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO task_files (task_id, files_json, created_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(task_id) DO UPDATE SET files_json = excluded.files_json",
+                    params![task_id, serde_json::to_string(files)?, now],
+                )?;
+            }
+        }
+        let payload = serde_json::json!({
+            "actor": actor,
+            "fields": &changed,
+            "old_budget_usd": budget_usd.map(|_| task.budget_usd),
+            "new_budget_usd": budget_usd,
+            "old_priority": priority.map(|_| task.priority),
+            "new_priority": priority,
+            "file_count": files.as_ref().map(|files| files.len()),
+        });
+        append_event(
+            &tx,
+            Some(task.run_id.as_str()),
+            "task.edited",
+            &payload,
+            &now,
+        )?;
+        tx.commit()?;
+        drop(conn);
+        let task = self
+            .get_task(task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+        Ok(TaskEditOutcome {
+            task,
+            files: next_files,
+            changed,
+        })
     }
 
     /// Return the task that currently owns an overlapping file scope, if any.
@@ -1402,6 +1664,217 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Persist one serialized `kongchi::telemetry::TelemetryEvent`.
+    ///
+    /// The event value is the exact wire JSON (`at`, optional `run_id`/
+    /// `task_id`, `kind` tag, kind fields). Events are append-only and pruned
+    /// to the newest [`USAGE_EVENT_RETENTION`] rows on every insert.
+    pub fn record_usage_event(&self, input: NewUsageEvent) -> Result<UsageEvent> {
+        let NewUsageEvent { mut event } = input;
+        let now = now();
+        let (at, run_id, task_id) = {
+            let object = event
+                .as_object_mut()
+                .ok_or_else(|| StoreError::Invalid("usage event must be a JSON object".into()))?;
+            if object.get("at").is_none_or(|value| value.is_null()) {
+                object.insert("at".into(), serde_json::Value::String(now.clone()));
+            }
+            let at = object
+                .get("at")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    StoreError::Invalid("usage event at must be a non-empty string".into())
+                })?
+                .to_owned();
+            let run_id = optional_event_string(object, "run_id")?;
+            let task_id = optional_event_string(object, "task_id")?;
+            (at, run_id, task_id)
+        };
+        let kind = telemetry_kind(&event)
+            .ok_or_else(|| StoreError::Invalid("usage event kind is missing".into()))?
+            .to_owned();
+        if !TELEMETRY_EVENT_KINDS.contains(&kind.as_str()) {
+            return Err(StoreError::Invalid(format!(
+                "usage event kind {kind:?} is not a known telemetry kind"
+            )));
+        }
+        let event_json = serde_json::to_string(&event)?;
+        if event_json.len() > MAX_TELEMETRY_EVENT_BYTES {
+            return Err(StoreError::Invalid(format!(
+                "usage event must be {MAX_TELEMETRY_EVENT_BYTES} bytes or smaller"
+            )));
+        }
+        let mut run_id = run_id;
+        if let Some(task_id) = task_id.as_deref() {
+            let task = self
+                .get_task(task_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+            match run_id.as_deref() {
+                Some(run_id) if run_id != task.run_id => {
+                    return Err(StoreError::Conflict(
+                        "usage event task does not belong to the requested run".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => run_id = Some(task.run_id),
+            }
+        }
+        if let Some(run_id) = run_id.as_deref() {
+            if self.get_run(run_id)?.is_none() {
+                return Err(StoreError::NotFound(format!("run {run_id}")));
+            }
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO usage_events (at, run_id, task_id, kind, event_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![at, run_id, task_id, kind, event_json, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        // Keep the newest N rows by count, not by an id offset; ids are not
+        // guaranteed to be contiguous, so an offset can over-prune.
+        tx.execute(
+            "DELETE FROM usage_events
+             WHERE id NOT IN (
+                 SELECT id FROM usage_events ORDER BY id DESC LIMIT ?1
+             )",
+            params![USAGE_EVENT_RETENTION],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.get_usage_event(id)?
+            .ok_or_else(|| StoreError::NotFound(format!("usage event {id}")))
+    }
+
+    pub fn get_usage_event(&self, id: i64) -> Result<Option<UsageEvent>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, at, run_id, task_id, kind, event_json, created_at
+             FROM usage_events WHERE id = ?1",
+            params![id],
+            map_usage_event,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_usage_events(&self, run_id: Option<&str>, limit: usize) -> Result<Vec<UsageEvent>> {
+        let limit = limit.clamp(1, 1000) as i64;
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, at, run_id, task_id, kind, event_json, created_at
+             FROM usage_events
+             WHERE (?1 IS NULL OR run_id = ?1)
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![run_id, limit], map_usage_event)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn retained_usage_event_count(&self) -> Result<i64> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))
+            .map_err(StoreError::from)
+    }
+
+    pub fn usage_totals(&self, since: Option<&str>, repo: Option<&str>) -> Result<UsageTotals> {
+        let conn = self.lock()?;
+        let events = usage_events_query(&conn, None, since, repo, USAGE_EVENT_RETENTION)?;
+        Ok(aggregate_usage(&events))
+    }
+
+    pub fn usage_by_run(
+        &self,
+        since: Option<&str>,
+        repo: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<UsageRunSummary>> {
+        let conn = self.lock()?;
+        let events = usage_events_query(&conn, None, since, repo, USAGE_EVENT_RETENTION)?;
+        Ok(group_usage_runs(&events, limit.clamp(1, 200)))
+    }
+
+    pub fn usage_report(
+        &self,
+        since: Option<&str>,
+        repo: Option<&str>,
+        run_limit: usize,
+    ) -> Result<UsageReport> {
+        let events = {
+            let conn = self.lock()?;
+            usage_events_query(&conn, None, since, repo, USAGE_EVENT_RETENTION)?
+        };
+        Ok(UsageReport {
+            since: since.map(str::to_owned),
+            repo: repo.map(str::to_owned),
+            retained_events: self.retained_usage_event_count()?,
+            totals: aggregate_usage(&events),
+            runs: group_usage_runs(&events, run_limit.clamp(1, 200)),
+        })
+    }
+
+    /// Spend attached to tasks that ended cancelled or blocked.
+    ///
+    /// This is a database reconciliation helper; the event-backed
+    /// `abandoned_micros_usd` total dedupes by `(run_id, task_id)` and is what
+    /// `/api/v1/usage` should use.
+    pub fn abandoned_spend_usd(&self, repo: Option<&str>) -> Result<f64> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT COALESCE(SUM(t.spent_usd), 0.0)
+             FROM tasks t JOIN runs r ON r.id = t.run_id
+             WHERE t.state IN ('cancelled', 'blocked')
+               AND (?1 IS NULL OR r.repo = ?1)",
+            params![repo],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+    }
+
+    /// Verdict changes per change set plus `changes_requested` rounds.
+    ///
+    /// Computed from the review table for reconciliation; event telemetry
+    /// provides `review_verdict_changes`/`review_changes_requested`.
+    pub fn review_churn(&self, repo: Option<&str>) -> Result<ReviewChurn> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT rv.changeset_id, rv.verdict
+             FROM reviews rv
+             JOIN tasks t ON t.id = rv.task_id
+             JOIN runs r ON r.id = t.run_id
+             WHERE (?1 IS NULL OR r.repo = ?1)
+             ORDER BY rv.changeset_id ASC, rv.created_at ASC, rv.rowid ASC",
+        )?;
+        let rows = statement.query_map(params![repo], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut churn = ReviewChurn::default();
+        let mut current_changeset: Option<String> = None;
+        let mut previous_verdict: Option<String> = None;
+        for row in rows {
+            let (changeset, verdict) = row?;
+            if current_changeset.as_deref() != Some(changeset.as_str()) {
+                current_changeset = Some(changeset);
+                previous_verdict = None;
+            }
+            if verdict == "request_changes" {
+                churn.changes_requested_rounds += 1;
+            }
+            if previous_verdict
+                .as_deref()
+                .is_some_and(|previous| previous != verdict.as_str())
+            {
+                churn.verdict_changes += 1;
+            }
+            previous_verdict = Some(verdict);
+        }
+        Ok(churn)
+    }
+
     pub fn create_worktree_record(
         &self,
         task_id: &str,
@@ -1649,6 +2122,140 @@ impl Store {
         let rows = statement.query_map(params![task_id], map_review)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// Record a non-productive outcome for the task's circuit breaker.
+    ///
+    /// Repeated identical signatures increment the streak; a distinct
+    /// signature resets the streak to one unless the breaker already tripped.
+    pub fn record_task_failure(
+        &self,
+        task_id: &str,
+        failure_class: &str,
+        fingerprint: &str,
+        threshold: i64,
+    ) -> Result<TaskFailureState> {
+        let task = self
+            .get_task(task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+        let failure_class = failure_class.trim();
+        if failure_class.is_empty() || failure_class.chars().count() > MAX_FAILURE_CLASS_CHARS {
+            return Err(StoreError::Invalid(format!(
+                "failure class must be 1-{MAX_FAILURE_CLASS_CHARS} characters"
+            )));
+        }
+        let fingerprint = fingerprint.trim();
+        if fingerprint.is_empty() || fingerprint.chars().count() > MAX_FAILURE_FINGERPRINT_CHARS {
+            return Err(StoreError::Invalid(format!(
+                "failure fingerprint must be 1-{MAX_FAILURE_FINGERPRINT_CHARS} characters"
+            )));
+        }
+        let threshold = if threshold > 0 {
+            threshold
+        } else {
+            CIRCUIT_BREAKER_DEFAULT_THRESHOLD
+        };
+        let now = now();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let existing = tx
+            .query_row(
+                "SELECT task_id, failure_class, fingerprint, streak, tripped, reason,
+                        last_at, updated_at
+                 FROM task_failure_state WHERE task_id = ?1",
+                params![task_id],
+                map_task_failure_state,
+            )
+            .optional()?;
+        let previous_tripped = existing.as_ref().is_some_and(|state| state.tripped);
+        let same_signature = existing.as_ref().is_some_and(|state| {
+            state.failure_class.as_str() == failure_class
+                && state.fingerprint.as_str() == fingerprint
+        });
+        let streak = if same_signature {
+            existing.as_ref().map(|state| state.streak).unwrap_or(0) + 1
+        } else {
+            1
+        };
+        let tripped = previous_tripped || streak >= threshold;
+        let reason = if tripped {
+            Some(CIRCUIT_BREAKER_REASON.to_owned())
+        } else {
+            None
+        };
+        tx.execute(
+            "INSERT INTO task_failure_state
+                (task_id, failure_class, fingerprint, streak, tripped, reason, last_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(task_id) DO UPDATE SET
+                failure_class = excluded.failure_class,
+                fingerprint = excluded.fingerprint,
+                streak = excluded.streak,
+                tripped = excluded.tripped,
+                reason = excluded.reason,
+                last_at = excluded.last_at,
+                updated_at = excluded.updated_at",
+            params![
+                task_id,
+                failure_class,
+                fingerprint,
+                streak,
+                if tripped { 1i64 } else { 0i64 },
+                reason,
+                now
+            ],
+        )?;
+        if tripped && !previous_tripped {
+            let payload = serde_json::json!({
+                "task_id": task_id,
+                "code": CIRCUIT_BREAKER_REASON,
+                "reason": CIRCUIT_BREAKER_REASON,
+                "failure": failure_class,
+                "attempts": streak,
+                "fingerprint": fingerprint,
+                "threshold": threshold,
+            });
+            append_event(
+                &tx,
+                Some(task.run_id.as_str()),
+                "task.circuit_breaker_tripped",
+                &payload,
+                &now,
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        self.task_failure_state(task_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("task failure state for {task_id}")))
+    }
+
+    pub fn task_failure_state(&self, task_id: &str) -> Result<Option<TaskFailureState>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT task_id, failure_class, fingerprint, streak, tripped, reason,
+                    last_at, updated_at
+             FROM task_failure_state WHERE task_id = ?1",
+            params![task_id],
+            map_task_failure_state,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Operator reset: clear the streak and fingerprint so retries are fresh.
+    pub fn reset_task_failure_state(&self, task_id: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "DELETE FROM task_failure_state WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn circuit_breaker_open(&self, task_id: &str) -> Result<bool> {
+        Ok(self
+            .task_failure_state(task_id)?
+            .is_some_and(|state| state.tripped))
     }
 
     pub fn update_run_state(&self, id: &str, state: &str) -> Result<Run> {
@@ -2740,6 +3347,149 @@ fn map_worktree(row: &rusqlite::Row<'_>) -> rusqlite::Result<Worktree> {
     })
 }
 
+fn append_event(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: Option<&str>,
+    event_type: &str,
+    payload: &serde_json::Value,
+    created_at: &str,
+) -> Result<()> {
+    let payload = serde_json::to_string(payload)?;
+    tx.execute(
+        "INSERT INTO events (run_id, event_type, payload, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![run_id, event_type, payload, created_at],
+    )?;
+    Ok(())
+}
+
+fn map_task_failure_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskFailureState> {
+    Ok(TaskFailureState {
+        task_id: row.get(0)?,
+        failure_class: row.get(1)?,
+        fingerprint: row.get(2)?,
+        streak: row.get(3)?,
+        tripped: row.get::<_, i64>(4)? != 0,
+        reason: row.get(5)?,
+        last_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn normalize_task_edit_files(files: &[String]) -> Result<Vec<String>> {
+    let mut normalized: Vec<String> = Vec::new();
+    for raw in files {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(StoreError::Invalid(
+                "task scope entries must not be empty".into(),
+            ));
+        }
+        let mut value = raw.replace('\\', "/");
+        while value.contains("//") {
+            value = value.replace("//", "/");
+        }
+        let value = value.trim_end_matches('/').to_owned();
+        if value.is_empty() {
+            return Err(StoreError::Invalid(
+                "task scope entries must not be empty".into(),
+            ));
+        }
+        if value.chars().count() > MAX_TASK_FILE_CHARS {
+            return Err(StoreError::Invalid(format!(
+                "task scope entries must be {MAX_TASK_FILE_CHARS} characters or fewer"
+            )));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(StoreError::Invalid(
+                "task scope entries must not contain control characters".into(),
+            ));
+        }
+        if value.starts_with('/') {
+            return Err(StoreError::Invalid(format!(
+                "task scope {value:?} must be relative"
+            )));
+        }
+        let bytes = value.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err(StoreError::Invalid(format!(
+                "task scope {value:?} must be relative"
+            )));
+        }
+        if value
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+        {
+            return Err(StoreError::Invalid(format!(
+                "task scope {value:?} must not contain . or .. segments"
+            )));
+        }
+        validate_task_glob(&value)?;
+        if value == ".git"
+            || value.starts_with(".git/")
+            || value == ".kongchi"
+            || value.starts_with(".kongchi/")
+            || value == ".env"
+            || value.starts_with(".env.")
+            || value.starts_with(".env*")
+        {
+            return Err(StoreError::Invalid(format!(
+                "task scope {value:?} is always denied"
+            )));
+        }
+        if !normalized.contains(&value) {
+            normalized.push(value);
+        }
+    }
+    if normalized.len() > MAX_TASK_FILES {
+        return Err(StoreError::Invalid(format!(
+            "task scope may list at most {MAX_TASK_FILES} paths"
+        )));
+    }
+    if serde_json::to_string(&normalized)?.len() > MAX_TASK_FILES_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "task scope must be {MAX_TASK_FILES_BYTES} bytes or smaller"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn validate_task_glob(value: &str) -> Result<()> {
+    let mut class_depth = 0i32;
+    for ch in value.chars() {
+        match ch {
+            '[' => {
+                if class_depth > 0 {
+                    return Err(StoreError::Invalid(
+                        "task scope glob has a nested character class".into(),
+                    ));
+                }
+                class_depth += 1;
+            }
+            ']' => {
+                if class_depth == 0 {
+                    return Err(StoreError::Invalid(
+                        "task scope glob has an unmatched ]".into(),
+                    ));
+                }
+                class_depth -= 1;
+            }
+            '{' | '}' => {
+                return Err(StoreError::Invalid(
+                    "task scope glob does not support brace expansion; use * or ?".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if class_depth != 0 {
+        return Err(StoreError::Invalid(
+            "task scope glob has an unclosed [ character class".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn normalize_task_files(files: &[String]) -> Result<Vec<String>> {
     let mut normalized = Vec::new();
     for raw in files {
@@ -2829,6 +3579,202 @@ fn task_files_overlap(left: &str, right: &str) -> bool {
         || right.starts_with(&format!("{left}/"))
 }
 
+fn usage_events_query(
+    conn: &Connection,
+    run_id: Option<&str>,
+    since: Option<&str>,
+    repo: Option<&str>,
+    limit: i64,
+) -> Result<Vec<UsageEvent>> {
+    let mut statement = conn.prepare(
+        "SELECT e.id, e.at, e.run_id, e.task_id, e.kind, e.event_json, e.created_at
+         FROM usage_events e
+         LEFT JOIN runs r ON r.id = e.run_id
+         WHERE (?1 IS NULL OR e.run_id = ?1)
+           AND (?2 IS NULL OR e.at >= ?2)
+           AND (?3 IS NULL OR r.repo = ?3)
+         ORDER BY e.id ASC
+         LIMIT ?4",
+    )?;
+    let rows = statement.query_map(params![run_id, since, repo, limit], map_usage_event)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(StoreError::from)
+}
+
+fn aggregate_usage<'a, I>(events: I) -> UsageTotals
+where
+    I: IntoIterator<Item = &'a UsageEvent>,
+{
+    let mut totals = UsageTotals::default();
+    let mut abandoned: std::collections::HashSet<(Option<String>, Option<String>)> =
+        std::collections::HashSet::new();
+    for event in events {
+        totals.events += 1;
+        match event.kind.as_str() {
+            telemetry_kinds::PROMPT_SIZE => {
+                totals.prompt_bytes += usage_i64(event, "bytes");
+                totals.prompt_tokens_estimated += usage_i64(event, "estimated_tokens");
+            }
+            telemetry_kinds::TASK_TITLE_LENGTH => {
+                totals.task_title_events += 1;
+                totals.task_title_max_length =
+                    totals.task_title_max_length.max(usage_i64(event, "length"));
+            }
+            telemetry_kinds::NOTES_USAGE => {
+                totals.notes_injected += usage_i64(event, "notes");
+                totals.notes_bytes += usage_i64(event, "bytes");
+                totals.plan_notes += usage_i64(event, "plan_notes");
+                totals.spec_notes += usage_i64(event, "spec_notes");
+                totals.handoff_notes += usage_i64(event, "handoff_notes");
+            }
+            telemetry_kinds::SCOPE_WAIT => {
+                let waited = usage_i64(event, "waited_ms");
+                totals.scope_wait_ms += waited;
+                totals.scope_wait_max_ms = totals.scope_wait_max_ms.max(waited);
+            }
+            telemetry_kinds::ABANDONED_SPEND => {
+                let key = (event.run_id.clone(), event.task_id.clone());
+                if abandoned.insert(key) {
+                    totals.abandoned_micros_usd += usage_i64(event, "micros_usd");
+                }
+            }
+            telemetry_kinds::REVIEW_CHURN => {
+                // The first review of a changeset has no previous verdict;
+                // it is not a verdict change (matches `review_churn`).
+                let previous =
+                    usage_str(event, "previous_verdict").filter(|value| !value.is_empty());
+                let verdict = usage_str(event, "verdict").unwrap_or("");
+                if previous.is_some_and(|previous| previous != verdict) {
+                    totals.review_verdict_changes += 1;
+                }
+                if verdict == "request_changes" {
+                    totals.review_changes_requested += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    totals
+}
+
+fn group_usage_runs(events: &[UsageEvent], limit: usize) -> Vec<UsageRunSummary> {
+    let mut groups: std::collections::BTreeMap<String, Vec<&UsageEvent>> =
+        std::collections::BTreeMap::new();
+    for event in events {
+        if let Some(run_id) = &event.run_id {
+            groups.entry(run_id.clone()).or_default().push(event);
+        }
+    }
+    let mut runs: Vec<(i64, UsageRunSummary)> = groups
+        .into_iter()
+        .map(|(run_id, group)| {
+            let last_id = group.last().map(|event| event.id).unwrap_or(0);
+            (
+                last_id,
+                UsageRunSummary {
+                    run_id,
+                    usage: aggregate_usage(group),
+                },
+            )
+        })
+        .collect();
+    runs.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.run_id.cmp(&right.1.run_id))
+    });
+    runs.into_iter().take(limit).map(|(_, run)| run).collect()
+}
+
+fn usage_field<'a>(event: &'a UsageEvent, key: &str) -> Option<&'a serde_json::Value> {
+    let value = &event.event;
+    value
+        .get(key)
+        .or_else(|| value.get("fields").and_then(|fields| fields.get(key)))
+        .or_else(|| value.get("kind").and_then(|kind| kind.get(key)))
+        .or_else(|| {
+            let kind = value.get("kind")?.as_object()?;
+            if kind.len() == 1 {
+                kind.values().next()?.get(key)
+            } else {
+                None
+            }
+        })
+}
+
+fn usage_i64(event: &UsageEvent, key: &str) -> i64 {
+    usage_field(event, key)
+        .map(|value| {
+            value
+                .as_i64()
+                .or_else(|| {
+                    value
+                        .as_u64()
+                        .map(|value| value.min(i64::MAX as u64) as i64)
+                })
+                .or_else(|| value.as_f64().map(|value| value.round() as i64))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+fn usage_str<'a>(event: &'a UsageEvent, key: &str) -> Option<&'a str> {
+    usage_field(event, key).and_then(serde_json::Value::as_str)
+}
+
+fn optional_event_string(
+    object: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<String>> {
+    match object.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => {
+            let value = value.trim();
+            if value.is_empty() {
+                Err(StoreError::Invalid(format!(
+                    "usage event {name} must not be empty"
+                )))
+            } else {
+                Ok(Some(value.to_owned()))
+            }
+        }
+        Some(_) => Err(StoreError::Invalid(format!(
+            "usage event {name} must be a string"
+        ))),
+    }
+}
+
+fn telemetry_kind(event: &serde_json::Value) -> Option<&str> {
+    match event.get("kind") {
+        Some(serde_json::Value::String(value)) => Some(value.as_str()),
+        Some(serde_json::Value::Object(object)) => object
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                if object.len() == 1 {
+                    object.keys().next().map(String::as_str)
+                } else {
+                    None
+                }
+            }),
+        _ => None,
+    }
+}
+
+fn map_usage_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageEvent> {
+    let event_json: String = row.get(5)?;
+    Ok(UsageEvent {
+        id: row.get(0)?,
+        at: row.get(1)?,
+        run_id: row.get(2)?,
+        task_id: row.get(3)?,
+        kind: row.get(4)?,
+        event: serde_json::from_str(&event_json).unwrap_or(serde_json::Value::Null),
+        created_at: row.get(6)?,
+    })
+}
+
 fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
         id: row.get(0)?,
@@ -2848,6 +3794,7 @@ fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{failure_classes, telemetry_kinds};
 
     #[test]
     fn task_file_scopes_validate_and_serialize_overlaps() {
@@ -3283,6 +4230,76 @@ mod tests {
     }
 
     #[test]
+    fn reopening_database_is_idempotent_and_preserves_data() {
+        let dir = std::env::temp_dir().join(format!("kongchi-store-migrate-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+
+        let (run_id, task_id) = {
+            let store = Store::open(&path).unwrap();
+            let run = store.create_run(NewRun::new("migrate", "/repo")).unwrap();
+            let task = store
+                .create_task_with_files(
+                    NewTask {
+                        run_id: run.id.clone(),
+                        title: "persisted".into(),
+                        role: "implementer".into(),
+                        risk: "medium".into(),
+                        priority: 50,
+                        budget_usd: 0.25,
+                    },
+                    &["src/lib.rs".to_owned()],
+                )
+                .unwrap();
+            store
+                .record_usage_event(NewUsageEvent {
+                    event: serde_json::json!({
+                        "run_id": run.id.as_str(),
+                        "task_id": task.id.as_str(),
+                        "kind": telemetry_kinds::PROMPT_SIZE,
+                        "bytes": 42,
+                        "estimated_tokens": 4
+                    }),
+                })
+                .unwrap();
+            (run.id, task.id)
+        };
+
+        // Reopening runs `initialize` again: CREATE TABLE IF NOT EXISTS plus
+        // additive column checks must neither fail nor drop existing rows.
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.get_run(&run_id).unwrap().unwrap().goal, "migrate");
+            let task = store.get_task(&task_id).unwrap().unwrap();
+            assert_eq!(task.title, "persisted");
+            assert_eq!(store.task_files(&task_id).unwrap(), vec!["src/lib.rs"]);
+            assert_eq!(store.retained_usage_event_count().unwrap(), 1);
+            let totals = store.usage_totals(None, None).unwrap();
+            assert_eq!(totals.prompt_bytes, 42);
+            assert_eq!(totals.prompt_tokens_estimated, 4);
+        }
+
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.retained_usage_event_count().unwrap(), 1);
+            store
+                .record_usage_event(NewUsageEvent {
+                    event: serde_json::json!({
+                        "run_id": run_id.as_str(),
+                        "task_id": task_id.as_str(),
+                        "kind": telemetry_kinds::SCOPE_WAIT,
+                        "waited_ms": 7
+                    }),
+                })
+                .unwrap();
+            let totals = store.usage_totals(None, None).unwrap();
+            assert_eq!(totals.scope_wait_ms, 7);
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn note_paths_are_normalized_and_validated() {
         assert_eq!(
             normalize_note_path(" Build/Test Commands ").unwrap(),
@@ -3445,5 +4462,763 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    #[test]
+    fn task_edits_validate_normalize_and_leave_rows_unchanged_on_error() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("edit task", "/repo")).unwrap();
+        let task = store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "before".into(),
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.25,
+                },
+                &["src/a.js".to_owned()],
+            )
+            .unwrap();
+
+        let outcome = store
+            .edit_task(
+                &task.id,
+                Some("/repo"),
+                "operator",
+                TaskEdit {
+                    title: Some("  after  ".into()),
+                    budget_usd: Some(0.5),
+                    priority: Some(10),
+                    files: Some(vec![
+                        "src\\b.js".to_owned(),
+                        "src/b.js".to_owned(),
+                        "docs/".to_owned(),
+                    ]),
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.task.title, "after");
+        assert_eq!(outcome.task.budget_usd, 0.5);
+        assert_eq!(outcome.task.priority, 10);
+        assert_eq!(outcome.files, vec!["src/b.js", "docs"]);
+        assert_eq!(
+            outcome.changed,
+            vec!["title", "budget_usd", "priority", "files"]
+        );
+        assert_eq!(
+            store.task_files(&task.id).unwrap(),
+            vec!["src/b.js", "docs"]
+        );
+
+        let before = store.get_task(&task.id).unwrap().unwrap();
+        let invalid = [
+            TaskEdit {
+                title: Some("   ".into()),
+                ..Default::default()
+            },
+            TaskEdit {
+                title: Some("x".repeat(201)),
+                ..Default::default()
+            },
+            TaskEdit {
+                budget_usd: Some(-1.0),
+                ..Default::default()
+            },
+            TaskEdit {
+                budget_usd: Some(f64::NAN),
+                ..Default::default()
+            },
+            TaskEdit {
+                budget_usd: Some(1001.0),
+                ..Default::default()
+            },
+            TaskEdit {
+                priority: Some(101),
+                ..Default::default()
+            },
+            TaskEdit {
+                files: Some(vec![String::new()]),
+                ..Default::default()
+            },
+            TaskEdit {
+                files: Some(vec!["/etc/passwd".into()]),
+                ..Default::default()
+            },
+            TaskEdit {
+                files: Some(vec!["C:\\temp\\x".into()]),
+                ..Default::default()
+            },
+            TaskEdit {
+                files: Some(vec!["src/../x".into()]),
+                ..Default::default()
+            },
+            TaskEdit {
+                files: Some(vec!["src/[a".into()]),
+                ..Default::default()
+            },
+            TaskEdit {
+                files: Some(vec![".git/config".into()]),
+                ..Default::default()
+            },
+            TaskEdit {
+                files: Some((0..65).map(|index| format!("src/{index}.rs")).collect()),
+                ..Default::default()
+            },
+            TaskEdit::default(),
+        ];
+        for edit in invalid {
+            assert!(store
+                .edit_task(&task.id, Some("/repo"), "operator", edit)
+                .is_err());
+        }
+        let after = store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(after.title, before.title);
+        assert_eq!(after.budget_usd, before.budget_usd);
+        assert_eq!(after.priority, before.priority);
+        assert_eq!(
+            store.task_files(&task.id).unwrap(),
+            vec!["src/b.js", "docs"]
+        );
+
+        assert!(matches!(
+            store.edit_task(
+                &task.id,
+                Some("/other"),
+                "operator",
+                TaskEdit {
+                    priority: Some(20),
+                    ..Default::default()
+                },
+            ),
+            Err(StoreError::NotFound(_))
+        ));
+
+        let cleared = store
+            .edit_task(
+                &task.id,
+                None,
+                "operator",
+                TaskEdit {
+                    files: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(cleared.files.is_empty());
+        assert!(store.task_files(&task.id).unwrap().is_empty());
+
+        let noop = store
+            .edit_task(
+                &task.id,
+                None,
+                "operator",
+                TaskEdit {
+                    title: Some("after".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(noop.changed.is_empty());
+
+        store.update_task_state(&task.id, "merged").unwrap();
+        assert!(matches!(
+            store.edit_task(
+                &task.id,
+                None,
+                "operator",
+                TaskEdit {
+                    priority: Some(20),
+                    ..Default::default()
+                },
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+
+        assert!(serde_json::from_str::<TaskEdit>(r#"{"title":"x","unknown":1}"#).is_err());
+        let alias: TaskEdit = serde_json::from_str(r#"{"scope":["src/a.js"]}"#).unwrap();
+        assert_eq!(alias.files.unwrap(), vec!["src/a.js"]);
+        assert!(serde_json::from_str::<TaskEdit>(r#"{"files":["a"],"scope":["b"]}"#).is_err());
+    }
+
+    #[test]
+    fn partial_task_edits_preserve_untouched_fields_and_reject_read_only_scopes() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("partial edit", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "keep".into(),
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.25,
+                },
+                &["src/a.rs".to_owned()],
+            )
+            .unwrap();
+
+        store
+            .edit_task(
+                &task.id,
+                Some("/repo"),
+                "operator",
+                TaskEdit {
+                    title: Some("renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let after_title = store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(after_title.title, "renamed");
+        assert_eq!(after_title.budget_usd, 0.25);
+        assert_eq!(after_title.priority, 50);
+        assert_eq!(store.task_files(&task.id).unwrap(), vec!["src/a.rs"]);
+
+        store
+            .edit_task(
+                &task.id,
+                Some("/repo"),
+                "operator",
+                TaskEdit {
+                    priority: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let after_priority = store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(after_priority.title, "renamed");
+        assert_eq!(after_priority.budget_usd, 0.25);
+        assert_eq!(after_priority.priority, 5);
+        assert_eq!(store.task_files(&task.id).unwrap(), vec!["src/a.rs"]);
+
+        store
+            .edit_task(
+                &task.id,
+                Some("/repo"),
+                "operator",
+                TaskEdit {
+                    budget_usd: Some(0.75),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let after_budget = store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(after_budget.title, "renamed");
+        assert_eq!(after_budget.budget_usd, 0.75);
+        assert_eq!(after_budget.priority, 5);
+        assert_eq!(store.task_files(&task.id).unwrap(), vec!["src/a.rs"]);
+
+        store
+            .edit_task(
+                &task.id,
+                Some("/repo"),
+                "operator",
+                TaskEdit {
+                    files: Some(vec!["src/b.rs".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let after_files = store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(after_files.title, "renamed");
+        assert_eq!(after_files.budget_usd, 0.75);
+        assert_eq!(after_files.priority, 5);
+        assert_eq!(store.task_files(&task.id).unwrap(), vec!["src/b.rs"]);
+
+        let reviewer = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "review".into(),
+                role: "reviewer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        assert!(matches!(
+            store.edit_task(
+                &reviewer.id,
+                None,
+                "operator",
+                TaskEdit {
+                    files: Some(vec!["src/reviewer.rs".into()]),
+                    ..Default::default()
+                },
+            ),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(store.task_files(&reviewer.id).unwrap().is_empty());
+        let cleared = store
+            .edit_task(
+                &reviewer.id,
+                None,
+                "operator",
+                TaskEdit {
+                    files: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(cleared.changed.is_empty());
+        assert!(store.task_files(&reviewer.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn usage_events_aggregate_and_prune_to_the_retention_cap() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("usage", "/repo")).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "usage task".into(),
+                role: "implementer".into(),
+                risk: "medium".into(),
+                priority: 50,
+                budget_usd: 0.25,
+            })
+            .unwrap();
+        let record = |event: serde_json::Value| {
+            store.record_usage_event(NewUsageEvent { event }).unwrap();
+        };
+        record(serde_json::json!({
+            "run_id": run.id.as_str(),
+            "task_id": task.id.as_str(),
+            "kind": telemetry_kinds::PROMPT_SIZE,
+            "bytes": 100,
+            "estimated_tokens": 10
+        }));
+        record(serde_json::json!({
+            "run_id": run.id.as_str(),
+            "task_id": task.id.as_str(),
+            "kind": telemetry_kinds::PROMPT_SIZE,
+            "bytes": 200,
+            "estimated_tokens": 20
+        }));
+        record(serde_json::json!({
+            "run_id": run.id.as_str(),
+            "task_id": task.id.as_str(),
+            "kind": telemetry_kinds::NOTES_USAGE,
+            "notes": 2,
+            "bytes": 500,
+            "plan_notes": 1,
+            "spec_notes": 1,
+            "handoff_notes": 0
+        }));
+        record(serde_json::json!({
+            "run_id": run.id.as_str(),
+            "task_id": task.id.as_str(),
+            "kind": telemetry_kinds::SCOPE_WAIT,
+            "waited_ms": 40
+        }));
+        record(serde_json::json!({
+            "run_id": run.id.as_str(),
+            "task_id": task.id.as_str(),
+            "kind": telemetry_kinds::SCOPE_WAIT,
+            "waited_ms": 60
+        }));
+        record(serde_json::json!({
+            "run_id": run.id.as_str(),
+            "task_id": task.id.as_str(),
+            "kind": telemetry_kinds::ABANDONED_SPEND,
+            "micros_usd": 400_000,
+            "terminal_state": "cancelled"
+        }));
+        record(serde_json::json!({
+            "run_id": run.id.as_str(),
+            "task_id": task.id.as_str(),
+            "kind": telemetry_kinds::ABANDONED_SPEND,
+            "micros_usd": 400_000,
+            "terminal_state": "cancelled"
+        }));
+        record(serde_json::json!({
+            "run_id": run.id.as_str(),
+            "task_id": task.id.as_str(),
+            "kind": telemetry_kinds::REVIEW_CHURN,
+            "changeset_id": "chg_1",
+            "previous_verdict": "approve",
+            "verdict": "request_changes"
+        }));
+        record(serde_json::json!({
+            "run_id": run.id.as_str(),
+            "task_id": task.id.as_str(),
+            "kind": telemetry_kinds::REVIEW_CHURN,
+            "changeset_id": "chg_1",
+            "previous_verdict": "request_changes",
+            "verdict": "request_changes"
+        }));
+        record(serde_json::json!({
+            "run_id": run.id.as_str(),
+            "task_id": task.id.as_str(),
+            "kind": telemetry_kinds::REVIEW_CHURN,
+            "changeset_id": "chg_1",
+            "previous_verdict": "request_changes",
+            "verdict": "approve"
+        }));
+
+        let report = store.usage_report(None, Some("/repo"), 10).unwrap();
+        assert_eq!(report.retained_events, 10);
+        assert_eq!(report.totals.events, 10);
+        assert_eq!(report.totals.prompt_bytes, 300);
+        assert_eq!(report.totals.prompt_tokens_estimated, 30);
+        assert_eq!(report.totals.notes_injected, 2);
+        assert_eq!(report.totals.notes_bytes, 500);
+        assert_eq!(report.totals.plan_notes, 1);
+        assert_eq!(report.totals.spec_notes, 1);
+        assert_eq!(report.totals.handoff_notes, 0);
+        assert_eq!(report.totals.scope_wait_ms, 100);
+        assert_eq!(report.totals.scope_wait_max_ms, 60);
+        assert_eq!(report.totals.abandoned_micros_usd, 400_000);
+        assert_eq!(report.totals.review_verdict_changes, 2);
+        assert_eq!(report.totals.review_changes_requested, 2);
+        assert_eq!(report.runs.len(), 1);
+        assert_eq!(report.runs[0].run_id, run.id);
+        assert_eq!(report.runs[0].usage.events, 10);
+
+        let events = store.list_usage_events(Some(run.id.as_str()), 5).unwrap();
+        assert_eq!(events.len(), 5);
+        assert!(events.iter().all(|event| !event.at.is_empty()));
+
+        assert!(store
+            .record_usage_event(NewUsageEvent {
+                event: serde_json::json!({ "kind": telemetry_kinds::PROMPT_SIZE })
+            })
+            .is_ok());
+        assert!(store
+            .record_usage_event(NewUsageEvent {
+                event: serde_json::json!({ "kind": "unknown_kind" })
+            })
+            .is_err());
+        assert!(store
+            .record_usage_event(NewUsageEvent {
+                event: serde_json::json!({
+                    "run_id": 1,
+                    "kind": telemetry_kinds::PROMPT_SIZE
+                })
+            })
+            .is_err());
+        assert!(store
+            .record_usage_event(NewUsageEvent {
+                event: serde_json::json!({
+                    "run_id": "run_missing",
+                    "kind": telemetry_kinds::PROMPT_SIZE
+                })
+            })
+            .is_err());
+        assert!(store
+            .record_usage_event(NewUsageEvent {
+                event: serde_json::json!({
+                    "task_id": "tsk_missing",
+                    "kind": telemetry_kinds::PROMPT_SIZE
+                })
+            })
+            .is_err());
+        assert!(store
+            .record_usage_event(NewUsageEvent {
+                event: serde_json::json!("not an object")
+            })
+            .is_err());
+
+        for waited in 0..(USAGE_EVENT_RETENTION + 2) {
+            store
+                .record_usage_event(NewUsageEvent {
+                    event: serde_json::json!({
+                        "run_id": run.id.as_str(),
+                        "task_id": task.id.as_str(),
+                        "kind": telemetry_kinds::SCOPE_WAIT,
+                        "waited_ms": waited
+                    }),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store.retained_usage_event_count().unwrap(),
+            USAGE_EVENT_RETENTION
+        );
+        let events = store.list_usage_events(Some(run.id.as_str()), 5).unwrap();
+        assert_eq!(events.len(), 5);
+        assert!(events
+            .iter()
+            .all(|event| event.kind.as_str() == telemetry_kinds::SCOPE_WAIT));
+    }
+
+    #[test]
+    fn first_review_without_previous_verdict_is_not_a_verdict_change() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("first review", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "reviewed".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let record = |previous: Option<&str>, verdict: &str| {
+            let mut event = serde_json::json!({
+                "run_id": run.id.as_str(),
+                "task_id": task.id.as_str(),
+                "kind": telemetry_kinds::REVIEW_CHURN,
+                "changeset_id": "chg_first",
+                "verdict": verdict
+            });
+            if let Some(previous) = previous {
+                event["previous_verdict"] = serde_json::Value::String(previous.into());
+            }
+            store.record_usage_event(NewUsageEvent { event }).unwrap();
+        };
+        record(None, "approve");
+        record(Some(""), "request_changes");
+        record(Some("approve"), "approve");
+        record(Some("approve"), "request_changes");
+
+        let totals = store.usage_totals(None, Some("/repo")).unwrap();
+        assert_eq!(totals.events, 4);
+        // Only the last event changes an existing verdict; a missing or empty
+        // previous verdict is the first review and is not a change.
+        assert_eq!(totals.review_verdict_changes, 1);
+        assert_eq!(totals.review_changes_requested, 2);
+    }
+
+    #[test]
+    fn abandoned_spend_and_review_churn_are_computed_once() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("churn", "/repo")).unwrap();
+        let cancelled = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "cancelled".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store.add_task_spend(&cancelled.id, 0.4).unwrap();
+        let blocked = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "blocked".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store.add_task_spend(&blocked.id, 0.2).unwrap();
+        let done = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "done".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store.add_task_spend(&done.id, 0.9).unwrap();
+        assert_eq!(store.abandoned_spend_usd(Some("/repo")).unwrap(), 0.0);
+        store.cancel_task(&cancelled.id).unwrap();
+        store.update_task_state(&blocked.id, "blocked").unwrap();
+        assert!((store.abandoned_spend_usd(Some("/repo")).unwrap() - 0.6).abs() < 1e-9);
+        assert_eq!(store.abandoned_spend_usd(Some("/other")).unwrap(), 0.0);
+
+        let other_run = store
+            .create_run(NewRun::new("other repo", "/other"))
+            .unwrap();
+        let other_task = store
+            .create_task(NewTask {
+                run_id: other_run.id.clone(),
+                title: "other cancelled".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store.add_task_spend(&other_task.id, 2.0).unwrap();
+        store.cancel_task(&other_task.id).unwrap();
+        assert!((store.abandoned_spend_usd(None).unwrap() - 2.6).abs() < 1e-9);
+
+        let reviewed = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "reviewed".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .create_changeset(
+                &reviewed.id,
+                "base",
+                "head",
+                "summary",
+                "diff",
+                &["src/a.js".to_owned()],
+            )
+            .unwrap();
+        for verdict in ["approve", "request_changes", "request_changes", "approve"] {
+            store
+                .create_review(NewReview {
+                    task_id: reviewed.id.clone(),
+                    head_sha: "head".into(),
+                    reviewer: "reviewer".into(),
+                    verdict: verdict.into(),
+                    confidence: 0.9,
+                    notes: None,
+                    findings: Vec::new(),
+                })
+                .unwrap();
+        }
+        let churn = store.review_churn(Some("/repo")).unwrap();
+        assert_eq!(churn.verdict_changes, 2);
+        assert_eq!(churn.changes_requested_rounds, 2);
+    }
+
+    #[test]
+    fn circuit_breaker_trips_only_on_repeated_identical_failures() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("breaker", "/repo")).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "breaker task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let state = store
+            .record_task_failure(
+                &task.id,
+                failure_classes::NO_OP_SUBMIT,
+                "hash-a",
+                CIRCUIT_BREAKER_DEFAULT_THRESHOLD,
+            )
+            .unwrap();
+        assert_eq!(state.streak, 1);
+        assert!(!state.tripped);
+        let state = store
+            .record_task_failure(
+                &task.id,
+                failure_classes::NO_OP_SUBMIT,
+                "hash-a",
+                CIRCUIT_BREAKER_DEFAULT_THRESHOLD,
+            )
+            .unwrap();
+        assert_eq!(state.streak, 2);
+        assert!(!store.circuit_breaker_open(&task.id).unwrap());
+        let state = store
+            .record_task_failure(
+                &task.id,
+                failure_classes::NO_OP_SUBMIT,
+                "hash-a",
+                CIRCUIT_BREAKER_DEFAULT_THRESHOLD,
+            )
+            .unwrap();
+        assert_eq!(state.streak, 3);
+        assert!(state.tripped);
+        assert_eq!(state.reason.as_deref(), Some(CIRCUIT_BREAKER_REASON));
+        assert!(store.circuit_breaker_open(&task.id).unwrap());
+
+        let other = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "distinct task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .record_task_failure(
+                &other.id,
+                failure_classes::NO_OP_SUBMIT,
+                "hash-a",
+                CIRCUIT_BREAKER_DEFAULT_THRESHOLD,
+            )
+            .unwrap();
+        store
+            .record_task_failure(
+                &other.id,
+                failure_classes::NO_OP_SUBMIT,
+                "hash-a",
+                CIRCUIT_BREAKER_DEFAULT_THRESHOLD,
+            )
+            .unwrap();
+        let distinct = store
+            .record_task_failure(
+                &other.id,
+                failure_classes::EMPTY_WORKTREE,
+                "hash-b",
+                CIRCUIT_BREAKER_DEFAULT_THRESHOLD,
+            )
+            .unwrap();
+        assert_eq!(distinct.streak, 1);
+        assert!(!distinct.tripped);
+
+        assert!(matches!(
+            store.record_task_failure(
+                "tsk_missing",
+                failure_classes::NO_OP_SUBMIT,
+                "hash-a",
+                CIRCUIT_BREAKER_DEFAULT_THRESHOLD,
+            ),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(store.reset_task_failure_state(&task.id).unwrap());
+        assert!(!store.circuit_breaker_open(&task.id).unwrap());
+        assert!(store.task_failure_state(&task.id).unwrap().is_none());
+        assert!(!store.reset_task_failure_state(&task.id).unwrap());
+    }
+
+    #[test]
+    fn cancel_is_idempotent_and_session_cleanup_is_explicit() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("cancel", "/repo")).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "cancel me".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .create_worktree_record(&task.id, "/tmp/wt", "branch", None)
+            .unwrap();
+        store
+            .create_agent_session(&task.id, "implementer", "session-1", None)
+            .unwrap();
+
+        let cancelled = store.cancel_task(&task.id).unwrap().unwrap();
+        assert_eq!(cancelled.state, "cancelled");
+        assert!(store.cancel_task(&task.id).unwrap().is_none());
+
+        // The daemon stops the external process first, then calls these two
+        // idempotent store helpers to remove the record and close the session.
+        store.finish_task_agents(&task.id, "cancelled").unwrap();
+        store.remove_worktree_record(&task.id).unwrap();
+        assert!(store.get_worktree(&task.id).unwrap().is_none());
+        assert!(store
+            .list_agents(&task.id)
+            .unwrap()
+            .iter()
+            .all(|session| session.state == "cancelled"));
     }
 }

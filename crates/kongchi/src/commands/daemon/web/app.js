@@ -1,4 +1,4 @@
-const TABS = ["overview", "runs", "notes", "inbox", "agents", "usage", "operator", "settings"];
+const TABS = ["overview", "runs", "notes", "inbox", "agents", "diagnostics", "usage", "operator", "settings"];
 const SETTINGS_TABS = [
   ["general", "General"],
   ["models", "Models"],
@@ -76,6 +76,8 @@ async function api(path, options = {}) {
     const error = new Error(`${response.status}: ${message}`);
     error.status = response.status;
     error.code = data?.error?.code || null;
+    error.payload = data;
+    error.field = data?.error?.field || null;
     throw error;
   }
   return data;
@@ -244,6 +246,7 @@ async function refresh({ silent = false } = {}) {
     else if (tab === "notes") await renderNotes(seq);
     else if (tab === "inbox") await renderInbox(seq);
     else if (tab === "agents") await renderAgents(seq);
+    else if (tab === "diagnostics") await renderDiagnostics(seq);
     else if (tab === "usage") await renderUsage(seq);
     else if (tab === "operator") await renderOperator(seq);
     else if (tab === "settings" && !$("modal").open) await renderSettings(seq);
@@ -1480,6 +1483,8 @@ function taskCard(item) {
   const canApprove = !mergeConflict && Boolean(changeset) && verified && !approved && !reviewerActive && !["merged", "cancelled"].includes(task.state);
   const canMerge = !mergeConflict && Boolean(changeset) && (approved || task.state === "approved") && task.state !== "merged";
   const canCancel = !["merged", "cancelled"].includes(task.state);
+  const canEdit = !["merged", "cancelled"].includes(task.state)
+    && !TASK_READONLY_ROLES.has(String(task.role || "").toLowerCase());
   const busy = state.actionBusy;
 
   const status = mergeConflict
@@ -1581,6 +1586,7 @@ function taskCard(item) {
       h("div", { class: "actions" },
         primary,
         button("Details", () => openTaskDetails(task.id), "btn small ghost"),
+        canEdit ? button("Edit", () => openTaskEditor(task.id), "btn small ghost", busy) : null,
         canRetryReview ? button("Retry review", (event) => taskAction(task.id, "retry-review", null, event.currentTarget), "btn small", busy) : null,
         manualOverride,
         canCancel ? button("Cancel", (event) => taskAction(task.id, "cancel", null, event.currentTarget), "btn small danger", busy) : null,
@@ -2105,6 +2111,875 @@ async function renderUsage(seq) {
       "No broker traffic recorded.",
     ), null, "Recent requests recorded by the broker"),
   );
+}
+
+/* -------------------------------------------------------------- diagnostics */
+
+const DIAG_BROKER_LIMITS = [25, 50, 100, 200];
+const DIAG_SANDBOX_TIMEOUT_MS = 20000;
+const TASK_TITLE_LIMIT = 200;
+const TASK_FILES_LIMIT = 64;
+const TASK_FILE_CHARS_LIMIT = 256;
+const TASK_FILES_BYTES_LIMIT = 8192;
+const TASK_BUDGET_MAX = 1000;
+const TASK_PRIORITY_MAX = 100;
+const TASK_EDIT_FIELDS = ["title", "budget", "priority", "files"];
+const TASK_READONLY_ROLES = new Set(["architect", "reviewer", "redteam", "red-team"]);
+
+const diag = {
+  doctor: null, doctorError: "",
+  info: null, infoError: "",
+  config: null, configError: "",
+  sandbox: null, sandboxError: "", sandboxBusy: false,
+  broker: null, brokerError: "", brokerLimit: 50, brokerBusy: false, clearBusy: false,
+  loading: false,
+};
+const sessionsUi = { items: null, error: "", busy: false, stopping: new Set() };
+const hostConfigUi = { daemon_url: "", broker_url: "", doc: "", filename: "", error: "", fields: {}, busy: false };
+
+const DIAG_SECRET_KEY = /(token|secret|password|credential|authorization|api[_-]?key)s?$/i;
+const DIAG_ENV_KEY = /_env$|env_var$|_var$/i;
+const DIAG_PLACEHOLDER_VALUE = /^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{env:[A-Za-z_][A-Za-z0-9_]*\}\}|\{env:[A-Za-z_][A-Za-z0-9_]*\}|env:[A-Za-z_][A-Za-z0-9_]*|\$[A-Za-z_][A-Za-z0-9_]*|[A-Z][A-Z0-9_]*)$/;
+const DIAG_PLACEHOLDER_EMBEDDED = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{?env:[A-Za-z_][A-Za-z0-9_]*\}?\}|env:[A-Za-z_][A-Za-z0-9_]*|\$[A-Za-z_][A-Za-z0-9_]*/;
+const DIAG_BODY_KEY = /^(?:prompt|system|system_prompt|messages?|body|content|text|instructions?|notes?|spec|handoff|command|commands?)$/i;
+
+function isPlaceholderValue(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return DIAG_PLACEHOLDER_VALUE.test(trimmed) || DIAG_PLACEHOLDER_EMBEDDED.test(trimmed);
+}
+
+function redactText(text) {
+  return String(text ?? "").replace(/\/\/[^/\s@]*@/g, "//[redacted]@");
+}
+
+function stripUrlUserinfo(value) {
+  return String(value ?? "").replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@]*@/, "$1");
+}
+
+function redactTree(value, depth = 0) {
+  if (depth > 12) return "[truncated]";
+  if (Array.isArray(value)) return value.map((item) => redactTree(item, depth + 1));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (DIAG_SECRET_KEY.test(key) && !DIAG_ENV_KEY.test(key) && !isPlaceholderValue(item)) out[key] = "[redacted]";
+      else out[key] = redactTree(item, depth + 1);
+    }
+    return out;
+  }
+  return typeof value === "string" ? redactText(value) : value;
+}
+
+function redactBodyTree(value, depth = 0) {
+  if (depth > 12) return "[truncated]";
+  if (Array.isArray(value)) return value.map((item) => redactBodyTree(item, depth + 1));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (DIAG_BODY_KEY.test(key) && typeof item !== "boolean" && typeof item !== "number") {
+        out[key] = "[redacted]";
+      } else {
+        out[key] = redactBodyTree(item, depth + 1);
+      }
+    }
+    return out;
+  }
+  return typeof value === "string" ? redactText(value) : value;
+}
+
+function redactedJson(value) {
+  return redactText(JSON.stringify(redactTree(value), null, 2));
+}
+
+function redactHostDocumentText(text) {
+  const raw = String(text ?? "");
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") return JSON.stringify(redactTree(parsed), null, 2);
+  } catch {
+    // Not JSON; fall through to URL-userinfo redaction only.
+  }
+  return redactText(raw);
+}
+
+function diagErrorBlock(message, retry) {
+  return h("div", { class: "empty" },
+    h("p", { text: message || "Request failed." }),
+    retry ? button("Retry", retry, "btn orange") : null,
+  );
+}
+
+function diagRows(entries) {
+  const visible = entries.filter(([, value]) => value !== undefined && value !== null && value !== "");
+  return h("div", { class: "detail-block" },
+    ...visible.map(([label, value]) => h("div", { class: "detail-row" },
+      h("span", { class: "label", text: label }),
+      h("span", { text: typeof value === "object" ? redactedJson(value) : redactText(String(value)) }),
+    )),
+  );
+}
+
+function normalizeSessions(data) {
+  const list = Array.isArray(data?.sessions)
+    ? data.sessions
+    : Array.isArray(data?.items)
+      ? data.items
+      : Array.isArray(data)
+        ? data
+        : [];
+  return list.map((raw) => {
+    const session = raw?.session || raw || {};
+    const task = raw?.task || session.task || null;
+    return {
+      id: session.id || session.session_id || raw?.id || "",
+      role: session.role || raw?.role || "—",
+      state: session.state || raw?.state || "unknown",
+      taskId: session.task_id || task?.id || raw?.task_id || "",
+      taskTitle: task?.title || session.task_title || raw?.task_title || "",
+      repo: raw?.repo || session.repo || "",
+      startedAt: session.started_at || session.created_at || raw?.started_at || "",
+      lastActivity: session.last_activity || raw?.last_activity || session.updated_at || "",
+      pid: session.pid ?? raw?.pid ?? null,
+      raw,
+    };
+  }).filter((item) => item.id);
+}
+
+async function loadDiagnostics(seq) {
+  if (diag.loading) return;
+  diag.loading = true;
+  renderDiagnosticsView();
+  const results = await Promise.allSettled([
+    api("/api/v1/diagnostics/doctor"),
+    api("/api/v1/diagnostics/info"),
+    api("/api/v1/diagnostics/config"),
+    api(`/api/v1/diagnostics/broker/requests?limit=${diag.brokerLimit}`),
+    api(`/api/v1/agent-sessions${repoQuery()}`),
+  ]);
+  diag.loading = false;
+  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "diagnostics")) return;
+  const [doctor, info, config, broker, sessions] = results;
+  if (doctor.status === "fulfilled") { diag.doctor = doctor.value; diag.doctorError = ""; } else diag.doctorError = doctor.reason?.message || String(doctor.reason);
+  if (info.status === "fulfilled") { diag.info = info.value; diag.infoError = ""; } else diag.infoError = info.reason?.message || String(info.reason);
+  if (config.status === "fulfilled") { diag.config = config.value; diag.configError = ""; } else diag.configError = config.reason?.message || String(config.reason);
+  if (broker.status === "fulfilled") { diag.broker = broker.value; diag.brokerError = ""; } else diag.brokerError = broker.reason?.message || String(broker.reason);
+  if (sessions.status === "fulfilled") {
+    sessionsUi.items = normalizeSessions(sessions.value);
+    sessionsUi.error = "";
+  } else {
+    sessionsUi.error = sessions.reason?.message || String(sessions.reason);
+  }
+  renderDiagnosticsView();
+}
+
+async function renderDiagnostics(seq) {
+  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "diagnostics")) return;
+  await loadDiagnostics(seq);
+}
+
+async function loadBrokerHistory() {
+  if (diag.brokerBusy) return;
+  diag.brokerBusy = true;
+  diag.brokerError = "";
+  renderDiagnosticsView();
+  try {
+    diag.broker = await api(`/api/v1/diagnostics/broker/requests?limit=${diag.brokerLimit}`);
+  } catch (error) {
+    diag.brokerError = error.message;
+  } finally {
+    diag.brokerBusy = false;
+    renderDiagnosticsView();
+  }
+}
+
+async function clearBrokerHistory() {
+  if (diag.clearBusy || diag.brokerBusy) return;
+  if (!confirm("Clear the broker request history?\n\nOnly the in-memory metadata ring is cleared; provider credentials are never stored in it.")) return;
+  diag.clearBusy = true;
+  renderDiagnosticsView();
+  try {
+    const result = await api("/api/v1/diagnostics/broker/requests", { method: "DELETE" });
+    const cleared = Number(result?.cleared ?? 0);
+    diag.broker = { ...(diag.broker || {}), requests: [], redacted: true, cleared };
+    toast(`Cleared ${cleared} broker request${cleared === 1 ? "" : "s"}`);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    diag.clearBusy = false;
+    renderDiagnosticsView();
+  }
+}
+
+async function runSandboxProbe() {
+  if (diag.sandboxBusy) return;
+  diag.sandboxBusy = true;
+  diag.sandboxError = "";
+  renderDiagnosticsView();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DIAG_SANDBOX_TIMEOUT_MS);
+  try {
+    diag.sandbox = await api("/api/v1/diagnostics/sandbox", { signal: controller.signal });
+  } catch (error) {
+    diag.sandbox = null;
+    diag.sandboxError = error.name === "AbortError"
+      ? `Sandbox probe timed out after ${DIAG_SANDBOX_TIMEOUT_MS / 1000}s.`
+      : error.message;
+  } finally {
+    clearTimeout(timer);
+    diag.sandboxBusy = false;
+    renderDiagnosticsView();
+  }
+}
+
+async function loadSessions() {
+  if (sessionsUi.busy) return;
+  sessionsUi.busy = true;
+  sessionsUi.error = "";
+  renderDiagnosticsView();
+  try {
+    sessionsUi.items = normalizeSessions(await api(`/api/v1/agent-sessions${repoQuery()}`));
+  } catch (error) {
+    sessionsUi.error = error.message;
+  } finally {
+    sessionsUi.busy = false;
+    renderDiagnosticsView();
+  }
+}
+
+async function inspectSession(session) {
+  const generation = openLoadingModal(`Session ${short(session.id, 18)}`);
+  try {
+    const data = await api(`/api/v1/agent-sessions/${encodeURIComponent(session.id)}${repoQuery()}`);
+    if (generation !== modalGeneration || !$("modal").open) return;
+    $("modal").close();
+    const detail = data?.session || data || {};
+    const task = data?.task || null;
+    openInfoModal(`Session ${short(session.id, 18)}`, [
+      diagRows([
+        ["Session", detail.id || session.id],
+        ["Role", detail.role || session.role],
+        ["State", detail.state || session.state],
+        ["Task", task?.title || detail.task_id || session.taskTitle],
+        ["Task state", task?.state],
+        ["Repository", detail.repo || session.repo],
+        ["Started", fmtTime(detail.started_at || session.startedAt)],
+        ["Last activity", fmtTime(detail.last_activity || session.lastActivity)],
+        ["PID", detail.pid ?? detail.process_id ?? session.pid],
+        ["Host", detail.host || detail.endpoint],
+      ]),
+      h("div", { class: "detail-section" },
+        h("strong", { text: "Raw session (redacted)" }),
+        h("pre", { class: "detail-pre", text: redactedJson(redactBodyTree(data)) }),
+      ),
+    ]);
+  } catch (error) {
+    if (generation === modalGeneration) {
+      $("modal").close();
+      toast(error.message, true);
+    }
+  }
+}
+
+async function stopSession(session) {
+  if (sessionsUi.stopping.has(session.id)) return;
+  if (!confirm(`Stop the ${session.role} session ${session.id}?\n\nKongchi terminates the agent process and leaves the task in a truthful state. Stopping an already stopped session is safe to repeat.`)) return;
+  sessionsUi.stopping.add(session.id);
+  renderDiagnosticsView();
+  try {
+    const result = await api(`/api/v1/agent-sessions/${encodeURIComponent(session.id)}/stop${repoQuery()}`, { method: "POST" });
+    if (result?.already_stopped === true) toast("Session already stopped (already_stopped)");
+    else toast(`Session stopped (${result?.state || "stopped"})`);
+  } catch (error) {
+    if (error?.code === "already_stopped" || /already[_ ]stopped/i.test(String(error?.code || error?.message || ""))) {
+      toast("Session already stopped (already_stopped)");
+    } else {
+      toast(error.message, true);
+    }
+  } finally {
+    sessionsUi.stopping.delete(session.id);
+    renderDiagnosticsView();
+  }
+  await loadSessions();
+}
+
+function hostDocumentText(data) {
+  if (typeof data === "string") return data;
+  if (!data || typeof data !== "object") return String(data ?? "");
+  for (const key of ["document", "config", "content", "text", "host_config", "json"]) {
+    const value = data[key];
+    if (typeof value === "string") return value;
+    if (value && typeof value === "object") return JSON.stringify(value, null, 2);
+  }
+  return JSON.stringify(data, null, 2);
+}
+
+function hostConfigFieldErrors(error) {
+  const err = error?.payload?.error || {};
+  const out = {};
+  const add = (field, message) => {
+    if (typeof field === "string" && message !== undefined && message !== null) out[field] = String(message);
+  };
+  if (err.field || err.message) add(err.field, err.message);
+  if (Array.isArray(err.fields)) err.fields.forEach((item) => add(item.field, item.message || item.error || item));
+  else if (err.fields && typeof err.fields === "object") Object.entries(err.fields).forEach(([field, message]) => add(field, message));
+  if (Array.isArray(err.details)) err.details.forEach((item) => add(item.field, item.message));
+  return out;
+}
+
+async function generateHostConfig() {
+  if (hostConfigUi.busy) return;
+  if (!state.repo) {
+    toast("Select a repository first", true);
+    return;
+  }
+  const daemonInput = ($("host-config-daemon")?.value ?? hostConfigUi.daemon_url).trim();
+  const brokerInput = ($("host-config-broker")?.value ?? hostConfigUi.broker_url).trim();
+  const daemon = stripUrlUserinfo(daemonInput).trim();
+  const broker = stripUrlUserinfo(brokerInput).trim();
+  hostConfigUi.daemon_url = daemon;
+  hostConfigUi.broker_url = broker;
+  const params = new URLSearchParams({ repo: state.repo });
+  if (daemon) params.set("daemon_url", daemon);
+  if (broker) params.set("broker_url", broker);
+  hostConfigUi.busy = true;
+  hostConfigUi.error = "";
+  hostConfigUi.fields = {};
+  renderDiagnosticsView();
+  try {
+    const data = await api(`/api/v1/host-config?${params.toString()}`);
+    const documentText = redactHostDocumentText(hostDocumentText(data));
+    if (!documentText.trim()) throw new Error("Host config response was empty");
+    hostConfigUi.doc = documentText;
+    hostConfigUi.filename = `kongchi-host-${repoName(state.repo)}.json`;
+    toast("Host config generated");
+  } catch (error) {
+    hostConfigUi.error = error.message;
+    hostConfigUi.fields = hostConfigFieldErrors(error);
+  } finally {
+    hostConfigUi.busy = false;
+    renderDiagnosticsView();
+  }
+}
+
+function downloadText(filename, text) {
+  const blob = new Blob([text], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const anchor = h("a", { href: url, download: filename || "kongchi-host.json" });
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function doctorSection() {
+  const refresh = () => loadDiagnostics();
+  if (diag.doctorError) return section("Doctor", diagErrorBlock(diag.doctorError, refresh), button("Retry", refresh, "btn small"));
+  if (!diag.doctor) {
+    return section("Doctor", h("div", { class: "empty", text: diag.loading ? "Checking the daemon…" : "No diagnosis loaded." }), button("Check", refresh, "btn small", diag.loading));
+  }
+  const data = diag.doctor;
+  const checks = Array.isArray(data.checks) ? data.checks : [];
+  const failed = checks.filter((check) => check.status === "fail").length;
+  const warned = checks.filter((check) => check.status === "warn").length;
+  return section("Doctor",
+    h("div", {},
+      h("div", { class: "grid cols-4" },
+        card("Overall", data.ok === false ? "attention needed" : "healthy", `${checks.length} check${checks.length === 1 ? "" : "s"}`, data.ok === false),
+        card("Failures", String(failed), "status = fail", failed > 0),
+        card("Warnings", String(warned), "status = warn"),
+        card("Generated", fmtTime(data.generated_at), "bounded local probes"),
+      ),
+      table(["Check", "Status", "Detail", "Hint"], checks.map((check) => [
+        h("strong", { text: check.name || "—" }),
+        chip(check.status || "unknown"),
+        check.detail || "—",
+        check.hint || "—",
+      ]), "No checks reported."),
+      data.sandbox
+        ? h("details", { class: "setup" },
+          h("summary", { text: "Sandbox summary (redacted)" }),
+          h("pre", { class: "detail-pre", text: redactedJson(data.sandbox) }),
+        )
+        : null,
+    ),
+    button(diag.loading ? "Refreshing…" : "Refresh", refresh, "btn small", diag.loading),
+    `generated ${fmtTime(data.generated_at)}`,
+  );
+}
+
+function infoSection() {
+  const refresh = () => loadDiagnostics();
+  if (diag.infoError) return section("Info", diagErrorBlock(diag.infoError, refresh), button("Retry", refresh, "btn small"));
+  if (!diag.info) return section("Info", h("div", { class: "empty", text: diag.loading ? "Reading runtime info…" : "No runtime info loaded." }));
+  const info = diag.info;
+  const counts = info.counts || {};
+  const scheduler = info.scheduler || {};
+  const opencode = info.opencode || {};
+  const broker = info.broker || {};
+  const paths = info.paths || {};
+  return section("Info",
+    h("div", {},
+      diagRows([
+        ["Name", info.name],
+        ["Version", info.version],
+        ["PID", info.pid],
+        ["Bind", info.bind],
+        ["Generated", fmtTime(info.generated_at)],
+        ["Config path", info.config?.path],
+        ["Config exists", info.config?.exists === undefined ? undefined : String(info.config.exists)],
+        ["Runs", counts.runs],
+        ["Active tasks", counts.active_tasks],
+        ["Active agents", counts.active_agents],
+        ["Scheduler", scheduler.enabled === undefined ? undefined : `${scheduler.enabled ? "enabled" : "disabled"} · max ${scheduler.max_concurrent ?? "—"}`],
+        ["OpenCode", opencode.external === undefined ? undefined : opencode.external ? "external" : "managed"],
+        ["Managed host running", opencode.managed_host_running === undefined ? undefined : String(opencode.managed_host_running)],
+        ["OpenCode min version", opencode.min_version],
+        ["Broker", broker.enabled === undefined ? undefined : `${broker.enabled ? "enabled" : "disabled"} · history cap ${broker.history_limit ?? "—"}`],
+      ]),
+      Object.keys(paths).length
+        ? h("details", { class: "setup" },
+          h("summary", { text: "Paths" }),
+          h("pre", { class: "detail-pre", text: redactedJson(paths) }),
+        )
+        : null,
+    ),
+    button(diag.loading ? "Refreshing…" : "Refresh", refresh, "btn small", diag.loading),
+    "Runtime identity and bounded counts",
+  );
+}
+
+function configSection() {
+  const refresh = () => loadDiagnostics();
+  if (diag.configError) return section("Config", diagErrorBlock(diag.configError, refresh), button("Retry", refresh, "btn small"));
+  if (!diag.config) return section("Config", h("div", { class: "empty", text: diag.loading ? "Reading the effective config…" : "No config loaded." }));
+  const data = diag.config;
+  return section("Config",
+    h("div", {},
+      h("div", { class: "actions", style: "margin-bottom:8px" },
+        h("span", { class: "chip", text: `redacted: ${data.redacted}` }),
+        h("span", { class: "chip", text: `source: ${data.source || "runtime"}` }),
+        h("span", { class: `chip ${data.exists ? "approved" : "blocked"}`, text: data.exists ? "exists" : "missing" }),
+        h("span", { class: "mono dim", text: data.path || "—" }),
+      ),
+      h("pre", { class: "detail-pre", text: redactedJson(data.config ?? {}) }),
+      h("p", { class: "hint", text: "Secret-shaped values are replaced with \"[redacted]\" and URL userinfo is removed before the payload leaves the daemon." }),
+    ),
+    button(diag.loading ? "Refreshing…" : "Refresh", refresh, "btn small", diag.loading),
+    "Effective runtime config",
+  );
+}
+
+function sandboxSection() {
+  let body;
+  if (diag.sandboxBusy) {
+    body = h("div", { class: "empty" },
+      h("p", { text: "Running the bounded sandbox probe…" }),
+      h("p", { class: "dim", text: `The console gives up after ${DIAG_SANDBOX_TIMEOUT_MS / 1000}s; the daemon enforces its own hard limit.` }),
+    );
+  } else if (diag.sandboxError) {
+    body = diagErrorBlock(diag.sandboxError, runSandboxProbe);
+  } else if (!diag.sandbox) {
+    body = h("div", { class: "empty" },
+      h("p", { text: "No probe has run in this session." }),
+      h("p", { class: "dim", text: "Run it explicitly to check the sandbox binary and configured limits." }),
+    );
+  } else {
+    const data = diag.sandbox;
+    const probe = data.probe || {};
+    const checks = Array.isArray(data.checks) ? data.checks : [];
+    const probeLabel = probe.ok === true ? "ok" : probe.ok === false ? "failed" : (probe.status || "—");
+    const flags = [
+      data.allow_degraded ? "allow_degraded" : null,
+      data.require_landlock ? "require_landlock" : null,
+      data.require_user_namespaces ? "require_user_namespaces" : null,
+      data.require_cgroup_v2 ? "require_cgroup_v2" : null,
+    ].filter(Boolean);
+    body = h("div", {},
+      h("div", { class: "grid cols-4" },
+        card("Probe", String(probeLabel), probe.reason ? short(String(probe.reason), 80) : "bounded probe", probe.ok === false),
+        card("Binary", data.binary ? short(String(data.binary), 36) : "—", "sandbox executable"),
+        card("Checks", `${checks.filter((check) => check.status === "ok").length}/${checks.length}`, "passing"),
+        card("Required flags", flags.length ? String(flags.length) : "none", flags.length ? flags.join(", ") : "no strict requirements"),
+      ),
+      checks.length
+        ? table(["Check", "Status", "Detail", "Hint"], checks.map((check) => [
+          h("strong", { text: check.name || "—" }),
+          chip(check.status || "unknown"),
+          check.detail || "—",
+          check.hint || "—",
+        ]))
+        : null,
+      h("details", { class: "setup" },
+        h("summary", { text: "Limits, sizes, and raw probe (redacted)" }),
+        h("pre", { class: "detail-pre", text: redactedJson({ probe: data.probe, limits: data.limits, sizes: data.sizes }) }),
+      ),
+    );
+  }
+  return section("Sandbox probe", body,
+    button(diag.sandboxBusy ? "Probing…" : "Run sandbox probe", runSandboxProbe, "btn orange", diag.sandboxBusy),
+    "Explicit run only · 20s client timeout",
+  );
+}
+
+function brokerHistorySection() {
+  const refresh = loadBrokerHistory;
+  if (diag.brokerError) return section("Broker history", diagErrorBlock(diag.brokerError, refresh), button("Retry", refresh, "btn small"));
+  if (!diag.broker) return section("Broker history", h("div", { class: "empty", text: diag.loading ? "Reading broker history…" : "No history loaded." }));
+  const requests = Array.isArray(diag.broker.requests) ? [...diag.broker.requests] : [];
+  requests.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+  const limitSelect = h("label", { class: "dim" },
+    "Limit ",
+    h("select", {
+      id: "diagnostics-broker-limit",
+      onchange: (event) => {
+        const next = Number(event.target.value);
+        diag.brokerLimit = DIAG_BROKER_LIMITS.includes(next) ? next : 50;
+        loadBrokerHistory();
+      },
+    }, ...DIAG_BROKER_LIMITS.map((limit) => h("option", {
+      value: String(limit),
+      selected: diag.brokerLimit === limit,
+      text: String(limit),
+    }))),
+  );
+  const actions = h("div", { class: "actions" },
+    limitSelect,
+    button(diag.brokerBusy ? "Loading…" : "Refresh", refresh, "btn small", diag.brokerBusy),
+    button(diag.clearBusy ? "Clearing…" : "Clear", clearBrokerHistory, "btn small danger", diag.clearBusy || diag.brokerBusy || requests.length === 0),
+  );
+  return section("Broker history",
+    h("div", {},
+      h("div", { class: "actions", style: "margin-bottom:8px" },
+        h("span", { class: "chip", text: `redacted: ${diag.broker.redacted}` }),
+        h("span", { class: "dim", text: `${requests.length} of ${diag.broker.cap ?? "?"} retained` }),
+      ),
+      table(["Time", "Host", "Provider", "Model", "Status", "Latency"], requests.map((request) => {
+        const host = redactText(request.host || "—");
+        const model = redactText(request.model || "—");
+        return [
+          fmtTime(request.created_at),
+          h("span", { title: host, text: short(host, 24) }),
+          h("strong", { text: redactText(request.provider || "—") }),
+          h("span", { title: model, text: short(model, 28) }),
+          chip(String(request.status ?? "—")),
+          h("span", { class: "num", text: request.latency_ms === undefined || request.latency_ms === null ? "—" : `${request.latency_ms} ms` }),
+        ];
+      }), "No broker requests recorded."),
+    ),
+    actions,
+    `Newest first · max ${diag.broker.cap ?? DIAG_BROKER_LIMITS[DIAG_BROKER_LIMITS.length - 1]}`,
+  );
+}
+
+function hostConfigSection() {
+  if (!hostConfigUi.daemon_url) hostConfigUi.daemon_url = location.origin;
+  const fieldHint = (name) => hostConfigUi.fields[name]
+    ? h("div", { class: "hint", text: `⚠ ${hostConfigUi.fields[name]}` })
+    : null;
+  const form = h("div", { class: "form-grid one" },
+    h("div", { class: "field" },
+      h("label", { for: "host-config-daemon", text: "Daemon URL" }),
+      h("input", {
+        id: "host-config-daemon",
+        type: "text",
+        value: hostConfigUi.daemon_url,
+        placeholder: location.origin,
+        oninput: (event) => { hostConfigUi.daemon_url = event.target.value; },
+      }),
+      fieldHint("daemon_url"),
+    ),
+    h("div", { class: "field" },
+      h("label", { for: "host-config-broker", text: "Broker URL (optional)" }),
+      h("input", {
+        id: "host-config-broker",
+        type: "text",
+        value: hostConfigUi.broker_url,
+        placeholder: "Leave blank to use the daemon's broker settings",
+        oninput: (event) => { hostConfigUi.broker_url = event.target.value; },
+      }),
+      fieldHint("broker_url"),
+    ),
+    h("p", { class: "hint", text: "Credentials are referenced by environment-variable name (for example {env:MCP_TOKEN} or ${MCP_TOKEN}); the document never embeds a credential. URL userinfo is stripped before generation." }),
+    h("p", { class: "hint", text: "The daemon builds and validates the document before returning it. Edit the inputs above and regenerate to re-validate." }),
+  );
+  let preview;
+  if (hostConfigUi.busy) {
+    preview = h("div", { class: "empty", text: "Generating the external host config…" });
+  } else if (hostConfigUi.doc) {
+    preview = h("div", {},
+      h("div", { class: "actions", style: "margin-bottom:8px" },
+        button("Copy", () => copyText(hostConfigUi.doc), "btn small"),
+        button("Download", () => downloadText(hostConfigUi.filename, hostConfigUi.doc), "btn small"),
+        h("span", { class: "dim", text: "Env placeholders are preserved; URL userinfo is stripped." }),
+      ),
+      h("pre", { class: "detail-pre", text: hostConfigUi.doc }),
+      h("p", { class: "hint", text: "The daemon validated this document before returning it; credentials remain env references." }),
+    );
+  } else {
+    preview = h("div", { class: "empty" },
+      h("p", { text: "Preview is generated on demand for the selected repository." }),
+      h("p", { class: "dim", text: "The document is the same schema the daemon reads; credentials stay outside it." }),
+    );
+  }
+  const errorNode = hostConfigUi.error
+    ? h("div", { class: "task-status bad", text: hostConfigUi.error })
+    : null;
+  return section("External host config",
+    h("div", {}, form, errorNode, preview),
+    button(hostConfigUi.busy ? "Generating…" : "Generate & validate", generateHostConfig, "btn orange", hostConfigUi.busy || !state.repo),
+    state.repo ? `Repository: ${repoName(state.repo)} · validated by the daemon` : "Select a repository to generate config",
+  );
+}
+
+function sessionsSection() {
+  if (sessionsUi.error) {
+    return section("Agent sessions", diagErrorBlock(sessionsUi.error, loadSessions), button("Retry", loadSessions, "btn small"));
+  }
+  if (!sessionsUi.items) {
+    return section("Agent sessions",
+      h("div", { class: "empty", text: sessionsUi.busy ? "Loading agent sessions…" : "No sessions loaded." }),
+      button("Load sessions", loadSessions, "btn small", sessionsUi.busy),
+    );
+  }
+  const rows = sessionsUi.items.map((session) => [
+    h("strong", { text: session.role }),
+    chip(session.state),
+    h("div", { class: "cell-stack" },
+      h("span", { class: "truncate", title: redactText(session.taskTitle || session.taskId), text: short(redactText(session.taskTitle || session.taskId || "—"), 42) }),
+      session.pid === null || session.pid === undefined
+        ? null
+        : h("span", { class: "mono dim", text: `pid ${session.pid}` }),
+    ),
+    session.repo ? h("span", { title: redactText(session.repo), text: short(repoName(redactText(session.repo)), 28) }) : h("span", { class: "dim", text: "—" }),
+    fmtTime(session.startedAt),
+    h("div", { class: "actions" },
+      button("Inspect", () => inspectSession(session), "btn small", sessionsUi.stopping.has(session.id)),
+      button(sessionsUi.stopping.has(session.id) ? "Stopping…" : "Stop", () => stopSession(session), "btn small danger", sessionsUi.stopping.has(session.id)),
+    ),
+  ]);
+  return section("Agent sessions", table(
+    ["Role", "Session state", "Task", "Repository", "Started", ""],
+    rows,
+    "No agent sessions in this scope.",
+  ), button(sessionsUi.busy ? "Loading…" : "Refresh", loadSessions, "btn small", sessionsUi.busy),
+  `${sessionsUi.items.length} recent session${sessionsUi.items.length === 1 ? "" : "s"} · stop is idempotent`);
+}
+
+function renderDiagnosticsView() {
+  if (state.tab !== "diagnostics") return;
+  view.replaceChildren(
+    h("div", { class: "view-toolbar" },
+      h("span", { class: "dim", text: state.repo ? `Scoped to ${repoName(state.repo)}` : "All repositories" }),
+      button(diag.loading ? "Refreshing…" : "Refresh", () => loadDiagnostics(), "btn small", diag.loading),
+    ),
+    doctorSection(),
+    infoSection(),
+    configSection(),
+    sandboxSection(),
+    brokerHistorySection(),
+    hostConfigSection(),
+    sessionsSection(),
+  );
+}
+
+/* ------------------------------------------------------------- task editing */
+
+function taskEditField(name, label, value, type = "text", attrs = {}) {
+  const id = `task-edit-${name}`;
+  const control = type === "textarea"
+    ? h("textarea", { id, rows: "5", text: value ?? "" })
+    : h("input", { id, type, value: value ?? "", ...attrs });
+  return h("div", { class: "field" },
+    h("label", { for: id, text: label }),
+    control,
+    h("div", { class: "hint", id: `${id}-error`, text: "" }),
+  );
+}
+
+function utf8ByteLength(text) {
+  if (typeof TextEncoder === "function") return new TextEncoder().encode(String(text)).length;
+  return String(text).length;
+}
+
+function deniedTaskPath(value) {
+  return value.split("/").some((segment) =>
+    segment === ".git"
+    || segment === ".kongchi"
+    || segment === ".env"
+    || segment.startsWith(".env."));
+}
+
+function normalizeTaskFiles(entries) {
+  const errors = [];
+  const seen = new Set();
+  const files = [];
+  for (const raw of entries) {
+    let value = String(raw ?? "").replace(/\\/g, "/").trim();
+    if (!value) continue;
+    value = value.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+    while (value.includes("//")) value = value.replace(/\/\//g, "/");
+    if (!value) continue;
+    if ([...value].length > TASK_FILE_CHARS_LIMIT) {
+      errors.push(`Path is longer than ${TASK_FILE_CHARS_LIMIT} characters: ${short(value, 40)}`);
+      continue;
+    }
+    if (/[\u0000-\u001f\u007f]/.test(value)) {
+      errors.push(`Path contains control characters: ${short(value, 40)}`);
+      continue;
+    }
+    if (value.startsWith("/") || /^[A-Za-z]:/.test(value)) {
+      errors.push(`Path must be repo-relative: ${short(value, 40)}`);
+      continue;
+    }
+    const segments = value.split("/");
+    if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+      errors.push(`Path must not contain empty, . or .. segments: ${short(value, 40)}`);
+      continue;
+    }
+    if (deniedTaskPath(value)) {
+      errors.push(`Path is always denied by the scope policy: ${short(value, 40)}`);
+      continue;
+    }
+    if (!seen.has(value)) {
+      seen.add(value);
+      files.push(value);
+    }
+  }
+  if (files.length > TASK_FILES_LIMIT) errors.push(`At most ${TASK_FILES_LIMIT} files or globs are allowed`);
+  const normalized = files.slice(0, TASK_FILES_LIMIT);
+  if (utf8ByteLength(JSON.stringify(normalized)) > TASK_FILES_BYTES_LIMIT) {
+    errors.push(`Files and globs must serialize to ${TASK_FILES_BYTES_LIMIT} bytes or fewer`);
+  }
+  return { files: normalized, errors };
+}
+
+function clearTaskEditErrors() {
+  for (const name of TASK_EDIT_FIELDS) {
+    const node = $(`task-edit-${name}-error`);
+    if (node) node.textContent = "";
+  }
+  const general = $("task-edit-error");
+  if (general) {
+    general.textContent = "";
+    general.hidden = true;
+  }
+}
+
+function taskEditFieldName(field) {
+  const name = String(field || "").replace(/\[\d*\]$/, "");
+  if (name === "budget_usd" || name === "budget") return "budget";
+  if (name === "scope" || name === "files") return "files";
+  if (name === "title" || name === "priority") return name;
+  return "";
+}
+
+function showTaskEditServerError(error) {
+  clearTaskEditErrors();
+  const payload = error?.payload || {};
+  const rawError = payload.error;
+  const err = rawError && typeof rawError === "object" ? rawError : {};
+  const general = $("task-edit-error");
+  const leftover = [];
+  const add = (field, message) => {
+    if (message === undefined || message === null || message === "") return;
+    const name = taskEditFieldName(field);
+    const node = name ? $(`task-edit-${name}-error`) : null;
+    if (node) node.textContent = `⚠ ${message}`;
+    else leftover.push(field ? `${field}: ${message}` : String(message));
+  };
+  add(err.field, err.message);
+  if (!err.field && !err.fields && !err.details) {
+    const match = String(err.message || "").match(/^(title|budget_usd|budget|priority|files|scope)\b[: ]/i);
+    if (match) add(match[1], err.message);
+  }
+  const addEntry = (item) => {
+    if (typeof item === "string") add("", item);
+    else if (item && typeof item === "object") add(item.field, item.message || item.error || item.detail);
+  };
+  if (Array.isArray(err.fields)) err.fields.forEach(addEntry);
+  else if (err.fields && typeof err.fields === "object") Object.entries(err.fields).forEach(([field, message]) => add(field, message));
+  if (Array.isArray(err.details)) err.details.forEach(addEntry);
+  if (Array.isArray(payload.errors)) payload.errors.forEach(addEntry);
+  if (typeof payload.detail === "string" && !leftover.length && !err.field) leftover.push(payload.detail);
+  if (general) {
+    const text = leftover.join("; ") || (err.field ? "" : err.message || error.message);
+    general.textContent = text;
+    general.hidden = !text;
+  }
+}
+
+function validateTaskEdit() {
+  const errors = [];
+  const title = val("task-edit-title").trim();
+  if (!title) errors.push(["title", "Title is required."]);
+  else if ([...title].length > TASK_TITLE_LIMIT) errors.push(["title", `Title must be ${TASK_TITLE_LIMIT} characters or fewer.`]);
+  const budgetText = val("task-edit-budget").trim();
+  const budget = Number(budgetText);
+  if (budgetText === "" || !Number.isFinite(budget) || budget < 0 || budget > TASK_BUDGET_MAX) {
+    errors.push(["budget", `Budget must be a finite number between 0 and ${TASK_BUDGET_MAX}.`]);
+  }
+  const priorityText = val("task-edit-priority").trim();
+  const priority = Number(priorityText);
+  if (priorityText === "" || !Number.isSafeInteger(priority) || priority < 0 || priority > TASK_PRIORITY_MAX) {
+    errors.push(["priority", `Priority must be an integer between 0 and ${TASK_PRIORITY_MAX}.`]);
+  }
+  const fileCheck = normalizeTaskFiles(lines("task-edit-files"));
+  for (const message of fileCheck.errors) errors.push(["files", message]);
+  for (const [field, message] of errors) {
+    const node = $(`task-edit-${field}-error`);
+    if (node) node.textContent = `⚠ ${message}`;
+  }
+  return { errors, body: errors.length ? null : { title, budget_usd: budget, priority, files: fileCheck.files } };
+}
+
+async function openTaskEditor(taskId) {
+  const generation = openLoadingModal(`Edit ${short(taskId, 18)}`);
+  try {
+    const packet = await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/packet${repoQuery()}`);
+    if (generation !== modalGeneration || !$("modal").open) return;
+    $("modal").close();
+    const task = packet.task || {};
+    const files = Array.isArray(packet.files) ? packet.files : [];
+    const general = h("div", { class: "task-status bad", id: "task-edit-error", text: "", hidden: true });
+    openModal(`Edit ${short(task.id || taskId, 18)}`, [
+      general,
+      taskEditField("title", `Title (max ${TASK_TITLE_LIMIT} characters)`, task.title || "", "text", { maxlength: TASK_TITLE_LIMIT }),
+      taskEditField("budget", `Budget (USD, 0–${TASK_BUDGET_MAX})`, task.budget_usd ?? 0, "number", { min: "0", max: String(TASK_BUDGET_MAX), step: "any" }),
+      taskEditField("priority", `Priority (integer, 0–${TASK_PRIORITY_MAX}, higher first)`, task.priority ?? 50, "number", { min: "0", max: String(TASK_PRIORITY_MAX), step: "1" }),
+      taskEditField("files", "Files / scope (one repo-relative path or glob per line)", files.join("\n"), "textarea"),
+      h("p", { class: "hint", text: `Up to ${TASK_FILES_LIMIT} entries, ${TASK_FILE_CHARS_LIMIT} characters each, ${TASK_FILES_BYTES_LIMIT} bytes total. .git, .kongchi, and .env* are denied; absolute paths, . or .. segments, and control characters are rejected. Duplicates are removed.` }),
+      h("p", { class: "hint", text: `Task ${task.id || taskId} · ${task.state || "unknown"} · spend ${fmtUSD(task.spent_usd)} of ${fmtUSD(task.budget_usd)}` }),
+    ], async () => {
+      clearTaskEditErrors();
+      const result = validateTaskEdit();
+      if (result.errors.length) {
+        const generalNode = $("task-edit-error");
+        if (generalNode) {
+          generalNode.textContent = "Fix the highlighted fields before saving.";
+          generalNode.hidden = false;
+        }
+        throw new Error("Fix the highlighted fields before saving.");
+      }
+      try {
+        await api(`/api/v1/tasks/${encodeURIComponent(task.id || taskId)}${repoQuery()}`, {
+          method: "PATCH",
+          body: JSON.stringify(result.body),
+        });
+      } catch (error) {
+        showTaskEditServerError(error);
+        throw error;
+      }
+      toast("Task updated");
+      state.renderedTab = "";
+      await refresh({ silent: true });
+    });
+  } catch (error) {
+    if (generation === modalGeneration) {
+      $("modal").close();
+      toast(error.message, true);
+    }
+  }
 }
 
 /* --------------------------------------------------------------- settings */
@@ -3243,7 +4118,7 @@ view.replaceChildren(section("Loading", h("div", { class: "empty", text: "Readin
 refresh();
 setInterval(() => {
   if (document.hidden || state.actionBusy || state.chatBusy) return;
-  if (state.tab === "settings" || state.tab === "operator" || state.tab === "agents") return;
+  if (state.tab === "settings" || state.tab === "diagnostics" || state.tab === "operator" || state.tab === "agents") return;
   if ($("modal").open) return;
   refresh();
 }, 5000);

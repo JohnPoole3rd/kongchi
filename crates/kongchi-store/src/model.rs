@@ -86,6 +86,31 @@ fn default_task_budget() -> f64 {
     0.25
 }
 
+/// Partial edit of user-editable task fields.
+///
+/// `files` is the canonical write scope. The HTTP layer may accept the
+/// documented `scope` alias; sending both keys is rejected by serde.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEdit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+    #[serde(default, alias = "scope", skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskEditOutcome {
+    pub task: Task,
+    pub files: Vec<String>,
+    /// Canonical field names that actually changed, in a stable order.
+    pub changed: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSession {
     pub id: String,
@@ -272,6 +297,78 @@ fn default_confidence() -> f64 {
     1.0
 }
 
+/// Stable telemetry event tags emitted by `kongchi::telemetry`.
+pub mod telemetry_kinds {
+    pub const PROMPT_SIZE: &str = "prompt_size";
+    pub const TASK_TITLE_LENGTH: &str = "task_title_length";
+    pub const NOTES_USAGE: &str = "notes_usage";
+    pub const SCOPE_WAIT: &str = "scope_wait";
+    pub const ABANDONED_SPEND: &str = "abandoned_spend";
+    pub const REVIEW_CHURN: &str = "review_churn";
+}
+
+/// One persistence write for a serialized `TelemetryEvent`.
+///
+/// The value is the exact wire JSON (`at`, `run_id`, `task_id`, `kind` plus
+/// kind-specific fields) so the daemon can deserialize it straight into
+/// `kongchi::telemetry::TelemetryEvent`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewUsageEvent {
+    pub event: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageEvent {
+    pub id: i64,
+    pub at: String,
+    pub run_id: Option<String>,
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub event: serde_json::Value,
+    pub created_at: String,
+}
+
+/// Aggregate field names match `kongchi::telemetry::RunUsage`/`UsageSummary`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub events: i64,
+    pub prompt_bytes: i64,
+    pub prompt_tokens_estimated: i64,
+    pub task_title_events: i64,
+    pub task_title_max_length: i64,
+    pub notes_injected: i64,
+    pub notes_bytes: i64,
+    pub plan_notes: i64,
+    pub spec_notes: i64,
+    pub handoff_notes: i64,
+    pub scope_wait_ms: i64,
+    pub scope_wait_max_ms: i64,
+    pub abandoned_micros_usd: i64,
+    pub review_verdict_changes: i64,
+    pub review_changes_requested: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageRunSummary {
+    pub run_id: String,
+    pub usage: UsageTotals,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReviewChurn {
+    pub verdict_changes: i64,
+    pub changes_requested_rounds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub since: Option<String>,
+    pub repo: Option<String>,
+    pub retained_events: i64,
+    pub totals: UsageTotals,
+    pub runs: Vec<UsageRunSummary>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeSet {
     pub id: String,
@@ -322,6 +419,25 @@ pub struct Task {
     pub budget_usd: f64,
     pub spent_usd: f64,
     pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Failure classes understood by `kongchi::circuit_breaker` and persisted here.
+pub mod failure_classes {
+    pub const NO_OP_SUBMIT: &str = "no_op_submit";
+    pub const EMPTY_WORKTREE: &str = "empty_worktree";
+    pub const IDENTICAL_FAILURE: &str = "identical_failure";
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskFailureState {
+    pub task_id: String,
+    pub failure_class: String,
+    pub fingerprint: String,
+    pub streak: i64,
+    pub tripped: bool,
+    pub reason: Option<String>,
+    pub last_at: String,
     pub updated_at: String,
 }
 

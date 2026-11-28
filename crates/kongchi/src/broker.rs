@@ -10,7 +10,7 @@
 //! is no token-vending lease mode; the sole exception is the developer-only
 //! `kongchi host config --auth-from-default` fallback.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -39,6 +39,8 @@ use uuid::Uuid;
 
 const MAX_PROXY_BODY: usize = 32 * 1024 * 1024;
 const MAX_MODEL_LEN: usize = 200;
+/// Maximum number of broker requests kept for the console history.
+pub const MAX_REQUEST_HISTORY: usize = 200;
 const ALLOWED_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const ENC_MAGIC: &[u8] = b"KONGCHI-ENC1\n";
 type SecretKey = [u8; 32];
@@ -100,6 +102,10 @@ struct HostEntry {
     models: Option<Vec<String>>,
     #[serde(default)]
     admin: bool,
+    /// Optional repository binding used to attribute proxied requests when the
+    /// caller cannot send `x-kongchi-repo` (for example a per-repo host).
+    #[serde(default)]
+    repo: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -232,6 +238,7 @@ impl HostTable {
         name: &str,
         providers: Option<Vec<String>>,
         models: Option<Vec<String>>,
+        repo: Option<&str>,
     ) -> anyhow::Result<String> {
         let name = validate_host_name(name)?;
         if self.entries.contains_key(name) {
@@ -248,6 +255,7 @@ impl HostTable {
                 providers,
                 models,
                 admin: false,
+                repo: repo.map(str::to_owned),
             },
         );
         self.commit(next)?;
@@ -273,6 +281,7 @@ impl HostTable {
                     "providers": entry.providers,
                     "models": entry.models,
                     "admin": entry.admin,
+                    "repo": entry.repo,
                 })
             })
             .collect()
@@ -395,6 +404,36 @@ struct ProviderUpdate {
     providers: Vec<String>,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct HostRepoUpdate {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BrokerRequestRecord {
+    /// Random correlation id; never the caller credential or host token.
+    pub id: String,
+    /// RFC 3339 timestamp, newest records first. The alias `created_at` stays
+    /// for older console clients.
+    pub timestamp: String,
+    pub method: String,
+    /// Path only: query strings are excluded because they can carry secrets.
+    pub route: String,
+    pub status: i64,
+    pub duration_ms: i64,
+    /// Repository attributed from a validated caller header, a bound host's
+    /// generated proxy path, or the single registered repository. Absent when
+    /// the request cannot be attributed without guessing.
+    pub repo: Option<String>,
+    // Compatibility fields retained for the broker `/v1/requests` API.
+    pub host: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub latency_ms: i64,
+    pub created_at: String,
+}
+
 #[derive(Clone)]
 pub struct BrokerState {
     inner: Arc<BrokerInner>,
@@ -411,6 +450,7 @@ struct BrokerInner {
     oauth_persist: Mutex<()>,
     oauth_file: PathBuf,
     rate: Mutex<HashMap<String, RateWindow>>,
+    history: Mutex<VecDeque<BrokerRequestRecord>>,
     rate_limit: u32,
     provider_limits: HashMap<String, u32>,
     key: Option<SecretKey>,
@@ -583,7 +623,11 @@ fn build_tls(
 }
 
 impl BrokerState {
-    fn load(config: &BrokerConfig, paths: &Paths, store: Arc<Store>) -> anyhow::Result<Self> {
+    pub(crate) fn load(
+        config: &BrokerConfig,
+        paths: &Paths,
+        store: Arc<Store>,
+    ) -> anyhow::Result<Self> {
         let hosts_path = config
             .hosts_file
             .clone()
@@ -657,6 +701,7 @@ impl BrokerState {
                 oauth_persist: Mutex::new(()),
                 oauth_file: oauth_cache_path,
                 rate: Mutex::new(HashMap::new()),
+                history: Mutex::new(VecDeque::new()),
                 rate_limit: config.rate_limit_per_minute,
                 provider_limits: config.provider_rate_limits.clone(),
                 key,
@@ -680,12 +725,74 @@ impl BrokerState {
         Ok(table.public_hosts())
     }
 
+    /// Newest-first bounded request history for the console. Metadata only.
+    pub fn request_history(&self, limit: usize) -> anyhow::Result<Vec<BrokerRequestRecord>> {
+        let history = self
+            .inner
+            .history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker history lock poisoned"))?;
+        Ok(history
+            .iter()
+            .take(limit.clamp(1, MAX_REQUEST_HISTORY))
+            .cloned()
+            .collect())
+    }
+
+    /// Drop in-memory history and return how many records were removed. With a
+    /// repo scope only records attributed to that repo are removed; records
+    /// without attribution are left alone so another repo's data is not lost.
+    pub fn clear_request_history_scoped(&self, repo: Option<&str>) -> anyhow::Result<usize> {
+        let mut history = self
+            .inner
+            .history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker history lock poisoned"))?;
+        let before = history.len();
+        match repo {
+            Some(repo) => history.retain(|record| record.repo.as_deref() != Some(repo)),
+            None => history.clear(),
+        }
+        Ok(before - history.len())
+    }
+
+    /// Drop all in-memory history and return how many records were removed.
+    pub fn clear_request_history(&self) -> anyhow::Result<usize> {
+        self.clear_request_history_scoped(None)
+    }
+
+    /// Number of configured proxy providers, used by the diagnostics probe.
+    /// The return value is a count only; provider names and credentials stay
+    /// inside the broker.
+    pub fn provider_count(&self) -> usize {
+        self.inner
+            .providers
+            .read()
+            .map(|providers| providers.len())
+            .unwrap_or(0)
+    }
+
     pub fn create_host(
         &self,
         name: &str,
         providers: Option<Vec<String>>,
         models: Option<Vec<String>>,
     ) -> anyhow::Result<String> {
+        self.create_host_scoped(name, providers, models, None)
+    }
+
+    /// Create a host with an optional repository binding. The binding is
+    /// validated against repositories the daemon knows about; a host config
+    /// generated from a bound host embeds the attribution in the proxy base URL
+    /// so the broker can record it even when the client cannot send a header.
+    pub fn create_host_scoped(
+        &self,
+        name: &str,
+        providers: Option<Vec<String>>,
+        models: Option<Vec<String>>,
+        repo: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let repo = validate_repo_binding(self.inner.store.as_ref(), repo)?;
         if let Some(providers) = &providers {
             let known = self
                 .inner
@@ -704,7 +811,23 @@ impl BrokerState {
             .hosts
             .lock()
             .map_err(|_| anyhow::anyhow!("broker host lock poisoned"))?;
-        table.create(name, providers, models)
+        table.create(name, providers, models, repo.as_deref())
+    }
+
+    /// Rebind a host to a known repository; `None` clears the binding.
+    pub fn set_host_repo(&self, name: &str, repo: Option<&str>) -> anyhow::Result<()> {
+        let repo = validate_repo_binding(self.inner.store.as_ref(), repo)?;
+        let mut table = self
+            .inner
+            .hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("broker host lock poisoned"))?;
+        let mut next = table.entries.clone();
+        let entry = next
+            .get_mut(name)
+            .with_context(|| format!("host {name} not found"))?;
+        entry.repo = repo;
+        table.commit(next)
     }
 
     /// Return the token for a host, creating an unrestricted host if missing.
@@ -718,7 +841,7 @@ impl BrokerState {
         if let Some(entry) = table.entries.get(name) {
             return Ok(entry.token.clone());
         }
-        table.create(name, None, None)
+        table.create(name, None, None, None)
     }
 
     pub fn set_host_enabled(&self, name: &str, enabled: bool) -> anyhow::Result<()> {
@@ -841,6 +964,11 @@ impl BrokerState {
             .as_ref()
             .map(|providers| providers.iter().map(String::as_str).collect::<HashSet<_>>());
         let mut providers = Vec::new();
+        let known_repos = known_repo_paths(self.inner.store.as_ref());
+        let bound_repo = host
+            .repo
+            .as_deref()
+            .and_then(|repo| match_known_repo(repo, &known_repos));
         let provider_map = self
             .inner
             .providers
@@ -872,13 +1000,23 @@ impl BrokerState {
             };
             providers.push(json!({
                 "id": name,
-                "base_url": format!("{}/proxy/{}", self.inner.public_url, name),
+                "base_url": match &bound_repo {
+                    Some(repo) => format!(
+                        "{}/proxy/{}/_repo/{}",
+                        self.inner.public_url,
+                        name,
+                        encode_repo_segment(repo)
+                    ),
+                    None => format!("{}/proxy/{}", self.inner.public_url, name),
+                },
                 "models": models,
+                "repo": bound_repo.clone(),
             }));
         }
         Ok(json!({
             "host": host.name,
             "proxy_base": self.inner.public_url,
+            "repo": bound_repo,
             "providers": providers,
         }))
     }
@@ -1057,8 +1195,9 @@ fn app(state: BrokerState) -> Router {
         .route("/v1/hosts/{name}/enable", post(enable_host))
         .route("/v1/hosts/{name}/rotate", post(rotate_host))
         .route("/v1/hosts/{name}/providers", post(set_host_providers))
+        .route("/v1/hosts/{name}/repo", post(set_host_repo_endpoint))
         .route("/v1/providers", get(list_providers))
-        .route("/v1/requests", get(list_requests))
+        .route("/v1/requests", get(list_requests).delete(clear_requests))
         .route("/proxy/{provider}", any(proxy))
         .route("/proxy/{provider}/{*rest}", any(proxy))
         .with_state(state)
@@ -1167,6 +1306,7 @@ fn check_rate(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audit(
     state: &BrokerState,
     host: &str,
@@ -1174,14 +1314,227 @@ fn audit(
     model: Option<&str>,
     status: StatusCode,
     started: Instant,
+    method: &str,
+    route: &str,
+    repo: Option<&str>,
 ) {
+    let latency_ms = started.elapsed().as_millis() as i64;
+    record_history(
+        state, host, provider, model, status, latency_ms, method, route, repo,
+    );
     let _ = state.inner().store.create_broker_request(
         host,
         provider,
         model,
         status.as_u16() as i64,
-        started.elapsed().as_millis() as i64,
+        latency_ms,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_history(
+    state: &BrokerState,
+    host: &str,
+    provider: &str,
+    model: Option<&str>,
+    status: StatusCode,
+    latency_ms: i64,
+    method: &str,
+    route: &str,
+    repo: Option<&str>,
+) {
+    let created_at = Utc::now().to_rfc3339();
+    let entry = BrokerRequestRecord {
+        id: format!("evt_{}", Uuid::new_v4().simple()),
+        timestamp: created_at.clone(),
+        method: method.to_owned(),
+        route: route.to_owned(),
+        status: status.as_u16() as i64,
+        duration_ms: latency_ms,
+        repo: repo.map(str::to_owned),
+        host: host.to_owned(),
+        provider: provider.to_owned(),
+        model: model.map(str::to_owned),
+        latency_ms,
+        created_at,
+    };
+    if let Ok(mut history) = state.inner().history.lock() {
+        history.push_front(entry);
+        history.truncate(MAX_REQUEST_HISTORY);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn record_history_for_test(state: &BrokerState, repo: Option<&str>) {
+    record_history(
+        state,
+        "host-a",
+        "deepseek",
+        Some("deepseek-flash"),
+        StatusCode::OK,
+        1,
+        "POST",
+        "/proxy/deepseek/chat/completions",
+        repo,
+    );
+}
+
+/// Repositories the daemon can attribute a request to: registered repos plus
+/// repos referenced by runs. Empty means attribution is not possible.
+fn known_repo_paths(store: &Store) -> Vec<String> {
+    let mut known = Vec::new();
+    if let Ok(repos) = store.list_repos() {
+        for repo in repos {
+            push_known_repo(&mut known, repo.path);
+        }
+    }
+    if let Ok(runs) = store.list_runs() {
+        for run in runs {
+            push_known_repo(&mut known, run.repo);
+        }
+    }
+    known.sort();
+    known
+}
+
+fn push_known_repo(known: &mut Vec<String>, repo: String) {
+    if !repo.is_empty() && !known.iter().any(|existing| existing == &repo) {
+        known.push(repo);
+    }
+}
+
+/// Match caller attribution against a known repository. Arbitrary text,
+/// control characters, `..` segments, and unknown paths are rejected so a
+/// client cannot spoof attribution or persist attacker-chosen labels.
+fn match_known_repo(raw: &str, known: &[String]) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 4096 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    if raw.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return None;
+    }
+    if let Some(found) = known.iter().find(|path| path.as_str() == raw) {
+        return Some(found.to_string());
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if let Some(found) = known
+        .iter()
+        .find(|path| path.trim_end_matches('/') == trimmed)
+    {
+        return Some(found.to_string());
+    }
+    if let Ok(canonical) = std::fs::canonicalize(raw) {
+        let canonical = canonical.to_string_lossy();
+        if let Some(found) = known.iter().find(|path| path.as_str() == &*canonical) {
+            return Some(found.to_string());
+        }
+    }
+    None
+}
+
+fn validate_repo_binding(store: &Store, repo: Option<&str>) -> anyhow::Result<Option<String>> {
+    match repo {
+        None => Ok(None),
+        Some(raw) => {
+            let known = known_repo_paths(store);
+            match_known_repo(raw, &known)
+                .map(Some)
+                .ok_or_else(|| anyhow::anyhow!("unknown repository"))
+        }
+    }
+}
+
+fn encode_repo_segment(repo: &str) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::with_capacity(repo.len() * 2);
+    for &byte in repo.as_bytes() {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+fn decode_repo_segment(segment: &str) -> Option<String> {
+    if segment.is_empty() || segment.len() % 2 != 0 || segment.len() > 8192 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(segment.len() / 2);
+    for chunk in segment.as_bytes().chunks(2) {
+        let text = std::str::from_utf8(chunk).ok()?;
+        bytes.push(u8::from_str_radix(text, 16).ok()?);
+    }
+    let repo = String::from_utf8(bytes).ok()?;
+    if repo.chars().any(char::is_control) {
+        return None;
+    }
+    Some(repo)
+}
+
+/// A bound host's generated base URL reserves `/_repo/<hex>/` after the
+/// provider name. Strip it from the forwarded path and return the raw repo.
+fn strip_repo_prefix(tail: &str) -> Result<(Option<String>, &str), BrokerError> {
+    let Some(rest) = tail.strip_prefix("_repo/") else {
+        return Ok((None, tail));
+    };
+    let (segment, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    let repo = decode_repo_segment(segment)
+        .ok_or_else(|| BrokerError::bad_request("invalid repo attribution"))?;
+    Ok((Some(repo), rest))
+}
+
+fn resolve_proxy_repo(
+    state: &BrokerState,
+    path_repo: Option<&str>,
+    header: Option<Result<String, ()>>,
+    host: &HostEntry,
+) -> Result<Option<String>, BrokerError> {
+    let known = known_repo_paths(state.inner.store.as_ref());
+    let header = match header {
+        Some(Ok(value)) => Some(value),
+        Some(Err(())) => {
+            return Err(BrokerError::bad_request("invalid repo attribution"));
+        }
+        None => None,
+    };
+
+    let mut selected: Option<String> = None;
+    for candidate in [path_repo.map(str::to_owned), header].into_iter().flatten() {
+        let Some(canonical) = match_known_repo(&candidate, &known) else {
+            return Err(BrokerError::bad_request("invalid repo attribution"));
+        };
+        if let Some(existing) = &selected {
+            if existing != &canonical {
+                return Err(BrokerError::bad_request("conflicting repo attribution"));
+            }
+        } else {
+            selected = Some(canonical);
+        }
+    }
+    if let Some(bound) = host
+        .repo
+        .as_deref()
+        .and_then(|repo| match_known_repo(repo, &known))
+    {
+        if let Some(existing) = &selected {
+            if existing != &bound {
+                return Err(BrokerError::bad_request("conflicting repo attribution"));
+            }
+        } else {
+            selected = Some(bound);
+        }
+    }
+    if selected.is_none() && known.len() == 1 {
+        selected = known.into_iter().next();
+    }
+    Ok(selected)
+}
+
+fn cleaned_route(provider: &str, tail: &str) -> String {
+    if tail.is_empty() {
+        format!("/proxy/{provider}")
+    } else {
+        format!("/proxy/{provider}/{tail}")
+    }
 }
 
 fn admin(state: &BrokerState, headers: &HeaderMap) -> Result<(), BrokerError> {
@@ -1310,6 +1663,19 @@ async fn set_host_providers(
     Ok(Json(json!({ "host": name, "providers": providers })))
 }
 
+async fn set_host_repo_endpoint(
+    State(state): State<BrokerState>,
+    AxumPath(name): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<HostRepoUpdate>,
+) -> Result<Json<Value>, BrokerError> {
+    admin(&state, &headers)?;
+    state
+        .set_host_repo(&name, body.repo.as_deref())
+        .map_err(|error| BrokerError::bad_request(error.to_string()))?;
+    Ok(Json(json!({ "host": name, "repo": body.repo })))
+}
+
 async fn list_providers(
     State(state): State<BrokerState>,
     headers: HeaderMap,
@@ -1341,11 +1707,24 @@ async fn list_requests(
 ) -> Result<Json<Value>, BrokerError> {
     admin(&state, &headers)?;
     let requests = state
-        .inner()
-        .store
-        .list_broker_requests(200)
+        .request_history(MAX_REQUEST_HISTORY)
         .map_err(|error| BrokerError::internal(error.to_string()))?;
-    Ok(Json(json!({ "requests": requests })))
+    Ok(Json(json!({
+        "requests": requests,
+        "cap": MAX_REQUEST_HISTORY,
+        "redacted": true,
+    })))
+}
+
+async fn clear_requests(
+    State(state): State<BrokerState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, BrokerError> {
+    admin(&state, &headers)?;
+    let cleared = state
+        .clear_request_history()
+        .map_err(|error| BrokerError::internal(error.to_string()))?;
+    Ok(Json(json!({ "cleared": cleared })))
 }
 
 async fn proxy(
@@ -1358,11 +1737,61 @@ async fn proxy(
         .strip_prefix("/proxy/")
         .ok_or_else(|| BrokerError::new(StatusCode::NOT_FOUND, "not a proxy path"))?;
     let (provider_name, tail) = path.split_once('/').unwrap_or((path, ""));
+    // Capture metadata before the request is consumed. `route` is the path
+    // only; the query is forwarded upstream but may carry secrets, so it never
+    // enters history. Attribution comes from the caller header, a validated
+    // path segment in a generated host config, or a host/single-repo binding.
+    let request_method = request.method().as_str().to_owned();
+    let repo_header = request
+        .headers()
+        .get("x-kongchi-repo")
+        .map(|value| value.to_str().map(str::to_owned).map_err(|_| ()));
 
-    // Authenticate before looking up the provider so an unauthenticated caller
-    // cannot enumerate configured provider names.
+    // Authenticate before looking up the provider or resolving attribution so
+    // an unauthenticated caller cannot enumerate provider or repository names.
     let host = authenticate(&state, request.headers())?;
     let started = Instant::now();
+
+    let attribution_error_route = format!("/proxy/{provider_name}");
+    let (path_repo, tail) = match strip_repo_prefix(tail) {
+        Ok(value) => value,
+        Err(error) => {
+            audit(
+                &state,
+                &host.name,
+                provider_name,
+                None,
+                error.status,
+                started,
+                &request_method,
+                &attribution_error_route,
+                None,
+            );
+            return Err(error);
+        }
+    };
+    let repo = match resolve_proxy_repo(&state, path_repo.as_deref(), repo_header, &host) {
+        Ok(repo) => repo,
+        Err(error) => {
+            audit(
+                &state,
+                &host.name,
+                provider_name,
+                None,
+                error.status,
+                started,
+                &request_method,
+                &attribution_error_route,
+                None,
+            );
+            return Err(error);
+        }
+    };
+    let route = if path_repo.is_some() {
+        cleaned_route(provider_name, tail)
+    } else {
+        uri.path().to_owned()
+    };
 
     if let Err(error) = rate_limit(&state, &host.name, provider_name) {
         audit(
@@ -1372,6 +1801,9 @@ async fn proxy(
             None,
             error.status,
             started,
+            &request_method,
+            &route,
+            repo.as_deref(),
         );
         return Err(error);
     }
@@ -1392,6 +1824,9 @@ async fn proxy(
             None,
             StatusCode::NOT_FOUND,
             started,
+            &request_method,
+            &route,
+            repo.as_deref(),
         );
         return Err(BrokerError::new(StatusCode::NOT_FOUND, "unknown provider"));
     };
@@ -1405,6 +1840,9 @@ async fn proxy(
                 None,
                 StatusCode::FORBIDDEN,
                 started,
+                &request_method,
+                &route,
+                repo.as_deref(),
             );
             return Err(BrokerError::forbidden(
                 "host is not allowed to use this provider",
@@ -1420,6 +1858,9 @@ async fn proxy(
             None,
             StatusCode::METHOD_NOT_ALLOWED,
             started,
+            &request_method,
+            &route,
+            repo.as_deref(),
         );
         return Err(BrokerError::new(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -1435,6 +1876,9 @@ async fn proxy(
             None,
             StatusCode::BAD_REQUEST,
             started,
+            &request_method,
+            &route,
+            repo.as_deref(),
         );
         return Err(BrokerError::bad_request("path traversal is not allowed"));
     }
@@ -1447,6 +1891,9 @@ async fn proxy(
                 None,
                 StatusCode::BAD_REQUEST,
                 started,
+                &request_method,
+                &route,
+                repo.as_deref(),
             );
             return Err(BrokerError::bad_request(
                 "encoded control characters are not allowed in the query",
@@ -1463,7 +1910,18 @@ async fn proxy(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            audit(&state, &host.name, provider_name, None, status, started);
+            audit(
+                &state,
+                &host.name,
+                provider_name,
+                None,
+                status,
+                started,
+                &request_method,
+                &route,
+                repo.as_deref(),
+            );
+
             return Err(BrokerError::new(
                 status,
                 format!("reading request body: {error}"),
@@ -1481,6 +1939,9 @@ async fn proxy(
                 observed.model(),
                 error.status,
                 started,
+                &request_method,
+                &route,
+                repo.as_deref(),
             );
             return Err(error);
         }
@@ -1521,6 +1982,9 @@ async fn proxy(
             model.as_deref(),
             error.status,
             started,
+            &request_method,
+            &route,
+            repo.as_deref(),
         );
         return Err(error);
     }
@@ -1536,6 +2000,9 @@ async fn proxy(
                 model.as_deref(),
                 StatusCode::BAD_REQUEST,
                 started,
+                &request_method,
+                &route,
+                repo.as_deref(),
             );
             return Err(BrokerError::bad_request(error.to_string()));
         }
@@ -1558,6 +2025,9 @@ async fn proxy(
                 model.as_deref(),
                 StatusCode::BAD_GATEWAY,
                 started,
+                &request_method,
+                &route,
+                repo.as_deref(),
             );
             return Err(BrokerError::unavailable(format!(
                 "upstream request failed: {error}"
@@ -1574,6 +2044,9 @@ async fn proxy(
         model.as_deref(),
         status,
         started,
+        &request_method,
+        &route,
+        repo.as_deref(),
     );
     let mut response_headers = HeaderMap::new();
     for (name, value) in upstream.headers().iter() {
@@ -2777,6 +3250,65 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn broker_history_is_bounded_ordered_and_clearable() {
+        let dir = std::env::temp_dir().join(format!("kongchi-broker-history-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("config")).expect("config dir");
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            runtime_dir: dir.join("run"),
+        };
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let config = BrokerConfig::default();
+        let state = BrokerState::load(&config, &paths, store).expect("broker state");
+
+        for index in 0..MAX_REQUEST_HISTORY + 25 {
+            let model = format!("model-{index}");
+            audit(
+                &state,
+                "host-a",
+                "deepseek",
+                Some(&model),
+                StatusCode::OK,
+                Instant::now(),
+                "POST",
+                "/proxy/deepseek/chat/completions",
+                Some("/repo-a"),
+            );
+        }
+
+        let history = state.request_history(MAX_REQUEST_HISTORY).expect("history");
+        assert_eq!(history.len(), MAX_REQUEST_HISTORY);
+        let newest = format!("model-{}", MAX_REQUEST_HISTORY + 24);
+        assert_eq!(history[0].model.as_deref(), Some(newest.as_str()));
+        assert_eq!(history[0].status, 200);
+        assert_eq!(history[0].method, "POST");
+        assert_eq!(history[0].route, "/proxy/deepseek/chat/completions");
+        assert_eq!(history[0].duration_ms, history[0].latency_ms);
+        assert_eq!(history[0].timestamp, history[0].created_at);
+        assert_eq!(history[0].repo.as_deref(), Some("/repo-a"));
+        let serialized = serde_json::to_string(&history).expect("serialize");
+        for secret in ["host-token", "real-key", "admin-token"] {
+            assert!(!serialized.contains(secret));
+        }
+
+        assert_eq!(
+            state
+                .clear_request_history_scoped(Some("/repo-b"))
+                .expect("scoped clear"),
+            0
+        );
+        assert_eq!(state.request_history(10).expect("still there").len(), 10);
+        assert_eq!(
+            state.clear_request_history().expect("clear"),
+            MAX_REQUEST_HISTORY
+        );
+        assert!(state.request_history(10).expect("empty").is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]
@@ -2785,7 +3317,7 @@ mod redteam {
     use axum::extract::State as AxumState;
     use axum::Json as AxumJson;
     use kongchi_core::Paths;
-    use kongchi_store::Store;
+    use kongchi_store::{NewRun, Store};
     use std::time::Duration;
 
     #[derive(Clone, Default)]
@@ -2937,6 +3469,7 @@ mod redteam {
         base: String,
         capture: Capture,
         oauth_cache: PathBuf,
+        state: BrokerState,
     }
 
     impl Drop for Fixture {
@@ -2949,6 +3482,15 @@ mod redteam {
         hosts: Value,
         mock: (u64, u64),
         configure: impl FnOnce(&mut BrokerConfig),
+    ) -> Fixture {
+        fixture_with_seed(hosts, mock, configure, |_| {}).await
+    }
+
+    async fn fixture_with_seed(
+        hosts: Value,
+        mock: (u64, u64),
+        configure: impl FnOnce(&mut BrokerConfig),
+        seed: impl FnOnce(&Store),
     ) -> Fixture {
         let dir = std::env::temp_dir().join(format!("kongchi-broker-rt-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create dir");
@@ -2975,17 +3517,33 @@ mod redteam {
         };
         configure(&mut config);
         let store = Arc::new(Store::open_in_memory().expect("store"));
-        let (address, _) = spawn(&config, &paths, store).await.expect("spawn broker");
+        seed(store.as_ref());
+        let (address, state) = spawn(&config, &paths, store).await.expect("spawn broker");
         Fixture {
             dir,
             base: format!("http://{address}"),
             capture,
             oauth_cache,
+            state,
         }
     }
 
     async fn fixture(hosts: Value, mock: (u64, u64)) -> Fixture {
         fixture_with(hosts, mock, |_| {}).await
+    }
+
+    async fn fixture_with_repo(repo: &str) -> Fixture {
+        fixture_with_seed(
+            default_hosts(),
+            (3600, 0),
+            |_| {},
+            |store| {
+                store
+                    .create_run(NewRun::new("repo attribution", repo))
+                    .expect("seed run");
+            },
+        )
+        .await
     }
 
     fn chat_url(fixture: &Fixture) -> String {
@@ -3334,6 +3892,7 @@ mod redteam {
             providers: None,
             models: Some(vec!["allowed".into()]),
             admin: false,
+            repo: None,
         };
         let provider = ProviderConfig {
             upstream: "https://example.invalid".into(),
@@ -3522,5 +4081,137 @@ mod redteam {
         for secret in ["real-key", "anthropic-key", "host-token", "initial-refresh"] {
             assert!(!audit.contains(secret), "audit leaked {secret}");
         }
+
+        let cleared: Value = client
+            .delete(format!("{}/v1/requests", fixture.base))
+            .bearer_auth("admin-token")
+            .send()
+            .await
+            .expect("clear audit")
+            .json()
+            .await
+            .expect("clear audit json");
+        assert!(
+            cleared["cleared"].as_u64().unwrap_or(0) > 0,
+            "expected audit records to be cleared"
+        );
+        let empty: Value = client
+            .get(format!("{}/v1/requests", fixture.base))
+            .bearer_auth("admin-token")
+            .send()
+            .await
+            .expect("audit after clear")
+            .json()
+            .await
+            .expect("audit after clear json");
+        assert_eq!(empty["requests"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn proxy_repo_attribution_is_recorded_and_validated() {
+        let fixture = fixture_with_repo("/repo-int").await;
+        let client = reqwest::Client::new();
+
+        // A bound host gets attribution embedded in its generated provider
+        // base URL, so the existing OpenCode host needs no custom header.
+        let bound = client
+            .post(format!("{}/v1/hosts/host-a/repo", fixture.base))
+            .bearer_auth("admin-token")
+            .json(&json!({ "repo": "/repo-int" }))
+            .send()
+            .await
+            .expect("bind host repo");
+        assert_eq!(bound.status(), StatusCode::OK);
+        let config = fixture
+            .state
+            .host_config_json("host-a")
+            .expect("host config");
+        let provider = config["providers"]
+            .as_array()
+            .expect("providers")
+            .iter()
+            .find(|provider| provider["id"] == "deepseek")
+            .expect("deepseek provider");
+        let base = provider["base_url"].as_str().expect("base url");
+        assert!(base.contains("/_repo/"), "missing attribution: {config}");
+        let path = base
+            .strip_prefix("http://127.0.0.1")
+            .expect("public url prefix");
+        let response = client
+            .post(format!("{}{path}/chat/completions", fixture.base))
+            .bearer_auth("host-token")
+            .header("content-type", "application/json")
+            .body(r#"{"model":"deepseek-flash"}"#)
+            .send()
+            .await
+            .expect("proxied request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let history = fixture
+            .state
+            .request_history(MAX_REQUEST_HISTORY)
+            .expect("history");
+        assert_eq!(history[0].repo.as_deref(), Some("/repo-int"));
+        assert_eq!(history[0].route, "/proxy/deepseek/chat/completions");
+
+        // A single-repository deployment attributes even when the client sends
+        // neither a binding nor a header.
+        let response = client
+            .post(chat_url(&fixture))
+            .bearer_auth("host-b-token")
+            .header("content-type", "application/json")
+            .body(r#"{"model":"deepseek-flash"}"#)
+            .send()
+            .await
+            .expect("fallback request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let history = fixture.state.request_history(10).expect("history");
+        assert_eq!(history[0].repo.as_deref(), Some("/repo-int"));
+
+        // A validated explicit header is recorded through the proxy path too.
+        let response = client
+            .post(chat_url(&fixture))
+            .bearer_auth("host-token")
+            .header("content-type", "application/json")
+            .header("x-kongchi-repo", "/repo-int")
+            .body(r#"{"model":"deepseek-flash"}"#)
+            .send()
+            .await
+            .expect("header request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let history = fixture.state.request_history(10).expect("history");
+        assert_eq!(history[0].repo.as_deref(), Some("/repo-int"));
+
+        // A caller cannot spoof attribution with arbitrary text.
+        let before = fixture
+            .state
+            .request_history(MAX_REQUEST_HISTORY)
+            .expect("history")
+            .len();
+        let response = client
+            .post(chat_url(&fixture))
+            .bearer_auth("host-token")
+            .header("content-type", "application/json")
+            .header("x-kongchi-repo", "sk-live-secret-token")
+            .body(r#"{"model":"deepseek-flash"}"#)
+            .send()
+            .await
+            .expect("spoofed request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let history = fixture
+            .state
+            .request_history(MAX_REQUEST_HISTORY)
+            .expect("history");
+        assert_eq!(history.len(), before + 1);
+        assert!(
+            history
+                .iter()
+                .all(|record| record.repo.as_deref() != Some("sk-live-secret-token")),
+            "spoofed attribution was stored: {history:?}"
+        );
+        let serialized = serde_json::to_string(&history).expect("serialize history");
+        assert!(
+            !serialized.contains("sk-live-secret-token"),
+            "spoofed attribution leaked into history: {serialized}"
+        );
     }
 }
