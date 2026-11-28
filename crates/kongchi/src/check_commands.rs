@@ -1,11 +1,7 @@
 //! Pure check-command autodetection from repository paths.
 //!
-//! This module is intentionally standalone for now. Wiring it into
-//! verification is a later slice; the caller owns fail-closed policy. An empty
-//! result only means "no marker was recognized" and must never be treated as a
-//! passing check by itself.
-
-#![allow(dead_code)] // Wired into verification in a later slice.
+//! The caller owns fail-closed policy. An empty result only means "no marker
+//! was recognized" and must never be treated as a passing check by itself.
 
 /// Marker filename and the command it suggests, in deterministic precedence
 /// order. The order is part of the helper's contract because it fixes the
