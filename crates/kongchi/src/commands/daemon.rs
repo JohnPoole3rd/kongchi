@@ -2787,6 +2787,29 @@ fn reconcile_merge_conflicts(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn dispatchable_tasks(
+    state: &AppState,
+    tasks: Vec<Task>,
+    slots: u32,
+) -> Result<Vec<Task>, ApiError> {
+    let mut batch = Vec::new();
+    for task in tasks {
+        if batch.len() >= slots as usize {
+            break;
+        }
+        if let Some(blocker) = state.store.scope_blocker(&task.id)? {
+            tracing::debug!(
+                task = %task.id,
+                blocker = %blocker.id,
+                "task is waiting on an overlapping file scope"
+            );
+            continue;
+        }
+        batch.push(task);
+    }
+    Ok(batch)
+}
+
 async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
     let host = host_settings(state);
     let max = state
@@ -2823,7 +2846,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
 
         if let Some((server, password)) = &host {
             let tasks = state.store.ready_tasks(&run.id)?;
-            let batch: Vec<_> = tasks.into_iter().take(slots as usize).collect();
+            let batch = dispatchable_tasks(state, tasks, slots)?;
             let mut dispatching = tokio::task::JoinSet::new();
             for task in batch {
                 let dispatch = role_dispatch(&task, &run, &state.config);
@@ -5896,13 +5919,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_task_rejects_overlapping_file_scope() {
+    async fn add_task_allows_overlapping_file_scope_and_serializes_it() {
         let state = test_state();
         let run = state
             .store
             .create_run(NewRun::new("scope", "/repo"))
             .unwrap();
-        let (status, _) = request_json(
+        let (status, first) = request_json(
             state.clone(),
             Method::POST,
             &format!("/api/v1/runs/{}/tasks", run.id),
@@ -5910,18 +5933,29 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
-        let (status, value) = request_json(
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (status, second) = request_json(
             state.clone(),
             Method::POST,
             &format!("/api/v1/runs/{}/tasks", run.id),
             Some(json!({ "title": "overlap", "files": ["./src/a.js"] })),
         )
         .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert!(value["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("already owns src/a.js"));
+        assert_eq!(status, StatusCode::CREATED);
+
+        let first_id = first["id"].as_str().unwrap();
+        let second_id = second["id"].as_str().unwrap();
+        let packet = get_json(state.clone(), &format!("/api/v1/tasks/{second_id}/packet")).await;
+        assert_eq!(packet["files"], json!(["src/a.js"]));
+
+        state.store.update_task_state(first_id, "ready").unwrap();
+        state.store.update_task_state(second_id, "ready").unwrap();
+        let blocker = state.store.scope_blocker(second_id).unwrap().unwrap();
+        assert_eq!(blocker.id, first_id);
+        assert!(state.store.scope_blocker(first_id).unwrap().is_none());
+
+        state.store.update_task_state(first_id, "merged").unwrap();
+        assert!(state.store.scope_blocker(second_id).unwrap().is_none());
 
         let (status, task) = request_json(
             state.clone(),
@@ -5961,6 +5995,51 @@ mod tests {
         assert!(prompt.contains("src/a.js"));
         assert!(prompt.contains("tests/a.rs"));
         assert!(prompt.contains("Do not edit outside this scope"));
+    }
+
+    #[tokio::test]
+    async fn scope_overlap_serializes_ready_tasks() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("scope serialization", "/repo"))
+            .unwrap();
+        let create = |title: &str, file: &str| {
+            state
+                .store
+                .create_task_with_files(
+                    NewTask {
+                        run_id: run.id.clone(),
+                        title: title.into(),
+                        role: "implementer".into(),
+                        risk: "low".into(),
+                        priority: 50,
+                        budget_usd: 0.1,
+                    },
+                    &[file.into()],
+                )
+                .unwrap()
+        };
+        let first = create("first", "src/a.js");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = create("second", "src/a.js");
+        let disjoint = create("disjoint", "src/b.js");
+        for task in [&first, &second, &disjoint] {
+            state.store.update_task_state(&task.id, "ready").unwrap();
+        }
+
+        let batch =
+            dispatchable_tasks(&state, state.store.ready_tasks(&run.id).unwrap(), 10).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(batch.iter().any(|task| task.id == first.id));
+        assert!(batch.iter().any(|task| task.id == disjoint.id));
+        assert!(!batch.iter().any(|task| task.id == second.id));
+
+        state.store.update_task_state(&first.id, "merged").unwrap();
+        let batch =
+            dispatchable_tasks(&state, state.store.ready_tasks(&run.id).unwrap(), 10).unwrap();
+        assert!(batch.iter().any(|task| task.id == second.id));
+        assert!(batch.iter().any(|task| task.id == disjoint.id));
     }
 
     #[tokio::test]

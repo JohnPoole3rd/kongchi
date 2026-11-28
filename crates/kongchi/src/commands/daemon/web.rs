@@ -277,11 +277,16 @@ async fn runs(
         let blockers: Vec<Value> = unfinished
             .iter()
             .map(|task| {
+                let scope_wait = state.store.scope_blocker(&task.id).ok().flatten();
                 json!({
                     "id": task.id,
                     "title": task.title,
                     "role": task.role,
                     "state": task.state,
+                    "scope_wait_on": scope_wait.map(|blocker| json!({
+                        "id": blocker.id,
+                        "title": blocker.title,
+                    })),
                 })
             })
             .collect();

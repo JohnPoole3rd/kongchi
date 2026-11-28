@@ -579,6 +579,9 @@ function renderRunCard(item) {
         h("span", { class: `chip ${task.state}`, text: task.state }),
         h("span", { class: "run-blocker-role", text: task.role }),
         h("span", { class: "run-blocker-title", title: task.title, text: task.title }),
+        task.scope_wait_on
+          ? h("span", { class: "dim nowrap", text: `waiting on ${short(task.scope_wait_on.title, 32)}` })
+          : null,
       )),
     ));
   }

@@ -687,52 +687,6 @@ impl Store {
         let id = format!("tsk_{}", Uuid::new_v4().simple());
         let now = now();
         let mut conn = self.lock()?;
-        if !files.is_empty() {
-            let conflict = {
-                let mut statement = conn.prepare(
-                    "SELECT tf.task_id, tf.files_json, t.title
-                     FROM task_files tf JOIN tasks t ON t.id = tf.task_id
-                     WHERE t.run_id = ?1 AND t.state NOT IN ('merged', 'cancelled')",
-                )?;
-                let rows = statement.query_map(params![run.id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?;
-                let mut conflict = None;
-                for row in rows {
-                    let (existing_id, existing_json, existing_title) = row?;
-                    let existing: Vec<String> =
-                        serde_json::from_str(&existing_json).unwrap_or_default();
-                    for requested in &files {
-                        for owned in &existing {
-                            if task_files_overlap(requested, owned) {
-                                conflict = Some((
-                                    existing_id.clone(),
-                                    existing_title.clone(),
-                                    owned.clone(),
-                                ));
-                                break;
-                            }
-                        }
-                        if conflict.is_some() {
-                            break;
-                        }
-                    }
-                    if conflict.is_some() {
-                        break;
-                    }
-                }
-                conflict
-            };
-            if let Some((existing_id, existing_title, owned)) = conflict {
-                return Err(StoreError::Conflict(format!(
-                    "task {existing_id} ({existing_title}) already owns {owned}; choose a non-overlapping file scope"
-                )));
-            }
-        }
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO tasks
@@ -777,6 +731,62 @@ impl Store {
         Ok(files_json
             .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
             .unwrap_or_default())
+    }
+
+    /// Return the task that currently owns an overlapping file scope, if any.
+    ///
+    /// Overlap is a scheduling constraint, not a creation error. An active task
+    /// (assigned/running/reviewing/etc.) blocks a later task; among ready
+    /// tasks, the older one wins. Draft and blocked tasks do not block, so the
+    /// run cannot deadlock on work that is not actually running.
+    pub fn scope_blocker(&self, task_id: &str) -> Result<Option<Task>> {
+        let Some(task) = self.get_task(task_id)? else {
+            return Ok(None);
+        };
+        let files = self.task_files(task_id)?;
+        if files.is_empty() {
+            return Ok(None);
+        }
+        for other in self.list_tasks(&task.run_id)? {
+            if other.id == task.id {
+                continue;
+            }
+            if matches!(
+                other.state.as_str(),
+                "merged" | "cancelled" | "draft" | "blocked"
+            ) {
+                continue;
+            }
+            let other_files = self.task_files(&other.id)?;
+            if other_files.is_empty() {
+                continue;
+            }
+            if !files.iter().any(|left| {
+                other_files
+                    .iter()
+                    .any(|right| task_files_overlap(left, right))
+            }) {
+                continue;
+            }
+            if matches!(
+                other.state.as_str(),
+                "assigned"
+                    | "running"
+                    | "submitted"
+                    | "reviewing"
+                    | "changes_requested"
+                    | "approved"
+            ) {
+                return Ok(Some(other));
+            }
+            if other.state == "ready"
+                && (other.created_at < task.created_at
+                    || (other.created_at == task.created_at && other.id < task.id))
+            {
+                return Ok(Some(other));
+            }
+        }
+        Ok(None)
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
@@ -2840,7 +2850,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn task_file_scopes_reject_overlap_and_allow_disjoint_work() {
+    fn task_file_scopes_validate_and_serialize_overlaps() {
         let store = Store::open_in_memory().unwrap();
         let run = store
             .create_run(NewRun::new("scope test", "/repo"))
@@ -2861,16 +2871,34 @@ mod tests {
         };
         let first = create("first", &["src/a.js"]).unwrap();
         assert_eq!(store.task_files(&first.id).unwrap(), vec!["src/a.js"]);
-
-        let overlap = create("overlap", &["./src/a.js"]).unwrap_err();
-        assert!(overlap.to_string().contains("already owns src/a.js"));
-        let dir_overlap = create("dir overlap", &["src/"]).unwrap_err();
-        assert!(dir_overlap.to_string().contains("already owns src/a.js"));
-        let glob_overlap = create("glob overlap", &["src/*.js"]).unwrap_err();
-        assert!(glob_overlap.to_string().contains("already owns src/a.js"));
-
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let overlap = create("overlap", &["./src/a.js"]).unwrap();
+        assert_eq!(store.task_files(&overlap.id).unwrap(), vec!["src/a.js"]);
+        create("dir overlap", &["src/"]).unwrap();
+        create("glob overlap", &["src/*.js"]).unwrap();
         create("disjoint", &["src/b.js"]).unwrap();
         create("empty scope", &[]).unwrap();
+
+        // Draft tasks do not own the path yet.
+        assert!(store.scope_blocker(&overlap.id).unwrap().is_none());
+
+        store.update_task_state(&first.id, "ready").unwrap();
+        store.update_task_state(&overlap.id, "ready").unwrap();
+        let blocker = store.scope_blocker(&overlap.id).unwrap().unwrap();
+        assert_eq!(blocker.id, first.id);
+        assert!(store.scope_blocker(&first.id).unwrap().is_none());
+
+        store.update_task_state(&first.id, "running").unwrap();
+        let blocker = store.scope_blocker(&overlap.id).unwrap().unwrap();
+        assert_eq!(blocker.id, first.id);
+
+        // A blocked task is not making progress and must not deadlock the run.
+        store.update_task_state(&first.id, "blocked").unwrap();
+        assert!(store.scope_blocker(&overlap.id).unwrap().is_none());
+
+        // Merging or cancelling releases the path.
+        store.update_task_state(&first.id, "merged").unwrap();
+        assert!(store.scope_blocker(&overlap.id).unwrap().is_none());
 
         let absolute = create("absolute", &["/etc/passwd"]).unwrap_err();
         assert!(absolute.to_string().contains("must be relative"));
@@ -2898,10 +2926,8 @@ mod tests {
             )
             .unwrap();
         assert!(store.task_files(&architect.id).unwrap().is_empty());
-        create("implementer claims it", &["src/a.js"]).unwrap_err();
-
-        store.update_task_state(&first.id, "merged").unwrap();
-        create("after merge", &["src/a.js"]).unwrap();
+        let implementer = create("implementer claims it", &["src/a.js"]).unwrap();
+        assert_eq!(store.task_files(&implementer.id).unwrap(), vec!["src/a.js"]);
     }
 
     #[test]

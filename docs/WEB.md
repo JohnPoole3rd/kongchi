@@ -23,7 +23,9 @@ layer.
   (title, files/scope, role, risk, priority, budget, optional immediate queue),
   and task cards expose **Details** with the change set, evidence, reviews,
   agent messages, and the task's owned files. Overlapping file scopes in the
-  same run are rejected. When no checks are configured or detected, the card
+  same run are serialized: the later task waits until the owner merges or is
+  cancelled, and the Runs view shows `waiting on …`. When no checks are
+  configured or detected, the card
   shows **unverified**: review can continue, but automatic merge is blocked
   until a human merges it or adds checks. A run whose tasks are all merged or cancelled has a **Land**
   button. Landing updates the target branch,
