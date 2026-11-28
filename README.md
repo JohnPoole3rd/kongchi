@@ -194,7 +194,7 @@ For real parallelism, give features separate module files and give central files
 
 ### Verification
 
-Configured checks run first. If a repository has no checks, Kongchi looks for common project markers (`Cargo.toml`, `package.json`, `pyproject.toml`, `setup.py`, `go.mod`, `Gemfile`). Checks that invoke `nix` run through the host Nix daemon and Nix's build sandbox; all other checks stay inside the Kongchi sandbox.
+Configured checks run first. If a repository has no checks, Kongchi looks for common project markers (`Cargo.toml`, `package.json`, `pyproject.toml`, `setup.py`, `go.mod`, `Gemfile`). Checks that use `nix build` or `nix flake check` run through the host Nix daemon and Nix's build sandbox. `nix run`, `nix shell`, `nix develop`, and sandbox-disabling flags are rejected on the host path; all other checks stay inside the Kongchi sandbox.
 
 - checks pass → the change is verified
 - checks fail → the task goes back to the author

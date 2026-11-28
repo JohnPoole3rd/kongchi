@@ -3592,21 +3592,52 @@ fn verification_state(evidence: &[Evidence], changeset_id: &str) -> VerifyState 
     }
 }
 
+fn validate_host_nix_check(check: &str) -> Result<Vec<&str>, String> {
+    let parts: Vec<&str> = check.split_whitespace().collect();
+    let Some(program) = parts.first() else {
+        return Err("empty host check".to_owned());
+    };
+    if *program != "nix" {
+        return Err(format!(
+            "host checks must invoke nix directly, got {program}"
+        ));
+    }
+    let allowed = match parts.get(1).copied() {
+        Some("build") => true,
+        Some("flake") => parts.get(2) == Some(&"check"),
+        _ => false,
+    };
+    if !allowed {
+        return Err(
+            "host checks may only use `nix build` or `nix flake check`; \
+             nix run/shell/develop execute outside the build sandbox"
+                .into(),
+        );
+    }
+    for arg in &parts[2..] {
+        if *arg == "--no-sandbox"
+            || *arg == "--impure"
+            || *arg == "--option"
+            || arg.starts_with("--option=")
+        {
+            return Err(format!(
+                "host nix checks must not disable or relax the build sandbox: {arg}"
+            ));
+        }
+    }
+    Ok(parts)
+}
+
 async fn run_host_nix_check(
     worktree: &std::path::Path,
     check: &str,
     timeout_secs: u64,
 ) -> Result<(i32, Vec<u8>, String), String> {
-    let mut parts = check.split_whitespace();
-    let program = parts.next().ok_or_else(|| "empty host check".to_owned())?;
-    if program != "nix" {
-        return Err(format!(
-            "host checks must invoke nix directly, got {program}"
-        ));
-    }
+    let parts = validate_host_nix_check(check)?;
+    let program = parts[0];
     let mut command = tokio::process::Command::new(program);
     command
-        .args(parts)
+        .args(&parts[1..])
         .current_dir(worktree)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -4809,6 +4840,28 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(value["status"], "ok");
         assert_eq!(value["name"], "kongchi");
+    }
+
+    #[test]
+    fn host_nix_checks_only_allow_sandboxed_builds() {
+        assert!(
+            validate_host_nix_check("nix build --no-link .#checks.x86_64-linux.kongchi").is_ok()
+        );
+        assert!(validate_host_nix_check("nix flake check").is_ok());
+        for rejected in [
+            "nix run .#evil",
+            "nix shell nixpkgs#cargo -c cargo test",
+            "nix develop -c cargo test",
+            "nix build --no-sandbox .#checks",
+            "nix build --option sandbox false .#checks",
+            "nix build --impure .#checks",
+            "cargo test",
+        ] {
+            assert!(
+                validate_host_nix_check(rejected).is_err(),
+                "{rejected} must not run on the host"
+            );
+        }
     }
 
     #[tokio::test]
