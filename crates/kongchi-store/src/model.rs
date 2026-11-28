@@ -357,6 +357,12 @@ pub struct UsageEvent {
     pub kind: String,
     pub event: serde_json::Value,
     pub created_at: String,
+    /// Set when an operator archives this retained event. Archived events are
+    /// hidden from default aggregates but are never hard-deleted by archiving.
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub archived_by: Option<String>,
 }
 
 /// Aggregate field names match `kongchi::telemetry::RunUsage`/`UsageSummary`.
@@ -398,6 +404,44 @@ pub struct UsageReport {
     pub retained_events: i64,
     pub totals: UsageTotals,
     pub runs: Vec<UsageRunSummary>,
+}
+
+/// One archived run plus the archive metadata. Archive rows are additive and
+/// keep the underlying `runs` row readable forever.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchivedRun {
+    pub run: Run,
+    pub archived_at: String,
+    pub archived_by: String,
+}
+
+/// One archived task plus the archive metadata. Archiving a task never deletes
+/// its changesets, evidence, reviews, or scope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchivedTask {
+    pub task: Task,
+    pub archived_at: String,
+    pub archived_by: String,
+}
+
+/// Default-excluded archive counts for the console archive view.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveCounts {
+    pub runs: i64,
+    pub tasks: i64,
+    pub usage_events: i64,
+}
+
+/// A blocked task whose unmerged changeset still owns its normalized file
+/// scope. The scheduler/claim path must treat these files as busy until the
+/// task merges, is cancelled, or an explicit scope edit replaces the files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetainedScope {
+    pub task_id: String,
+    pub run_id: String,
+    pub title: String,
+    pub changeset_id: String,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
