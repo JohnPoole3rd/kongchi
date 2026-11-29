@@ -48,7 +48,11 @@
             unset AWS_LC_SYS_USE_SYSTEM
           '';
           doCheck = true;
-          checkPhase = "cargo test --workspace";
+          # Bound the check so a hung test cannot hold a Nix build slot
+          # forever; a timeout is a failed check, never a silent pass.
+          checkPhase = ''
+            timeout --kill-after=30s 1800s cargo test --workspace
+          '';
         };
       });
     };
