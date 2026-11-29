@@ -30,8 +30,16 @@ const state = {
   lastUpdated: 0,
   hostToken: null,
   refreshSeq: 0,
-  agentsBusy: false,
+  agentsAll: false,
   agentPage: 0,
+  usageSince: "",
+  usageSinceAt: "",
+  usageReady: false,
+  usageRendered: false,
+  archiveData: null,
+  archiveLoading: false,
+  archiveError: null,
+  archiveSeq: 0,
   noteSelection: "",
   noteCollapsed: new Set(),
   renderDigest: "",
@@ -194,6 +202,7 @@ document.querySelectorAll("#main-tabs .tab").forEach((tab) => {
 window.addEventListener("hashchange", () => {
   const [next, sub] = location.hash.replace("#", "").split("/");
   if (!TABS.includes(next)) return;
+  if (next !== state.tab) state.usageRendered = false;
   state.tab = next;
   const normalized = normalizeSettingsTab(sub);
   if (normalized && SETTINGS_TABS.some(([id]) => id === normalized)) state.settingsTab = normalized;
@@ -206,6 +215,22 @@ window.addEventListener("hashchange", () => {
 });
 
 $("add-repo").addEventListener("click", () => openAddRepo());
+
+// On-demand refresh: the status pill doubles as a refresh control, so the
+// console does not need a faster (and noisier) poll to feel live.
+const refreshStatus = $("refresh-status");
+if (refreshStatus) {
+  refreshStatus.title = "Click to refresh now";
+  refreshStatus.setAttribute("role", "button");
+  refreshStatus.tabIndex = 0;
+  refreshStatus.addEventListener("click", () => refresh());
+  refreshStatus.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      refresh();
+    }
+  });
+}
 
 /* ------------------------------------------------------------------- data */
 
@@ -222,6 +247,10 @@ async function refresh({ silent = false } = {}) {
   if (!silent && $("modal").open) return;
   const seq = ++state.refreshSeq;
   const tab = state.tab;
+  // Leaving Usage must invalidate its render cache; notes/agents/diagnostics
+  // do not participate in unchanged(), so a stale usage digest could otherwise
+  // suppress the next Usage render and leave the previous tab's DOM visible.
+  if (tab !== "usage") state.usageRendered = false;
   document.body.classList.toggle("operator-mode", tab === "operator");
   const scroll = window.scrollY;
   const focused = document.activeElement?.dataset?.focus;
@@ -234,6 +263,12 @@ async function refresh({ silent = false } = {}) {
     const selectedStillExists = state.repos.some((repo) => repo.path === state.repo);
     if (!selectedStillExists) {
       state.repo = state.repos[0]?.path || "";
+      state.usageReady = false;
+      state.usageRendered = false;
+      state.archiveData = null;
+      state.archiveError = null;
+      state.archiveLoading = false;
+      state.archiveSeq += 1;
       setRepoInUrl(state.repo);
       renderRepoTabs();
       if (state.repo) return refresh({ silent: true });
@@ -269,6 +304,17 @@ async function refresh({ silent = false } = {}) {
       toast(error.message, true);
     }
   }
+}
+
+function loadingView(label) {
+  return section(label, h("div", { class: "empty", text: "Loading…" }));
+}
+
+function errorView(title, error, retry) {
+  return section(title, h("div", { class: "empty" },
+    h("p", { text: error?.message || String(error) }),
+    button("Retry", retry, "btn orange"),
+  ));
 }
 
 function renderRefreshStatus() {
@@ -367,6 +413,12 @@ function setRepoInUrl(path) {
 function selectRepo(path) {
   state.repo = path;
   state.agentPage = 0;
+  state.usageReady = false;
+  state.usageRendered = false;
+  state.archiveData = null;
+  state.archiveError = null;
+  state.archiveLoading = false;
+  state.archiveSeq += 1;
   state.noteSelection = "";
   state.noteCollapsed = new Set();
   setRepoInUrl(path);
@@ -380,21 +432,76 @@ function repoQuery() {
 
 /* --------------------------------------------------------------- overview */
 
+function statusLabel(item, canLand = false) {
+  if (item.state === "done") return "landed";
+  if (item.state === "plan_review") return "plan review";
+  if (item.state === "cancelled") return "cancelled";
+  if (canLand) return "ready to land";
+  const summary = item.summary || {};
+  if ((summary.tasks || 0) > 0 && (summary.open || 0) === 0) return "ready to land";
+  return "in progress";
+}
+
 function renderOverview() {
   const overview = state.overview;
   if (!overview) return;
   if (unchanged("overview", overview)) return;
   const scheduler = overview.scheduler || {};
   const counts = overview.counts || {};
-  const active = overview.active_agents || [];
+  const taskCounts = overview.task_counts || {};
+  const recentRuns = new Map((overview.recent_runs || []).map((run) => [run.id, run]));
+  const digests = overview.run_summaries || [];
   const children = [
+    h("div", { class: "view-toolbar" },
+      h("span", { class: "dim", text: "One batched poll · no per-run task queries" }),
+      button("Refresh", () => refresh(), "btn small"),
+    ),
     h("div", { class: "grid cols-4" },
       card("Active agents", counts.active_agents ?? 0, `OpenCode sessions · limit ${scheduler.max_concurrent ?? "—"}`, true),
       card("Inbox", counts.inbox ?? 0, "review pipeline + decisions"),
-      card("Tasks", counts.tasks ?? 0, `${counts.runs ?? 0} runs in scope`),
+      card("Open tasks", taskCounts.open ?? 0, `${counts.tasks ?? 0} tasks · ${counts.runs ?? 0} runs`),
       card("Spend", fmtUSD(overview.spend_usd), `${overview.broker?.requests ?? 0} broker requests`),
     ),
   ];
+  const byState = taskCounts.by_state || {};
+  if (Object.keys(byState).length) {
+    children.push(section("Task states",
+      h("div", { class: "chip-row" },
+        ...Object.entries(byState).map(([name, count]) =>
+          h("span", { class: "count-chip" }, chip(name), h("strong", { text: String(count) }))),
+      ),
+      null,
+      "Counts from the single batched task query",
+    ));
+  }
+  children.push(section("Run digest", table(
+    ["Goal", "Status", "Open", "Merged", "Tasks", "Spend", "Action"],
+    digests.slice(0, 8).map((item) => {
+      const full = recentRuns.get(item.id) || {};
+      const summary = item.summary || {};
+      return [
+        h("div", { class: "cell-stack" },
+          h("span", { class: "truncate", title: item.goal, text: short(item.goal, 52) }),
+          h("span", { class: "mono dim", title: item.id, text: short(item.id, 18) }),
+        ),
+        chip(statusLabel(item, Boolean(full.can_land))),
+        h("span", { class: "num", text: summary.open ?? 0 }),
+        h("span", { class: "num", text: summary.merged ?? 0 }),
+        h("span", { class: "num", text: summary.tasks ?? 0 }),
+        h("span", { class: "num", text: fmtUSD(item.spent_usd) }),
+        h("div", { class: "actions" },
+          item.state === "plan_review" ? button("Approve plan", () => runAction(item.id, "approve-plan"), "btn small", state.actionBusy) : null,
+          item.state === "done"
+            ? h("span", { class: "dim", text: "landed" })
+            : full.can_land
+              ? button("Land run", () => runAction(item.id, "land"), "btn orange", state.actionBusy)
+              : button("View blockers", () => { location.hash = "runs"; }, "btn small ghost"),
+        ),
+      ];
+    }),
+    "No runs in this repository yet.",
+  )));
+  const active = overview.active_agents || [];
   if (active.length) {
     children.push(section("Active agents", table(
       ["Role", "State", "Task", "Endpoint"],
@@ -404,47 +511,9 @@ function renderOverview() {
         h("span", { title: item.task?.title || item.session.task_id, text: short(item.task?.title || item.session.task_id, 60) }),
         h("span", { class: "dim", text: short(item.session.host || "—", 30) }),
       ]),
+      "No active agents.",
     )));
   }
-  children.push(section("Recent runs", table(
-    ["Goal", "Repository", "Status", "Spend", "Action"],
-    (overview.recent_runs || []).map((run) => {
-      const status = run.state === "done"
-        ? "landed"
-        : run.state === "plan_review"
-          ? "plan review"
-          : run.can_land
-            ? "ready to land"
-            : "in progress";
-      return [
-        h("div", { class: "cell-stack" },
-          h("span", { class: "truncate", title: run.goal, text: short(run.goal, 52) }),
-          h("span", { class: "mono dim", title: run.id, text: short(run.id, 18) }),
-        ),
-        h("span", { class: "truncate", title: run.repo, text: short(repoName(run.repo), 28) }),
-        chip(status),
-        h("span", { class: "num", text: fmtUSD(run.spent_usd) }),
-        h("div", { class: "actions" },
-          run.state === "plan_review" ? button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small", state.actionBusy) : null,
-          run.state === "done"
-            ? h("span", { class: "dim", text: "landed" })
-            : run.can_land
-              ? button("Land run", () => runAction(run.id, "land"), "btn orange", state.actionBusy)
-              : button("View blockers", () => { location.hash = "runs"; }, "btn small ghost"),
-        ),
-      ];
-    }),
-  )));
-  children.push(section("Recent tasks", table(
-    ["Task", "Role", "State", "Spend", "Run"],
-    (overview.recent_tasks || []).map((task) => [
-      h("span", { class: "truncate", title: task.title, text: short(task.title, 66) }),
-      task.role,
-      chip(task.state),
-      h("span", { class: "num", text: fmtUSD(task.spent_usd) }),
-      h("span", { class: "mono dim", title: task.run_id, text: short(task.run_id, 16) }),
-    ]),
-  )));
   view.replaceChildren(...children);
 }
 
@@ -1992,8 +2061,14 @@ function popoverField(label, value) {
   );
 }
 
+function agentsQuery() {
+  return state.agentsAll
+    ? `${repoQuery()}${repoQuery() ? "&" : "?"}all=1`
+    : repoQuery();
+}
+
 async function renderAgents(seq) {
-  const data = await api(`/api/v1/ui/agents${repoQuery()}`);
+  const data = await api(`/api/v1/ui/agents${agentsQuery()}`);
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "agents")) return;
   renderAgentsData(data);
 }
@@ -2041,11 +2116,21 @@ function renderAgentsData(data) {
       hasGraph
         ? renderAgentGraph(sessions, messages, operatorMessages, operator)
         : h("div", { class: "empty" },
-          h("p", { text: "No agent activity in this scope." }),
-          h("p", { class: "dim", text: "Agents appear here when sessions start or when they message each other." }),
+          h("p", { text: state.agentsAll ? "No agent activity in this scope." : "No active agent sessions." }),
+          h("p", { class: "dim", text: state.agentsAll
+            ? "Agents appear here when sessions start or when they message each other."
+            : "Idle history is hidden. Show all sessions to inspect completed work." }),
         ),
-      null,
-      "Updates every second · lines pulse when a message is sent",
+      h("div", { class: "actions" },
+        button(state.agentsAll ? "Active only" : "Show all sessions", () => {
+          state.agentsAll = !state.agentsAll;
+          state.agentPage = 0;
+          refresh();
+        }, "btn small ghost"),
+      ),
+      state.agentsAll
+        ? "Updates every 5 seconds · all recent sessions"
+        : "Updates every 5 seconds · active sessions only",
     ),
     section("Agent sessions", table(
       ["Role", "Session state", "Task", "Task state", "Started"],
@@ -2061,37 +2146,119 @@ function renderAgentsData(data) {
   updateOpenAgentCard();
 }
 
-async function refreshAgentsLive() {
-  if (state.agentsBusy) return;
-  state.agentsBusy = true;
+/* ------------------------------------------------------------------ usage */
+
+const USAGE_WINDOWS = [
+  ["", "All retained"],
+  ["24h", "Last 24 hours"],
+  ["7d", "Last 7 days"],
+  ["30d", "Last 30 days"],
+];
+
+function usageSinceValue() {
+  const ms = { "24h": 24 * 3600e3, "7d": 7 * 24 * 3600e3, "30d": 30 * 24 * 3600e3 }[state.usageSince];
+  if (!ms) return "";
+  if (!state.usageSinceAt) {
+    state.usageSinceAt = new Date(Date.now() - ms).toISOString();
+  }
+  return state.usageSinceAt;
+}
+
+function restoreButton(kind, id) {
+  return button("Restore", () => restoreArchive(kind, id), "btn small");
+}
+
+async function restoreArchive(kind, id) {
   try {
-    const data = await api(`/api/v1/ui/agents${repoQuery()}`);
-    if (state.tab === "agents") {
-      renderAgentsData(data);
-      state.lastUpdated = Date.now();
-      renderRefreshStatus();
-    }
-  } catch {
-    // The normal refresh path surfaces connection errors.
-  } finally {
-    state.agentsBusy = false;
+    await api("/api/v1/ui/archive", {
+      method: "POST",
+      body: JSON.stringify({ kind, id }),
+    });
+    toast(`Restored ${kind}`);
+    state.usageReady = false;
+    state.usageRendered = false;
+    state.archiveData = null;
+    state.archiveLoading = false;
+    state.archiveSeq += 1;
+    await refresh();
+  } catch (error) {
+    toast(error.message, true);
   }
 }
 
-/* ------------------------------------------------------------------ usage */
+async function loadArchive() {
+  if (state.archiveLoading) return;
+  const repo = state.repo;
+  const generation = ++state.archiveSeq;
+  state.archiveLoading = true;
+  state.archiveError = null;
+  state.usageRendered = false;
+  if (state.tab === "usage") await refresh({ silent: true });
+  try {
+    const params = new URLSearchParams();
+    if (repo) params.set("repo", repo);
+    const data = await api(`/api/v1/ui/archive?${params.toString()}`);
+    if (generation !== state.archiveSeq || repo !== state.repo) return;
+    state.archiveData = data;
+  } catch (error) {
+    if (generation !== state.archiveSeq || repo !== state.repo) return;
+    state.archiveError = error;
+    state.archiveData = null;
+  } finally {
+    // Always clear the in-flight flag; a repo switch or a newer request may
+    // have bumped archiveSeq, but the button must never stay stuck.
+    state.archiveLoading = false;
+    if (generation === state.archiveSeq) state.usageRendered = false;
+  }
+  if (state.tab === "usage") await refresh({ silent: true });
+}
 
 async function renderUsage(seq) {
-  const data = await api(`/api/v1/ui/usage${repoQuery()}`);
-  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "usage")) return;
-  if (unchanged("usage", data)) return;
-  view.replaceChildren(
-    h("div", { class: "grid cols-4" },
-      card("Total spend", fmtUSD(data.total_spend_usd), state.repo ? "selected repository" : "all repositories", true),
-      card("Runs", data.runs ?? 0, "recorded"),
-      card("Tasks", data.tasks ?? 0, "recorded"),
-      card("Broker requests", data.broker?.requests ?? 0, `${data.broker?.errors ?? 0} errors`),
-    ),
-    section("Spend by repository", table(
+  if (!state.usageReady) {
+    state.usageRendered = false;
+    view.replaceChildren(loadingView("Usage"));
+  }
+  const since = usageSinceValue();
+  const params = new URLSearchParams();
+  if (state.repo) params.set("repo", state.repo);
+  if (since) params.set("since", since);
+  try {
+    const data = await api(`/api/v1/ui/usage?${params.toString()}`);
+    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "usage")) return;
+    state.usageReady = true;
+    const sameUsage = unchanged("usage", data);
+    if (state.usageRendered && sameUsage) return;
+    state.usageRendered = true;
+    const telemetry = data.telemetry || {};
+    const totals = telemetry.totals || {};
+    const windowSelect = h("select", {
+      id: "usage-window",
+      "aria-label": "Telemetry window",
+      onchange: (event) => {
+        state.usageSince = event.target.value;
+        state.usageSinceAt = "";
+        state.renderedTab = "";
+        refresh();
+      },
+    }, ...USAGE_WINDOWS.map(([value, label]) =>
+      h("option", { value, text: label, selected: state.usageSince === value })));
+    const metric = (label, value, detail) => [
+      h("span", { text: label }),
+      h("span", { class: "num", text: String(value ?? 0) }),
+      h("span", { class: "dim", text: detail || "—" }),
+    ];
+    const telemetryRows = [
+      metric("Prompt input", totals.prompt_bytes ?? 0, `${totals.prompt_tokens_estimated ?? 0} estimated tokens`),
+      metric("Task titles", totals.task_title_events ?? 0, `longest ${totals.task_title_max_length ?? 0} chars`),
+      metric("Notes injected", totals.notes_injected ?? 0, `${totals.notes_bytes ?? 0} bytes`),
+      metric("Notes by kind", `${totals.plan_notes ?? 0} plan · ${totals.spec_notes ?? 0} spec · ${totals.handoff_notes ?? 0} handoff`),
+      metric("Scope waits", `${totals.scope_wait_ms ?? 0} ms`, `longest ${totals.scope_wait_max_ms ?? 0} ms`),
+      metric("Abandoned spend", fmtUSD((totals.abandoned_micros_usd ?? 0) / 1e6), `database reconciliation ${fmtUSD(data.abandoned_spend_usd)}`),
+      metric("Review churn", totals.review_verdict_changes ?? 0, `${totals.review_changes_requested ?? 0} changes-requested rounds`),
+      metric("Retained events", telemetry.retained_events ?? 0, "bounded store retention"),
+    ];
+    const runUsage = telemetry.runs || [];
+    const runsTable = table(
       ["Repository", "Runs", "Tasks", "Spend"],
       (data.repos || []).map((repo) => [
         h("span", { class: "truncate", title: repo.repo, text: repo.repo }),
@@ -2100,8 +2267,8 @@ async function renderUsage(seq) {
         h("span", { class: "num", text: fmtUSD(repo.spend_usd) }),
       ]),
       "No runs recorded for this scope.",
-    )),
-    section("Provider traffic", table(
+    );
+    const providerTable = table(
       ["Provider", "Requests", "Errors"],
       (data.broker?.by_provider || []).map((provider) => [
         h("strong", { text: provider.provider }),
@@ -2109,11 +2276,92 @@ async function renderUsage(seq) {
         h("span", { class: "num", text: provider.errors }),
       ]),
       "No broker traffic recorded.",
-    ), null, "Recent requests recorded by the broker"),
-  );
+    );
+    const archiveData = state.archiveData;
+    const archiveCounts = archiveData?.counts || {};
+    const archiveRows = archiveData
+      ? [
+          ...(archiveData.runs || []).map((entry) => [
+            "Run",
+            h("span", { class: "truncate", title: entry.run.goal, text: entry.run.goal }),
+            h("span", { class: "dim", text: fmtTime(entry.archived_at) }),
+            entry.restorable
+              ? restoreButton("run", entry.run.id)
+              : h("span", { class: "dim", text: "deleted" }),
+          ]),
+          ...(archiveData.tasks || []).map((entry) => [
+            "Task",
+            h("span", { class: "truncate", title: entry.task.title, text: entry.task.title }),
+            h("span", { class: "dim", text: fmtTime(entry.archived_at) }),
+            entry.direct
+              ? restoreButton("task", entry.task.id)
+              : h("span", { class: "dim", text: "via run" }),
+          ]),
+          ...(archiveData.usage_events || []).map((row) => [
+            "Usage",
+            h("span", { class: "truncate", title: `event ${row.event.id}`, text: `#${row.event.id} ${row.event.kind}` }),
+            h("span", { class: "dim", text: row.direct ? fmtTime(row.event.archived_at) : "via run" }),
+            row.direct
+              ? restoreButton("usage", String(row.event.id))
+              : h("span", { class: "dim", text: "via run" }),
+          ]),
+        ]
+      : [];
+    const archiveBody = state.archiveError
+      ? h("div", { class: "empty" },
+          h("p", { text: `Archive unavailable: ${state.archiveError.message || state.archiveError}` }),
+          button("Retry archive", () => loadArchive(), "btn orange"))
+      : archiveData
+        ? table(["Kind", "Item", "Archived", ""], archiveRows,
+            "No archived runs, tasks, or usage events.")
+        : h("div", { class: "empty" },
+            h("p", { text: "Archive is loaded on demand so the 5s usage poll stays cheap." }),
+            button(state.archiveLoading ? "Loading…" : "Load archive", () => loadArchive(), "btn small", state.archiveLoading));
+    view.replaceChildren(
+      h("div", { class: "view-toolbar" },
+        h("label", { class: "dim", for: "usage-window", text: "Telemetry window" }),
+        windowSelect,
+        h("span", { class: "dim", text: since ? `since ${fmtTime(since)}` : "all retained events" }),
+        button("Refresh", () => refresh(), "btn small"),
+      ),
+      h("div", { class: "grid cols-4" },
+        card("Total spend", fmtUSD(data.total_spend_usd), state.repo ? "selected repository" : "all repositories", true),
+        card("Prompts collected", `${totals.prompt_bytes ?? 0} B`, `${totals.prompt_tokens_estimated ?? 0} estimated tokens`),
+        card("Scope waits", `${totals.scope_wait_ms ?? 0} ms`, `longest ${totals.scope_wait_max_ms ?? 0} ms`),
+        card("Abandoned spend", fmtUSD((totals.abandoned_micros_usd ?? 0) / 1e6), `${telemetry.retained_events ?? 0} retained events`),
+      ),
+      section("Cost by repository", runsTable, null, `${data.runs ?? 0} runs · ${data.tasks ?? 0} tasks`),
+      section("Telemetry", table(["Metric", "Value", "Detail"], telemetryRows, "No telemetry events retained yet."),
+        null, "Counts and byte totals only · no prompt or note bodies"),
+      section("Telemetry by run", table(
+        ["Run", "Events", "Prompt bytes", "Scope wait", "Abandoned spend"],
+        runUsage.map((item) => {
+          const usage = item.usage || {};
+          return [
+            h("span", { class: "mono", text: item.run_id }),
+            h("span", { class: "num", text: usage.events ?? 0 }),
+            h("span", { class: "num", text: usage.prompt_bytes ?? 0 }),
+            h("span", { class: "num", text: `${usage.scope_wait_ms ?? 0} ms` }),
+            h("span", { class: "num", text: fmtUSD((usage.abandoned_micros_usd ?? 0) / 1e6) }),
+          ];
+        }),
+        "No per-run telemetry yet.",
+      ), null, `${runUsage.length} run${runUsage.length === 1 ? "" : "s"} with retained events`),
+      section("Archive", archiveBody,
+        button(state.archiveLoading ? "Loading…" : "Refresh archive", () => loadArchive(), "btn small", state.archiveLoading),
+        `${archiveCounts.runs ?? 0} runs · ${archiveCounts.tasks ?? 0} tasks · ${archiveCounts.usage_events ?? 0} usage events${archiveData?.usage_truncated ? " · newest 200 usage events" : ""}`),
+      section("Provider traffic", providerTable, null, "Recent requests recorded by the broker"),
+    );
+  } catch (error) {
+    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "usage")) return;
+    state.usageReady = false;
+    state.usageRendered = false;
+    view.replaceChildren(errorView("Usage", error, () => refresh()));
+  }
 }
 
 /* -------------------------------------------------------------- diagnostics */
+
 
 const DIAG_BROKER_LIMITS = [25, 50, 100, 200];
 const DIAG_SANDBOX_TIMEOUT_MS = 20000;
@@ -3625,6 +3873,12 @@ function openAddRepo() {
     });
     toast("Repository added");
     state.repo = data.repo?.path || "";
+    state.usageReady = false;
+    state.usageRendered = false;
+    state.archiveData = null;
+    state.archiveError = null;
+    state.archiveLoading = false;
+    state.archiveSeq += 1;
     await refresh({ silent: true });
   });
 }
@@ -4116,18 +4370,22 @@ async function sendChat(event) {
 
 view.replaceChildren(section("Loading", h("div", { class: "empty", text: "Reading local state…" })));
 refresh();
+// One 5 s cadence for data views. Settings and diagnostics are static forms,
+// and the operator has its own lightweight activity poll (below), so neither
+// is re-rendered under the user's cursor. Hidden tabs and open modals pause.
+const POLL_INTERVAL_MS = 5000;
 setInterval(() => {
   if (document.hidden || state.actionBusy || state.chatBusy) return;
-  if (state.tab === "settings" || state.tab === "diagnostics" || state.tab === "operator" || state.tab === "agents") return;
+  if (state.tab === "settings" || state.tab === "diagnostics" || state.tab === "operator") return;
   if ($("modal").open) return;
   refresh();
-}, 5000);
-setInterval(() => {
-  if (document.hidden || state.actionBusy || state.chatBusy || state.tab !== "agents") return;
-  if ($("modal").open) return;
-  refreshAgentsLive();
-}, 1000);
+}, POLL_INTERVAL_MS);
 setInterval(() => {
   if (document.hidden || state.tab !== "operator" || !state.repo) return;
   refreshOperatorActivity();
-}, 1000);
+}, POLL_INTERVAL_MS);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  refresh();
+  if (state.tab === "operator") refreshOperatorActivity();
+});
