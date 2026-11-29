@@ -280,6 +280,8 @@ enabled = true
 max_concurrent = 8
 # Separate timeout for host Nix verification builds (cold builds can be slow).
 nix_timeout_secs = 1800
+# Maximum wall-clock time for one implementer session (default 1800 s).
+implementer_timeout_secs = 1800
 auto_review = true
 auto_merge = true
 require_redteam_for_landing = true

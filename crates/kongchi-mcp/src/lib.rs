@@ -1936,7 +1936,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters); pass files for the exact paths the task owns so overlapping active tasks are rejected; put the spec in a tasks/<task-id>/spec note. Operator bridge only."
+        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters); pass files for the exact paths the task owns so overlapping active tasks are rejected; pass depends_on with task ids in the same run that must merge first; put the spec in a tasks/<task-id>/spec note. Operator bridge only."
     )]
     async fn task_create(
         &self,

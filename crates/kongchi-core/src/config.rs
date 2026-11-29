@@ -88,6 +88,9 @@ pub struct SchedulerConfig {
     /// Timeout for host-side Nix verification builds. Cold Nix builds can
     /// exceed the sandbox shell timeout, so this is separate.
     pub nix_timeout_secs: u64,
+    /// Maximum wall-clock time for one implementer session. Large but scoped
+    /// tasks may need more than the 30-minute default.
+    pub implementer_timeout_secs: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -103,6 +106,7 @@ impl Default for SchedulerConfig {
             max_worktree_bytes: 0,
             worktree_check_secs: 5,
             nix_timeout_secs: 1800,
+            implementer_timeout_secs: 1800,
         }
     }
 }

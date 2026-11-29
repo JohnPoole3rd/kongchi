@@ -2894,7 +2894,9 @@ impl ImplementerMonitor {
             &self.task,
             &self.run,
             WaitSpec {
-                timeout: Duration::from_secs(1800),
+                timeout: Duration::from_secs(
+                    self.state.config.scheduler.implementer_timeout_secs.max(60),
+                ),
                 initial_cost: self.initial_cost,
                 worktree: Some(std::path::Path::new(&self.worktree.path)),
                 max_worktree_bytes: self.state.config.scheduler.max_worktree_bytes,

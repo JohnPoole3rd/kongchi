@@ -4,3 +4,5 @@
 .direnv/
 result
 .kongchi/worktrees/
+.tmp-cargo-home/
+.tmp-target/
