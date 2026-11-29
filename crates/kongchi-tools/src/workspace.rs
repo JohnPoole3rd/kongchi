@@ -78,6 +78,24 @@ impl Workspace {
         &self.root
     }
 
+    /// Read the exact UTF-8 bytes of a file through the same confined
+    /// `openat2` path as [`Workspace::read`]. Unlike `read`, this preserves
+    /// CRLF and the trailing newline, so in-place edits can round-trip bytes.
+    pub fn read_raw(&self, path: &str) -> Result<String> {
+        let rel = self.normalize(path, false)?;
+        let mut file = self.open_rel(&rel, libc::O_RDONLY | libc::O_CLOEXEC, 0)?;
+        let metadata = file.metadata()?;
+        if metadata.len() > MAX_READ_BYTES {
+            return Err(ToolError::TooLarge(path.to_owned()));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if bytes.contains(&0) {
+            return Err(ToolError::BinaryFile(path.to_owned()));
+        }
+        String::from_utf8(bytes).map_err(|_| ToolError::BinaryFile(path.to_owned()))
+    }
+
     pub fn read(
         &self,
         path: &str,
