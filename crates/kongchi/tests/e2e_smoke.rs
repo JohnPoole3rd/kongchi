@@ -29,7 +29,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -457,6 +457,17 @@ impl FakeHost {
     fn delete_count(&self) -> u32 {
         self.state.lock().unwrap().deletes
     }
+
+    fn forget(&self, session_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.sessions.remove(session_id);
+        state.prompts.remove(session_id);
+        state.released.remove(session_id);
+    }
+
+    fn session_count(&self) -> usize {
+        self.state.lock().unwrap().sessions.len()
+    }
 }
 
 fn handle_fake_connection(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
@@ -620,6 +631,13 @@ impl Drop for SmokeRoot {
 struct Daemon {
     child: Child,
     base: String,
+}
+
+impl Daemon {
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Drop for Daemon {
@@ -797,6 +815,52 @@ fn list_tasks(base: &str, run_id: &str) -> Vec<Json> {
     value.as_array().unwrap_or(&[]).to_vec()
 }
 
+fn get_run(base: &str, run_id: &str) -> Json {
+    let (status, value) = api_json(base, "GET", &format!("/api/v1/runs/{run_id}"), None);
+    assert_eq!(status, 200, "get run {run_id}: {value:?}");
+    value
+}
+
+fn run_state(base: &str, run_id: &str) -> String {
+    get_run(base, run_id)
+        .get("state")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn archive_get(base: &str, repo: &Path) -> Json {
+    let path = format!(
+        "/api/v1/ui/archive?repo={}",
+        url_encode(&repo.to_string_lossy())
+    );
+    let (status, value) = api_json(base, "GET", &path, None);
+    assert_eq!(status, 200, "archive GET: {value:?}");
+    value
+}
+
+fn restore_archive(base: &str, kind: &str, id: &str) -> HttpResponse {
+    let body = format!(
+        "{{\"kind\":{},\"id\":{}}}",
+        json_quote(kind),
+        json_quote(id)
+    );
+    api(base, "POST", "/api/v1/ui/archive", Some(&body))
+}
+
+fn url_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 fn create_run(base: &str, repo: &Path, goal: &str) -> Json {
     let body = format!(
         "{{\"goal\":{},\"repo\":{},\"base_branch\":\"smoke-base\",\"mode\":\"auto\",\"risk\":\"low\",\"budget_usd\":1.0}}",
@@ -809,8 +873,30 @@ fn create_run(base: &str, repo: &Path, goal: &str) -> Json {
 }
 
 fn add_task(base: &str, run_id: &str, title: &str) -> Json {
+    add_task_full(base, run_id, title, &[], &[], 50, 1.0)
+}
+
+fn add_task_full(
+    base: &str,
+    run_id: &str,
+    title: &str,
+    files: &[&str],
+    depends_on: &[&str],
+    priority: i64,
+    budget_usd: f64,
+) -> Json {
+    let files = files
+        .iter()
+        .map(|path| json_quote(path))
+        .collect::<Vec<_>>()
+        .join(",");
+    let depends_on = depends_on
+        .iter()
+        .map(|task_id| json_quote(task_id))
+        .collect::<Vec<_>>()
+        .join(",");
     let body = format!(
-        "{{\"title\":{},\"role\":\"implementer\",\"risk\":\"low\",\"priority\":50,\"budget_usd\":1.0}}",
+        "{{\"title\":{},\"role\":\"implementer\",\"risk\":\"low\",\"priority\":{priority},\"budget_usd\":{budget_usd},\"files\":[{files}],\"depends_on\":[{depends_on}]}}",
         json_quote(title)
     );
     let (status, value) = api_json(
@@ -857,6 +943,19 @@ fn write_note(base: &str, repo: &Path, path: &str, title: &str, body: &str) {
     assert_eq!(status, 200, "write note {path}: {value:?}");
 }
 
+fn try_dispatch(base: &str, task_id: &str, fake: &FakeHost) -> HttpResponse {
+    let body = format!(
+        "{{\"server\":{},\"agent\":\"kongchi-implementer\",\"model\":\"deepseek/deepseek-flash\"}}",
+        json_quote(&fake.base)
+    );
+    api(
+        base,
+        "POST",
+        &format!("/api/v1/tasks/{task_id}/dispatch"),
+        Some(&body),
+    )
+}
+
 fn dispatch(base: &str, task_id: &str, fake: &FakeHost) -> Json {
     dispatch_with_prompt(base, task_id, fake, None)
 }
@@ -880,11 +979,16 @@ fn dispatch_with_prompt(base: &str, task_id: &str, fake: &FakeHost, prompt: Opti
 }
 
 fn write_agent_file(worktree: &str, name: &str, contents: &str) {
-    fs::write(Path::new(worktree).join(name), contents)
+    let path = Path::new(worktree).join(name);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .unwrap_or_else(|error| panic!("create {}: {error}", parent.display()));
+    }
+    fs::write(&path, contents)
         .unwrap_or_else(|error| panic!("write {name} in {worktree}: {error}"));
 }
 
-fn approve_and_merge(base: &str, task_id: &str) {
+fn approve_task(base: &str, task_id: &str) {
     let changeset = api_json(
         base,
         "GET",
@@ -918,11 +1022,22 @@ fn approve_and_merge(base: &str, task_id: &str) {
         Some("approve"),
         "review verdict"
     );
-    assert_eq!(
-        task_state(base, task_id),
-        "approved",
-        "task state after review"
+    // With auto_merge disabled, the scheduler may hand the approved task to a
+    // human before this helper observes it. Both states accept an explicit merge.
+    wait_for(
+        "task review to settle in an approved state",
+        Duration::from_secs(10),
+        || {
+            matches!(
+                task_state(base, task_id).as_str(),
+                "approved" | "awaiting_human_merge"
+            )
+        },
     );
+}
+
+fn approve_and_merge(base: &str, task_id: &str) {
+    approve_task(base, task_id);
     let (merge_status, merge) = api_json(
         base,
         "POST",
@@ -1423,6 +1538,630 @@ fn e2e_smoke_full_run_lifecycle() {
         );
     }
     println!("logs: {}", root.path.join("logs").display());
+}
+
+// ---------------------------------------------------------------------------
+// Gauntlet: dependencies, scope retention, crash recovery, target movement,
+// archive behavior, and a cancel/merge race.
+// ---------------------------------------------------------------------------
+
+const E2E_GAUNTLET_ENV: &str = "KONGCHI_E2E_GAUNTLET";
+
+fn e2e_gauntlet_enabled() -> bool {
+    std::env::var(E2E_GAUNTLET_ENV)
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+}
+
+#[test]
+fn e2e_gauntlet_dependencies_crash_archive_race() {
+    if !e2e_gauntlet_enabled() {
+        eprintln!(
+            "SKIP e2e_gauntlet_dependencies_crash_archive_race: opt-in; set {E2E_GAUNTLET_ENV}=1."
+        );
+        return;
+    }
+    let Some(_) = kongchi_binary() else {
+        panic!(
+            "{E2E_GAUNTLET_ENV}=1 but the Kongchi binary is unavailable; run through \
+             cargo test or set KONGCHI_BIN."
+        );
+    };
+
+    let root = SmokeRoot::create();
+    println!("gauntlet root: {}", root.path.display());
+    let repo = make_repo(&root.path);
+    write_config(&root.path);
+    let fake = FakeHost::start();
+    println!("fake OpenCode host: {}", fake.base);
+    let mut daemon = start_daemon(&root.path, &repo);
+    let mut base = daemon.base.clone();
+    println!("daemon: {base}");
+
+    print_step("G1", "dependency chain and overlapping scope");
+    let chain_run = create_run(&base, &repo, "GAUNTLET-CHAIN: dependencies + shared scope");
+    let chain_run_id = chain_run
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    write_note(
+        &base,
+        &repo,
+        &format!("plans/{chain_run_id}"),
+        "Gauntlet chain",
+        "GAUNTLET-CHAIN: create shared/one.txt, shared/two.txt, other/three.txt in order.\n",
+    );
+    let chain_one = add_task_full(
+        &base,
+        &chain_run_id,
+        "GAUNTLET-CHAIN one",
+        &["shared"],
+        &[],
+        60,
+        1.0,
+    );
+    let chain_one_id = chain_one
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let chain_two = add_task_full(
+        &base,
+        &chain_run_id,
+        "GAUNTLET-CHAIN two",
+        &["shared"],
+        &[&chain_one_id],
+        50,
+        1.0,
+    );
+    let chain_two_id = chain_two
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let chain_three = add_task_full(
+        &base,
+        &chain_run_id,
+        "GAUNTLET-CHAIN three",
+        &["other"],
+        &[&chain_two_id],
+        40,
+        1.0,
+    );
+    let chain_three_id = chain_three
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+
+    let sessions_before = fake.session_count();
+    let premature = try_dispatch(&base, &chain_two_id, &fake);
+    assert_eq!(
+        premature.status, 409,
+        "dependent task dispatched before its dependency merged: {}",
+        premature.body
+    );
+    assert_eq!(
+        fake.session_count(),
+        sessions_before,
+        "a refused dependency dispatch created an agent session"
+    );
+    println!("    premature dependent dispatch refused with 409");
+
+    let one = dispatch(&base, &chain_one_id, &fake);
+    let one_session = one
+        .get("session_id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let one_worktree = one
+        .at(&["worktree", "path"])
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    write_agent_file(&one_worktree, "shared/one.txt", "one\n");
+    fake.release(&one_session);
+    wait_task_state(&base, &chain_one_id, "submitted", Duration::from_secs(60));
+    approve_and_merge(&base, &chain_one_id);
+
+    let two = dispatch(&base, &chain_two_id, &fake);
+    let two_session = two
+        .get("session_id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let two_worktree = two
+        .at(&["worktree", "path"])
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    write_agent_file(&two_worktree, "shared/two.txt", "two\n");
+    fake.release(&two_session);
+    wait_task_state(&base, &chain_two_id, "submitted", Duration::from_secs(60));
+    approve_and_merge(&base, &chain_two_id);
+
+    let three = dispatch(&base, &chain_three_id, &fake);
+    let three_session = three
+        .get("session_id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let three_worktree = three
+        .at(&["worktree", "path"])
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    write_agent_file(&three_worktree, "other/three.txt", "three\n");
+    fake.release(&three_session);
+    wait_task_state(&base, &chain_three_id, "submitted", Duration::from_secs(60));
+    approve_and_merge(&base, &chain_three_id);
+    wait_for(
+        "one integration task after the chain merges",
+        Duration::from_secs(30),
+        || {
+            list_tasks(&base, &chain_run_id)
+                .iter()
+                .filter(|task| task.get("role").and_then(Json::as_str) == Some("integrator"))
+                .count()
+                == 1
+        },
+    );
+    println!("    chain merged and exactly one integrator was queued");
+
+    print_step(
+        "G2",
+        "blocked changeset retains scope; cancelled dependency stays unmet",
+    );
+    let retain_run = create_run(&base, &repo, "GAUNTLET-RETAIN: blocked scope + dependency");
+    let retain_run_id = retain_run
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let blocker = add_task_full(
+        &base,
+        &retain_run_id,
+        "GAUNTLET-RETAIN blocker",
+        &["retained"],
+        &[],
+        70,
+        1.0,
+    );
+    let blocker_id = blocker.get("id").and_then(Json::as_str).unwrap().to_owned();
+    let waiter = add_task_full(
+        &base,
+        &retain_run_id,
+        "GAUNTLET-RETAIN waiter",
+        &["retained"],
+        &[],
+        60,
+        1.0,
+    );
+    let waiter_id = waiter.get("id").and_then(Json::as_str).unwrap().to_owned();
+    let dependent = add_task_full(
+        &base,
+        &retain_run_id,
+        "GAUNTLET-RETAIN dependent",
+        &["dependency"],
+        &[&blocker_id],
+        50,
+        1.0,
+    );
+    let dependent_id = dependent
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+
+    let blocker_dispatch = dispatch(&base, &blocker_id, &fake);
+    let blocker_session = blocker_dispatch
+        .get("session_id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let blocker_worktree = blocker_dispatch
+        .at(&["worktree", "path"])
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    write_agent_file(&blocker_worktree, "retained/blocker.txt", "blocked\n");
+    fake.release(&blocker_session);
+    wait_task_state(&base, &blocker_id, "submitted", Duration::from_secs(60));
+    let block = api(
+        &base,
+        "PATCH",
+        &format!("/api/v1/tasks/{blocker_id}"),
+        Some("{\"state\":\"blocked\"}"),
+    );
+    expect_status(&block, 200, "block the task with an unmerged changeset");
+
+    let sessions_before = fake.session_count();
+    let scope_refused = try_dispatch(&base, &waiter_id, &fake);
+    assert_eq!(
+        scope_refused.status, 409,
+        "overlapping task dispatched while a blocked task retained scope: {}",
+        scope_refused.body
+    );
+    let dependency_refused = try_dispatch(&base, &dependent_id, &fake);
+    assert_eq!(
+        dependency_refused.status, 409,
+        "dependent task dispatched while its dependency was blocked: {}",
+        dependency_refused.body
+    );
+    assert_eq!(
+        fake.session_count(),
+        sessions_before,
+        "refused scope/dependency dispatch created an agent session"
+    );
+
+    let cancel_blocker = api(
+        &base,
+        "PATCH",
+        &format!("/api/v1/tasks/{blocker_id}"),
+        Some("{\"state\":\"cancelled\"}"),
+    );
+    expect_status(&cancel_blocker, 200, "cancel the blocking task");
+    let waiter_dispatch = dispatch(&base, &waiter_id, &fake);
+    let waiter_session = waiter_dispatch
+        .get("session_id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let waiter_worktree = waiter_dispatch
+        .at(&["worktree", "path"])
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    write_agent_file(&waiter_worktree, "retained/waiter.txt", "waited\n");
+    fake.release(&waiter_session);
+    wait_task_state(&base, &waiter_id, "submitted", Duration::from_secs(60));
+    approve_and_merge(&base, &waiter_id);
+    let dependent_after = try_dispatch(&base, &dependent_id, &fake);
+    assert_eq!(
+        dependent_after.status, 409,
+        "cancelled dependency satisfied an explicit dependency edge: {}",
+        dependent_after.body
+    );
+    let cancel_dependent = api(
+        &base,
+        "PATCH",
+        &format!("/api/v1/tasks/{dependent_id}"),
+        Some("{\"state\":\"cancelled\"}"),
+    );
+    expect_status(&cancel_dependent, 200, "cancel the dependent task");
+    println!("    blocked scope retained; cancel released it; cancelled dependency stayed unmet");
+
+    print_step(
+        "G2b",
+        "concurrent overlapping dispatch claims exactly one task",
+    );
+    let scope_race_run = create_run(&base, &repo, "GAUNTLET-SCOPE-RACE: concurrent claim");
+    let scope_race_run_id = scope_race_run
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let scope_left = add_task_full(
+        &base,
+        &scope_race_run_id,
+        "GAUNTLET-SCOPE-RACE left",
+        &["scope-race"],
+        &[],
+        60,
+        1.0,
+    );
+    let scope_left_id = scope_left
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let scope_right = add_task_full(
+        &base,
+        &scope_race_run_id,
+        "GAUNTLET-SCOPE-RACE right",
+        &["scope-race"],
+        &[],
+        50,
+        1.0,
+    );
+    let scope_right_id = scope_right
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let claim_barrier = Arc::new(Barrier::new(2));
+    let left_barrier = claim_barrier.clone();
+    let left_base = base.clone();
+    let left_fake = fake.clone();
+    let left_id = scope_left_id.clone();
+    let left = thread::spawn(move || {
+        left_barrier.wait();
+        try_dispatch(&left_base, &left_id, &left_fake).status
+    });
+    let right_barrier = claim_barrier.clone();
+    let right_base = base.clone();
+    let right_fake = fake.clone();
+    let right_id = scope_right_id.clone();
+    let right = thread::spawn(move || {
+        right_barrier.wait();
+        try_dispatch(&right_base, &right_id, &right_fake).status
+    });
+    let left_status = left.join().expect("left dispatch thread");
+    let right_status = right.join().expect("right dispatch thread");
+    let claimed = usize::from(left_status == 202) + usize::from(right_status == 202);
+    assert_eq!(
+        claimed, 1,
+        "overlapping concurrent dispatch claimed {claimed} tasks: left={left_status}, right={right_status}"
+    );
+    for task_id in [&scope_left_id, &scope_right_id] {
+        let cancel = api(
+            &base,
+            "PATCH",
+            &format!("/api/v1/tasks/{task_id}"),
+            Some("{\"state\":\"cancelled\"}"),
+        );
+        expect_status(&cancel, 200, "cancel scope-race task");
+    }
+    println!(
+        "    concurrent overlapping dispatch: left={left_status}, right={right_status}, exactly one claimed"
+    );
+
+    print_step("G3", "kill the daemon during a running session and recover");
+    let crash_run = create_run(&base, &repo, "GAUNTLET-CRASH: recovery after SIGKILL");
+    let crash_run_id = crash_run
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let crash_task = add_task_full(
+        &base,
+        &crash_run_id,
+        "GAUNTLET-CRASH task",
+        &["crash"],
+        &[],
+        50,
+        1.0,
+    );
+    let crash_task_id = crash_task
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let crash_dispatch = dispatch(&base, &crash_task_id, &fake);
+    let crash_session = crash_dispatch
+        .get("session_id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let crash_worktree = crash_dispatch
+        .at(&["worktree", "path"])
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    write_agent_file(&crash_worktree, "crash/pending.txt", "pending\n");
+    assert_eq!(task_state(&base, &crash_task_id), "running");
+    fake.forget(&crash_session);
+    let sessions_before_restart = fake.session_count();
+
+    daemon.stop();
+    daemon = start_daemon(&root.path, &repo);
+    base = daemon.base.clone();
+    wait_for(
+        "recovery to stop the orphaned running task",
+        Duration::from_secs(30),
+        || {
+            matches!(
+                task_state(&base, &crash_task_id).as_str(),
+                "blocked" | "ready" | "cancelled"
+            )
+        },
+    );
+    assert_eq!(
+        fake.session_count(),
+        sessions_before_restart,
+        "recovery dispatched a new agent session for a dead host session"
+    );
+    println!(
+        "    daemon restarted; orphan task {crash_task_id} is {} with no new session",
+        task_state(&base, &crash_task_id)
+    );
+
+    print_step(
+        "G4",
+        "move the target branch during a run; land must refuse",
+    );
+    let move_run = create_run(&base, &repo, "GAUNTLET-MOVE: target branch movement");
+    let move_run_id = move_run
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let move_task = add_task_full(
+        &base,
+        &move_run_id,
+        "GAUNTLET-MOVE task",
+        &["land"],
+        &[],
+        50,
+        1.0,
+    );
+    let move_task_id = move_task
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let move_dispatch = dispatch(&base, &move_task_id, &fake);
+    let move_session = move_dispatch
+        .get("session_id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let move_worktree = move_dispatch
+        .at(&["worktree", "path"])
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    write_agent_file(&move_worktree, "land/move.txt", "move\n");
+    fake.release(&move_session);
+    wait_task_state(&base, &move_task_id, "submitted", Duration::from_secs(60));
+    approve_and_merge(&base, &move_task_id);
+    let old_head = git(&repo, &["rev-parse", "smoke-base"]);
+    fs::write(repo.join("external.txt"), "external\n").expect("write external file");
+    git(&repo, &["add", "external.txt"]);
+    git(&repo, &["commit", "-q", "-m", "move the target branch"]);
+    let moved_head = git(&repo, &["rev-parse", "smoke-base"]);
+    assert_ne!(old_head, moved_head);
+    let refused = api(
+        &base,
+        "POST",
+        &format!("/api/v1/runs/{move_run_id}/land"),
+        None,
+    );
+    assert_eq!(
+        refused.status, 409,
+        "landing succeeded after the target branch moved: {}",
+        refused.body
+    );
+    assert_eq!(
+        run_state(&base, &move_run_id),
+        "running",
+        "a refused landing changed the run state"
+    );
+    git(&repo, &["reset", "--hard", &old_head]);
+    let landing = api(
+        &base,
+        "POST",
+        &format!("/api/v1/runs/{move_run_id}/land"),
+        None,
+    );
+    expect_status(&landing, 200, "land after restoring the target branch");
+    assert_eq!(
+        git(&repo, &["show", "smoke-base:land/move.txt"]),
+        "move",
+        "landed file missing after restore"
+    );
+    println!("    moved target refused; restored target landed at {old_head}");
+
+    print_step(
+        "G5",
+        "archive visibility and destructive-delete restore refusal",
+    );
+    let gone = api(
+        &base,
+        "DELETE",
+        &format!("/api/v1/runs/{move_run_id}"),
+        Some("{}"),
+    );
+    expect_status(&gone, 200, "delete a landed run");
+    let missing = api(&base, "GET", &format!("/api/v1/runs/{move_run_id}"), None);
+    assert_eq!(
+        missing.status, 404,
+        "deleted run still visible: {}",
+        missing.body
+    );
+    let archive = archive_get(&base, &repo);
+    let archived_run = archive
+        .get("runs")
+        .and_then(Json::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .any(|entry| entry.at(&["run", "id"]).and_then(Json::as_str) == Some(move_run_id.as_str()));
+    assert!(
+        archived_run,
+        "deleted run missing from the archive: {archive:?}"
+    );
+    let restore = restore_archive(&base, "run", &move_run_id);
+    assert_eq!(
+        restore.status, 409,
+        "destructive-delete run was restored: {}",
+        restore.body
+    );
+    let still_missing = api(&base, "GET", &format!("/api/v1/runs/{move_run_id}"), None);
+    assert_eq!(
+        still_missing.status, 404,
+        "refused restore made the run visible"
+    );
+    println!("    archive listed the deleted run; restore was refused");
+
+    print_step("G6", "race cancel against merge");
+    let race_run = create_run(&base, &repo, "GAUNTLET-RACE: cancel versus merge");
+    let race_run_id = race_run
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let race_task = add_task_full(
+        &base,
+        &race_run_id,
+        "GAUNTLET-RACE task",
+        &["race"],
+        &[],
+        50,
+        1.0,
+    );
+    let race_task_id = race_task
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let race_dispatch = dispatch(&base, &race_task_id, &fake);
+    let race_session = race_dispatch
+        .get("session_id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let race_worktree = race_dispatch
+        .at(&["worktree", "path"])
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    write_agent_file(&race_worktree, "race/result.txt", "race\n");
+    fake.release(&race_session);
+    wait_task_state(&base, &race_task_id, "submitted", Duration::from_secs(60));
+    approve_task(&base, &race_task_id);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let cancel_base = base.clone();
+    let cancel_task_id = race_task_id.clone();
+    let cancel_barrier = barrier.clone();
+    let cancel = thread::spawn(move || {
+        cancel_barrier.wait();
+        api(
+            &cancel_base,
+            "PATCH",
+            &format!("/api/v1/tasks/{cancel_task_id}"),
+            Some("{\"state\":\"cancelled\"}"),
+        )
+        .status
+    });
+    barrier.wait();
+    let merge = api(
+        &base,
+        "POST",
+        &format!("/api/v1/tasks/{race_task_id}/merge"),
+        None,
+    );
+    let cancel_status = cancel.join().expect("cancel thread");
+    let successes = usize::from(cancel_status == 200) + usize::from(merge.status == 200);
+    assert_eq!(
+        successes, 1,
+        "cancel/merge race was not atomic: cancel={cancel_status}, merge={}; {}",
+        merge.status, merge.body
+    );
+    let final_state = task_state(&base, &race_task_id);
+    assert!(
+        matches!(final_state.as_str(), "merged" | "cancelled"),
+        "cancel/merge race left task in {final_state}"
+    );
+    println!(
+        "    race resolved atomically: cancel={cancel_status}, merge={}, state={final_state}",
+        merge.status
+    );
+
+    println!(
+        "PASS: gauntlet completed; logs: {}",
+        root.path.join("logs").display()
+    );
 }
 
 // ---------------------------------------------------------------------------

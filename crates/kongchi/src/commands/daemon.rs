@@ -46,6 +46,11 @@ static RESTARTING: AtomicBool = AtomicBool::new(false);
 /// lock around its check-and-create so a late add cannot race a new integrator.
 static INTEGRATION_TASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serialize the scope-blocker check with the atomic task claim. Two
+/// overlapping ready tasks must not both observe an empty scope and then both
+/// assign themselves.
+static DISPATCH_CLAIM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Per-task operation locks serialize dispatch, cancellation, and merge for the
 /// same task in-process. Combined with the store's conditional updates, two
 /// scheduler ticks (or a cancel racing a merge) cannot both take effect.
@@ -2443,6 +2448,19 @@ async fn dispatch_inner(
             ),
         ));
     }
+    let scope_guard = DISPATCH_CLAIM_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(blocker) = state.store.scope_blocker(&current.id)? {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "scope_wait",
+            format!(
+                "task {} is waiting on overlapping file scope held by {}",
+                current.id, blocker.id
+            ),
+        ));
+    }
     if current.budget_usd > 0.0 && current.spent_usd >= current.budget_usd {
         return Err(ApiError::conflict(format!(
             "task {} has exhausted its ${:.2} budget",
@@ -2473,6 +2491,7 @@ async fn dispatch_inner(
             task.id
         )));
     }
+    drop(scope_guard);
     let worktree = match ensure_task_worktree(state, &task, &run).await {
         Ok(worktree) => worktree,
         Err(error) => {
