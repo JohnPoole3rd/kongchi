@@ -1023,7 +1023,7 @@ fn repo_stats(
             .filter_map(|run| grouped.get(&run.id))
             .flatten()
             .collect();
-        let config_path = PathBuf::from(kongchi_core::Paths::repo_config(Path::new(&repo.path)));
+        let config_path = kongchi_core::Paths::repo_config(Path::new(&repo.path));
         let settings_exists = config_path.exists();
         let (base_branch, settings_error) = match RepoConfig::load_or_default(&config_path) {
             Ok((config, _)) => (config.base_branch, None),
@@ -1764,13 +1764,11 @@ async fn archive(
         }
         usage_events = filtered_usage;
     }
-    let archived_run_ids: HashSet<String> =
-        runs.iter().map(|entry| entry.run.id.clone()).collect();
+    let archived_run_ids: HashSet<String> = runs.iter().map(|entry| entry.run.id.clone()).collect();
     let runs = runs
         .into_iter()
         .map(|entry| {
-            let restorable =
-                entry.archived_by != "system:delete" && entry.run.state != "deleting";
+            let restorable = entry.archived_by != "system:delete" && entry.run.state != "deleting";
             json!({
                 "run": entry.run,
                 "archived_at": entry.archived_at,
@@ -1857,9 +1855,7 @@ async fn restore_archive(
             state.store.unarchive_usage_event(id)?
         }
         _ => {
-            return Err(ApiError::bad_request(
-                "kind must be run, task, or usage",
-            ));
+            return Err(ApiError::bad_request("kind must be run, task, or usage"));
         }
     };
     if !restored {

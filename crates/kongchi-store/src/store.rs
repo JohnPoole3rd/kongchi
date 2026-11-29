@@ -7,13 +7,13 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    review_verdicts, task_states, telemetry_kinds, AgentMessage, AgentSession, ArchiveCounts, ArchivedRun,
-    ArchivedTask, BrokerLease, BrokerRequest, ChangeSet, Evidence, MergeConflict, NewAgentMessage,
-    NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent, OperatorMessage,
-    RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope,
-    Review, ReviewChurn, ReviewerSpend, Run, Task, TaskDependency, TaskDispatchState, TaskEdit,
-    TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals,
-    Worktree, REVIEW_ERROR_VERDICT,
+    review_verdicts, task_states, telemetry_kinds, AgentMessage, AgentSession, ArchiveCounts,
+    ArchivedRun, ArchivedTask, BrokerLease, BrokerRequest, ChangeSet, Evidence, MergeConflict,
+    NewAgentMessage, NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent,
+    OperatorMessage, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion,
+    RetainedScope, Review, ReviewChurn, ReviewerSpend, Run, Task, TaskDependency,
+    TaskDispatchState, TaskEdit, TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport,
+    UsageRunSummary, UsageTotals, Worktree, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -1720,10 +1720,7 @@ impl Store {
                 )));
             }
         }
-        let files = files
-            .as_deref()
-            .map(normalize_task_files)
-            .transpose()?;
+        let files = files.as_deref().map(normalize_task_files).transpose()?;
         if title.is_none() && budget_usd.is_none() && priority.is_none() && files.is_none() {
             return Err(StoreError::Invalid(
                 "no editable task fields were supplied".into(),
@@ -5104,7 +5101,6 @@ fn backfill_task_files(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-
 fn scope_prefix(path: &str) -> &str {
     match path.find(['*', '?']) {
         Some(index) => &path[..index],
@@ -5483,7 +5479,9 @@ mod tests {
         let absolute = create("absolute", &["/etc/passwd"]).unwrap_err();
         assert!(absolute.to_string().contains("must be relative"));
         let parent = create("parent", &["src/../x"]).unwrap_err();
-        assert!(parent.to_string().contains("must not contain . or .. segments"));
+        assert!(parent
+            .to_string()
+            .contains("must not contain . or .. segments"));
         let denied = create("denied", &[".git/config"]).unwrap_err();
         assert!(denied.to_string().contains("always denied"));
         for denied_path in [
@@ -7316,12 +7314,7 @@ mod tests {
         assert!(store.finalize_task_merge(&other.id).unwrap().is_none());
     }
 
-    fn create_scoped_task(
-        store: &Store,
-        run_id: &str,
-        title: &str,
-        files: &[&str],
-    ) -> Task {
+    fn create_scoped_task(store: &Store, run_id: &str, title: &str, files: &[&str]) -> Task {
         let files: Vec<String> = files.iter().map(|file| (*file).to_owned()).collect();
         store
             .create_task_with_files(
@@ -7347,11 +7340,20 @@ mod tests {
         let archived = store.archive_task(&task.id, "operator").unwrap();
         assert_eq!(archived.task.id, task.id);
         assert!(store.list_tasks(&run.id).unwrap().is_empty());
-        assert_eq!(store.list_tasks_including_archived(&run.id).unwrap().len(), 1);
+        assert_eq!(
+            store.list_tasks_including_archived(&run.id).unwrap().len(),
+            1
+        );
         assert!(store.get_task(&task.id).unwrap().is_none());
-        assert!(store.get_task_including_archived(&task.id).unwrap().is_some());
+        assert!(store
+            .get_task_including_archived(&task.id)
+            .unwrap()
+            .is_some());
         assert_eq!(store.list_archived_tasks().unwrap().len(), 1);
-        assert_eq!(store.task_archived_at(&task.id).unwrap(), Some(archived.archived_at.clone()));
+        assert_eq!(
+            store.task_archived_at(&task.id).unwrap(),
+            Some(archived.archived_at.clone())
+        );
 
         let again = store.archive_task(&task.id, "another").unwrap();
         assert_eq!(again.archived_at, archived.archived_at);
@@ -7400,7 +7402,9 @@ mod tests {
     #[test]
     fn usage_archive_excludes_default_aggregates() {
         let store = Store::open_in_memory().unwrap();
-        let run = store.create_run(NewRun::new("usage archive", "/repo")).unwrap();
+        let run = store
+            .create_run(NewRun::new("usage archive", "/repo"))
+            .unwrap();
         let task = create_scoped_task(&store, &run.id, "usage task", &[]);
         for bytes in [4_u64, 8, 12] {
             store
@@ -7418,9 +7422,7 @@ mod tests {
 
         let events = store.list_usage_events(Some(&run.id), 10).unwrap();
         assert_eq!(events.len(), 3);
-        let archived = store
-            .archive_usage_event(events[0].id, "operator")
-            .unwrap();
+        let archived = store.archive_usage_event(events[0].id, "operator").unwrap();
         assert!(archived.archived_at.is_some());
         assert_eq!(archived.archived_by.as_deref(), Some("operator"));
         let again = store.archive_usage_event(events[0].id, "another").unwrap();
@@ -7497,17 +7499,17 @@ mod tests {
             let store = Store::open(&path).unwrap();
             let run = store.create_run(NewRun::new("backfill", "/repo")).unwrap();
             let task = create_scoped_task(&store, &run.id, "legacy scope", &["src/a.rs", "docs/"]);
-            assert_eq!(store.task_files(&task.id).unwrap(), vec!["src/a.rs", "docs"]);
+            assert_eq!(
+                store.task_files(&task.id).unwrap(),
+                vec!["src/a.rs", "docs"]
+            );
             (run.id, task.id)
         };
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute(
                 "UPDATE task_files SET files_json = ?1 WHERE task_id = ?2",
-                rusqlite::params![
-                    r#"["./src\\a.rs","src/a.rs","src//b.rs","docs/"]"#,
-                    task_id
-                ],
+                rusqlite::params![r#"["./src\\a.rs","src/a.rs","src//b.rs","docs/"]"#, task_id],
             )
             .unwrap();
         }
@@ -7621,9 +7623,7 @@ mod tests {
             .unwrap();
         store.update_task_state(&merged.id, "blocked").unwrap();
         let merged_waiter = create_scoped_task(&store, &run.id, "merged waiter", &["src/b.js"]);
-        store
-            .update_task_state(&merged_waiter.id, "ready")
-            .unwrap();
+        store.update_task_state(&merged_waiter.id, "ready").unwrap();
         assert_eq!(
             store.scope_blocker(&merged_waiter.id).unwrap().unwrap().id,
             merged.id
@@ -7646,9 +7646,7 @@ mod tests {
             .unwrap();
         store.update_task_state(&cancelled.id, "blocked").unwrap();
         let cancel_waiter = create_scoped_task(&store, &run.id, "cancel waiter", &["src/c.js"]);
-        store
-            .update_task_state(&cancel_waiter.id, "ready")
-            .unwrap();
+        store.update_task_state(&cancel_waiter.id, "ready").unwrap();
         assert_eq!(
             store.scope_blocker(&cancel_waiter.id).unwrap().unwrap().id,
             cancelled.id
@@ -7657,7 +7655,6 @@ mod tests {
         assert!(!store.task_retains_blocked_scope(&cancelled.id).unwrap());
         assert!(store.scope_blocker(&cancel_waiter.id).unwrap().is_none());
     }
-
 
     #[test]
     fn backfill_preserves_but_never_canonicalizes_denied_nested_paths() {
@@ -7693,7 +7690,9 @@ mod tests {
             .unwrap();
         store.archive_run(&archived_run.id, "operator").unwrap();
 
-        let live_run = store.create_run(NewRun::new("live usage", "/repo")).unwrap();
+        let live_run = store
+            .create_run(NewRun::new("live usage", "/repo"))
+            .unwrap();
         let live_task = create_scoped_task(&store, &live_run.id, "live task", &[]);
         let oldest_live_id = store
             .record_usage_event(NewUsageEvent {
@@ -7778,7 +7777,10 @@ mod tests {
         let filtered_archived = store
             .usage_report_including_archived(None, Some("/repo"), 10)
             .unwrap();
-        assert_eq!(filtered_archived.retained_events, filtered_archived.totals.events);
+        assert_eq!(
+            filtered_archived.retained_events,
+            filtered_archived.totals.events
+        );
         assert_eq!(
             filtered_archived.retained_events,
             store
@@ -7786,9 +7788,7 @@ mod tests {
                 .unwrap()
                 .events
         );
-        assert!(
-            filtered_archived.retained_events < store.total_usage_event_count().unwrap()
-        );
+        assert!(filtered_archived.retained_events < store.total_usage_event_count().unwrap());
 
         let capped = store
             .usage_report_including_archived(None, None, 10)
@@ -7900,4 +7900,3 @@ mod tests {
         assert!(store.archive_run(&run.id, "operator").is_ok());
     }
 }
-

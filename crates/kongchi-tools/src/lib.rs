@@ -859,9 +859,7 @@ pub mod edit {
         }
         // A large payload needs confirmation even when it is an append or a
         // last-line extension; the prefix shortcut must not hide it.
-        if new.len() >= FULL_WRITE_MAX_BYTES
-            && old.lines().count() >= FULL_WRITE_MIN_LINES
-        {
+        if new.len() >= FULL_WRITE_MAX_BYTES && old.lines().count() >= FULL_WRITE_MIN_LINES {
             return Some(FullWriteGuard::LargePayload);
         }
         if new.starts_with(old) || old.starts_with(new) {
