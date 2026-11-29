@@ -532,7 +532,7 @@ pub async fn spawn(
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
-    let state = BrokerState::load(config, paths, store)?;
+    let mut state = BrokerState::load(config, paths, store)?;
     match (&config.tls_cert_file, &config.tls_key_file) {
         (Some(cert), Some(key)) => {
             let tls = build_tls(cert, key, config.tls_client_ca_file.as_deref())?;
@@ -553,6 +553,11 @@ pub async fn spawn(
                 .await
                 .with_context(|| format!("binding broker {bind}"))?;
             let local = listener.local_addr().context("reading broker address")?;
+            // A dynamic bind (`:0`) is common for disposable daemons. The
+            // generated host profile must point at the actual port, not :0.
+            if config.public_url.is_none() {
+                state.set_public_url(format!("http://{local}"));
+            }
             tracing::info!(address = %local, "credential broker listening");
             let serve_state = state.clone();
             tokio::spawn(async move {
@@ -828,6 +833,14 @@ impl BrokerState {
             .with_context(|| format!("host {name} not found"))?;
         entry.repo = repo;
         table.commit(next)
+    }
+
+    /// Replace the advertised public URL when the broker bound a dynamic port.
+    /// This is only valid before the state is cloned into a server task.
+    pub fn set_public_url(&mut self, public_url: String) {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.public_url = public_url;
+        }
     }
 
     /// Return the token for a host, creating an unrestricted host if missing.
@@ -3530,6 +3543,31 @@ mod redteam {
 
     async fn fixture(hosts: Value, mock: (u64, u64)) -> Fixture {
         fixture_with(hosts, mock, |_| {}).await
+    }
+
+    #[tokio::test]
+    async fn dynamic_bind_uses_the_actual_port_in_host_config() {
+        let fixture = fixture_with(default_hosts(), (3600, 0), |config| {
+            config.public_url = None;
+        })
+        .await;
+        let host = fixture
+            .state
+            .host_config_json("host-a")
+            .expect("host config");
+        let provider = host["providers"]
+            .as_array()
+            .expect("providers")
+            .iter()
+            .find(|provider| provider["id"] == "deepseek")
+            .expect("deepseek provider");
+        let base = provider["base_url"].as_str().expect("base url");
+        assert!(
+            base.starts_with(&fixture.base),
+            "dynamic bind public_url did not use the actual port: {base} vs {}",
+            fixture.base
+        );
+        assert!(!base.contains(":0/"), "dynamic bind leaked port 0: {base}");
     }
 
     async fn fixture_with_repo(repo: &str) -> Fixture {
