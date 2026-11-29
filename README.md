@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://codeberg.org/JohnPoole3rd/kongchi"><img alt="Codeberg" src="https://img.shields.io/badge/Codeberg-source-2185D0"></a>
-  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white">
   <img alt="Nix" src="https://img.shields.io/badge/Nix-flakes-5277C3?logo=nixos&logoColor=white">
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-local-003B57?logo=sqlite&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue">
