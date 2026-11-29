@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 560" width="1600" height="560" role="img" aria-labelledby="title desc">
+  <title id="title">Kongchi — a local control plane for many coding agents</title>
+  <desc id="desc">A dark graphite banner with orange marionette strings controlling isolated agent worktrees.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#08090a"/>
+      <stop offset=".55" stop-color="#0b0c0e"/>
+      <stop offset="1" stop-color="#111214"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#ff6a00" stop-opacity=".32"/>
+      <stop offset=".55" stop-color="#ff6a00" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#ff6a00" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#24262a" stroke-width="1"/>
+    </pattern>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <linearGradient id="orange" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff9a3c"/>
+      <stop offset="1" stop-color="#ff5a00"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .eyebrow { fill:#ff8a3d; font-size:15px; letter-spacing:.28em; font-weight:700; }
+      .title { fill:#f5f5f4; font-size:118px; font-weight:800; letter-spacing:-.055em; }
+      .sub { fill:#b8bcc4; font-size:25px; font-weight:450; }
+      .chip { fill:#d7d9dd; font-size:14px; font-weight:600; letter-spacing:.04em; }
+      .small { fill:#8d929b; font-size:14px; letter-spacing:.08em; }
+      .label { fill:#f1f2f4; font-size:13px; font-weight:650; }
+      .meta { fill:#8f949d; font-size:11px; letter-spacing:.08em; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="560" fill="url(#bg)"/>
+  <rect width="1600" height="560" fill="url(#grid)" opacity=".52"/>
+  <ellipse cx="1270" cy="285" rx="360" ry="300" fill="url(#glow)"/>
+  <path d="M0 500H1600" stroke="#1d1f23" stroke-width="1"/>
+  <path d="M0 60H1600" stroke="#1d1f23" stroke-width="1" opacity=".6"/>
+
+  <g class="sans">
+    <text x="88" y="128" class="eyebrow mono">LOCAL CONTROL PLANE FOR CODING AGENTS</text>
+    <text x="80" y="264" class="title">Kongchi</text>
+    <text x="88" y="320" class="sub">Plan the work. Isolate the agents.</text>
+    <text x="88" y="356" class="sub">Verify the code before it lands.</text>
+
+    <g transform="translate(88 410)">
+      <rect width="92" height="34" rx="17" fill="#141518" stroke="#2c2e33"/>
+      <text x="46" y="22" text-anchor="middle" class="chip">Rust</text>
+      <rect x="104" width="128" height="34" rx="17" fill="#141518" stroke="#2c2e33"/>
+      <text x="168" y="22" text-anchor="middle" class="chip">Nix sandbox</text>
+      <rect x="244" width="126" height="34" rx="17" fill="#141518" stroke="#2c2e33"/>
+      <text x="307" y="22" text-anchor="middle" class="chip">SQLite state</text>
+      <rect x="382" width="96" height="34" rx="17" fill="#141518" stroke="#2c2e33"/>
+      <text x="430" y="22" text-anchor="middle" class="chip">MCP</text>
+    </g>
+
+    <text x="88" y="500" class="small mono">PLAN → ISOLATE → VERIFY → REVIEW → INTEGRATE → LAND</text>
+  </g>
+
+  <!-- marionette rig -->
+  <g fill="none" stroke="url(#orange)" stroke-linecap="round">
+    <path d="M1002 96H1468" stroke-width="3"/>
+    <path d="M1112 70V96M1358 70V96" stroke-width="2" opacity=".7"/>
+    <path d="M1235 40V96" stroke-width="2" opacity=".5"/>
+    <path d="M1048 96 1008 252M1120 96 1132 252M1235 96 1235 252M1350 96 1338 252M1422 96 1462 252" stroke-width="2" opacity=".86"/>
+    <path d="M1008 252 980 378M1132 252 1110 378M1235 252 1235 378M1338 252 1360 378M1462 252 1490 378" stroke-width="1.4" opacity=".55"/>
+  </g>
+
+  <g>
+    <circle cx="1235" cy="78" r="17" fill="#0d0e10" stroke="#ff6a00" stroke-width="3"/>
+    <circle cx="1235" cy="78" r="5" fill="#ffb27a"/>
+    <circle cx="1002" cy="96" r="4" fill="#ff8a3d"/>
+    <circle cx="1468" cy="96" r="4" fill="#ff8a3d"/>
+  </g>
+
+  <!-- agent pods -->
+  <g class="sans">
+    <g transform="translate(928 292)">
+      <rect width="170" height="92" rx="16" fill="#101114" stroke="#3a2a20"/>
+      <rect x="1" y="1" width="168" height="90" rx="15" fill="none" stroke="#ff6a00" stroke-opacity=".24"/>
+      <path d="M22 30h34M22 42h22M22 54h30" stroke="#ff9a3c" stroke-width="2.2" stroke-linecap="round"/>
+      <text x="22" y="78" class="meta mono">WORKTREE 01</text>
+      <circle cx="146" cy="26" r="5" fill="#67d391"/>
+    </g>
+    <g transform="translate(1058 292)">
+      <rect width="170" height="92" rx="16" fill="#101114" stroke="#3a2a20"/>
+      <rect x="1" y="1" width="168" height="90" rx="15" fill="none" stroke="#ff6a00" stroke-opacity=".24"/>
+      <path d="M22 30h34M22 42h22M22 54h30" stroke="#ff9a3c" stroke-width="2.2" stroke-linecap="round"/>
+      <text x="22" y="78" class="meta mono">WORKTREE 02</text>
+      <circle cx="146" cy="26" r="5" fill="#67d391"/>
+    </g>
+    <g transform="translate(1188 292)">
+      <rect width="170" height="92" rx="16" fill="#101114" stroke="#3a2a20"/>
+      <rect x="1" y="1" width="168" height="90" rx="15" fill="none" stroke="#ff6a00" stroke-opacity=".24"/>
+      <path d="M22 30h34M22 42h22M22 54h30" stroke="#ff9a3c" stroke-width="2.2" stroke-linecap="round"/>
+      <text x="22" y="78" class="meta mono">WORKTREE 03</text>
+      <circle cx="146" cy="26" r="5" fill="#ffb27a"/>
+    </g>
+    <g transform="translate(1318 292)">
+      <rect width="170" height="92" rx="16" fill="#101114" stroke="#3a2a20"/>
+      <rect x="1" y="1" width="168" height="90" rx="15" fill="none" stroke="#ff6a00" stroke-opacity=".24"/>
+      <path d="M22 30h34M22 42h22M22 54h30" stroke="#ff9a3c" stroke-width="2.2" stroke-linecap="round"/>
+      <text x="22" y="78" class="meta mono">WORKTREE 04</text>
+      <circle cx="146" cy="26" r="5" fill="#67d391"/>
+    </g>
+
+    <g transform="translate(1058 424)">
+      <rect width="300" height="70" rx="16" fill="#121316" stroke="#ff6a00" stroke-opacity=".55"/>
+      <text x="22" y="29" class="label">Verification gate</text>
+      <text x="22" y="50" class="meta mono">EXACT SHA · CHECKS · EVIDENCE</text>
+      <path d="M244 31l8 8 16-18" fill="none" stroke="#67d391" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+
+  <g fill="none" stroke="#ff6a00" stroke-opacity=".45">
+    <path d="M1240 384 1208 424M1240 384h-2M1240 384l-32 40" stroke-width="1.5"/>
+  </g>
+</svg>

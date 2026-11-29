@@ -1,18 +1,46 @@
-# Kongchi
+<p align="center">
+  <img src="docs/assets/kongchi-hero.svg" alt="Kongchi — a local control plane for many coding agents" width="100%">
+</p>
 
-**A local control plane for many coding agents.**
+<h1 align="center">Kongchi</h1>
+
+<p align="center">
+  <strong>A local control plane for many coding agents.</strong><br>
+  Plan the work. Isolate the agents. Verify the code before it lands.
+</p>
+
+<p align="center">
+  <a href="https://codeberg.org/JohnPoole3rd/kongchi"><img alt="Codeberg" src="https://img.shields.io/badge/Codeberg-source-2185D0"></a>
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white">
+  <img alt="Nix" src="https://img.shields.io/badge/Nix-flakes-5277C3?logo=nixos&logoColor=white">
+  <img alt="SQLite" src="https://img.shields.io/badge/SQLite-local-003B57?logo=sqlite&logoColor=white">
+  <img alt="License" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue">
+  <img alt="Status" src="https://img.shields.io/badge/status-active%20development-orange">
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#the-console">Console</a> ·
+  <a href="#common-commands">Commands</a> ·
+  <a href="#documentation">Docs</a> ·
+  <a href="#security">Security</a>
+</p>
+
+> **Status:** active development. The sandbox currently requires a NixOS-style host with `/nix/store`. See [Security](#security) and [Roadmap](#roadmap).
+>
+> **Measured burst:** 60 concurrent agent sessions, 60 task submissions, **163 seconds**, **~$0.075** in model spend. Default concurrency stays at 8 until the host is measured.
 
 Kongchi turns a goal into small, isolated tasks, gives every agent a role, worktree, budget, file scope, and acceptance criteria, then verifies, reviews, and lands the result. It is built for people who want agent speed without losing control of the repository.
 
 Orchestration, repository state, the console, and the broker all run locally; model inference still goes to your provider. The agent host never sees your provider keys; the broker holds them. The web console is loopback-only.
-
-> **Status:** active development. The sandbox currently requires a NixOS-style host with `/nix/store`. See [Security](#security) and [Roadmap](#roadmap).
 
 ---
 
 ## Contents
 
 - [Why Kongchi](#why-kongchi)
+- [Design principles](#design-principles)
 - [How it works](#how-it-works)
 - [Quick start](#quick-start)
 - [The console](#the-console)
@@ -30,58 +58,70 @@ Orchestration, repository state, the console, and the broker all run locally; mo
 
 ## Why Kongchi
 
-Coding agents are good at individual edits, but a fleet of them needs structure:
+Coding agents are good at individual edits. A fleet of them needs structure.
 
-- **Small tasks instead of vague goals.** The operator writes a plan note and splits work into file-scoped tasks.
-- **One owner per declared file scope.** Overlapping tasks are serialized automatically, so agents do not fight over the same code.
-- **Isolated workspaces.** Every dispatched task gets a git worktree and a sandbox.
-- **Verification before review.** Checks run against the submitted SHA, not against the agent's claims.
-- **Blind review.** A separate reviewer inspects the change without trusting the author.
-- **A final integration pass.** Merged-but-unwired code is caught before landing.
-- **A human in the loop.** Landing is explicit, and the playbook only changes with approval.
+| | |
+|---|---|
+| **Small tasks, not vague goals** | The operator writes a plan note and splits work into file-scoped tasks with explicit acceptance criteria. |
+| **One owner per file scope** | Overlapping tasks serialize automatically, so two agents never edit the same file on separate branches. |
+| **Isolated workspaces** | Every dispatched task gets its own git worktree and a rootless Linux sandbox. |
+| **Verify before review** | Checks run against the submitted SHA, not the agent's claims. Evidence includes command, cwd, exit code, and a bounded log tail. |
+| **Blind review** | A separate reviewer inspects the change without trusting the author. `block` is reserved for security, data loss, or host escape. |
+| **A final integration pass** | Merged-but-unwired code is caught before landing: imports, routes, keys, buttons, data initialization, and tests. |
+| **A human in the loop** | Landing is explicit. The playbook only changes with human approval. |
 
-The result is closer to a small engineering team than a chatbot: plan, implement, verify, review, integrate, land.
+The result is closer to a small engineering team than a chatbot: **plan → implement → verify → review → integrate → land**.
 
-A measured 60-task burst ran 60 concurrent agent sessions and submitted all 60 in 163 seconds for about $0.075 in model spend. The default concurrency stays at 8 until the host is measured.
+---
+
+## Design principles
+
+| Principle | What it means |
+|---|---|
+| **Local-first** | Runs, tasks, notes, evidence, the console, and the broker live on your machine. Provider keys never enter the agent host. |
+| **Fail closed** | No checks means *unverified*, never *pass*. The sandbox fails closed if Landlock or seccomp cannot be installed. |
+| **One owner per scope** | File ownership is a scheduler constraint, not an honour system. Shared files queue; independent modules run in parallel. |
+| **Verify, then trust** | Reviewers get the diff, the task handoff, and the exact verification evidence. Authors cannot grade their own work. |
+| **Human gate** | A run lands only when a human asks it to. Playbook changes require approval. |
 
 ---
 
 ## How it works
 
-```text
-        goal
-         │
-         ▼
-   operator / architect
-         │  plan note + short tasks
-         ▼
-   run ──► task ──► task ──► task
-            │        │        │
-            ▼        ▼        ▼
-        worktree  worktree  worktree
-            │        │        │
-            ▼        ▼        ▼
-        sandbox   sandbox   sandbox
-            │        │        │
-            └────────┴────────┘
-                     │
-                     ▼
-              verify → review
-                     │
-                     ▼
-            integration gate
-                     │
-                     ▼
-                 land to branch
-```
+<p align="center">
+  <img src="docs/assets/kongchi-flow.svg" alt="Kongchi run pipeline: goal, plan, isolate, verify, review, integrate, land" width="100%">
+</p>
 
 Each task has:
 
-- a **role** (implementer, architect, reviewer, redteam, integrator)
+- a **role** — implementer, architect, reviewer, redteam, or integrator
 - a **git worktree** created from the current run branch
 - a **budget**
 - an optional **file scope**
 - a **task spec** in SQLite, not in the repository
+
+The scheduler dispatches ready tasks, monitors their worktrees, verifies the submitted SHA, sends the change to a blind reviewer, and merges only after approval. Multi-task runs end with one integrator pass before landing.
+
+### The lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> draft
+    draft --> ready
+    ready --> running
+    running --> submitted
+    submitted --> reviewing: checks + evidence
+    reviewing --> approved: approve
+    reviewing --> changes_requested: request_changes
+    reviewing --> blocked: block
+    changes_requested --> running: retry with findings
+    running --> blocked: timeout / error
+    blocked --> ready: retry
+    approved --> merged: auto-merge
+    approved --> awaiting_human_merge: unverified / auto-merge off
+    merged --> [*]
+    cancelled --> [*]
+```
 
 ---
 
@@ -153,14 +193,6 @@ The console is loopback-only by design; [`docs/WEB.md`](docs/WEB.md) describes t
 ### Runs and tasks
 
 A **run** is one goal against one repository. A **task** is a small, file-scoped piece of that goal. Tasks begin as drafts; the scheduler dispatches them when they are ready.
-
-A task moves through a predictable lifecycle:
-
-```text
-draft → ready → running → submitted → reviewing → approved → merged
-                   │            │
-                   └── blocked / changes_requested → retry
-```
 
 Run goals are hard-capped at 600 characters and task titles at 200. The operator system prompt and MCP tool descriptions ask for 300 and 120 so detail goes into `plans/<run-id>` and `tasks/<task-id>/spec` notes instead.
 
@@ -366,10 +398,11 @@ nix build --no-link .#checks.x86_64-linux.kongchi
 
 ## Roadmap
 
-- **Nix verification rollout.** The flake now exposes a `checks` derivation and the verifier can run trusted `nix build` checks through the host Nix daemon; extend this to repos without flakes next.
+- **Nix verification rollout.** The flake exposes a `checks` derivation and the verifier can run trusted `nix build` checks through the host Nix daemon; extend this to repos without flakes next.
 - **Modularize the core.** Split `daemon.rs`, `web.rs`, and `app.js` by feature so future tasks can run in parallel without serializing on central files.
 - **Console parity.** Diagnostics, broker history, host-config generation, task editing, and session controls belong in the web UI, not the CLI.
 - **Circuit breakers and telemetry use.** The telemetry event vocabulary and storage exist; stop repeated no-op failures and keep surfacing prompt size, notes usage, scope waits, abandoned spend, and review churn.
+- **Archive pagination.** Repo-scoped archive queries should filter before the row cap and expose stable pagination.
 
 ---
 
