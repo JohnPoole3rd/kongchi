@@ -15,7 +15,9 @@ use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, RepoConfig};
 use kongchi_git::Repo;
 use kongchi_opencode::{Endpoint, OpencodeClient};
-use kongchi_store::{RepoNote, RepoNoteMove, RepoNoteWrite, RepoPlaybookProposal, Store, Task};
+use kongchi_store::{
+    RepoNote, RepoNoteMove, RepoNoteWrite, RepoPlaybookProposal, Run, Store, Task,
+};
 use kongchi_tools::Workspace;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -62,6 +64,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/ui/inbox", get(inbox))
         .route("/api/v1/ui/agents", get(agents))
         .route("/api/v1/ui/usage", get(usage))
+        .route("/api/v1/ui/archive", get(archive).post(restore_archive))
         .route("/api/v1/ui/settings", get(get_settings).put(put_settings))
         .route("/api/v1/ui/providers", get(list_providers))
         .route(
@@ -226,26 +229,133 @@ struct RepoQuery {
     repo: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct UsageQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    /// Inclusive lower bound (RFC 3339). Compared against `usage_events.at`.
+    #[serde(default)]
+    since: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ArchiveQuery {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AgentQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    /// `1`/`true` includes recent inactive sessions; the default is active-only.
+    #[serde(default)]
+    all: Option<String>,
+}
+
+/// Upper bound on tasks read for console summaries. It is deliberately far
+/// above the expected task count so a summary stays one query per poll.
+const TASK_SCAN_LIMIT: usize = 20_000;
+
+/// One scan of the task table, grouped by run id.
+///
+/// The console renders every run at once, so per-run `list_tasks` calls were an
+/// N+1 per poll. Fetching the task table once keeps the per-poll query count
+/// flat and lets the handlers share the same snapshot.
+fn tasks_by_run(state: &AppState, runs: &[Run]) -> Result<HashMap<String, Vec<Task>>, ApiError> {
+    let allowed: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+    let mut grouped: HashMap<String, Vec<Task>> = HashMap::new();
+    for task in state.store.list_all_tasks(TASK_SCAN_LIMIT)? {
+        if allowed.contains(task.run_id.as_str()) {
+            grouped.entry(task.run_id.clone()).or_default().push(task);
+        }
+    }
+    for tasks in grouped.values_mut() {
+        // Match Store::list_tasks ordering: priority DESC, created_at ASC, id
+        // ASC. Run cards and integrator selection depend on this determinism.
+        tasks.sort_by(|left, right| {
+            right
+                .priority
+                .cmp(&left.priority)
+                .then_with(|| left.created_at.cmp(&right.created_at))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+    }
+    Ok(grouped)
+}
+
+fn filtered_runs(state: &AppState, repo: Option<&str>) -> Result<Vec<Run>, ApiError> {
+    Ok(state
+        .store
+        .list_runs()?
+        .into_iter()
+        .filter(|run| repo.is_none_or(|repo| run.repo == repo))
+        .collect())
+}
+
+fn task_state_counts(tasks: &[Task]) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for task in tasks {
+        *counts.entry(task.state.clone()).or_default() += 1;
+    }
+    counts
+}
+
+/// Small, stable task digest: the UI only needs state totals for run cards and
+/// the landing page.
+fn task_summary(tasks: &[Task]) -> Value {
+    let by_state = task_state_counts(tasks);
+    let count = |name: &str| by_state.get(name).copied().unwrap_or(0);
+    let open = tasks
+        .iter()
+        .filter(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
+        .count();
+    json!({
+        "tasks": tasks.len(),
+        "open": open,
+        "merged": count("merged"),
+        "cancelled": count("cancelled"),
+        "running": count("running"),
+        "ready": count("ready"),
+        "blocked": count("blocked"),
+        "by_state": by_state,
+    })
+}
+
+/// Validate and canonicalize the optional telemetry window start.
+fn normalize_since(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|value| {
+            Some(
+                value
+                    .with_timezone(&chrono::Utc)
+                    // Millisecond precision matches store timestamps and keeps
+                    // lexicographic `at >= since` correct within a second.
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            )
+        })
+        .map_err(|_| ApiError::bad_request("since must be an RFC 3339 timestamp"))
+}
+
 async fn runs(
     State(state): State<AppState>,
     Query(query): Query<RepoQuery>,
 ) -> Result<Json<Value>, ApiError> {
     seed_repos(&state)?;
     let all_runs = state.store.list_runs()?;
+    let known: HashSet<String> = all_runs.iter().map(|run| run.id.clone()).collect();
     let runs: Vec<_> = all_runs
         .into_iter()
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
         .collect();
+    let grouped = tasks_by_run(&state, &runs)?;
     let mut branch_counts: HashMap<String, usize> = HashMap::new();
     let mut repo_branches = json!({ "total": 0, "orphans": Vec::<String>::new() });
     if let Some(repo_path) = query.repo.as_deref() {
         if let Ok(repo) = Repo::discover(repo_path) {
-            let known: HashSet<String> = state
-                .store
-                .list_runs()?
-                .into_iter()
-                .map(|run| run.id)
-                .collect();
             let all = repo.branches_with_prefix("kongchi/").unwrap_or_default();
             for branch in &all {
                 if let Some(run_id) = super::branch_run_id(branch) {
@@ -262,7 +372,8 @@ async fn runs(
     }
     let mut values = Vec::new();
     for run in runs {
-        let tasks = state.store.list_tasks(&run.id)?;
+        // Batched once outside the loop; see `tasks_by_run`.
+        let tasks = grouped.get(&run.id).cloned().unwrap_or_default();
         let unfinished: Vec<_> = tasks
             .iter()
             .filter(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
@@ -277,7 +388,14 @@ async fn runs(
         let blockers: Vec<Value> = unfinished
             .iter()
             .map(|task| {
-                let scope_wait = state.store.scope_blocker(&task.id).ok().flatten();
+                // Only a ready task can wait on an overlapping scope; running
+                // tasks already own their files. Skipping the rest avoids an
+                // O(tasks) blocker scan per run on every poll.
+                let scope_wait = if task.state == "ready" {
+                    state.store.scope_blocker(&task.id).ok().flatten()
+                } else {
+                    None
+                };
                 json!({
                     "id": task.id,
                     "title": task.title,
@@ -332,27 +450,45 @@ async fn overview(
     Query(query): Query<RepoQuery>,
 ) -> Result<Json<Value>, ApiError> {
     seed_repos(&state)?;
-    let repos = repo_stats(&state)?;
     let all_runs = state.store.list_runs()?;
+    // One task scan feeds repo stats, run digests, and active agents; the
+    // overview never calls list_tasks per run.
+    let all_grouped = tasks_by_run(&state, &all_runs)?;
+    let repos = repo_stats(&state, &all_runs, &all_grouped)?;
     let runs: Vec<_> = all_runs
-        .into_iter()
+        .iter()
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
+        .cloned()
         .collect();
-    let allowed_runs: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
-    let all_tasks = state.store.list_all_tasks(1000)?;
-    let tasks: Vec<_> = all_tasks
-        .into_iter()
-        .filter(|task| allowed_runs.contains(task.run_id.as_str()))
+    let mut tasks: Vec<Task> = runs
+        .iter()
+        .filter_map(|run| all_grouped.get(&run.id))
+        .flatten()
+        .cloned()
         .collect();
+    tasks.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    // Index the batched snapshot instead of one `get_task` per active session.
+    let task_index: HashMap<&str, &Task> =
+        tasks.iter().map(|task| (task.id.as_str(), task)).collect();
     let active_sessions = state.store.list_active_agents()?;
     let mut active_agents = Vec::new();
     for session in &active_sessions {
-        let task = state.store.get_task(&session.task_id)?;
-        if task
-            .as_ref()
-            .is_some_and(|task| allowed_runs.contains(task.run_id.as_str()))
-        {
-            active_agents.push(json!({ "session": session, "task": task }));
+        if let Some(task) = task_index.get(session.task_id.as_str()) {
+            active_agents.push(json!({
+                "session": session,
+                "task": {
+                    "id": task.id,
+                    "run_id": task.run_id,
+                    "title": task.title,
+                    "role": task.role,
+                    "state": task.state,
+                }
+            }));
             if active_agents.len() >= 20 {
                 break;
             }
@@ -377,6 +513,21 @@ async fn overview(
             entry.0 = false;
         }
     }
+    let task_counts = task_summary(&tasks);
+    let run_summaries: Vec<Value> = runs
+        .iter()
+        .map(|run| {
+            let empty = Vec::new();
+            let summary = task_summary(all_grouped.get(&run.id).unwrap_or(&empty));
+            json!({
+                "id": run.id,
+                "goal": run.goal,
+                "state": run.state,
+                "spent_usd": run.spent_usd,
+                "summary": summary,
+            })
+        })
+        .collect();
     let recent_runs: Vec<Value> = runs
         .iter()
         .take(8)
@@ -407,11 +558,12 @@ async fn overview(
             "active_agents": active_agents.len(),
             "inbox": inbox,
         },
+        "task_counts": task_counts,
+        "run_summaries": run_summaries,
         "active_agents": active_agents,
         "spend_usd": spend,
         "repos": repos,
         "recent_runs": recent_runs,
-        "recent_tasks": tasks.into_iter().take(12).collect::<Vec<_>>(),
         "broker": {
             "running": state.broker.is_some(),
             "requests": broker.len(),
@@ -437,7 +589,11 @@ struct AddRepoArgs {
 
 async fn list_repos(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     seed_repos(&state)?;
-    Ok(Json(json!({ "repos": repo_stats(&state)? })))
+    let runs = state.store.list_runs()?;
+    let grouped = tasks_by_run(&state, &runs)?;
+    Ok(Json(
+        json!({ "repos": repo_stats(&state, &runs, &grouped)? }),
+    ))
 }
 
 async fn add_repo(
@@ -830,7 +986,11 @@ fn seed_repos(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn repo_stats(state: &AppState) -> Result<Vec<Value>, ApiError> {
+fn repo_stats(
+    state: &AppState,
+    runs: &[Run],
+    grouped: &HashMap<String, Vec<Task>>,
+) -> Result<Vec<Value>, ApiError> {
     let removed: HashSet<String> = state.store.removed_repos()?.into_iter().collect();
     let mut repos: Vec<_> = state
         .store
@@ -839,7 +999,7 @@ fn repo_stats(state: &AppState) -> Result<Vec<Value>, ApiError> {
         .filter(|repo| !removed.contains(&repo.path))
         .collect();
     let mut known: HashSet<String> = repos.iter().map(|repo| repo.path.clone()).collect();
-    for run in state.store.list_runs()? {
+    for run in runs {
         if removed.contains(&run.repo) {
             continue;
         }
@@ -855,22 +1015,26 @@ fn repo_stats(state: &AppState) -> Result<Vec<Value>, ApiError> {
             });
         }
     }
-    let runs = state.store.list_runs()?;
     let mut values = Vec::new();
     for repo in repos {
         let repo_runs: Vec<_> = runs.iter().filter(|run| run.repo == repo.path).collect();
-        let mut tasks = Vec::new();
-        for run in &repo_runs {
-            tasks.extend(state.store.list_tasks(&run.id)?);
-        }
-        let settings_path = kongchi_core::Paths::repo_config(Path::new(&repo.path));
-        let (settings, exists) = RepoConfig::load_or_default(&settings_path)
-            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let tasks: Vec<&Task> = repo_runs
+            .iter()
+            .filter_map(|run| grouped.get(&run.id))
+            .flatten()
+            .collect();
+        let config_path = PathBuf::from(kongchi_core::Paths::repo_config(Path::new(&repo.path)));
+        let settings_exists = config_path.exists();
+        let (base_branch, settings_error) = match RepoConfig::load_or_default(&config_path) {
+            Ok((config, _)) => (config.base_branch, None),
+            Err(error) => ("main".to_owned(), Some(error.to_string())),
+        };
         values.push(json!({
             "path": repo.path,
             "name": repo.name,
-            "base_branch": settings.base_branch,
-            "settings_exists": exists,
+            "base_branch": base_branch,
+            "settings_exists": settings_exists,
+            "settings_error": settings_error,
             "runs": repo_runs.len(),
             "tasks": tasks.len(),
             "active": tasks.iter().filter(|task| matches!(task.state.as_str(), "running" | "assigned" | "reviewing")).count(),
@@ -1298,7 +1462,7 @@ async fn session_state(client: &OpencodeClient, session_id: &str) -> String {
 
 async fn agents(
     State(state): State<AppState>,
-    Query(query): Query<RepoQuery>,
+    Query(query): Query<AgentQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let runs: HashMap<String, kongchi_store::Run> = state
         .store
@@ -1307,7 +1471,7 @@ async fn agents(
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
         .map(|run| (run.id.clone(), run))
         .collect();
-    let tasks: HashMap<String, Task> = state
+    let mut tasks: HashMap<String, Task> = state
         .store
         .list_all_tasks(1000)?
         .into_iter()
@@ -1316,7 +1480,30 @@ async fn agents(
         .collect();
     let activity_client = host_settings(&state)
         .and_then(|(server, password)| opencode_client(&server, password).ok());
-    let recent = state.store.list_recent_agent_sessions(1000)?;
+    // Default to live work: idle sessions are kept for history but are noise
+    // in the graph and inflate every 5s poll. The explicit history view opts
+    // back in with ?all=1.
+    let include_all = query
+        .all
+        .as_deref()
+        .is_some_and(|value| matches!(value, "1" | "true" | "yes"));
+    // Active-only must not be truncated by a recent-row limit: use the indexed
+    // active query and join only those tasks. The 1000-row recency scan is
+    // reserved for the explicit history view.
+    let recent = if include_all {
+        state.store.list_recent_agent_sessions(1000)?
+    } else {
+        state.store.list_active_agents()?
+    };
+    for session in &recent {
+        if !tasks.contains_key(&session.task_id) {
+            if let Some(task) = state.store.get_task(&session.task_id)? {
+                if runs.contains_key(&task.run_id) {
+                    tasks.insert(task.id.clone(), task);
+                }
+            }
+        }
+    }
     let mut items = Vec::new();
     for session in recent {
         if let Some(task) = tasks.get(&session.task_id) {
@@ -1439,6 +1626,7 @@ async fn agents(
         .count();
     Ok(Json(json!({
         "active": active_sessions + usize::from(operator_active),
+        "all": include_all,
         "sessions": items,
         "messages": messages,
         "operator": operator,
@@ -1452,17 +1640,15 @@ async fn agents(
 
 async fn usage(
     State(state): State<AppState>,
-    Query(query): Query<RepoQuery>,
+    Query(query): Query<UsageQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let runs: Vec<_> = state
-        .store
-        .list_runs()?
-        .into_iter()
-        .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
-        .collect();
+    let repo = query.repo.as_deref();
+    let since = normalize_since(query.since.as_deref())?;
+    let runs = filtered_runs(&state, repo)?;
+    let grouped = tasks_by_run(&state, &runs)?;
     let mut by_repo: HashMap<String, (f64, usize, usize)> = HashMap::new();
     for run in &runs {
-        let tasks = state.store.list_tasks(&run.id)?;
+        let tasks = grouped.get(&run.id).map(Vec::as_slice).unwrap_or(&[]);
         let entry = by_repo.entry(run.repo.clone()).or_insert((0.0, 0, 0));
         entry.0 += tasks.iter().map(|task| task.spent_usd).sum::<f64>();
         entry.1 += 1;
@@ -1485,11 +1671,7 @@ async fn usage(
             .partial_cmp(&a["spend_usd"].as_f64())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let tasks_total: usize = repos
-        .iter()
-        .filter_map(|repo| repo["tasks"].as_u64())
-        .map(|tasks| tasks as usize)
-        .sum();
+    let tasks_total: usize = grouped.values().map(Vec::len).sum();
     let broker = state.store.list_broker_requests(500)?;
     let broker_errors = broker
         .iter()
@@ -1512,6 +1694,11 @@ async fn usage(
         })
         .collect();
     provider_traffic.sort_by(|a, b| b["requests"].as_u64().cmp(&a["requests"].as_u64()));
+    // Store-level telemetry aggregates: counts and byte totals only, never
+    // prompt or note bodies. `since` is an inclusive RFC 3339 lower bound.
+    let telemetry = state.store.usage_report(since.as_deref(), repo, 20)?;
+    let review_churn = state.store.review_churn(repo)?;
+    let abandoned_spend_usd = state.store.abandoned_spend_usd(repo)?;
     Ok(Json(json!({
         "total_spend_usd": runs.iter().map(|run| run.spent_usd).sum::<f64>(),
         "runs": runs.len(),
@@ -1522,7 +1709,169 @@ async fn usage(
             "errors": broker_errors,
             "providers": broker.iter().map(|request| request.provider.clone()).collect::<BTreeSet<_>>(),
             "by_provider": provider_traffic,
+        },
+        "since": since,
+        "telemetry": telemetry,
+        "review_churn": review_churn,
+        "abandoned_spend_usd": abandoned_spend_usd,
+    })))
+}
+
+/* ------------------------------------------------------------------ archive */
+
+async fn archive(
+    State(state): State<AppState>,
+    Query(query): Query<ArchiveQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = query.repo.as_deref();
+    let run_repos: HashMap<String, String> = state
+        .store
+        .list_runs_including_archived()?
+        .into_iter()
+        .map(|run| (run.id, run.repo))
+        .collect();
+    let mut runs = state.store.list_archived_runs()?;
+    let mut tasks = state.store.list_archived_tasks()?;
+    let mut usage_events = state.store.list_archived_usage_events(200)?;
+    let usage_truncated = usage_events.len() >= 200;
+    let run_repo = |run_id: &str| -> Result<Option<String>, ApiError> {
+        if let Some(repo) = run_repos.get(run_id) {
+            return Ok(Some(repo.clone()));
         }
+        Ok(state
+            .store
+            .get_run_including_archived(run_id)?
+            .map(|run| run.repo))
+    };
+    if let Some(repo) = repo {
+        runs.retain(|entry| entry.run.repo == repo);
+        let mut filtered_tasks = Vec::new();
+        for entry in tasks {
+            if run_repo(&entry.task.run_id)?.as_deref() == Some(repo) {
+                filtered_tasks.push(entry);
+            }
+        }
+        tasks = filtered_tasks;
+        let mut filtered_usage = Vec::new();
+        for event in usage_events {
+            let matches = match event.run_id.as_deref() {
+                Some(run_id) => run_repo(run_id)?.as_deref() == Some(repo),
+                None => false,
+            };
+            if matches {
+                filtered_usage.push(event);
+            }
+        }
+        usage_events = filtered_usage;
+    }
+    let archived_run_ids: HashSet<String> =
+        runs.iter().map(|entry| entry.run.id.clone()).collect();
+    let runs = runs
+        .into_iter()
+        .map(|entry| {
+            let restorable =
+                entry.archived_by != "system:delete" && entry.run.state != "deleting";
+            json!({
+                "run": entry.run,
+                "archived_at": entry.archived_at,
+                "archived_by": entry.archived_by,
+                "direct": true,
+                "restorable": restorable,
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut task_rows = Vec::with_capacity(tasks.len());
+    for entry in tasks {
+        let run_archived = archived_run_ids.contains(&entry.task.run_id);
+        let direct = !run_archived && state.store.task_archived_at(&entry.task.id)?.is_some();
+        task_rows.push(json!({
+            "task": entry.task,
+            "archived_at": entry.archived_at,
+            "archived_by": entry.archived_by,
+            "direct": direct,
+        }));
+    }
+    let usage_events = usage_events
+        .into_iter()
+        .map(|event| {
+            let run_archived = event
+                .run_id
+                .as_ref()
+                .is_some_and(|run_id| archived_run_ids.contains(run_id));
+            let direct = event.archived_at.is_some() && !run_archived;
+            json!({ "event": event, "direct": direct })
+        })
+        .collect::<Vec<_>>();
+    let counts = if repo.is_some() {
+        json!({
+            "runs": runs.len(),
+            "tasks": task_rows.len(),
+            "usage_events": usage_events.len(),
+        })
+    } else {
+        json!(state.store.archive_counts()?)
+    };
+    Ok(Json(json!({
+        "repo": repo,
+        "counts": counts,
+        "runs": runs,
+        "tasks": task_rows,
+        "usage_events": usage_events,
+        "usage_truncated": usage_truncated,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ArchiveRestore {
+    kind: String,
+    id: String,
+}
+
+async fn restore_archive(
+    State(state): State<AppState>,
+    Json(input): Json<ArchiveRestore>,
+) -> Result<Json<Value>, ApiError> {
+    let restored = match input.kind.as_str() {
+        "run" => {
+            let archived = state
+                .store
+                .list_archived_runs()?
+                .into_iter()
+                .find(|entry| entry.run.id == input.id);
+            let entry = archived.ok_or_else(|| {
+                ApiError::not_found(format!("archived run {} not found", input.id))
+            })?;
+            if entry.archived_by == "system:delete" || entry.run.state == "deleting" {
+                return Err(ApiError::conflict(
+                    "a run deleted through the delete action cannot be restored; its branches and worktrees were removed",
+                ));
+            }
+            state.store.unarchive_run(&input.id)?
+        }
+        "task" => state.store.unarchive_task(&input.id)?,
+        "usage" => {
+            let id = input
+                .id
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("usage archive id must be an integer"))?;
+            state.store.unarchive_usage_event(id)?
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "kind must be run, task, or usage",
+            ));
+        }
+    };
+    if !restored {
+        return Err(ApiError::not_found(format!(
+            "archived {} {} not found",
+            input.kind, input.id
+        )));
+    }
+    Ok(Json(json!({
+        "restored": true,
+        "kind": input.kind,
+        "id": input.id,
     })))
 }
 
@@ -2722,5 +3071,53 @@ mod tests {
         assert!(text.contains("hello"));
         assert!(!text.contains("Review operator_inbox"));
         assert!(!text.contains("Repository scope"));
+    }
+
+    fn test_task(state: &str, created_at: &str) -> Task {
+        Task {
+            id: format!("tsk_{state}"),
+            run_id: "run_1".into(),
+            title: "Task".into(),
+            role: "implementer".into(),
+            risk: "low".into(),
+            state: state.into(),
+            priority: 50,
+            budget_usd: 0.25,
+            spent_usd: 0.0,
+            created_at: created_at.into(),
+            updated_at: created_at.into(),
+        }
+    }
+
+    #[test]
+    fn task_summary_counts_states_as_a_digest() {
+        let tasks = vec![
+            test_task("merged", "2026-01-01T00:00:00Z"),
+            test_task("running", "2026-01-02T00:00:00Z"),
+            test_task("ready", "2026-01-03T00:00:00Z"),
+        ];
+        let summary = task_summary(&tasks);
+        assert_eq!(summary["tasks"], 3);
+        assert_eq!(summary["open"], 2);
+        assert_eq!(summary["merged"], 1);
+        assert_eq!(summary["cancelled"], 0);
+        assert_eq!(summary["by_state"]["ready"], 1);
+        assert!(
+            summary.get("title").is_none(),
+            "digest carries no task bodies"
+        );
+    }
+
+    #[test]
+    fn since_window_must_be_rfc3339() {
+        assert!(normalize_since(None).unwrap().is_none());
+        assert!(normalize_since(Some("   ")).unwrap().is_none());
+        assert!(normalize_since(Some("yesterday")).is_err());
+        assert_eq!(
+            normalize_since(Some("2026-01-02T03:04:05+02:00"))
+                .unwrap()
+                .as_deref(),
+            Some("2026-01-02T01:04:05.000Z")
+        );
     }
 }

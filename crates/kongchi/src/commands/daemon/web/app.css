@@ -910,3 +910,32 @@ body.operator-mode .chat-log {
 .popover-grid { display: grid; grid-template-columns: 1fr; gap: 7px; }
 .popover-field { display: grid; grid-template-columns: 82px minmax(0, 1fr); gap: 8px; align-items: baseline; }
 .popover-field span:last-child { color: var(--muted); overflow-wrap: anywhere; font-size: 11px; }
+
+/* digests, telemetry, archive */
+.chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.count-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  font-size: 11px;
+}
+.count-chip strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.view-toolbar { align-items: center; flex-wrap: wrap; gap: 8px; }
+.view-toolbar .dim:first-child { margin-right: auto; }
+.view-toolbar label { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; }
+.view-toolbar select {
+  background: #0b0c0d;
+  border: 1px solid var(--line);
+  padding: 4px 7px;
+  color: var(--text);
+}
+.view-toolbar select:focus { outline: none; border-color: var(--orange); }
+#refresh-status { cursor: pointer; }
+#refresh-status:hover, #refresh-status:focus-visible {
+  color: var(--orange-soft);
+  border-color: var(--orange-dim);
+  outline: none;
+}
