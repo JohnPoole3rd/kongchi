@@ -364,9 +364,10 @@ nix develop
 cargo build --workspace
 cargo test --workspace
 scripts/e2e-smoke.sh
+scripts/e2e-gauntlet.sh
 ```
 
-The e2e smoke test starts the daemon on loopback with a throwaway config, drives the real HTTP API, and uses a fake OpenCode host. It does not need a model provider.
+The e2e smoke test starts the daemon on loopback with a throwaway config, drives the real HTTP API, and uses a fake OpenCode host. It does not need a model provider. The gauntlet adds dependency and scope races, blocked-scope retention, `SIGKILL` recovery, target-branch movement, archive restore refusal, and cancel/merge atomicity.
 
 Useful checks:
 
@@ -375,6 +376,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 scripts/e2e-smoke.sh
+scripts/e2e-gauntlet.sh
 nix flake check
 nix build --no-link .#checks.x86_64-linux.kongchi
 ```
