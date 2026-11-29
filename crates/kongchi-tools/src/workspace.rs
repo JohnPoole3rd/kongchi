@@ -625,6 +625,24 @@ mod tests {
     }
 
     #[test]
+    fn read_raw_preserves_bytes_and_rejects_escapes() {
+        let (workspace, dir) = workspace();
+        workspace.write("exact.txt", "alpha\r\nbeta\r\n").unwrap();
+        assert_eq!(
+            workspace.read_raw("exact.txt").unwrap(),
+            "alpha\r\nbeta\r\n"
+        );
+        symlink("/etc/passwd", dir.join("escape")).unwrap();
+        assert!(workspace.read_raw("escape").is_err());
+        assert!(workspace.read_raw("../outside.txt").is_err());
+        assert!(matches!(
+            workspace.read_raw(".git/config"),
+            Err(ToolError::Denied(_))
+        ));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn globs_and_greps() {
         let (workspace, dir) = workspace();
         workspace.write("src/a.rs", "fn main() {}\n").unwrap();

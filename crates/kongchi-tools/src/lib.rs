@@ -957,6 +957,7 @@ pub mod edit {
     mod tests {
         use super::*;
         use std::fs;
+        use std::os::unix::fs::symlink;
         use std::path::PathBuf;
         use uuid::Uuid;
 
@@ -980,6 +981,22 @@ pub mod edit {
                 fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
                 "alpha\nBETA\ngamma\n"
             );
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn preserves_crlf_and_rejects_symlink_edits() {
+            let (workspace, dir) = workspace();
+            workspace.write("crlf.txt", "alpha\r\nbeta\r\n").unwrap();
+            replace_in_file(&workspace, "crlf.txt", "beta", "BETA", false).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.join("crlf.txt")).unwrap(),
+                "alpha\r\nBETA\r\n"
+            );
+
+            symlink("/etc/passwd", dir.join("escape")).unwrap();
+            assert!(replace_in_file(&workspace, "escape", "root", "pwned", false).is_err());
+            assert!(replace_in_file(&workspace, ".git/config", "x", "y", false).is_err());
             let _ = fs::remove_dir_all(dir);
         }
 

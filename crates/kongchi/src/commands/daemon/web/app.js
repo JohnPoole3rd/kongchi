@@ -2502,7 +2502,7 @@ async function loadDiagnostics(seq) {
     api("/api/v1/diagnostics/doctor"),
     api("/api/v1/diagnostics/info"),
     api("/api/v1/diagnostics/config"),
-    api(`/api/v1/diagnostics/broker/requests?limit=${diag.brokerLimit}`),
+    api(`/api/v1/diagnostics/broker/requests?limit=${diag.brokerLimit}${state.repo ? `&repo=${encodeURIComponent(state.repo)}` : ""}`),
     api(`/api/v1/agent-sessions${repoQuery()}`),
   ]);
   diag.loading = false;
@@ -2532,7 +2532,7 @@ async function loadBrokerHistory() {
   diag.brokerError = "";
   renderDiagnosticsView();
   try {
-    diag.broker = await api(`/api/v1/diagnostics/broker/requests?limit=${diag.brokerLimit}`);
+    diag.broker = await api(`/api/v1/diagnostics/broker/requests?limit=${diag.brokerLimit}${state.repo ? `&repo=${encodeURIComponent(state.repo)}` : ""}`);
   } catch (error) {
     diag.brokerError = error.message;
   } finally {
@@ -2547,7 +2547,7 @@ async function clearBrokerHistory() {
   diag.clearBusy = true;
   renderDiagnosticsView();
   try {
-    const result = await api("/api/v1/diagnostics/broker/requests", { method: "DELETE" });
+    const result = await api(`/api/v1/diagnostics/broker/requests${repoQuery()}`, { method: "DELETE" });
     const cleared = Number(result?.cleared ?? 0);
     diag.broker = { ...(diag.broker || {}), requests: [], redacted: true, cleared };
     toast(`Cleared ${cleared} broker request${cleared === 1 ? "" : "s"}`);
