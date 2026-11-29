@@ -14,7 +14,10 @@ use kongchi_sandbox::{CgroupLimits, SandboxSizes};
 use kongchi_store::{
     NewOperatorMessage, NewRun, NewTask, RepoNote, RepoNoteMove, RepoNoteWrite, Store, StoreError,
 };
-use kongchi_tools::Workspace;
+use kongchi_tools::budget::BudgetTracker;
+use kongchi_tools::{
+    full_write_guard, replace_in_file, EditError, FullWriteGuard, ReadCache, ToolError, Workspace,
+};
 use messaging::Messaging;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -104,6 +107,8 @@ pub struct KongchiMcp {
     sandbox_sizes: SandboxSizes,
     messaging: Option<Arc<Messaging>>,
     store: Option<Arc<Store>>,
+    read_cache: Arc<ReadCache>,
+    budgets: Arc<BudgetTracker>,
 }
 
 impl KongchiMcp {
@@ -118,6 +123,8 @@ impl KongchiMcp {
             sandbox_sizes: SandboxSizes::default(),
             messaging: None,
             store: None,
+            read_cache: Arc::new(ReadCache::new()),
+            budgets: Arc::new(BudgetTracker::new()),
         }
     }
 
@@ -132,6 +139,8 @@ impl KongchiMcp {
             sandbox_sizes: SandboxSizes::default(),
             messaging: None,
             store: None,
+            read_cache: Arc::new(ReadCache::new()),
+            budgets: Arc::new(BudgetTracker::new()),
         }
     }
 
@@ -147,6 +156,8 @@ impl KongchiMcp {
             sandbox_sizes: SandboxSizes::default(),
             messaging: None,
             store: None,
+            read_cache: Arc::new(ReadCache::new()),
+            budgets: Arc::new(BudgetTracker::new()),
         }
     }
 
@@ -262,6 +273,93 @@ impl KongchiMcp {
             task_id: Some(task.id),
             role: Some(Self::normalized_role(&agent.role)),
         })
+    }
+
+    fn cache_session(&self, ctx: &RequestContext<RoleServer>) -> String {
+        ctx.meta
+            .get(SESSION_META_KEY)
+            .and_then(|value| value.as_str())
+            .unwrap_or("default")
+            .to_owned()
+    }
+
+    fn note_tool_call(&self, ctx: &RequestContext<RoleServer>, workspace: &Workspace) -> String {
+        let session = self.cache_session(ctx);
+        self.budgets.record_call(workspace.root(), &session);
+        session
+    }
+
+    /// Record returned bytes and attach a budget hint to an object response.
+    ///
+    /// Array responses cannot carry an injected key without changing their
+    /// shape, so their handlers call [`Self::budget_hint`] and pass the hint to
+    /// [`ok_json_with_hint`] instead.
+    fn finish_tool_call(
+        &self,
+        value: &mut Value,
+        workspace: &Workspace,
+        session: &str,
+        bytes: usize,
+    ) {
+        let hint = self.budget_hint(workspace, session, bytes);
+        if let (Some(hint), Some(object)) = (hint, value.as_object_mut()) {
+            object.insert("budget_hint".to_owned(), json!(hint));
+        }
+    }
+
+    /// Record returned bytes and return a threshold hint without mutating a
+    /// response shape. Array responses attach the hint as a separate text block.
+    fn budget_hint(&self, workspace: &Workspace, session: &str, bytes: usize) -> Option<String> {
+        self.budgets
+            .record_context(workspace.root(), session, bytes)
+            .hint_text()
+    }
+
+    /// Refuse a full-file write of an existing non-trivial file when the change
+    /// is localized, or when the payload is large enough to deserve explicit
+    /// confirmation. `force` is the documented escape hatch.
+    fn check_full_write(
+        &self,
+        workspace: &Workspace,
+        path: &str,
+        content: &str,
+        force: bool,
+    ) -> Result<(), McpError> {
+        if force {
+            return Ok(());
+        }
+        let old = match workspace.read(path, None, Some(usize::MAX)) {
+            Ok(read) => read.content,
+            Err(ToolError::NotFound(_)) => String::new(),
+            Err(ToolError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                String::new()
+            }
+            Err(ToolError::TooLarge(_) | ToolError::BinaryFile(_)) => {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "write_conflict: `{path}` is too large or not UTF-8 to inspect safely. file_edit cannot read it either; pass force=true to confirm a deliberate rewrite."
+                    ),
+                    None,
+                ));
+            }
+            Err(error) => return Err(tool_failure(error)),
+        };
+        match full_write_guard(&old, content) {
+            Some(FullWriteGuard::LocalizedChange) => Err(McpError::invalid_params(
+                format!(
+                    "write_conflict: `{path}` is already large and this rewrite changes only a small part. Use file_edit with old/new text, or pass force=true for a deliberate rewrite."
+                ),
+                None,
+            )),
+            Some(FullWriteGuard::LargePayload) => Err(McpError::invalid_params(
+                format!(
+                    "write_conflict: `{path}` is a large rewrite ({} bytes). Pass force=true to confirm a deliberate rewrite, or use file_edit for a localized change.",
+                    content.len()
+                ),
+                None,
+            )),
+            None => Ok(()),
+        }
     }
 
     fn session_id(&self, ctx: &RequestContext<RoleServer>) -> Result<String, McpError> {
@@ -401,6 +499,22 @@ pub struct WriteArgs {
     pub path: String,
     /// Full file contents.
     pub content: String,
+    /// Allow a large rewrite that the edit heuristic would otherwise reject.
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EditArgs {
+    /// Path relative to the task workspace root.
+    pub path: String,
+    /// Exact text to replace.
+    pub old: String,
+    /// Replacement text.
+    pub new: String,
+    /// Replace every occurrence instead of requiring a unique match.
+    #[serde(default)]
+    pub replace_all: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -761,10 +875,32 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = self.workspace(&ctx).await?;
+        let session = self.note_tool_call(&ctx, &workspace);
         let result = workspace
             .read(&args.path, args.offset, args.limit)
             .map_err(tool_failure)?;
-        ok_json(&result)
+        let record = self.read_cache.record(
+            workspace.root(),
+            &session,
+            &result.path,
+            result.offset,
+            result.limit,
+            &result.content,
+        );
+        let mut value = serde_json::to_value(&result)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let hint = record.hint();
+        value["read_sha"] = json!(record.read_sha);
+        value["repeated"] = json!(record.repeated);
+        value["repeat_count"] = json!(record.repeat_count);
+        value["bytes"] = json!(record.content.len());
+        value["content"] = json!(record.content);
+        if let Some(hint) = hint {
+            value["hint"] = json!(hint);
+        }
+        let bytes = json_len(&value);
+        self.finish_tool_call(&mut value, &workspace, &session, bytes);
+        ok_json(&value)
     }
 
     #[tool(description = "List a directory inside the task workspace")]
@@ -774,8 +910,13 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = self.workspace(&ctx).await?;
+        let session = self.note_tool_call(&ctx, &workspace);
         let result = workspace.list(&args.path).map_err(tool_failure)?;
-        ok_json(&result)
+        let value = serde_json::to_value(&result)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let bytes = json_len(&value);
+        let hint = self.budget_hint(&workspace, &session, bytes);
+        ok_json_with_hint(&value, hint)
     }
 
     #[tool(description = "Create or replace a UTF-8 file inside the task workspace")]
@@ -785,10 +926,50 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = self.write_workspace(&ctx).await?;
+        let session = self.note_tool_call(&ctx, &workspace);
+        self.check_full_write(
+            &workspace,
+            &args.path,
+            &args.content,
+            args.force.unwrap_or(false),
+        )?;
         let result = workspace
             .write(&args.path, &args.content)
             .map_err(tool_failure)?;
-        ok_json(&result)
+        self.read_cache
+            .invalidate_path(workspace.root(), &result.path);
+        let mut value = serde_json::to_value(&result)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let bytes = json_len(&value);
+        self.finish_tool_call(&mut value, &workspace, &session, bytes);
+        ok_json(&value)
+    }
+
+    #[tool(
+        description = "Replace exact text in a UTF-8 file inside the task workspace. Prefer this over rewriting a whole file for a localized change."
+    )]
+    async fn file_edit(
+        &self,
+        Parameters(args): Parameters<EditArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = self.write_workspace(&ctx).await?;
+        let session = self.note_tool_call(&ctx, &workspace);
+        let result = replace_in_file(
+            &workspace,
+            &args.path,
+            &args.old,
+            &args.new,
+            args.replace_all.unwrap_or(false),
+        )
+        .map_err(edit_failure)?;
+        self.read_cache
+            .invalidate_path(workspace.root(), &result.path);
+        let mut value = serde_json::to_value(&result)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let bytes = json_len(&value);
+        self.finish_tool_call(&mut value, &workspace, &session, bytes);
+        ok_json(&value)
     }
 
     #[tool(description = "Delete a file inside the task workspace")]
@@ -798,8 +979,14 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = self.write_workspace(&ctx).await?;
+        let session = self.note_tool_call(&ctx, &workspace);
         workspace.delete(&args.path).map_err(tool_failure)?;
-        ok_json(&json!({ "deleted": args.path }))
+        self.read_cache
+            .invalidate_path(workspace.root(), &args.path);
+        let mut value = json!({ "deleted": args.path });
+        let bytes = json_len(&value);
+        self.finish_tool_call(&mut value, &workspace, &session, bytes);
+        ok_json(&value)
     }
 
     #[tool(description = "Move or rename a path inside the task workspace")]
@@ -809,10 +996,17 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = self.write_workspace(&ctx).await?;
+        let session = self.note_tool_call(&ctx, &workspace);
         workspace
             .move_path(&args.from, &args.to)
             .map_err(tool_failure)?;
-        ok_json(&json!({ "from": args.from, "to": args.to }))
+        self.read_cache
+            .invalidate_path(workspace.root(), &args.from);
+        self.read_cache.invalidate_path(workspace.root(), &args.to);
+        let mut value = json!({ "from": args.from, "to": args.to });
+        let bytes = json_len(&value);
+        self.finish_tool_call(&mut value, &workspace, &session, bytes);
+        ok_json(&value)
     }
 
     #[tool(description = "Set Unix permission bits on a file inside the task workspace")]
@@ -822,10 +1016,16 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = self.write_workspace(&ctx).await?;
+        let session = self.note_tool_call(&ctx, &workspace);
         workspace
             .chmod(&args.path, args.mode)
             .map_err(tool_failure)?;
-        ok_json(&json!({ "path": args.path, "mode": args.mode }))
+        self.read_cache
+            .invalidate_path(workspace.root(), &args.path);
+        let mut value = json!({ "path": args.path, "mode": args.mode });
+        let bytes = json_len(&value);
+        self.finish_tool_call(&mut value, &workspace, &session, bytes);
+        ok_json(&value)
     }
 
     #[tool(description = "Find paths matching a glob inside the task workspace")]
@@ -835,10 +1035,15 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = self.workspace(&ctx).await?;
+        let session = self.note_tool_call(&ctx, &workspace);
         let result = workspace
             .glob(&args.pattern, args.limit.unwrap_or(500))
             .map_err(tool_failure)?;
-        ok_json(&result)
+        let value = serde_json::to_value(&result)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let bytes = json_len(&value);
+        let hint = self.budget_hint(&workspace, &session, bytes);
+        ok_json_with_hint(&value, hint)
     }
 
     #[tool(
@@ -850,6 +1055,7 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = self.workspace(&ctx).await?;
+        let session = self.note_tool_call(&ctx, &workspace);
         let result = workspace
             .grep(
                 &args.pattern,
@@ -858,7 +1064,11 @@ impl KongchiMcp {
                 args.limit.unwrap_or(200),
             )
             .map_err(tool_failure)?;
-        ok_json(&result)
+        let value = serde_json::to_value(&result)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let bytes = json_len(&value);
+        let hint = self.budget_hint(&workspace, &session, bytes);
+        ok_json_with_hint(&value, hint)
     }
 
     #[tool(
@@ -870,6 +1080,7 @@ impl KongchiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = self.shell_workspace(&ctx).await?;
+        let session = self.note_tool_call(&ctx, &workspace);
         let timeout_secs = args
             .timeout_secs
             .unwrap_or(self.shell_timeout_secs)
@@ -928,7 +1139,9 @@ impl KongchiMcp {
         let (stdout, stdout_truncated) = truncate_bytes(&output.stdout, MAX_SHELL_OUTPUT_BYTES);
         let (stderr, stderr_truncated) = truncate_bytes(&output.stderr, MAX_SHELL_OUTPUT_BYTES);
         let exit_code = output.status.code().unwrap_or(1);
-        ok_json(&json!({
+        self.read_cache
+            .invalidate_workspace(workspace.root(), &session);
+        let mut value = json!({
             "exit_code": exit_code,
             "timed_out": exit_code == 124,
             "stdout": stdout,
@@ -941,7 +1154,10 @@ impl KongchiMcp {
                 "writable": ["/work", "/tmp", "/home/agent", "/dev"],
                 "timeout_secs": timeout_secs,
             }
-        }))
+        });
+        let bytes = json_len(&value);
+        self.finish_tool_call(&mut value, &workspace, &session, bytes);
+        ok_json(&value)
     }
 
     #[tool(description = "Report the calling agent's Kongchi task, run, and role")]
@@ -1997,7 +2213,33 @@ fn ok_json<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
+/// Serialize a response and append a budget hint as its own text block.
+///
+/// Used by array-returning tools: injecting a key into a JSON array is
+/// invalid, and wrapping the array would change the documented tool shape.
+fn ok_json_with_hint<T: serde::Serialize>(
+    value: &T,
+    hint: Option<String>,
+) -> Result<CallToolResult, McpError> {
+    let mut result = ok_json(value)?;
+    if let Some(hint) = hint {
+        result.content.push(ContentBlock::text(hint));
+    }
+    Ok(result)
+}
+
+/// Approximate bytes returned to the model for one serialized tool response.
+fn json_len<T: serde::Serialize>(value: &T) -> usize {
+    serde_json::to_string_pretty(value)
+        .map(|text| text.len())
+        .unwrap_or(0)
+}
+
 fn tool_failure(error: kongchi_tools::ToolError) -> McpError {
+    McpError::invalid_params(error.to_string(), None)
+}
+
+fn edit_failure(error: EditError) -> McpError {
     McpError::invalid_params(error.to_string(), None)
 }
 
@@ -2137,5 +2379,117 @@ mod tests {
         assert!(!can_modify_note(&agent_scope, &note(false, "human")));
         assert!(can_modify_note(&operator_scope, &note(true, "agent")));
         assert!(can_modify_note(&operator_scope, &note(false, "human")));
+    }
+
+    fn test_server() -> (KongchiMcp, Workspace, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kongchi-mcp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = Workspace::open(&dir).unwrap();
+        (KongchiMcp::new(workspace.clone()), workspace, dir)
+    }
+
+    #[test]
+    fn context_budget_measures_the_serialized_response() {
+        // Writing a large file returns a small confirmation, so it must not
+        // consume the returned-context budget like the file body would.
+        let confirmation = json!({ "path": "big.bin", "bytes": 10_000_000usize });
+        assert!(json_len(&confirmation) < 1_000);
+    }
+
+    #[tokio::test]
+    async fn budget_hints_inject_into_objects_and_do_not_panic_on_arrays() {
+        use kongchi_tools::budget::TOOL_CALL_WARN_AT;
+
+        let (server, workspace, dir) = test_server();
+        for _ in 0..TOOL_CALL_WARN_AT {
+            server.budgets.record_call(workspace.root(), "ses_a");
+        }
+        let mut object = json!({ "entries": [] });
+        server.finish_tool_call(&mut object, &workspace, "ses_a", 32);
+        assert!(object["budget_hint"]
+            .as_str()
+            .unwrap()
+            .contains("100 workspace tool calls"));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A threshold-crossing array response must not panic (serde_json's
+        // IndexMut rejects string keys on arrays); the hint is a text block.
+        let (server, workspace, dir) = test_server();
+        for _ in 0..TOOL_CALL_WARN_AT {
+            server.budgets.record_call(workspace.root(), "ses_a");
+        }
+        let array = json!([{ "path": "src/lib.rs" }]);
+        let hint = server.budget_hint(&workspace, "ses_a", 32);
+        assert!(hint
+            .as_deref()
+            .unwrap()
+            .contains("100 workspace tool calls"));
+        let result = ok_json_with_hint(&array, hint).unwrap();
+        assert_eq!(result.content.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn localized_full_write_is_rejected_until_forced() {
+        let (server, workspace, dir) = test_server();
+        let old: String = (0..200).map(|line| format!("line {line}\n")).collect();
+        workspace.write("big.txt", &old).unwrap();
+        let changed = old.replace("line 40\n", "LINE 40\n");
+
+        let error = server
+            .check_full_write(&workspace, "big.txt", &changed, false)
+            .unwrap_err();
+        assert!(error.message.contains("changes only a small part"));
+
+        server
+            .check_full_write(&workspace, "big.txt", &changed, true)
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn byte_identical_crlf_rewrite_is_not_guarded() {
+        let (server, workspace, dir) = test_server();
+        let crlf: String = (0..200).map(|line| format!("line {line}\r\n")).collect();
+        workspace.write("crlf.txt", &crlf).unwrap();
+        // The guard reads a normalized old body (LF, no trailing newline).
+        server
+            .check_full_write(&workspace, "crlf.txt", &crlf, false)
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn edit_invalidates_the_cached_read() {
+        let (server, workspace, dir) = test_server();
+        workspace.write("notes.txt", "alpha\nbeta\n").unwrap();
+        let first = workspace.read("notes.txt", None, None).unwrap();
+        let record = server.read_cache.record(
+            workspace.root(),
+            "ses_a",
+            &first.path,
+            first.offset,
+            first.limit,
+            &first.content,
+        );
+        assert!(!record.repeated);
+
+        let edited = replace_in_file(&workspace, "notes.txt", "beta", "BETA", false).unwrap();
+        // This is the call file_edit makes after a successful edit.
+        server
+            .read_cache
+            .invalidate_path(workspace.root(), &edited.path);
+
+        let after = workspace.read("notes.txt", None, None).unwrap();
+        let record = server.read_cache.record(
+            workspace.root(),
+            "ses_a",
+            &after.path,
+            after.offset,
+            after.limit,
+            &after.content,
+        );
+        assert!(!record.repeated);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
