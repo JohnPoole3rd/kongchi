@@ -94,22 +94,15 @@ layer.
 
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
 The header shows managed OpenCode status (including “restart needed”), broker
-and MCP state, a live-refresh timestamp, and the inbox count. A five-second
-cycle refreshes Overview, Runs, Notes, Inbox, and Usage only; it skips Agents,
-Settings, Diagnostics, and Operator. The cycle pauses while the page is hidden,
-an action or chat turn is busy, or a modal is open. Agents has its own
-one-second poll while that tab is open, and the Operator activity panel polls
-once a second while its tab is open. Selecting a tab (or clicking the active
-tab) refreshes immediately. The refresh timestamp is display-only: there is no
-click-to-refresh control and no dedicated Refresh button on Overview, Runs, or
-Usage.
-
-> **In flight:** two changes are not in this tree yet. Prompt-cap work (lane A)
-> will replace full plan/spec slices with changed slices on re-dispatch and cap
-> playbook and review-feedback injection. UI-efficiency work (lane C) will move
-> the console to a five-second/on-demand refresh contract and add active-only
-> Agents defaults, Usage telemetry windows and archive views, and a compact
-> Overview digest. Re-verify this page when those merge.
+and MCP state, a live-refresh timestamp, and the inbox count. One five-second
+cycle refreshes the visible tab (Overview, Runs, Notes, Inbox, Agents,
+Diagnostics, Usage, Operator, or Settings). It pauses while the page is hidden,
+an action or chat turn is busy, or a modal is open. Selecting a tab (or clicking
+the active tab) refreshes immediately, and the status pill plus the Overview,
+Runs, and Usage Refresh buttons request an on-demand refresh. The Agents tab
+defaults to active sessions; “show all” includes recent inactive sessions.
+Usage provides telemetry windows, review churn, provider traffic, and an
+on-demand archive view that is loaded separately from the five-second poll.
 
 ## Agent activity
 

@@ -135,16 +135,16 @@ The web console is the intended day-to-day interface. The CLI is for setup and a
 
 | Tab | What it is for |
 |---|---|
-| **Overview** | Active agents, task counts, recent runs and tasks, spend, and what needs attention |
+| **Overview** | Active agents, task digests, recent runs, spend, and what needs attention |
 | **Runs** | Create runs, add tasks, inspect details, land or clean up |
 | **Notes** | Shared repo notes and the human-approved playbook |
 | **Inbox** | Tasks that need a human: blocked, changes requested, approved, playbook proposals |
-| **Agents** | Live agent graph, recent sessions, and recent messages |
-| **Usage** | Spend, run counts, and broker activity |
+| **Agents** | Live agent graph, active-only sessions by default, and recent messages |
+| **Usage** | Spend, telemetry windows, review churn, provider traffic, and the on-demand archive |
 | **Operator** | Repo-scoped chat with the operator |
 | **Settings** | Models, providers, broker clients, repository checks, automation |
 
-Prompt-injection caps and the UI-efficiency refresh are still in flight; the table above describes the current tree, and [`docs/WEB.md`](docs/WEB.md) records the pending changes. The console is loopback-only by design.
+The console is loopback-only by design; [`docs/WEB.md`](docs/WEB.md) describes the polling and refresh contract.
 
 ---
 
