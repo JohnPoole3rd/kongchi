@@ -468,6 +468,10 @@ impl FakeHost {
     fn session_count(&self) -> usize {
         self.state.lock().unwrap().sessions.len()
     }
+
+    fn created_count(&self) -> u64 {
+        self.state.lock().unwrap().next
+    }
 }
 
 fn handle_fake_connection(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
@@ -2157,6 +2161,53 @@ fn e2e_gauntlet_dependencies_crash_archive_race() {
         "    race resolved atomically: cancel={cancel_status}, merge={}, state={final_state}",
         merge.status
     );
+
+    print_step(
+        "G7",
+        "no-change implementer blocks instead of retrying blindly",
+    );
+    let noop_run = create_run(&base, &repo, "GAUNTLET-NOOP: no-change finish");
+    let noop_run_id = noop_run
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let noop_task = add_task_full(
+        &base,
+        &noop_run_id,
+        "GAUNTLET-NOOP task",
+        &["noop"],
+        &[],
+        50,
+        1.0,
+    );
+    let noop_task_id = noop_task
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    let created_before = fake.created_count();
+    let noop_dispatch = dispatch(&base, &noop_task_id, &fake);
+    let noop_session = noop_dispatch
+        .get("session_id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned();
+    assert_eq!(fake.created_count(), created_before + 1);
+    fake.release(&noop_session);
+    wait_task_state(&base, &noop_task_id, "blocked", Duration::from_secs(30));
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        task_state(&base, &noop_task_id),
+        "blocked",
+        "no-change task left the blocked state"
+    );
+    assert_eq!(
+        fake.created_count(),
+        created_before + 1,
+        "no-change task was retried with a new agent session"
+    );
+    println!("    no-change finish blocked without a retry");
 
     println!(
         "PASS: gauntlet completed; logs: {}",

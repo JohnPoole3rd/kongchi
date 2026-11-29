@@ -3000,7 +3000,18 @@ impl ImplementerMonitor {
                     error = %error.message,
                     "implementer finished without a submittable change"
                 );
-                self.mark_if_running("changes_requested");
+                // A no-change finish is not reviewer feedback. Retrying with
+                // no findings just burns an attempt and can repeat forever.
+                // Block once and let the operator decide whether to retry,
+                // cancel, or adjust the task.
+                if self.is_running() {
+                    let _ = self.state.store.set_task_dispatch_reason(
+                        &self.task.id,
+                        "no_changes",
+                        "implementer finished without a submittable change",
+                    );
+                    let _ = self.state.store.update_task_state(&self.task.id, "blocked");
+                }
             }
         }
         self.cleanup("completed").await;
