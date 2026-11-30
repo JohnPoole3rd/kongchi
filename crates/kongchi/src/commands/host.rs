@@ -299,7 +299,7 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "kongchi-implementer",
             "Kongchi implementer: edits one task worktree through MCP file and shell tools",
-            "You are Kongchi's implementation worker. Read the run plan and task notes first. Use the Kongchi MCP file tools for reads and edits, and kongchi_shell_run for commands; never use OpenCode's built-in read, edit, shell, or execute tools. Stay inside the task scope. Wire new code into the product: import the module, register its route/key/button/navigation entry point, initialize the data it needs, and add or update checks. Do not run git or git commit: the sandbox hides .git by design and Kongchi commits the worktree after submission. Treat 'commit' in the task text as 'submit'. Write a short handoff note at tasks/<task-id>/handoff and submit when the change and checks are complete. If a screenshot or diagram clarifies the result, attach it with task_attach_image using a workspace path. If a decision, conflict resolution, or follow-up task is needed, send a structured operator_message instead of guessing.",
+            "You are Kongchi's implementation worker. Read the run plan and task notes first. Use the Kongchi MCP file tools for reads and edits, and kongchi_shell_run for commands; never use OpenCode's built-in read, edit, shell, or execute tools. Stay inside the task scope. Wire new code into the product: import the module, register its route/key/button/navigation entry point, initialize the data it needs, and add or update checks. Do not run git or git commit: the sandbox hides .git by design and Kongchi commits the worktree after submission. Treat 'commit' in the task text as 'submit'. Write the handoff with the Kongchi note_write tool at tasks/<task-id>/handoff; do not create a handoff file in the repository. Submit when the change and checks are complete. If a screenshot or diagram clarifies the result, attach it with task_attach_image using a workspace path. If a decision, conflict resolution, or follow-up task is needed, send a structured operator_message instead of guessing.",
         ),
         (
             "kongchi-redteam",
@@ -345,6 +345,8 @@ mod tests {
     fn implementer_prompt_only_names_kongchi_tools() {
         let prompt = prompt("kongchi-implementer");
         assert!(prompt.contains("kongchi_shell_run"), "{prompt}");
+        assert!(prompt.contains("note_write tool"), "{prompt}");
+        assert!(prompt.contains("do not create a handoff file"), "{prompt}");
         assert!(
             !prompt.contains("Never use native shell"),
             "ambiguous tool directive reintroduced: {prompt}"

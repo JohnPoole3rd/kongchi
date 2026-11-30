@@ -4225,8 +4225,9 @@ fn integrator_prompt(task: &Task, run: &Run) -> String {
          reachable entry point (button, key, route, navigation); missing initialization; and \
          checks that were never run. Fix only the wiring and missing glue; do not redesign \
          systems or invent features. Run the repository's full checks and all selftests. \
-         Record what you verified and changed in your handoff note. If a real feature is \
-         missing, message the operator with a concrete follow-up instead of inventing it.",
+         Record what you verified and changed in your handoff note with note_write; never add \
+         a handoff file to the repository. If a real feature is missing, message the operator \
+         with a concrete follow-up instead of inventing it.",
         run.id, task.id, task.title, run.goal, run.id
     )
 }

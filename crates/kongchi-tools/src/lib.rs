@@ -769,12 +769,18 @@ pub mod edit {
     /// A file at least this many lines long is worth editing in place instead
     /// of rewriting wholesale.
     pub const FULL_WRITE_MIN_LINES: usize = 120;
+    /// A dense file with few or no newlines is still large enough to guard at
+    /// this byte size.
+    pub const FULL_WRITE_MIN_BYTES: usize = 8 * 1024;
     /// A rewrite is "small" while at most one in this many lines changes.
     const FULL_WRITE_MAX_CHANGED_SHARE: usize = 4;
     /// A full-file write of an existing non-trivial file at or above this byte
     /// size is likely a rewrite worth confirming with the escape hatch, even
     /// when the line diff is not localized.
     pub const FULL_WRITE_MAX_BYTES: usize = 64 * 1024;
+    /// Bound a single `replace_all` call. Without this, a two-character
+    /// replacement can exponentially amplify a small file.
+    pub const MAX_REPLACE_ALL_MATCHES: usize = 4096;
 
     #[derive(Debug, Error)]
     pub enum EditError {
@@ -788,6 +794,15 @@ pub mod edit {
 
         #[error("edit_conflict: `old` text must not be empty")]
         EmptyMatch,
+
+        #[error(
+            "edit_conflict: replace_all would replace {count} occurrences in {path}; the limit is {max}. Use a more specific match or a smaller edit."
+        )]
+        TooManyMatches {
+            path: String,
+            count: usize,
+            max: usize,
+        },
 
         #[error(transparent)]
         Tool(#[from] ToolError),
@@ -866,10 +881,12 @@ pub mod edit {
             return None;
         }
         let change = estimate_line_change(old, new);
-        if change.old_lines < FULL_WRITE_MIN_LINES || change.changed_lines == 0 {
+        let dense_file = old.len() >= FULL_WRITE_MIN_BYTES;
+        if change.changed_lines == 0 || (!dense_file && change.old_lines < FULL_WRITE_MIN_LINES) {
             return None;
         }
-        let localized = change.changed_lines * FULL_WRITE_MAX_CHANGED_SHARE <= change.old_lines;
+        let localized = change.changed_lines * FULL_WRITE_MAX_CHANGED_SHARE <= change.old_lines
+            || (dense_file && change.changed_lines <= 8);
         if localized {
             Some(FullWriteGuard::LocalizedChange)
         } else if new.len() >= FULL_WRITE_MAX_BYTES {
@@ -930,6 +947,13 @@ pub mod edit {
             return Err(EditError::Ambiguous {
                 path: path.to_owned(),
                 count,
+            });
+        }
+        if replace_all && count > MAX_REPLACE_ALL_MATCHES {
+            return Err(EditError::TooManyMatches {
+                path: path.to_owned(),
+                count,
+                max: MAX_REPLACE_ALL_MATCHES,
             });
         }
 
@@ -1032,6 +1056,25 @@ pub mod edit {
             assert!(matches!(
                 replace_in_file(&workspace, "../escape.txt", "a", "b", false),
                 Err(EditError::Tool(ToolError::InvalidPath(_)))
+            ));
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn guards_dense_files_and_caps_replace_all() {
+            let old = "A".repeat(2 * 1024 * 1024);
+            let new = "B".repeat(32);
+            assert_eq!(
+                full_write_guard(&old, &new),
+                Some(FullWriteGuard::LocalizedChange)
+            );
+
+            let (workspace, dir) = workspace();
+            let content = "A".repeat(MAX_REPLACE_ALL_MATCHES + 1);
+            workspace.write("dense.txt", &content).unwrap();
+            assert!(matches!(
+                replace_in_file(&workspace, "dense.txt", "A", "B", true),
+                Err(EditError::TooManyMatches { .. })
             ));
             let _ = fs::remove_dir_all(dir);
         }
