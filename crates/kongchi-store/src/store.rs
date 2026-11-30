@@ -9,12 +9,12 @@ use uuid::Uuid;
 use crate::error::{Result, StoreError};
 use crate::model::{
     review_verdicts, task_states, telemetry_kinds, AgentMessage, AgentSession, ArchiveCounts,
-    ArchivedRun, ArchivedTask, BrokerLease, BrokerRequest, ChangeSet, Evidence, MergeConflict,
-    NewAgentMessage, NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent,
-    OperatorMessage, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion,
-    RetainedScope, Review, ReviewChurn, ReviewerSpend, Run, Task, TaskDependency,
-    TaskDispatchState, TaskEdit, TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport,
-    UsageRunSummary, UsageTotals, Worktree, REVIEW_ERROR_VERDICT,
+    ArchivedRun, ArchivedTask, BrokerLease, BrokerRequest, ChangeSet, Evidence, Finding,
+    MergeConflict, NewAgentMessage, NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask,
+    NewUsageEvent, OperatorMessage, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
+    RepoPlaybookVersion, RetainedScope, Review, ReviewChurn, ReviewerSpend, Run, Task,
+    TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome, TaskFailureState, UsageEvent,
+    UsageReport, UsageRunSummary, UsageTotals, Worktree, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -3534,6 +3534,12 @@ impl Store {
                 input.verdict
             )));
         }
+        // A change request only earns an implementer retry when it points at
+        // a concrete file the task owns. Severity labels are deliberately not
+        // consulted: reviewers classify the same issue inconsistently.
+        let scope = self.task_files(&task.id)?;
+        let actionable = input.verdict == review_verdicts::REQUEST_CHANGES
+            && review_has_actionable_finding(&scope, &input.findings);
         let findings_json = serde_json::to_string(&input.findings).unwrap_or_else(|_| "[]".into());
         let id = format!("rev_{}", Uuid::new_v4().simple());
         let now = now();
@@ -3558,7 +3564,10 @@ impl Store {
         )?;
         let next_state = match input.verdict.as_str() {
             review_verdicts::APPROVE => "approved",
-            review_verdicts::REQUEST_CHANGES => "changes_requested",
+            review_verdicts::REQUEST_CHANGES if actionable => "changes_requested",
+            // No concrete in-scope finding: do not spend an implementer
+            // retry on it. A human decides whether the review matters.
+            review_verdicts::REQUEST_CHANGES => task_states::AWAITING_HUMAN_MERGE,
             review_verdicts::BLOCK => "blocked",
             _ => "reviewing",
         };
@@ -3567,10 +3576,35 @@ impl Store {
             params![next_state, now, task.id],
         )?;
         drop(conn);
+        if next_state == task_states::AWAITING_HUMAN_MERGE {
+            let _ = self.set_task_dispatch_reason(
+                &task.id,
+                task_states::AWAITING_HUMAN_MERGE,
+                "review_no_actionable_finding",
+            );
+        }
         self.list_reviews(&task.id)?
             .into_iter()
             .find(|review| review.id == id)
             .ok_or_else(|| StoreError::NotFound(id.clone()))
+    }
+
+    /// Move a task from `changes_requested` to the human-merge state after its
+    /// automatic review retry is exhausted. Conditional on the current state
+    /// so a cancellation or merge that won the race is not resurrected.
+    pub fn mark_review_awaiting_human(&self, id: &str) -> Result<Option<Task>> {
+        let conn = self.lock()?;
+        ensure_task_mutable(&conn, id)?;
+        let changed = conn.execute(
+            "UPDATE tasks SET state = ?1, updated_at = ?2
+             WHERE id = ?3 AND state = 'changes_requested'",
+            params![task_states::AWAITING_HUMAN_MERGE, now(), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_task_including_archived(id)
     }
 
     /// Record a failed review as a distinct non-decisive outcome.
@@ -5200,6 +5234,31 @@ fn task_files_overlap(left: &str, right: &str) -> bool {
         || right.starts_with(&format!("{left}/"))
 }
 
+/// A review finding can trigger an implementer retry only when it identifies
+/// a concrete file inside the task's owned scope. Severity is not consulted:
+/// two reviewers can label the same issue differently, and a minor in-scope
+/// issue still gets the single bounded retry.
+fn review_has_actionable_finding(scope: &[String], findings: &[Finding]) -> bool {
+    findings.iter().any(|finding| {
+        let Some(file) = finding
+            .file
+            .as_deref()
+            .map(str::trim)
+            .filter(|file| !file.is_empty())
+        else {
+            return false;
+        };
+        let Ok(file) = canonical_task_file(file) else {
+            return false;
+        };
+        // A finding must name one file, not another glob.
+        if file.contains(['*', '?', '[', ']']) {
+            return false;
+        }
+        scope.iter().any(|entry| task_files_overlap(&file, entry))
+    })
+}
+
 fn ensure_task_mutable(conn: &Connection, task_id: &str) -> Result<()> {
     let archived: bool = conn.query_row(
         "SELECT EXISTS(
@@ -5712,6 +5771,174 @@ mod tests {
             .unwrap();
         assert!(!store.has_active_agent(&task.id, "reviewer").unwrap());
         assert_eq!(store.count_active_agents().unwrap(), 0);
+    }
+
+    #[test]
+    fn request_changes_only_retries_for_an_in_scope_concrete_file() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("review gate", "/repo"))
+            .unwrap();
+
+        let in_scope = create_scoped_task(&store, &run.id, "in scope", &["src/a.js"]);
+        store
+            .create_changeset(
+                &in_scope.id,
+                "base",
+                "head-in",
+                "work",
+                "author",
+                &["src/a.js".into()],
+            )
+            .unwrap();
+        store
+            .create_review(NewReview {
+                task_id: in_scope.id.clone(),
+                head_sha: "head-in".into(),
+                reviewer: "reviewer".into(),
+                verdict: "request_changes".into(),
+                confidence: 0.8,
+                notes: None,
+                findings: vec![Finding {
+                    severity: "minor".into(),
+                    file: Some("src/a.js".into()),
+                    line: Some(1),
+                    title: "fix this".into(),
+                    detail: None,
+                    suggestion: None,
+                    confidence: Some(0.8),
+                }],
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_task(&in_scope.id).unwrap().unwrap().state,
+            "changes_requested"
+        );
+
+        let out_of_scope = create_scoped_task(&store, &run.id, "out of scope", &["src/a.js"]);
+        store
+            .create_changeset(
+                &out_of_scope.id,
+                "base",
+                "head-out",
+                "work",
+                "author",
+                &["src/a.js".into()],
+            )
+            .unwrap();
+        store
+            .create_review(NewReview {
+                task_id: out_of_scope.id.clone(),
+                head_sha: "head-out".into(),
+                reviewer: "reviewer".into(),
+                verdict: "request_changes".into(),
+                confidence: 0.8,
+                notes: None,
+                findings: vec![Finding {
+                    severity: "blocker".into(),
+                    file: Some("docs/readme.md".into()),
+                    line: None,
+                    title: "outside the task".into(),
+                    detail: None,
+                    suggestion: None,
+                    confidence: Some(0.8),
+                }],
+            })
+            .unwrap();
+        let task = store.get_task(&out_of_scope.id).unwrap().unwrap();
+        assert_eq!(task.state, "awaiting_human_merge");
+        assert_eq!(
+            store
+                .task_dispatch_state(&out_of_scope.id)
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("review_no_actionable_finding")
+        );
+
+        let no_file = create_scoped_task(&store, &run.id, "no file", &["src/a.js"]);
+        store
+            .create_changeset(
+                &no_file.id,
+                "base",
+                "head-none",
+                "work",
+                "author",
+                &["src/a.js".into()],
+            )
+            .unwrap();
+        store
+            .create_review(NewReview {
+                task_id: no_file.id.clone(),
+                head_sha: "head-none".into(),
+                reviewer: "reviewer".into(),
+                verdict: "request_changes".into(),
+                confidence: 0.8,
+                notes: None,
+                findings: vec![Finding {
+                    severity: "major".into(),
+                    file: None,
+                    line: None,
+                    title: "vague".into(),
+                    detail: None,
+                    suggestion: None,
+                    confidence: Some(0.8),
+                }],
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_task(&no_file.id).unwrap().unwrap().state,
+            "awaiting_human_merge"
+        );
+
+        let blocked = create_scoped_task(&store, &run.id, "blocked", &["src/a.js"]);
+        store
+            .create_changeset(
+                &blocked.id,
+                "base",
+                "head-block",
+                "work",
+                "author",
+                &["src/a.js".into()],
+            )
+            .unwrap();
+        store
+            .create_review(NewReview {
+                task_id: blocked.id.clone(),
+                head_sha: "head-block".into(),
+                reviewer: "reviewer".into(),
+                verdict: "block".into(),
+                confidence: 1.0,
+                notes: None,
+                findings: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_task(&blocked.id).unwrap().unwrap().state,
+            "blocked"
+        );
+    }
+
+    #[test]
+    fn review_retry_exhaustion_hands_the_task_to_a_human() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("retry budget", "/repo"))
+            .unwrap();
+        let task = create_scoped_task(&store, &run.id, "retry budget", &["src/a.js"]);
+        store
+            .update_task_state(&task.id, "changes_requested")
+            .unwrap();
+        let moved = store
+            .mark_review_awaiting_human(&task.id)
+            .unwrap()
+            .expect("task should move");
+        assert_eq!(moved.state, "awaiting_human_merge");
+        assert!(store
+            .mark_review_awaiting_human(&task.id)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

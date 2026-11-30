@@ -1450,7 +1450,7 @@ async function renderInbox(seq) {
   const items = data.tasks || [];
   const decisions = data.runs || [];
   const proposals = data.playbook_proposals || [];
-  const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "approved"].includes(item.task.state));
+  const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "approved", "awaiting_human_merge", "review_error"].includes(item.task.state));
   const groups = new Map();
   const groupFor = (repo) => {
     const key = repo || "unknown repo";
@@ -1463,9 +1463,11 @@ async function renderInbox(seq) {
     draft: 0,
     changes_requested: 1,
     blocked: 2,
-    approved: 3,
-    submitted: 4,
-    reviewing: 5,
+    review_error: 3,
+    awaiting_human_merge: 4,
+    approved: 5,
+    submitted: 6,
+    reviewing: 7,
   };
   const sortedGroups = [...groups.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
@@ -1537,6 +1539,8 @@ function nextStep(stateName) {
     submitted: "Submitted. Verification and review run automatically.",
     reviewing: "A reviewer is working on this change.",
     approved: "Approved. Merge it into the run branch.",
+    awaiting_human_merge: "The reviewer raised no actionable in-scope change. Merge it, or cancel the task.",
+    review_error: "The reviewer did not produce a usable review after one correction. Retry the review, or cancel the task.",
     merged: "Merged into the run branch.",
     ready: "Ready for the scheduler.",
     running: "An agent is working on this task.",
@@ -1556,9 +1560,11 @@ function taskCard(item) {
   const verified = ["passed", "unverified"].includes(item.verification);
   const canQueue = task.state === "draft";
   const canRetry = ["changes_requested", "blocked"].includes(task.state);
-  const canRetryReview = Boolean(changeset) && ["changes_requested", "blocked"].includes(task.state) && !mergeConflict;
+  const canRetryReview = Boolean(changeset) && ["changes_requested", "blocked", "review_error"].includes(task.state) && !mergeConflict;
   const canApprove = !mergeConflict && Boolean(changeset) && verified && !approved && !reviewerActive && !["merged", "cancelled"].includes(task.state);
-  const canMerge = !mergeConflict && Boolean(changeset) && (approved || task.state === "approved") && task.state !== "merged";
+  const canMerge = !mergeConflict && Boolean(changeset)
+    && (approved || ["approved", "awaiting_human_merge"].includes(task.state))
+    && task.state !== "merged";
   const canCancel = !["merged", "cancelled"].includes(task.state);
   const canEdit = !["merged", "cancelled"].includes(task.state)
     && !TASK_READONLY_ROLES.has(String(task.role || "").toLowerCase());
@@ -1580,9 +1586,13 @@ function taskCard(item) {
           ? { tone: "warn", title: "Review is in progress", hint: "No reviewer session is active right now." }
           : task.state === "changes_requested"
             ? { tone: "warn", title: "Changes requested", hint: "Retry the implementer or cancel." }
-            : task.state === "blocked"
-              ? { tone: "bad", title: "Task blocked", hint: "Resolve the cause, retry, or cancel." }
-              : task.state === "draft"
+            : task.state === "awaiting_human_merge"
+              ? { tone: "warn", title: "Awaiting human decision", hint: "Review raised no actionable in-scope finding. Merge or cancel." }
+              : task.state === "review_error"
+                ? { tone: "bad", title: "Review failed", hint: "The reviewer did not produce a usable verdict. Retry the review or cancel." }
+                : task.state === "blocked"
+                  ? { tone: "bad", title: "Task blocked", hint: "Resolve the cause, retry, or cancel." }
+                  : task.state === "draft"
                 ? { tone: "warn", title: "Draft task", hint: "Queue it to start, or cancel it so the run can land." }
                 : task.state === "approved"
                   ? { tone: "good", title: "Approved", hint: state.autoMerge ? "Merging automatically." : "Ready to merge." }

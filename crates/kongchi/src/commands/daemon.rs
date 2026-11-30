@@ -3850,9 +3850,11 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 }
             }
 
-            // Feed review findings back to the implementer instead of leaving
-            // changes_requested tasks dead. Three implementer sessions total
-            // (the first attempt plus two retries) before blocking.
+            // Feed a genuinely actionable review back to the implementer once.
+            // Two implementer sessions total (the first attempt plus one
+            // retry) before a human takes over. Severity is not used here;
+            // `create_review` only puts in-scope, file-bearing findings into
+            // `changes_requested`.
             for task in state
                 .store
                 .list_tasks_by_state(&run.id, "changes_requested")?
@@ -3874,20 +3876,19 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     continue;
                 }
                 let attempts = state.store.count_implementer_attempts(&task.id)?;
-                if attempts >= 3 {
+                if attempts >= 2 {
                     tracing::warn!(
                         task = %task.id,
                         attempts,
-                        "review retries exhausted; blocking task"
+                        "review retries exhausted; handing task to a human"
                     );
-                    let _ = state.store.record_task_dispatch_failure(
-                        &task.id,
-                        "permanent",
-                        "review_retries_exhausted",
-                        None,
-                        false,
-                    );
-                    let _ = state.store.update_task_state(&task.id, "blocked");
+                    if state.store.mark_review_awaiting_human(&task.id)?.is_some() {
+                        let _ = state.store.set_task_dispatch_reason(
+                            &task.id,
+                            task_states::AWAITING_HUMAN_MERGE,
+                            "review_retries_exhausted",
+                        );
+                    }
                     continue;
                 }
                 let feedback = review_feedback(state, &task);
@@ -6029,7 +6030,7 @@ async fn monitor_review(
             .ok()
             .and_then(|value| value.pointer("/data/cost").and_then(Value::as_f64))
             .unwrap_or(0.0);
-        let correction = "Your previous reply did not contain the required review JSON. Reply with exactly one JSON object and nothing else. Do not call tools.";
+        let correction = "Your previous reply did not contain the required review JSON. Reply with exactly one JSON object and nothing else. The verdict must be approve, request_changes, or block. Do not call tools.";
         if client.prompt(&session_id, correction).await.is_ok() {
             outcome = match (&task, &run) {
                 (Some(task), Some(run)) => {
@@ -6101,14 +6102,9 @@ async fn monitor_review(
             retryable,
         );
     } else {
-        let review = match text.as_deref().map(parse_review) {
-            Some(Ok(output))
-                if matches!(
-                    output.verdict.as_str(),
-                    "approve" | "request_changes" | "block"
-                ) =>
-            {
-                state.store.create_review(NewReview {
+        match text.as_deref().map(parse_review) {
+            Some(Ok(output)) => {
+                match state.store.create_review(NewReview {
                     task_id: task_id.clone(),
                     head_sha: changeset.head_sha.clone(),
                     reviewer: "kongchi-reviewer".into(),
@@ -6116,59 +6112,39 @@ async fn monitor_review(
                     confidence: output.confidence,
                     notes: output.notes,
                     findings: output.findings,
-                })
-            }
-            Some(Err(error)) => {
-                tracing::warn!(
-                    task = %task_id,
-                    error = %error,
-                    output = %text.as_deref().unwrap_or(""),
-                    "reviewer output parse failed"
-                );
-                state.store.create_review(NewReview {
-                    task_id: task_id.clone(),
-                    head_sha: changeset.head_sha.clone(),
-                    reviewer: "kongchi-reviewer".into(),
-                    verdict: "abstain".into(),
-                    confidence: 0.0,
-                    notes: Some(format!("reviewer output was not valid JSON: {error}")),
-                    findings: vec![],
-                })
-            }
-            Some(Ok(output)) => state.store.create_review(NewReview {
-                task_id: task_id.clone(),
-                head_sha: changeset.head_sha.clone(),
-                reviewer: "kongchi-reviewer".into(),
-                verdict: "abstain".into(),
-                confidence: 0.0,
-                notes: Some(format!(
-                    "reviewer returned an unsupported verdict: {}",
-                    output.verdict
-                )),
-                findings: vec![],
-            }),
-            None => state.store.create_review(NewReview {
-                task_id: task_id.clone(),
-                head_sha: changeset.head_sha.clone(),
-                reviewer: "kongchi-reviewer".into(),
-                verdict: "abstain".into(),
-                confidence: 0.0,
-                notes: Some("reviewer produced no assistant text".into()),
-                findings: vec![],
-            }),
-        };
-
-        match review {
-            Ok(review) => {
-                tracing::info!(task = %task_id, verdict = %review.verdict, "review recorded");
-                if review.verdict == "abstain" {
-                    // Let the scheduler retry an unparsable review, up to two
-                    // abstains. Transport/cancel/budget failures never land here.
-                    let _ = state.store.update_task_state(&task_id, "submitted");
+                }) {
+                    Ok(review) => {
+                        tracing::info!(task = %task_id, verdict = %review.verdict, "review recorded");
+                    }
+                    Err(error) => {
+                        tracing::warn!(task = %task_id, error = %error, "failed to record review");
+                    }
                 }
             }
-            Err(error) => {
-                tracing::warn!(task = %task_id, error = %error, "failed to record review")
+            Some(Err(error)) => {
+                tracing::warn!(task = %task_id, error = %error, "reviewer output was not usable");
+                record_review_error_with_backoff(
+                    &state,
+                    &task_id,
+                    &changeset.head_sha,
+                    "review_malformed",
+                    &format!(
+                        "reviewer output was not usable after one corrective turn: {}",
+                        clip_text(&error, 240)
+                    ),
+                    false,
+                );
+            }
+            None => {
+                tracing::warn!(task = %task_id, "reviewer produced no assistant text");
+                record_review_error_with_backoff(
+                    &state,
+                    &task_id,
+                    &changeset.head_sha,
+                    "review_malformed",
+                    "reviewer produced no assistant text after one corrective turn",
+                    false,
+                );
             }
         }
     }
@@ -6259,7 +6235,18 @@ fn parse_review(text: &str) -> Result<ReviewerOutput, String> {
     if end < start {
         return Err("invalid JSON object bounds".into());
     }
-    serde_json::from_str(&text[start..=end]).map_err(|error| error.to_string())
+    let output: ReviewerOutput =
+        serde_json::from_str(&text[start..=end]).map_err(|error| error.to_string())?;
+    if !matches!(
+        output.verdict.as_str(),
+        "approve" | "request_changes" | "block"
+    ) {
+        return Err(format!(
+            "unsupported verdict: {}",
+            clip_text(&output.verdict, 64)
+        ));
+    }
+    Ok(output)
 }
 
 /// Return the newest assistant text. OpenCode's message list is
@@ -10519,6 +10506,14 @@ mod tests {
     }
 
     #[test]
+    fn parse_review_requires_a_known_verdict() {
+        let error =
+            parse_review(r#"{"verdict":"severe","confidence":0.5,"notes":null,"findings":[]}"#)
+                .expect_err("unsupported verdict must be rejected");
+        assert!(error.contains("unsupported verdict"), "{error}");
+    }
+
+    #[test]
     fn review_retries_two_abstains_then_settles() {
         assert!(!review_is_settled(&[], "head"));
         assert!(!review_is_settled(
@@ -11443,14 +11438,17 @@ mod tests {
         let run = state.store.create_run(input).unwrap();
         let task = state
             .store
-            .create_task(NewTask {
-                run_id: run.id.clone(),
-                title: title.into(),
-                role: "implementer".into(),
-                risk: "low".into(),
-                priority: 50,
-                budget_usd: 1.0,
-            })
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 50,
+                    budget_usd: 1.0,
+                },
+                &["src/game.js".into()],
+            )
             .unwrap();
         let branch = format!("kongchi/{}/{}", run.id, task.id);
         let path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
@@ -11480,7 +11478,15 @@ mod tests {
                 verdict: "request_changes".into(),
                 confidence: 1.0,
                 notes: Some("Fix the units".into()),
-                findings: vec![],
+                findings: vec![Finding {
+                    severity: "major".into(),
+                    file: Some("src/game.js".into()),
+                    line: Some(1),
+                    title: "Fix the units".into(),
+                    detail: None,
+                    suggestion: None,
+                    confidence: Some(1.0),
+                }],
             })
             .unwrap();
         task
@@ -11509,12 +11515,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduler_blocks_after_three_implementer_attempts() {
+    async fn scheduler_hands_to_human_after_one_implementer_retry() {
         let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
         let (mock, host) = start_mock_host(Some(busy)).await;
         let state = state_for_load(&host, 10);
         let task = prepare_changes_requested(&state, "no more retries");
-        for session in ["ses_attempt_1", "ses_attempt_2", "ses_attempt_3"] {
+        for session in ["ses_attempt_1", "ses_attempt_2"] {
             state
                 .store
                 .create_agent_session(&task.id, "kongchi-implementer", session, Some(&host))
@@ -11524,8 +11530,18 @@ mod tests {
         scheduler_tick(&state).await.expect("retry tick");
 
         let task = state.store.get_task(&task.id).unwrap().expect("task");
-        assert_eq!(task.state, "blocked");
+        assert_eq!(task.state, "awaiting_human_merge");
         assert_eq!(*mock.sessions.lock().unwrap(), 0);
+        assert_eq!(
+            state
+                .store
+                .task_dispatch_state(&task.id)
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("review_retries_exhausted")
+        );
     }
 
     #[test]

@@ -241,7 +241,7 @@ Configured checks run first. If a repository has no checks, Kongchi looks for co
 
 A reviewer gets the task acceptance, the run plan, the diff, and the task's handoff. If the diff is truncated, it can read the full files with read-only tools. It cannot edit files or run shell commands.
 
-Verdicts are `approve`, `request_changes`, or `block`. `block` is reserved for security issues, data loss, or host escape.
+Verdicts are `approve`, `request_changes`, or `block`. `block` is reserved for security issues, data loss, or host escape. A `request_changes` verdict earns one implementer retry only when at least one finding names a concrete file inside the task's owned scope; otherwise the task goes to a human. Severity labels are not used for the retry decision.
 
 ### Integration gate
 
