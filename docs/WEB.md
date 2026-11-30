@@ -38,6 +38,12 @@ layer.
   refused while any of that run's agents are active. Branches left by runs
   that no longer exist in the database are listed as orphan branches and can
   be removed from the same tab.
+- **Git** — a read-only branch and commit browser for the selected repository.
+  The left rail shows local branches and a lane graph of recent commits, with a
+  **Changes** view for runs and task change sets. Selecting a branch, commit,
+  run, task, or changed file opens its diff on the right using the same
+  line-numbered diff style as playbook proposals. Inbox change-set files and
+  run/task diff buttons open directly in this tab.
 - **Notes** — the repository playbook plus shared agent notes. Operator
   proposals appear here and require explicit human **Approve** or **Reject**.
   Worker and reviewer prompts automatically receive the approved playbook and
@@ -98,11 +104,11 @@ layer.
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
 The header shows managed OpenCode status (including “restart needed”), broker
 and MCP state, and the inbox count. One five-second cycle refreshes the visible
-tab (Overview, Runs, Notes, Inbox, Agents, Diagnostics, Usage, Operator, or
-Settings). It pauses while the page is hidden, an action or chat turn is busy,
-or a modal is open. Selecting a tab (or clicking the active tab) refreshes
-immediately, and the Overview, Runs, Usage, and Archive Refresh buttons request
-an on-demand refresh. The Agents tab defaults to active sessions; “show all”
+tab (Overview, Runs, Git, Notes, Inbox, Agents, Diagnostics, Usage, Operator,
+or Settings). It pauses while the page is hidden, an action or chat turn is
+busy, or a modal is open. Selecting a tab (or clicking the active tab) refreshes
+immediately, and the Overview, Runs, Git, Usage, and Archive Refresh buttons
+request an on-demand refresh. The Agents tab defaults to active sessions; “show all”
 includes recent inactive sessions. Usage provides telemetry windows, review
 churn, provider traffic, and an on-demand archive view that is loaded separately
 from the five-second poll.

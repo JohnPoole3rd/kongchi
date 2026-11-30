@@ -1,4 +1,4 @@
-const TABS = ["overview", "runs", "notes", "inbox", "agents", "diagnostics", "usage", "operator", "settings"];
+const TABS = ["overview", "runs", "git", "notes", "inbox", "agents", "diagnostics", "usage", "operator", "settings"];
 const SETTINGS_TABS = [
   ["general", "General"],
   ["models", "Models"],
@@ -31,6 +31,16 @@ const state = {
   refreshSeq: 0,
   agentsAll: false,
   agentPage: 0,
+  git: null,
+  gitError: "",
+  gitLoading: false,
+  gitView: "branches",
+  gitSelection: null,
+  gitDiff: null,
+  gitDiffError: "",
+  gitDiffLoading: false,
+  gitDiffKey: "",
+  gitDiffSeq: 0,
   usageSince: "",
   usageSinceAt: "",
   usageReady: false,
@@ -164,7 +174,7 @@ function table(headers, rows, empty = "Nothing here yet.") {
   );
 }
 
-function button(label, fn, cls = "btn small", disabled = false) {
+function button(label, fn, cls = "btn small", disabled = false, title = null) {
   const text = String(label ?? "").replace(/…$/, "");
   return h("button", {
     class: cls,
@@ -172,7 +182,7 @@ function button(label, fn, cls = "btn small", disabled = false) {
     onclick: fn,
     text: label,
     disabled,
-    title: text,
+    title: title || text,
   });
 }
 
@@ -261,6 +271,7 @@ async function refresh({ silent = false } = {}) {
     if (state.tab !== tab) return;
     if (tab === "overview") renderOverview();
     else if (tab === "runs") await renderRuns(seq);
+    else if (tab === "git") await renderGit(seq);
     else if (tab === "notes") await renderNotes(seq);
     else if (tab === "inbox") await renderInbox(seq);
     else if (tab === "agents") await renderAgents(seq);
@@ -611,6 +622,7 @@ function renderRunCard(item) {
       h("span", { class: `chip ${status.key}`, text: status.label }),
       h("span", { class: "mono dim", text: run.id }),
       button("Details", () => openRunDetails(run), "btn small ghost", state.actionBusy),
+      !landed ? button("Diff", () => openGitDiff("run", run.id, null, run.goal), "btn small ghost") : null,
       addTaskButton,
       deleteButton,
     ),
@@ -808,6 +820,10 @@ async function openTaskDetails(taskId) {
         row("Head", changeset.head_sha),
         row("Summary", changeset.summary),
         row("Files", (changeset.files || []).join(", ")),
+        button("Open diff in Git", () => {
+          $("modal").close();
+          openGitDiff("task", task.id, null, task.title);
+        }, "btn small"),
       ));
     }
     if (evidence.length) {
@@ -910,6 +926,381 @@ async function cleanupOrphans() {
     state.actionBusy = false;
   }
   await refresh({ silent: true });
+}
+
+/* --------------------------------------------------------------------- git */
+
+const GIT_LANE_COLORS = ["#ff8a3d", "#59d18c", "#6ea8fe", "#c99bff", "#f2c94c", "#ff7b9c"];
+
+function openGitDiff(kind, id, path = null, label = "") {
+  state.gitSelection = { kind, id, path: path || null, label };
+  state.gitView = kind === "commit" ? "branches" : "changes";
+  state.gitDiff = null;
+  state.gitDiffError = "";
+  state.gitDiffKey = "";
+  if (state.tab === "git") refresh();
+  else location.hash = "git";
+}
+
+function gitLaneColor(lane) {
+  return GIT_LANE_COLORS[lane % GIT_LANE_COLORS.length];
+}
+
+function layoutGitCommits(commits) {
+  const lanes = [];
+  const rows = [];
+  for (const commit of commits) {
+    let lane = lanes.indexOf(commit.sha);
+    if (lane < 0) {
+      lane = lanes.indexOf(null);
+      if (lane < 0) {
+        lane = lanes.length;
+        lanes.push(null);
+      }
+    }
+    const before = lanes.slice();
+    const parents = Array.isArray(commit.parents) ? commit.parents : [];
+    lanes[lane] = parents[0] || null;
+    for (let index = 1; index < parents.length; index += 1) {
+      if (!lanes.includes(parents[index])) {
+        const empty = lanes.indexOf(null);
+        if (empty >= 0) lanes[empty] = parents[index];
+        else lanes.push(parents[index]);
+      }
+    }
+    while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
+    rows.push({ commit, lane, before, after: lanes.slice() });
+  }
+  return rows;
+}
+
+function gitGraphCell(row, width) {
+  const height = 34;
+  const laneX = (lane) => 10 + lane * 13;
+  const svg = svgEl("svg", {
+    class: "git-graph-svg",
+    width,
+    height,
+    viewBox: `0 0 ${width} ${height}`,
+    "aria-hidden": "true",
+  });
+  const count = Math.max(row.before.length, row.after.length, row.lane + 1);
+  for (let lane = 0; lane < count; lane += 1) {
+    if (!row.before[lane] && !row.after[lane]) continue;
+    svg.append(svgEl("line", {
+      x1: laneX(lane),
+      x2: laneX(lane),
+      y1: 0,
+      y2: height,
+      stroke: gitLaneColor(lane),
+      "stroke-width": 1.5,
+      opacity: 0.55,
+    }));
+  }
+  svg.append(svgEl("circle", {
+    cx: laneX(row.lane),
+    cy: height / 2,
+    r: 4.2,
+    fill: gitLaneColor(row.lane),
+    stroke: "#0b0c0d",
+    "stroke-width": 1.5,
+  }));
+  return svg;
+}
+
+function gitCommitGraph(commits) {
+  if (!commits.length) {
+    return h("div", { class: "empty", text: "No commits in this repository yet." });
+  }
+  const rows = layoutGitCommits(commits);
+  const maxLane = rows.reduce((max, row) => Math.max(max, row.before.length, row.after.length, row.lane + 1), 1);
+  const width = Math.min(150, 18 + maxLane * 13);
+  return h("div", { class: "git-commits" }, ...rows.map((row) => {
+    const commit = row.commit;
+    return h("button", {
+      class: `git-commit${state.gitSelection?.kind === "commit" && state.gitSelection.id === commit.sha ? " selected" : ""}`,
+      type: "button",
+      title: commit.sha,
+      onclick: () => openGitDiff("commit", commit.sha, null, commit.subject),
+    },
+      h("span", { class: "git-graph-cell", style: `width:${width}px` }, gitGraphCell(row, width)),
+      h("span", { class: "git-commit-copy" },
+        h("span", { class: "git-subject", text: commit.subject || "(no subject)" }),
+        h("span", { class: "git-commit-meta" },
+          h("span", { class: "mono", text: commit.short }),
+          h("span", { text: commit.author }),
+          h("span", { text: fmtTime(commit.date) }),
+          ...(commit.refs || []).map((ref) => h("span", { class: "git-ref", text: ref })),
+        ),
+      ),
+    );
+  }));
+}
+
+function gitBranchesView() {
+  const git = state.git;
+  return h("div", { class: "git-rail-body" },
+    h("div", { class: "git-section-label", text: "Branches" }),
+    ...(git.branches || []).map((branch) => h("button", {
+      class: `git-branch${branch.current ? " current" : ""}`,
+      type: "button",
+      title: branch.sha,
+      onclick: () => openGitDiff("commit", branch.sha, null, branch.name),
+    },
+      h("span", { class: "git-branch-dot", style: `background:${branch.current ? "var(--orange)" : "var(--muted)"}` }),
+      h("span", { class: "git-branch-name", text: branch.name }),
+      h("span", { class: "git-branch-meta" },
+        branch.current ? h("span", { class: "chip", text: "HEAD" }) : null,
+        h("span", { class: "mono dim", text: short(branch.sha, 8) }),
+      ),
+    )),
+    h("div", { class: "git-section-label", text: "Commit history" }),
+    gitCommitGraph(git.commits || []),
+  );
+}
+
+function gitChangesView() {
+  const git = state.git;
+  return h("div", { class: "git-rail-body" },
+    h("div", { class: "git-section-label", text: "Runs" }),
+    ...(git.runs || []).map((run) => h("button", {
+      class: `git-change${state.gitSelection?.kind === "run" && state.gitSelection.id === run.id ? " selected" : ""}`,
+      type: "button",
+      disabled: !run.head,
+      title: run.head ? `${run.branch} at ${run.head}` : "run branch is no longer available",
+      onclick: () => openGitDiff("run", run.id, null, run.goal),
+    },
+      h("span", { class: "git-change-title", text: short(run.goal, 54) }),
+      h("span", { class: "git-change-meta" },
+        h("span", { class: "mono dim", text: short(run.branch, 30) }),
+        h("span", { class: "dim", text: run.head ? "diff" : "cleaned" }),
+      ),
+    )),
+    h("div", { class: "git-section-label", text: "Task changes" }),
+    ...(git.tasks || []).map((task) => h("button", {
+      class: `git-change${state.gitSelection?.kind === "task" && state.gitSelection.id === task.id ? " selected" : ""}`,
+      type: "button",
+      title: `${task.run_goal || ""}\n${(task.files || []).join("\n")}`,
+      onclick: () => openGitDiff("task", task.id, null, task.title),
+    },
+      h("span", { class: "git-change-title", text: short(task.title, 54) }),
+      h("span", { class: "git-change-meta" },
+        h("span", { class: `chip ${task.state}`, text: task.state }),
+        h("span", { class: "dim", text: `${(task.files || []).length} file${(task.files || []).length === 1 ? "" : "s"}` }),
+      ),
+    )),
+    (!(git.runs || []).length && !(git.tasks || []).length)
+      ? h("div", { class: "empty", text: "No run or task changes in this repository yet." })
+      : null,
+  );
+}
+
+function gitUnifiedDiff(text) {
+  const source = String(text || "").replace(/\r\n/g, "\n");
+  if (!source.trim()) {
+    return h("div", { class: "playbook-diff" }, h("div", { class: "diff-hunk", text: "No changes" }));
+  }
+  const rows = [];
+  let oldNo = 0;
+  let newNo = 0;
+  for (const line of source.split("\n")) {
+    if (line.startsWith("@@")) {
+      const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
+      if (match) {
+        oldNo = Number(match[1]);
+        newNo = Number(match[2]);
+      }
+      rows.push({ kind: "hunk", text: line });
+    } else if (line.startsWith("diff --git ")) {
+      const path = line.match(/^diff --git a\/.+ b\/(.+)$/)?.[1] || line;
+      rows.push({ kind: "hunk", text: path });
+    } else if (line.startsWith("index ") || line.startsWith("--- ") || line.startsWith("+++ ")) {
+      continue;
+    } else if (line.startsWith("+")) {
+      rows.push({ kind: "add", text: line.slice(1), newNo });
+      newNo += 1;
+    } else if (line.startsWith("-")) {
+      rows.push({ kind: "del", text: line.slice(1), oldNo });
+      oldNo += 1;
+    } else if (line.startsWith(" ")) {
+      rows.push({ kind: "same", text: line.slice(1), oldNo, newNo });
+      oldNo += 1;
+      newNo += 1;
+    } else if (line.length) {
+      rows.push({ kind: "hunk", text: line });
+    }
+  }
+  return h("div", { class: "playbook-diff" }, ...rows.map((row) => {
+    if (row.kind === "hunk") return h("div", { class: "diff-hunk", text: row.text });
+    const sign = row.kind === "add" ? "+" : row.kind === "del" ? "-" : " ";
+    return h("div", { class: `diff-row diff-${row.kind}` },
+      h("span", { class: "diff-no", text: row.oldNo ?? "" }),
+      h("span", { class: "diff-no", text: row.newNo ?? "" }),
+      h("span", { class: "diff-sign", text: sign }),
+      h("span", { class: "diff-text", text: row.text === "" ? " " : row.text }),
+    );
+  }));
+}
+
+function gitDiffPanel() {
+  const selection = state.gitSelection;
+  if (!selection) {
+    return h("div", { class: "git-diff empty" },
+      h("p", { text: "Select a commit, branch, run, or task to inspect its diff." }),
+      h("p", { class: "dim", text: "Changed files in the inbox and runs open here with the file filter applied." }),
+    );
+  }
+  const data = state.gitDiff;
+  const clear = button("Clear", () => {
+    state.gitSelection = null;
+    state.gitDiff = null;
+    state.gitDiffError = "";
+    state.gitDiffKey = "";
+    renderGitView();
+  }, "btn small ghost");
+  const header = h("div", { class: "git-diff-head" },
+    h("div", { class: "git-diff-title" },
+      h("strong", { text: selection.label || `${selection.kind} ${short(selection.id, 14)}` }),
+      h("span", { class: "git-diff-meta" },
+        h("span", { class: "mono", text: `${selection.kind} ${short(selection.id, 14)}` }),
+        selection.path ? h("span", { class: "chip", text: selection.path }) : null,
+      ),
+    ),
+    clear,
+  );
+  let body;
+  if (state.gitDiffLoading) {
+    body = h("div", { class: "empty", text: "Loading diff…" });
+  } else if (state.gitDiffError) {
+    body = h("div", { class: "task-status bad", text: state.gitDiffError });
+  } else if (!data) {
+    body = h("div", { class: "empty", text: "No diff loaded." });
+  } else {
+    const files = Array.isArray(data.files) ? data.files : [];
+    const fileButtons = files.map((file) => {
+      const active = selection.path === file.path;
+      const label = `${file.status || "M"} ${short(file.path, 42)}`;
+      return button(label, () => {
+        state.gitSelection = { ...selection, path: file.path };
+        state.gitDiffKey = "";
+        loadGitDiff();
+      }, `btn small${active ? " orange" : " ghost"}`, false, file.path);
+    });
+    body = h("div", { class: "git-diff-body" },
+      h("div", { class: "git-diff-toolbar" },
+        h("span", { class: "dim", text: `${data.from ? short(data.from, 10) : "root"} → ${short(data.to, 10)}` }),
+        files.length
+          ? button("All files", () => {
+            state.gitSelection = { ...selection, path: null };
+            state.gitDiffKey = "";
+            loadGitDiff();
+          }, "btn small ghost", selection.path === null)
+          : null,
+      ),
+      files.length ? h("div", { class: "git-files" }, ...fileButtons) : null,
+      h("div", { class: "git-diff-scroll" }, gitUnifiedDiff(data.diff)),
+      data.truncated ? h("p", { class: "hint", text: "Diff truncated to 512 KiB; use the changed-file list to narrow it." }) : null,
+    );
+  }
+  return h("div", { class: "git-diff" }, header, body);
+}
+
+function renderGitView() {
+  if (state.tab !== "git") return;
+  if (!state.repo) {
+    view.replaceChildren(section("Git", h("div", { class: "empty", text: "Select a repository to browse its branches and history." })));
+    return;
+  }
+  if (state.gitError) {
+    view.replaceChildren(errorView("Git", state.gitError, () => refresh()));
+    return;
+  }
+  if (!state.git) {
+    view.replaceChildren(loadingView("Git"));
+    return;
+  }
+  const git = state.git;
+  const branchCount = (git.branches || []).length;
+  view.replaceChildren(
+    h("div", { class: "view-toolbar" },
+      h("span", { class: "dim", text: `${branchCount} branches · HEAD ${git.head || "detached"} · ${(git.commits || []).length} commits` }),
+      button(state.gitLoading ? "Refreshing…" : "Refresh", () => refresh(), "btn small", state.gitLoading),
+    ),
+    h("div", { class: "git-layout" },
+      h("aside", { class: "git-rail" },
+        h("div", { class: "git-rail-head" },
+          h("strong", { text: repoName(git.repo) }),
+          h("span", { class: "dim", text: git.repo }),
+        ),
+        h("div", { class: "git-switch" },
+          button("Branches", () => { state.gitView = "branches"; renderGitView(); }, `btn small${state.gitView === "branches" ? " orange" : " ghost"}`),
+          button("Changes", () => { state.gitView = "changes"; renderGitView(); }, `btn small${state.gitView === "changes" ? " orange" : " ghost"}`),
+        ),
+        state.gitView === "branches" ? gitBranchesView() : gitChangesView(),
+      ),
+      gitDiffPanel(),
+    ),
+  );
+}
+
+async function loadGitDiff(seq) {
+  const selection = state.gitSelection;
+  if (!selection) {
+    state.gitDiff = null;
+    state.gitDiffLoading = false;
+    renderGitView();
+    return;
+  }
+  const key = `${selection.kind}:${selection.id}:${selection.path || ""}`;
+  const token = ++state.gitDiffSeq;
+  state.gitDiffKey = key;
+  state.gitDiffLoading = true;
+  state.gitDiffError = "";
+  state.gitDiff = null;
+  renderGitView();
+  try {
+    const params = new URLSearchParams({ repo: state.repo, kind: selection.kind, id: selection.id });
+    if (selection.path) params.set("path", selection.path);
+    const data = await api(`/api/v1/ui/git/diff?${params.toString()}`);
+    if (token !== state.gitDiffSeq) return;
+    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "git")) return;
+    state.gitDiff = data;
+  } catch (error) {
+    if (token !== state.gitDiffSeq) return;
+    state.gitDiffError = error.message;
+  } finally {
+    if (token === state.gitDiffSeq) {
+      state.gitDiffLoading = false;
+      renderGitView();
+    }
+  }
+}
+
+async function renderGit(seq) {
+  if (!state.repo) {
+    state.git = null;
+    renderGitView();
+    return;
+  }
+  state.gitLoading = true;
+  state.gitError = "";
+  try {
+    const data = await api(`/api/v1/ui/git${repoQuery()}`);
+    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "git")) return;
+    state.git = data;
+  } catch (error) {
+    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "git")) return;
+    state.gitError = error.message;
+  } finally {
+    if (seq === undefined || (seq === state.refreshSeq && state.tab === "git")) {
+      state.gitLoading = false;
+      renderGitView();
+    }
+  }
+  const key = state.gitSelection
+    ? `${state.gitSelection.kind}:${state.gitSelection.id}:${state.gitSelection.path || ""}`
+    : "";
+  if (key && key !== state.gitDiffKey) await loadGitDiff(seq);
 }
 
 /* -------------------------------------------------------------------- notes */
@@ -1630,8 +2021,15 @@ function taskCard(item) {
           `owns: ${short((item.files || []).join(", "), 120)}`)
         : null,
       changeset
-        ? h("div", { class: "files", title: (changeset.files || []).join("\n") },
-          `head ${short(changeset.head_sha, 10)} · ${short((changeset.files || []).join(", "), 120)}`)
+        ? h("div", { class: "files" },
+          h("span", { class: "dim", text: `head ${short(changeset.head_sha, 10)} ·` }),
+          ...(changeset.files || []).map((file) => h("button", {
+            class: "file-link",
+            type: "button",
+            title: file,
+            onclick: () => openGitDiff("task", task.id, file, task.title),
+          }, file)),
+        )
         : null,
       attachments.length
         ? h("div", { class: "task-images" },
@@ -1643,6 +2041,7 @@ function taskCard(item) {
       h("div", { class: "actions" },
         primary,
         button("Details", () => openTaskDetails(task.id), "btn small ghost"),
+        changeset ? button("View diff", () => openGitDiff("task", task.id, null, task.title), "btn small ghost") : null,
         canEdit ? button("Edit", () => openTaskEditor(task.id), "btn small ghost", busy) : null,
         canRetryReview ? button("Retry review", (event) => taskAction(task.id, "retry-review", null, event.currentTarget), "btn small", busy) : null,
         manualOverride,

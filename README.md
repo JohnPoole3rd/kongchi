@@ -177,6 +177,7 @@ The web console is the intended day-to-day interface. The CLI is for setup and a
 |---|---|
 | **Overview** | Active agents, task digests, recent runs, spend, and what needs attention |
 | **Runs** | Create runs, add tasks, inspect details, land or clean up |
+| **Git** | Branch/commit graph and line-numbered diffs for commits, runs, and tasks |
 | **Notes** | Shared repo notes and the human-approved playbook |
 | **Inbox** | Tasks that need a human: blocked, changes requested, approved, playbook proposals |
 | **Agents** | Live agent graph, active-only sessions by default, and recent messages |

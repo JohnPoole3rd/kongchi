@@ -174,8 +174,18 @@ async function main() {
     await page.getByRole("button", { name: "Retry archive" }).click();
     await page.getByText("REPO-A-ARCHIVED-ONLY-MARKER").waitFor({ timeout: 15000 });
 
+    // The Git tab must render the graph and a commit diff, not just a shell.
+    await page.locator('#main-tabs [data-tab="git"]').click();
+    await page.waitForSelector(".git-layout", { timeout: 15000 });
+    await page.locator(".git-commit").first().click();
+    await page.waitForSelector(".git-diff-body .playbook-diff", { timeout: 15000 });
+    check((await page.locator(".git-files .btn").count()) > 0,
+      "Git commit diff did not list changed files");
+    await page.getByRole("button", { name: "Changes", exact: true }).click();
+    await page.waitForSelector(".git-rail-body", { timeout: 15000 });
+
     // Rapid tab churn: Usage must not leave another tab's DOM in place.
-    for (const tab of ["notes", "agents", "diagnostics", "usage", "overview", "usage"]) {
+    for (const tab of ["git", "notes", "agents", "diagnostics", "usage", "overview", "usage"]) {
       await page.locator(`#main-tabs [data-tab="${tab}"]`).click();
       await page.waitForTimeout(250);
     }

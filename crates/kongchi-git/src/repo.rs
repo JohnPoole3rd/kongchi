@@ -23,6 +23,30 @@ pub enum GitError {
 
 pub type Result<T> = std::result::Result<T, GitError>;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BranchInfo {
+    pub name: String,
+    pub sha: String,
+    pub current: bool,
+    pub upstream: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub parents: Vec<String>,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DiffEntry {
+    pub status: String,
+    pub path: String,
+    pub old_path: Option<String>,
+}
+
 /// A git repository with a canonical root.
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -52,6 +76,162 @@ impl Repo {
             .run(&["rev-parse", "--abbrev-ref", "HEAD"])?
             .trim()
             .to_owned())
+    }
+
+    /// Local branches with their tips and upstream names for the Git console.
+    pub fn branches(&self) -> Result<Vec<BranchInfo>> {
+        let output = self.run(&[
+            "for-each-ref",
+            "--format=%(refname:short)%09%(objectname)%09%(HEAD)%09%(upstream:short)",
+            "refs/heads",
+        ])?;
+        let mut branches = Vec::new();
+        for line in output.lines() {
+            let mut fields = line.split('\t');
+            let Some(name) = fields.next().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let Some(sha) = fields.next().filter(|sha| !sha.is_empty()) else {
+                continue;
+            };
+            let current = fields.next().is_some_and(|head| head == "*");
+            let upstream = fields
+                .next()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            branches.push(BranchInfo {
+                name: name.to_owned(),
+                sha: sha.to_owned(),
+                current,
+                upstream,
+            });
+        }
+        Ok(branches)
+    }
+
+    /// Recent commits from every local branch, newest first.
+    pub fn log_commits(&self, limit: usize) -> Result<Vec<CommitInfo>> {
+        let limit = limit.clamp(1, 200);
+        let format = "--pretty=format:%H%x1f%P%x1f%an%x1f%aI%x1f%s%x1e";
+        let output = match self.run(&[
+            "log",
+            "--all",
+            "--date-order",
+            &format!("--max-count={limit}"),
+            format,
+        ]) {
+            Ok(output) => output,
+            Err(GitError::Command(message))
+                if message.contains("does not have any commits yet") =>
+            {
+                return Ok(Vec::new())
+            }
+            Err(error) => return Err(error),
+        };
+        let mut commits = Vec::new();
+        for record in output.split('\x1e') {
+            let record = record.trim_matches('\n');
+            if record.is_empty() {
+                continue;
+            }
+            let mut fields = record.split('\x1f');
+            let Some(sha) = fields.next().filter(|sha| !sha.is_empty()) else {
+                continue;
+            };
+            let parents = fields
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            let author = fields.next().unwrap_or_default().to_owned();
+            let date = fields.next().unwrap_or_default().to_owned();
+            let subject = fields.next().unwrap_or_default().to_owned();
+            commits.push(CommitInfo {
+                sha: sha.to_owned(),
+                parents,
+                author,
+                date,
+                subject,
+            });
+        }
+        Ok(commits)
+    }
+
+    /// Resolve a short or full commit id, rejecting anything that is not hex.
+    pub fn resolve_commit(&self, revision: &str) -> Result<String> {
+        let revision = revision.trim();
+        if !(4..=40).contains(&revision.len()) || !revision.chars().all(|ch| ch.is_ascii_hexdigit())
+        {
+            return Err(GitError::Command("invalid commit id".into()));
+        }
+        let object = format!("{revision}^{{commit}}");
+        Ok(self
+            .run(&["rev-parse", "--verify", &object])?
+            .trim()
+            .to_owned())
+    }
+
+    pub fn commit_parents(&self, revision: &str) -> Result<Vec<String>> {
+        let sha = self.resolve_commit(revision)?;
+        let output = self.run(&["rev-list", "--parents", "-n", "1", &sha])?;
+        let mut fields = output.split_whitespace();
+        let _ = fields.next();
+        Ok(fields.map(str::to_owned).collect())
+    }
+
+    pub fn diff_files_between(&self, from: &str, to: &str) -> Result<Vec<DiffEntry>> {
+        let output = self.run(&["diff", "--name-status", from, to])?;
+        Ok(parse_diff_entries(&output))
+    }
+
+    pub fn diff_between(&self, from: &str, to: &str, path: Option<&str>) -> Result<String> {
+        let mut args = vec![
+            "diff".to_owned(),
+            "--no-ext-diff".to_owned(),
+            "--unified=3".to_owned(),
+            from.to_owned(),
+            to.to_owned(),
+        ];
+        if let Some(path) = path {
+            args.push("--".to_owned());
+            args.push(path.to_owned());
+        }
+        self.run_owned(&args)
+    }
+
+    /// Diff a commit against its first parent. Root commits are shown in full.
+    pub fn commit_diff(&self, revision: &str, path: Option<&str>) -> Result<String> {
+        let sha = self.resolve_commit(revision)?;
+        let parents = self.commit_parents(&sha)?;
+        if let Some(parent) = parents.first() {
+            return self.diff_between(parent, &sha, path);
+        }
+        let mut args = vec![
+            "show".to_owned(),
+            "--format=".to_owned(),
+            "--root".to_owned(),
+            "--patch".to_owned(),
+            "--no-ext-diff".to_owned(),
+            "--unified=3".to_owned(),
+            sha,
+        ];
+        if let Some(path) = path {
+            args.push("--".to_owned());
+            args.push(path.to_owned());
+        }
+        self.run_owned(&args)
+    }
+
+    pub fn commit_files(&self, revision: &str) -> Result<Vec<DiffEntry>> {
+        let sha = self.resolve_commit(revision)?;
+        let parents = self.commit_parents(&sha)?;
+        if let Some(parent) = parents.first() {
+            return self.diff_files_between(parent, &sha);
+        }
+        let output = self.run(&["show", "--format=", "--name-status", "--root", &sha])?;
+        Ok(parse_diff_entries(&output))
     }
 
     pub fn head_sha(&self) -> Result<String> {
@@ -280,6 +460,11 @@ impl Repo {
         self.run_in(&self.root, args)
     }
 
+    fn run_owned(&self, args: &[String]) -> Result<String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run(&args)
+    }
+
     fn run_in(&self, directory: &Path, args: &[&str]) -> Result<String> {
         let output = git_command(directory, args)
             .output()
@@ -333,6 +518,37 @@ fn git_command(directory: &Path, args: &[&str]) -> Command {
         .env("GIT_ASKPASS", "/bin/false")
         .env("LC_ALL", "C");
     command
+}
+
+fn parse_diff_entries(output: &str) -> Vec<DiffEntry> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let status = fields.next()?.trim();
+            if status.is_empty() {
+                return None;
+            }
+            let first = fields.next()?.trim();
+            if status.starts_with('R') || status.starts_with('C') {
+                let path = fields.next()?.trim();
+                if path.is_empty() {
+                    return None;
+                }
+                Some(DiffEntry {
+                    status: status.to_owned(),
+                    path: path.to_owned(),
+                    old_path: Some(first.to_owned()),
+                })
+            } else {
+                Some(DiffEntry {
+                    status: status.to_owned(),
+                    path: first.to_owned(),
+                    old_path: None,
+                })
+            }
+        })
+        .collect()
 }
 
 fn check_output(output: Output) -> Result<String> {
@@ -449,6 +665,36 @@ mod tests {
         repo.remove_worktree(&run_worktree, true).unwrap();
         repo.remove_worktree(&worktree, true).unwrap();
         assert!(!worktree.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_branches_logs_and_commit_diffs() {
+        let (repo, dir) = test_repo();
+        let worktree = dir.join("wt-read");
+        repo.create_worktree("kongchi/read-test", &worktree, "main")
+            .unwrap();
+        std::fs::write(worktree.join("new.txt"), "hello\n").unwrap();
+        let sha = repo
+            .commit_all(&worktree, "add new", "Kongchi-Task: tsk_read")
+            .unwrap();
+
+        let branches = repo.branches().unwrap();
+        assert!(branches
+            .iter()
+            .any(|branch| branch.name == "kongchi/read-test"));
+        let commits = repo.log_commits(20).unwrap();
+        assert!(commits.iter().any(|commit| commit.sha == sha));
+        assert!(repo.commit_diff(&sha, None).unwrap().contains("+hello"));
+        assert!(repo
+            .commit_files(&sha)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == "new.txt"));
+        assert!(repo.resolve_commit(&sha).unwrap() == sha);
+        assert!(repo.resolve_commit("not-a-commit").is_err());
+
+        repo.remove_worktree(&worktree, true).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

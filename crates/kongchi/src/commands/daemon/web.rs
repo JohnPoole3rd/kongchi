@@ -25,6 +25,8 @@ use url::Url;
 
 use super::{host_settings, last_assistant_text, parse_model, ApiError, AppState};
 
+mod git;
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(index))
@@ -84,6 +86,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/ui/chat/activity", get(chat_activity))
         .route("/api/v1/ui/opencode/restart", post(restart_opencode))
         .route("/api/v1/ui/restart", post(restart_daemon))
+        .merge(git::routes())
 }
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
@@ -955,7 +958,7 @@ async fn save_repo(
     Ok(Json(json!({ "saved": true, "path": path })))
 }
 
-fn validate_repo(raw: &str) -> Result<PathBuf, ApiError> {
+pub(super) fn validate_repo(raw: &str) -> Result<PathBuf, ApiError> {
     let repo = Path::new(raw)
         .canonicalize()
         .map_err(|error| ApiError::bad_request(format!("repo {raw}: {error}")))?;
