@@ -68,6 +68,20 @@ pub fn abi() -> Option<i32> {
     }
 }
 
+/// Rights the task needs to open the host pseudo-device descriptors. Keep this
+/// narrower than `fs_mask`: the host `/dev` rule exists only to authorize the
+/// five already-open device targets, not to grant host device creation.
+fn device_mask(abi: i32) -> u64 {
+    let mut mask = ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE;
+    if abi >= 3 {
+        mask |= ACCESS_FS_TRUNCATE;
+    }
+    if abi >= 5 {
+        mask |= ACCESS_FS_IOCTL_DEV;
+    }
+    mask
+}
+
 fn fs_mask(abi: i32) -> u64 {
     let mut mask = ACCESS_FS_EXECUTE
         | ACCESS_FS_WRITE_FILE
@@ -96,7 +110,7 @@ fn fs_mask(abi: i32) -> u64 {
 
 /// Apply the sandbox ruleset to the calling process. The caller must have set
 /// `no_new_privs` and must already be in the pivot_root filesystem view.
-pub fn restrict(writable: &[&str], readonly: &[&str]) -> io::Result<()> {
+pub fn restrict(writable: &[&str], readonly: &[&str], host_dev_fd: Option<i32>) -> io::Result<()> {
     let abi = abi().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
@@ -140,8 +154,19 @@ pub fn restrict(writable: &[&str], readonly: &[&str]) -> io::Result<()> {
     }
     let ruleset_fd = ruleset_fd as i32;
 
-    let mut result = Ok(());
+    // The sandbox's `/dev` entries are `/proc/self/fd/N` symlinks to host
+    // device descriptors. Landlock authorizes the ultimate host device path,
+    // not the procfs symlink, so allow the host `/dev` hierarchy through the
+    // pre-opened directory fd. The fd has O_CLOEXEC and is closed after the
+    // rule is installed; it is not inherited by the task.
+    let mut result = match host_dev_fd {
+        Some(fd) => add_fd_rule(ruleset_fd, fd, device_mask(abi)),
+        None => Ok(()),
+    };
     for path in readonly {
+        if result.is_err() {
+            break;
+        }
         if !Path::new(path).exists() {
             continue;
         }
@@ -177,6 +202,14 @@ fn add_path_rule(ruleset_fd: i32, path: &str, access: u64) -> io::Result<()> {
     if parent_fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    let result = add_fd_rule(ruleset_fd, parent_fd, access);
+    unsafe {
+        libc::close(parent_fd);
+    }
+    result
+}
+
+fn add_fd_rule(ruleset_fd: i32, parent_fd: i32, access: u64) -> io::Result<()> {
     let attr = PathBeneathAttr {
         allowed_access: access,
         parent_fd,
@@ -190,9 +223,6 @@ fn add_path_rule(ruleset_fd: i32, path: &str, access: u64) -> io::Result<()> {
             0u32,
         )
     };
-    unsafe {
-        libc::close(parent_fd);
-    }
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }

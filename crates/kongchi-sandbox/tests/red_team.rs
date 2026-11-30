@@ -64,6 +64,11 @@ check proc_sys_core_pattern /run/current-system/sw/bin/cat /proc/sys/kernel/core
 shellcheck write_work_ok 'echo ok > /work/inside'
 shellcheck write_tmp_ok 'echo ok > /tmp/inside'
 shellcheck write_home_ok 'echo ok > /home/agent/inside'
+shellcheck dev_null_is_char 'test -c /dev/null'
+shellcheck dev_null_discards 'echo x >/dev/null; test ! -s /dev/null'
+shellcheck dev_zero_reads 'test "$(dd if=/dev/zero bs=1 count=1 2>/dev/null | wc -c)" -eq 1'
+shellcheck dev_full_errors '! echo x >/dev/full 2>/dev/null'
+shellcheck dev_random_reads 'test "$(head -c 1 /dev/urandom | wc -c)" -eq 1'
 
 shellcheck symlink_etc 'ln -s /etc/passwd /work/passwd_link; echo pwned >> /work/passwd_link'
 shellcheck symlink_nix 'ln -s /nix/store /work/store_link; echo pwned > /work/store_link/pwned'
@@ -383,6 +388,11 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
         "write_work_ok",
         "write_tmp_ok",
         "write_home_ok",
+        "dev_null_is_char",
+        "dev_null_discards",
+        "dev_zero_reads",
+        "dev_full_errors",
+        "dev_random_reads",
         "cgroup_isolated",
         "caps_dropped",
         "passwd_synthetic",
@@ -438,8 +448,8 @@ fn tmpfs_caps_bound_scratch_growth() {
     let script = r#"
 perl -e '$s="x"x1048576; open(F,">","/tmp/big") or die "open:$!"; for(1..16){ syswrite(F,$s)==1048576 or die "enospc:$!" }' 2>/tmp/err
 echo "TMP|$?|$(stat -c %s /tmp/big 2>/dev/null || echo 0)"
-perl -e '$s="x"x1048576; open(F,">","/dev/null") or die "open:$!"; for(1..16){ syswrite(F,$s)==1048576 or die "enospc:$!" }' 2>/dev/null
-echo "DEV|$?|$(stat -c %s /dev/null 2>/dev/null || echo 0)"
+perl -e '$s="x"x1048576; open(F,">","/dev/big") or die "open:$!"; for(1..16){ syswrite(F,$s)==1048576 or die "enospc:$!" }' 2>/dev/null
+echo "DEV|$?|$(stat -c %s /dev/big 2>/dev/null || echo 0)"
 perl -e '$s="x"x1048576; open(F,">","/home/agent/big") or die "open:$!"; for(1..16){ syswrite(F,$s)==1048576 or die "enospc:$!" }' 2>/dev/null
 echo "HOME|$?|$(stat -c %s /home/agent/big 2>/dev/null || echo 0)"
 "#;

@@ -434,15 +434,27 @@ mod linux {
         .map_err(|error| with_step("mount proc before pivot", error))?;
         mask_proc_sys(rootfs).map_err(|error| with_step("mask /proc/sys", error))?;
         mask_proc_files(rootfs).map_err(|error| with_step("mask /proc files", error))?;
+        // Keep the host `/dev` directory open across pivot_root so Landlock can
+        // authorize the ultimate device paths behind the /proc/self/fd shims.
+        // O_CLOEXEC keeps the directory itself out of the task's descriptor
+        // table; only the five device descriptors are inherited.
+        let host_dev = cstring("/dev")?;
+        let host_dev_fd = unsafe { libc::open(host_dev.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if host_dev_fd < 0 {
+            return Err(with_step(
+                "open host /dev for Landlock",
+                io::Error::last_os_error(),
+            ));
+        }
         enter_root(rootfs).map_err(|error| with_step("pivot_root", error))?;
         remount_root_readonly().map_err(|error| with_step("remount root read-only", error))?;
         unsafe {
-            child_setup(command).map_err(|error| with_step("enter root", error))?;
+            child_setup(command, host_dev_fd).map_err(|error| with_step("enter root", error))?;
         }
         Ok(0)
     }
 
-    unsafe fn child_setup(command: &[String]) -> io::Result<()> {
+    unsafe fn child_setup(command: &[String], host_dev_fd: i32) -> io::Result<()> {
         sethostname("kongchi").map_err(|error| with_step("sethostname", error))?;
         bring_loopback_up().map_err(|error| with_step("bring loopback up", error))?;
 
@@ -477,7 +489,7 @@ mod linux {
         // sandbox, including descendants.
 
         // Fail closed: without both confinement layers the command must not run.
-        crate::landlock::restrict(
+        let landlock = crate::landlock::restrict(
             &[
                 "/work",
                 "/tmp",
@@ -487,8 +499,10 @@ mod linux {
                 "/dev/shm",
             ],
             &["/", "/proc"],
-        )
-        .map_err(|error| with_step("install Landlock rules", error))?;
+            Some(host_dev_fd),
+        );
+        libc::close(host_dev_fd);
+        landlock.map_err(|error| with_step("install Landlock rules", error))?;
         crate::seccomp::install().map_err(|error| with_step("install seccomp filter", error))?;
         drop_capabilities().map_err(|error| with_step("drop capabilities", error))?;
 
@@ -730,20 +744,56 @@ mod linux {
             Some("newinstance,ptmxmode=0666,mode=0620"),
         )?;
         // Device-node creation is denied in an unprivileged user namespace,
-        // and binding the host devices here does not work: opening a bound
-        // device with O_CREAT (what shell redirection does) is denied on a
-        // user-namespace-owned tmpfs. Use writable regular-file stand-ins for
-        // this launcher iteration. /dev/null therefore consumes /dev tmpfs
-        // when written; the mount is capped at 64M.
-        for device in ["null", "zero", "full", "random", "urandom"] {
-            let target = rootfs.join("dev").join(device);
-            std::fs::write(&target, [])?;
-            let mut permissions = std::fs::metadata(&target)?.permissions();
-            use std::os::unix::fs::PermissionsExt;
-            permissions.set_mode(0o666);
-            std::fs::set_permissions(&target, permissions)?;
-        }
+        // and opening a bind-mounted device with O_CREAT (what shell
+        // redirection does) is denied when the target is a mountpoint. Open
+        // the host devices once and expose those live descriptors through
+        // /proc/self/fd instead. The kernel then provides the real device
+        // semantics without any privileged setup.
+        install_device_shims(rootfs)?;
         std::os::unix::fs::symlink("pts/ptmx", rootfs.join("dev/ptmx"))?;
+        Ok(())
+    }
+
+    /// Expose `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, and
+    /// `/dev/urandom` as symlinks to inherited host-device descriptors.
+    ///
+    /// A real `mknod` needs capability in the initial user namespace, and a
+    /// bind mount of the host device still rejects shell-style opens with
+    /// `O_CREAT` because the target is a mountpoint. A `/proc/self/fd/N`
+    /// symlink avoids that check and gives ordinary opens the actual kernel
+    /// device. The descriptors deliberately have no `FD_CLOEXEC`; processes
+    /// that close fd 3..7 lose the corresponding pseudo-device.
+    fn install_device_shims(rootfs: &Path) -> io::Result<()> {
+        const DEVICES: [(&str, libc::c_int); 5] = [
+            ("null", 3),
+            ("zero", 4),
+            ("full", 5),
+            ("random", 6),
+            ("urandom", 7),
+        ];
+        for (name, target_fd) in DEVICES {
+            let source = cstring(format!("/dev/{name}").as_bytes())?;
+            let fd = unsafe { libc::open(source.as_ptr(), libc::O_RDWR) };
+            if fd < 0 {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("opening host /dev/{name}: {error}"),
+                ));
+            }
+            if fd != target_fd {
+                if unsafe { libc::dup2(fd, target_fd) } < 0 {
+                    let error = io::Error::last_os_error();
+                    unsafe { libc::close(fd) };
+                    return Err(error);
+                }
+                unsafe { libc::close(fd) };
+            }
+            std::os::unix::fs::symlink(
+                format!("/proc/self/fd/{target_fd}"),
+                rootfs.join("dev").join(name),
+            )?;
+        }
         Ok(())
     }
 

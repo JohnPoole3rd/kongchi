@@ -39,7 +39,8 @@ tested.
   address-space cap. Optionally, the launcher also creates a child cgroup with
   memory, pids, and CPU limits when the host delegates the controllers; see
   [Resource limits](#resource-limits-optional-cgroups). Otherwise it runs on
-  rlimits and never fails. The 64 MB `/dev` tmpfs bounds fake-device growth.
+  rlimits and never fails. The 64 MB `/dev` tmpfs bounds scratch growth; the
+  five pseudo-devices are live host-device fd shims and do not consume it.
 - **Host-side sanitizer**: after every sandbox run, the launcher recursively
   strips `security.capability` xattrs and setuid/setgid bits from worktree
   files, so artifacts cannot carry privilege into a host-side consumer.
@@ -169,9 +170,10 @@ two low-severity gaps that were then fixed:
 - `iopl`, `ioperm`, and `modify_ldt` are now denied.
 - The cgroup namespace was initially shared with the host, leaking the host
   cgroup path; the launcher now unshares it.
-- `/dev/null` and `/dev/full` are regular files, so writes to `/dev/null`
-  accumulate in the 64 MB `/dev` tmpfs and `/dev/full` does not fail. Code that
-  depends on device semantics may behave differently.
+- `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, and `/dev/urandom`
+  were regular files. They are now symlinks to inherited host-device
+  descriptors, so normal reads and writes get the real device behavior without
+  a privileged setup.
 - `.git` in the worktree is a disposable copy, but it still contains the host
   worktree path. This is a path disclosure, not an access path.
 - Raw `AF_PACKET`, `AF_NETLINK`, and vsock sockets can be created, but they are
@@ -222,15 +224,14 @@ turn newly discovered vectors into additional cases in `tests/red_team.rs`.
 
 - The current launcher requires a NixOS-style `/nix/store` system view. See
   `docs/FUTURE.md` for the non-Nix plan.
-- `/dev/null`, `/dev/zero`, and friends are regular files because this kernel
-  denies device-node creation in the unprivileged user namespace. Bind-mounting
-  the host devices looks promising but fails in practice: opening a bound
-  device with `O_CREAT` (used by shell redirection) is denied on a
-  user-namespace-owned tmpfs. `/dev` is capped (`tmpfs_dev_mb`, default 64 MB),
-  so writes to `/dev/null` consume that tmpfs instead of being discarded.
-- `/proc/self/mountinfo` discloses the host worktree path and task IDs (Low).
-  The `.git` pointer guard is mode `000` and unreadable, so it no longer leaks
-  the host gitdir path.
+- `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, and `/dev/urandom` are
+  `/proc/self/fd/N` symlinks to inherited host-device descriptors, not real
+  character-device inodes. Normal opens, reads, writes, `O_TRUNC`, and
+  `test -c` work (`null` discards, `zero` returns zeros, `full` returns
+  `ENOSPC`), but `lstat`/`find -type c` see symlinks, and a process that closes
+  fd 3..7 loses the corresponding pseudo-device. No privileged helper is used.
+- `/proc/self/mountinfo` is masked. The `.git` pointer guard is mode `000` and
+  unreadable, so it no longer leaks the host gitdir path.
 - `/tmp` remains executable so tools can run scripts from scratch space;
   `/dev/shm` is `noexec`.
 - Resource limits use rlimits unless cgroup controllers are delegated. Memory
