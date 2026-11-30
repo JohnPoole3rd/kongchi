@@ -3732,6 +3732,25 @@ fn dispatchable_tasks(
             continue;
         }
         if let Some(blocker) = state.store.scope_blocker(&task.id)? {
+            let reason = format!("scope_wait: waiting on {}", blocker.id);
+            let already_waiting = state
+                .store
+                .task_dispatch_state(&task.id)?
+                .is_some_and(|state| state.reason.as_deref() == Some(reason.as_str()));
+            let _ = state
+                .store
+                .set_task_dispatch_reason(&task.id, "scope_wait", &reason);
+            if !already_waiting {
+                record_telemetry(
+                    state,
+                    crate::telemetry::TelemetryEvent::scope_wait(
+                        telemetry_now(),
+                        &task.run_id,
+                        &task.id,
+                        state.config.scheduler.interval_secs.max(1) * 1000,
+                    ),
+                );
+            }
             tracing::debug!(
                 task = %task.id,
                 blocker = %blocker.id,
@@ -5669,6 +5688,34 @@ fn prepare_run_context_prompt(
             }
         }
     }
+    let plan_notes = injections
+        .iter()
+        .filter(|(key, _)| key.contains("|plans/"))
+        .count() as u64;
+    let spec_notes = injections
+        .iter()
+        .filter(|(key, _)| key.contains("|tasks/") && key.ends_with("/spec"))
+        .count() as u64;
+    let handoff_note = state
+        .store
+        .get_repo_note(repo, &format!("tasks/{task_id}/handoff"))
+        .ok()
+        .flatten()
+        .is_some_and(|note| !note.body.trim().is_empty());
+    let handoff_notes = u64::from(handoff_note);
+    record_telemetry(
+        state,
+        crate::telemetry::TelemetryEvent::notes_usage(
+            telemetry_now(),
+            run_id,
+            task_id,
+            injections.len() as u64 + handoff_notes,
+            text.len() as u64,
+            plan_notes,
+            spec_notes,
+            handoff_notes,
+        ),
+    );
     PreparedRunContext { text, injections }
 }
 
