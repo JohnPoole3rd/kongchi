@@ -262,6 +262,7 @@ impl Repo {
 
     /// Stage and commit everything in a task worktree.
     pub fn commit_all(&self, worktree: &Path, message: &str, trailers: &str) -> Result<String> {
+        remove_agent_temp_dirs(worktree)?;
         if self.status_porcelain(worktree)?.trim().is_empty() {
             return Err(GitError::NothingToCommit);
         }
@@ -285,6 +286,24 @@ impl Repo {
             .map_err(GitError::Io)?;
         check_output(output)
     }
+}
+
+/// Remove agent build scratch directories before staging. They are never part
+/// of a product change, and a structural removal is more reliable than relying
+/// on every agent-created directory matching `.gitignore`.
+fn remove_agent_temp_dirs(worktree: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(worktree)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".tmp-") || name == ".cargo-target" {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn git_command(directory: &Path, args: &[&str]) -> Command {
@@ -375,6 +394,28 @@ mod tests {
         assert!(status.success());
         let repo = Repo::discover(&dir).unwrap();
         (repo, dir)
+    }
+
+    #[test]
+    fn commit_all_drops_agent_temp_directories() {
+        let (repo, dir) = test_repo();
+        let worktree = dir.join("wt-temp");
+        repo.create_worktree("kongchi/test-temp", &worktree, "main")
+            .unwrap();
+        std::fs::create_dir_all(worktree.join(".tmp-cargo-home/registry")).unwrap();
+        std::fs::write(worktree.join(".tmp-cargo-home/registry/cache"), "cache").unwrap();
+        std::fs::write(worktree.join("real.txt"), "real\n").unwrap();
+        let sha = repo
+            .commit_all(&worktree, "add real", "Kongchi-Task: tsk_temp")
+            .unwrap();
+        assert!(!worktree.join(".tmp-cargo-home").exists());
+        let tree = repo
+            .run_in(&worktree, &["ls-tree", "-r", "--name-only", &sha])
+            .unwrap();
+        assert!(tree.contains("real.txt"));
+        assert!(!tree.contains(".tmp-cargo-home"));
+        repo.remove_worktree(&worktree, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

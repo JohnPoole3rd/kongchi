@@ -457,8 +457,8 @@ mod linux {
         };
         libc::setrlimit(libc::RLIMIT_CORE, &core);
         let nproc = libc::rlimit {
-            rlim_cur: 512,
-            rlim_max: 512,
+            rlim_cur: 256,
+            rlim_max: 256,
         };
         libc::setrlimit(libc::RLIMIT_NPROC, &nproc);
         let fsize = libc::rlimit {
@@ -691,6 +691,7 @@ mod linux {
         bind_rw(worktree, &rootfs.join("work"))?;
         let _ = set_mount_attrs(&rootfs.join("work"), MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV);
         protect_git_metadata(rootfs)?;
+        mask_worktree_config(rootfs)?;
         mount_fs(
             "tmpfs",
             &rootfs.join("tmp"),
@@ -757,6 +758,26 @@ mod linux {
         Ok(())
     }
 
+    /// The MCP file tools deny `.kongchi` and `.env`, but shell commands run
+    /// inside the worktree. Mask the repository config directory so the tool
+    /// policy and the filesystem agree; the controller reads the trusted repo
+    /// config from the host repository, not from the task worktree.
+    fn mask_worktree_config(rootfs: &Path) -> io::Result<()> {
+        let target = rootfs.join("work").join(".kongchi");
+        if !target.exists() {
+            return Ok(());
+        }
+        let empty = rootfs.join(".work-kongchi-empty");
+        std::fs::create_dir_all(&empty)?;
+        bind(&empty, &target)?;
+        let _ = set_mount_attrs(
+            &target,
+            MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+        );
+        let _ = std::fs::remove_dir(&empty);
+        Ok(())
+    }
+
     /// Mask host-global proc files that leak kernel/module/disk information.
     fn mask_proc_files(rootfs: &Path) -> io::Result<()> {
         let empty = rootfs.join(".proc-empty");
@@ -768,6 +789,7 @@ mod linux {
             "partitions",
             "diskstats",
             "kcore",
+            "mountinfo",
         ] {
             let target = rootfs.join("proc").join(name);
             if target.exists() {

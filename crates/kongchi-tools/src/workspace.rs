@@ -433,13 +433,18 @@ impl Workspace {
                 continue;
             };
             current.push(part);
+            let relative = current
+                .strip_prefix(&self.root)
+                .unwrap_or(&current)
+                .display()
+                .to_string();
             match fs::symlink_metadata(&current) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(ToolError::Symlink(current.display().to_string()));
+                    return Err(ToolError::Symlink(relative));
                 }
                 Ok(metadata) if metadata.is_dir() => {}
                 Ok(_) => {
-                    return Err(ToolError::NotADirectory(current.display().to_string()));
+                    return Err(ToolError::NotADirectory(relative));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     fs::create_dir(&current)?;
@@ -460,12 +465,17 @@ impl Workspace {
                 continue;
             };
             current.push(part);
+            let relative = current
+                .strip_prefix(&self.root)
+                .unwrap_or(&current)
+                .display()
+                .to_string();
             let metadata = fs::symlink_metadata(&current)?;
             if metadata.file_type().is_symlink() {
-                return Err(ToolError::Symlink(current.display().to_string()));
+                return Err(ToolError::Symlink(relative));
             }
             if !metadata.is_dir() {
-                return Err(ToolError::NotADirectory(current.display().to_string()));
+                return Err(ToolError::NotADirectory(relative));
             }
         }
         Ok(())
@@ -613,7 +623,14 @@ mod tests {
         let (workspace, dir) = workspace();
         symlink("/etc/passwd", dir.join("escape")).unwrap();
         assert!(workspace.read("escape", None, None).is_err());
-        assert!(workspace.write("escape", "owned").is_err());
+        let error = workspace
+            .write("escape", "owned")
+            .expect_err("symlink write must fail")
+            .to_string();
+        assert!(
+            !error.contains(&dir.to_string_lossy().to_string()),
+            "file-tool error leaked the host workspace path: {error}"
+        );
 
         let outside = std::env::temp_dir().join(format!("kongchi-outside-{}", Uuid::new_v4()));
         fs::create_dir_all(&outside).unwrap();

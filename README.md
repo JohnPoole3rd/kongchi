@@ -377,6 +377,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 scripts/e2e-smoke.sh
 scripts/e2e-gauntlet.sh
+scripts/ui-soak.sh
 nix flake check
 nix build --no-link .#checks.x86_64-linux.kongchi
 ```

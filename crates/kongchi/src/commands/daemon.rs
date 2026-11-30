@@ -17,7 +17,7 @@ use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
 use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_opencode::{Endpoint, OpencodeClient};
-use kongchi_store::model::{task_states, ReviewerSpend};
+use kongchi_store::model::{task_states, NewUsageEvent, ReviewerSpend};
 use kongchi_store::{
     AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewOperatorMessage, NewReview, NewRun,
     NewTask, RepoNoteWrite, Review, Run, Store, StoreError, Task, TaskEdit, Worktree,
@@ -50,6 +50,16 @@ static INTEGRATION_TASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// overlapping ready tasks must not both observe an empty scope and then both
 /// assign themselves.
 static DISPATCH_CLAIM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn record_telemetry(state: &AppState, event: crate::telemetry::TelemetryEvent) {
+    let _ = state.store.record_usage_event(NewUsageEvent {
+        event: event.to_store_json(),
+    });
+}
+
+fn telemetry_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
 
 /// Per-task operation locks serialize dispatch, cancellation, and merge for the
 /// same task in-process. Combined with the store's conditional updates, two
@@ -276,6 +286,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         )
         .route("/api/v1/runs/{id}/plan/approve", post(approve_plan))
         .route("/api/v1/runs/{id}/land", post(land_run))
+        .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route("/api/v1/runs/{id}/cleanup", post(cleanup_run))
         .route("/api/v1/runs/{id}/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task).patch(update_task_state))
@@ -762,6 +773,33 @@ async fn delete_run(
     })))
 }
 
+async fn cancel_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    if matches!(run.state.as_str(), "done" | "cancelled" | "deleting") {
+        return Err(ApiError::conflict(format!(
+            "run {id} is {} and cannot be cancelled",
+            run.state
+        )));
+    }
+    let tasks = state.store.list_tasks(&id)?;
+    let mut cancelled = Vec::new();
+    for task in tasks {
+        if matches!(task.state.as_str(), "merged" | "cancelled") {
+            continue;
+        }
+        let task = cancel_task_atomic(&state, &task.id).await?;
+        cancelled.push(task.id);
+    }
+    let run = state.store.update_run_state(&id, "cancelled")?;
+    Ok(Json(json!({ "run": run, "cancelled_tasks": cancelled })))
+}
+
 async fn cleanup_run(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1048,6 +1086,16 @@ async fn create_task(
             },
             &input.files,
         )?;
+        record_telemetry(
+            &state,
+            crate::telemetry::TelemetryEvent::task_title_length(
+                telemetry_now(),
+                &task.run_id,
+                &task.id,
+                task.title.chars().count() as u64,
+                MAX_TASK_TITLE_CHARS as u64,
+            ),
+        );
         if !depends_on.is_empty() {
             if let Err(error) = state.store.set_task_dependencies(&task.id, &depends_on) {
                 let _ = state.store.cancel_task(&task.id);
@@ -1350,6 +1398,18 @@ async fn cancel_task_atomic(state: &AppState, id: &str) -> Result<Task, ApiError
     let _ = state.store.clear_task_dispatch_state(id);
     cancel_task_sessions(state, &task).await;
     cleanup_cancelled_task_worktree(state, &task);
+    if task.spent_usd > 0.0 {
+        record_telemetry(
+            state,
+            crate::telemetry::TelemetryEvent::abandoned_spend(
+                telemetry_now(),
+                &task.run_id,
+                &task.id,
+                (task.spent_usd * 1_000_000.0).round() as u64,
+                "cancelled",
+            ),
+        );
+    }
     Ok(task)
 }
 
@@ -1770,6 +1830,11 @@ async fn create_review(
             task.state
         )));
     }
+    let previous_verdict = state
+        .store
+        .list_reviews(&task.id)?
+        .last()
+        .map(|review| review.verdict.clone());
     let review = state.store.create_review(NewReview {
         task_id: id,
         head_sha: input.head_sha,
@@ -1779,6 +1844,17 @@ async fn create_review(
         notes: input.notes,
         findings: input.findings,
     })?;
+    record_telemetry(
+        &state,
+        crate::telemetry::TelemetryEvent::review_churn(
+            telemetry_now(),
+            &task.run_id,
+            &task.id,
+            &review.changeset_id,
+            previous_verdict,
+            &review.verdict,
+        ),
+    );
     Ok((StatusCode::CREATED, Json(review)))
 }
 
@@ -2674,6 +2750,15 @@ async fn dispatch_inner(
         (context, Some(prepared_context))
     };
     let prompt = format!("{prompt}{snapshot}{context}");
+    record_telemetry(
+        state,
+        crate::telemetry::TelemetryEvent::prompt_size(
+            telemetry_now(),
+            &run.id,
+            &task.id,
+            prompt.len() as u64,
+        ),
+    );
 
     // Register the session before prompting so the MCP role gate can resolve
     // read-only roles on the very first tool call.
@@ -3682,8 +3767,16 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         }
 
         // A crash or a failed dispatch can leave a task in `assigned` with no
-        // live agent. Put it back in the queue instead of stranding it.
+        // live agent. Put it back in the queue instead of stranding it, but
+        // never reclaim a task whose dispatch is still in flight. The dispatch
+        // path holds this per-task operation lock until the agent session is
+        // registered; `try_lock` closes the assignment/session registration
+        // window.
         for task in state.store.list_tasks_by_state(&run.id, "assigned")? {
+            let operation = task_operation_lock(&task.id);
+            let Ok(_guard) = operation.try_lock() else {
+                continue;
+            };
             if !state
                 .store
                 .has_active_agent(&task.id, "kongchi-implementer")?
@@ -4242,7 +4335,7 @@ fn redteam_prompt(task: &Task) -> String {
 
 fn reviewer_prompt(task: &Task, run: &Run, head_sha: &str, files: &str, diff: &str) -> String {
     format!(
-        "Review the change below.\n\nRun goal: {}\nTask (acceptance): {}\nHead SHA: {}\nFiles: {}\n\nDiff (may be truncated):\n```diff\n{}\n```\n\nUse verdict \"block\" only for security issues, data loss, or host escape; use \"request_changes\" for correctness, performance, scope, or integration problems. Reply with exactly one JSON object and nothing else, with no prose and no markdown fence, in this shape:\n{{\"verdict\":\"approve|request_changes|block\",\"confidence\":0.0,\"notes\":\"...\",\"findings\":[{{\"severity\":\"blocker|major|minor|nit\",\"file\":\"...\",\"line\":0,\"title\":\"...\",\"detail\":\"...\",\"suggestion\":\"...\"}}]}}",
+        "Review the change below.\n\nRun goal: {}\nTask (acceptance): {}\nHead SHA: {}\nFiles: {}\n\nDiff (may be truncated):\n```diff\n{}\n```\n\nUse verdict \"block\" only for security issues, data loss, or host escape. Use \"request_changes\" only for blocker/major correctness, performance, scope, or integration problems that are inside the task's owned scope; cite the exact owned file and line. Do not request changes solely for a stale base or for a finding outside the task scope — record those as notes or minor/nit findings. Reply with exactly one JSON object and nothing else, with no prose and no markdown fence, in this shape:\n{{\"verdict\":\"approve|request_changes|block\",\"confidence\":0.0,\"notes\":\"...\",\"findings\":[{{\"severity\":\"blocker|major|minor|nit\",\"file\":\"...\",\"line\":0,\"title\":\"...\",\"detail\":\"...\",\"suggestion\":\"...\"}}]}}",
         run.goal,
         task.title,
         head_sha,
@@ -6710,6 +6803,107 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {error}");
             assert_eq!(error["error"]["code"], "invalid_request");
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_run_cancels_unfinished_tasks_and_is_idempotent() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("cancel lifecycle", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "open task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/cancel", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["run"]["state"], "cancelled");
+        assert_eq!(
+            state.store.get_task(&task.id).unwrap().unwrap().state,
+            "cancelled"
+        );
+
+        let (status, _) = request_json(
+            state,
+            Method::POST,
+            &format!("/api/v1/runs/{}/cancel", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn archive_route_exposes_rows_and_refuses_system_delete_restore() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("archive route", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "archived task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.archive_task(&task.id, "operator").unwrap();
+
+        let (status, archive) = request_json(
+            state.clone(),
+            Method::GET,
+            "/api/v1/ui/archive?repo=/repo",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{archive}");
+        assert!(archive["tasks"].as_array().is_some_and(|tasks| {
+            tasks
+                .iter()
+                .any(|entry| entry["task"]["id"] == task.id && entry["direct"] == true)
+        }));
+
+        assert!(state.store.delete_run(&run.id).unwrap());
+        let (status, archive) = request_json(
+            state.clone(),
+            Method::GET,
+            "/api/v1/ui/archive?repo=/repo",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{archive}");
+        assert!(archive["runs"]
+            .as_array()
+            .is_some_and(|runs| runs.iter().any(|entry| entry["run"]["id"] == run.id)));
+
+        let (status, error) = request_json(
+            state,
+            Method::POST,
+            "/api/v1/ui/archive",
+            Some(json!({ "kind": "run", "id": run.id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
     }
 
     #[tokio::test]

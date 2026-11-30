@@ -457,7 +457,8 @@ function renderOverview() {
       button("Refresh", () => refresh(), "btn small"),
     ),
     h("div", { class: "grid cols-4" },
-      card("Active agents", counts.active_agents ?? 0, `OpenCode sessions · limit ${scheduler.max_concurrent ?? "—"}`, true),
+      card("Active agents", counts.active_agents ?? 0,
+        `OpenCode sessions · ${counts.active_verifiers ?? 0} verifier${(counts.active_verifiers ?? 0) === 1 ? "" : "s"} · limit ${scheduler.max_concurrent ?? "—"}`, true),
       card("Inbox", counts.inbox ?? 0, "review pipeline + decisions"),
       card("Open tasks", taskCounts.open ?? 0, `${counts.tasks ?? 0} tasks · ${counts.runs ?? 0} runs`),
       card("Spend", fmtUSD(overview.spend_usd), `${overview.broker?.requests ?? 0} broker requests`),
@@ -496,6 +497,9 @@ function renderOverview() {
             : full.can_land
               ? button("Land run", () => runAction(item.id, "land"), "btn orange", state.actionBusy)
               : button("View blockers", () => { location.hash = "runs"; }, "btn small ghost"),
+          item.state !== "done" && item.state !== "cancelled" && !full.can_land
+            ? button("Cancel run", () => runAction(item.id, "cancel"), "btn small ghost", state.actionBusy)
+            : null,
         ),
       ];
     }),
@@ -529,6 +533,10 @@ async function runAction(runId, action) {
     if (action === "land") await api(`/api/v1/runs/${runId}/land`, { method: "POST" });
     if (action === "cleanup") cleanup = await api(`/api/v1/runs/${runId}/cleanup`, { method: "POST" });
     if (action === "approve-plan") await api(`/api/v1/runs/${runId}/plan/approve`, { method: "POST" });
+    if (action === "cancel") {
+      if (!confirm(`Cancel run ${runId} and all unfinished tasks? Merged work stays on the run branch until cleanup.`)) return;
+      await api(`/api/v1/runs/${runId}/cancel`, { method: "POST" });
+    }
     if (action === "cleanup") {
       const branches = cleanup?.branches_deleted ?? 0;
       const worktrees = cleanup?.worktrees_removed ?? 0;
@@ -1782,10 +1790,11 @@ function renderAgentGraph(sessions, messages, operatorMessages = [], operator = 
     });
   }
 
+  const reviewEdges = [];
   for (const item of sessions) {
     if (!["starting", "running"].includes(item.session.state)) continue;
     const task = item.task;
-    ensure(
+    const taskNode = ensure(
       item.session.task_id,
       item.session.role || task?.role,
       task?.title || item.session.task_id,
@@ -1793,6 +1802,26 @@ function renderAgentGraph(sessions, messages, operatorMessages = [], operator = 
       true,
       item,
     );
+    const role = String(item.session.role || task?.role || "").toLowerCase();
+    if (role === "reviewer" || role === "kongchi-reviewer") {
+      const nodeId = `review:${item.session.session_id}`;
+      nodes.set(nodeId, {
+        id: nodeId,
+        role: "reviewer",
+        title: `review — ${task?.title || task?.id || item.session.task_id}`,
+        state: item.session.state,
+        active: true,
+        reviewer: true,
+        sessionItem: item,
+      });
+      if (taskNode) {
+        reviewEdges.push({
+          from: taskNode.id,
+          to: nodeId,
+          created: item.session.created_at,
+        });
+      }
+    }
   }
 
   const edges = new Map();
@@ -1809,6 +1838,9 @@ function renderAgentGraph(sessions, messages, operatorMessages = [], operator = 
     edge.ids.push(id);
     if (String(created) > String(edge.latest)) edge.latest = created;
   };
+  for (const edge of reviewEdges) {
+    addEdge(edge.from, edge.to, "review", `review:${edge.to}`, edge.created);
+  }
   for (const message of messages) {
     const from = message.from_operator ? OPERATOR_NODE : message.from?.task_id;
     ensure(message.to?.task_id, message.to?.role, message.to?.title);
@@ -1904,7 +1936,7 @@ function renderAgentGraph(sessions, messages, operatorMessages = [], operator = 
 
   for (const node of list) {
     const group = svgEl("g", {
-      class: `graph-node${node.active ? " active" : ""}${node.operator ? " operator" : ""}`,
+      class: `graph-node${node.active ? " active" : ""}${node.operator ? " operator" : ""}${node.reviewer ? " reviewer" : ""}`,
       tabindex: "0",
       role: "button",
       "aria-label": `${node.role || "agent"} ${node.title || node.id}`,
@@ -2254,7 +2286,9 @@ async function renderUsage(seq) {
       metric("Notes by kind", `${totals.plan_notes ?? 0} plan · ${totals.spec_notes ?? 0} spec · ${totals.handoff_notes ?? 0} handoff`),
       metric("Scope waits", `${totals.scope_wait_ms ?? 0} ms`, `longest ${totals.scope_wait_max_ms ?? 0} ms`),
       metric("Abandoned spend", fmtUSD((totals.abandoned_micros_usd ?? 0) / 1e6), `database reconciliation ${fmtUSD(data.abandoned_spend_usd)}`),
-      metric("Review churn", totals.review_verdict_changes ?? 0, `${totals.review_changes_requested ?? 0} changes-requested rounds`),
+      metric("Review churn",
+        data.review_churn?.verdict_changes ?? totals.review_verdict_changes ?? 0,
+        `${data.review_churn?.changes_requested_rounds ?? totals.review_changes_requested ?? 0} changes-requested rounds`),
       metric("Retained events", telemetry.retained_events ?? 0, "bounded store retention"),
     ];
     const runUsage = telemetry.runs || [];

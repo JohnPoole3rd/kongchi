@@ -516,6 +516,7 @@ async fn overview(
     let task_counts = task_summary(&tasks);
     let run_summaries: Vec<Value> = runs
         .iter()
+        .take(8)
         .map(|run| {
             let empty = Vec::new();
             let summary = task_summary(all_grouped.get(&run.id).unwrap_or(&empty));
@@ -556,6 +557,11 @@ async fn overview(
             "runs": runs.len(),
             "tasks": tasks.len(),
             "active_agents": active_agents.len(),
+            "active_verifiers": state
+                .verifying
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
             "inbox": inbox,
         },
         "task_counts": task_counts,
@@ -1495,13 +1501,14 @@ async fn agents(
     } else {
         state.store.list_active_agents()?
     };
-    for session in &recent {
-        if !tasks.contains_key(&session.task_id) {
-            if let Some(task) = state.store.get_task(&session.task_id)? {
-                if runs.contains_key(&task.run_id) {
-                    tasks.insert(task.id.clone(), task);
-                }
-            }
+    let missing_task_ids: Vec<String> = recent
+        .iter()
+        .filter(|session| !tasks.contains_key(&session.task_id))
+        .map(|session| session.task_id.clone())
+        .collect();
+    for task in state.store.list_tasks_by_ids(&missing_task_ids)? {
+        if runs.contains_key(&task.run_id) {
+            tasks.insert(task.id.clone(), task);
         }
     }
     let mut items = Vec::new();
@@ -1730,9 +1737,12 @@ async fn archive(
         .into_iter()
         .map(|run| (run.id, run.repo))
         .collect();
-    let mut runs = state.store.list_archived_runs()?;
-    let mut tasks = state.store.list_archived_tasks()?;
-    let mut usage_events = state.store.list_archived_usage_events(200)?;
+    let mut runs = state.store.list_archived_runs_limited(200)?;
+    let mut tasks = state.store.list_archived_tasks_limited(500)?;
+    let usage_events = match repo {
+        Some(repo) => state.store.list_archived_usage_events_for_repo(repo, 200)?,
+        None => state.store.list_archived_usage_events(200)?,
+    };
     let usage_truncated = usage_events.len() >= 200;
     let run_repo = |run_id: &str| -> Result<Option<String>, ApiError> {
         if let Some(repo) = run_repos.get(run_id) {
@@ -1752,17 +1762,6 @@ async fn archive(
             }
         }
         tasks = filtered_tasks;
-        let mut filtered_usage = Vec::new();
-        for event in usage_events {
-            let matches = match event.run_id.as_deref() {
-                Some(run_id) => run_repo(run_id)?.as_deref() == Some(repo),
-                None => false,
-            };
-            if matches {
-                filtered_usage.push(event);
-            }
-        }
-        usage_events = filtered_usage;
     }
     let archived_run_ids: HashSet<String> = runs.iter().map(|entry| entry.run.id.clone()).collect();
     let runs = runs
@@ -1778,10 +1777,11 @@ async fn archive(
             })
         })
         .collect::<Vec<_>>();
+    let directly_archived = state.store.directly_archived_task_ids()?;
     let mut task_rows = Vec::with_capacity(tasks.len());
     for entry in tasks {
         let run_archived = archived_run_ids.contains(&entry.task.run_id);
-        let direct = !run_archived && state.store.task_archived_at(&entry.task.id)?.is_some();
+        let direct = !run_archived && directly_archived.contains(&entry.task.id);
         task_rows.push(json!({
             "task": entry.task,
             "archived_at": entry.archived_at,

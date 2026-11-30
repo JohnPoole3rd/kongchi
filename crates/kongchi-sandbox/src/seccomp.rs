@@ -159,9 +159,34 @@ fn install_denylist() -> io::Result<()> {
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
+        // clone3 takes a pointer to a flags struct, which this filter cannot
+        // inspect safely. glibc falls back to clone on EPERM.
+        libc::SYS_clone3,
     ];
 
     let mut filters = header_filters();
+    // Classic seccomp can inspect clone's flags. Permit ordinary thread
+    // creation but reject namespace-creating clones, which cannot be mapped
+    // by the parent and would otherwise leave a partially privileged child.
+    let namespace_flags = (libc::CLONE_NEWUSER
+        | libc::CLONE_NEWNS
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWNET
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWCGROUP) as u32;
+    filters.push(jump(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        libc::SYS_clone as u32,
+        0,
+        3,
+    ));
+    filters.push(stmt(BPF_LD | BPF_W | BPF_ABS, 16));
+    filters.push(jump(BPF_JMP | BPF_JSET | BPF_K, namespace_flags, 0, 1));
+    filters.push(stmt(
+        BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | libc::EPERM as u32,
+    ));
     filters.reserve(blocked.len() * 2 + 1);
     for &number in blocked {
         filters.push(jump(BPF_JMP | BPF_JEQ | BPF_K, number as u32, 0, 1));

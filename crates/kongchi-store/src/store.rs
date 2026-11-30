@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -948,15 +949,20 @@ impl Store {
 
     /// Archived runs, newest archive first, including full run rows.
     pub fn list_archived_runs(&self) -> Result<Vec<ArchivedRun>> {
+        self.list_archived_runs_limited(1000)
+    }
+
+    pub fn list_archived_runs_limited(&self, limit: usize) -> Result<Vec<ArchivedRun>> {
+        let limit = limit.clamp(1, 1000) as i64;
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT r.id, r.goal, r.repo, r.base_branch, r.base_sha, r.state, r.mode,
                     r.plan_approved_at, r.risk, r.budget_usd, r.spent_usd, r.created_at,
                     r.updated_at, a.archived_at, a.archived_by
              FROM archived_runs a JOIN runs r ON r.id = a.run_id
-             ORDER BY a.archived_at DESC, r.id DESC",
+             ORDER BY a.archived_at DESC, r.id DESC LIMIT ?1",
         )?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.query_map(params![limit], |row| {
             Ok(ArchivedRun {
                 run: map_run(row)?,
                 archived_at: row.get(13)?,
@@ -1067,6 +1073,11 @@ impl Store {
     /// [`Store::archive_counts`]: explicitly archived tasks plus tasks whose
     /// run is archived. Explicit task archive metadata wins when both apply.
     pub fn list_archived_tasks(&self) -> Result<Vec<ArchivedTask>> {
+        self.list_archived_tasks_limited(1000)
+    }
+
+    pub fn list_archived_tasks_limited(&self, limit: usize) -> Result<Vec<ArchivedTask>> {
+        let limit = limit.clamp(1, 1000) as i64;
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT t.id, t.run_id, t.title, t.role, t.risk, t.state, t.priority,
@@ -1077,9 +1088,9 @@ impl Store {
              LEFT JOIN archived_tasks at ON at.task_id = t.id
              LEFT JOIN archived_runs ar ON ar.run_id = t.run_id
              WHERE at.task_id IS NOT NULL OR ar.run_id IS NOT NULL
-             ORDER BY archived_at DESC, t.id DESC",
+             ORDER BY archived_at DESC, t.id DESC LIMIT ?1",
         )?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.query_map(params![limit], |row| {
             Ok(ArchivedTask {
                 task: map_task(row)?,
                 archived_at: row.get(11)?,
@@ -1087,6 +1098,16 @@ impl Store {
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Task ids with an explicit task-archive row, not merely an archived
+    /// parent run. Used by the console to avoid impossible restore actions.
+    pub fn directly_archived_task_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare("SELECT task_id FROM archived_tasks")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<HashSet<_>, _>>()
             .map_err(StoreError::from)
     }
 
@@ -2978,6 +2999,31 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Archived usage rows for one repository, filtered in SQL before the
+    /// limit so a repo-scoped view cannot be silently truncated by another
+    /// repo's events.
+    pub fn list_archived_usage_events_for_repo(
+        &self,
+        repo: &str,
+        limit: usize,
+    ) -> Result<Vec<UsageEvent>> {
+        let limit = limit.clamp(1, 1000) as i64;
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT e.id, e.at, e.run_id, e.task_id, e.kind, e.event_json, e.created_at,
+                    e.archived_at, e.archived_by
+             FROM usage_events e
+             JOIN runs r ON r.id = e.run_id
+             WHERE r.repo = ?1
+               AND (e.archived_at IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM archived_runs a WHERE a.run_id = e.run_id))
+             ORDER BY e.id DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![repo, limit], map_usage_event)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Archive one retained usage event. Idempotent; returns the original
     /// archive metadata on repeat calls.
     pub fn archive_usage_event(&self, id: i64, actor: &str) -> Result<UsageEvent> {
@@ -3876,6 +3922,34 @@ impl Store {
              ORDER BY priority DESC, created_at ASC",
         )?;
         let rows = statement.query_map(params![run_id], map_task)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Load a bounded set of tasks by id in one query, preserving the same
+    /// archived-row exclusion as the default task reads.
+    pub fn list_tasks_by_ids(&self, ids: &[String]) -> Result<Vec<Task>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, run_id, title, role, risk, state, priority,
+                    budget_usd, spent_usd, created_at, updated_at
+             FROM tasks
+             WHERE id IN ({placeholders})
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_tasks a WHERE a.task_id = tasks.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_runs a WHERE a.run_id = tasks.run_id
+               )"
+        );
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(ids), map_task)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
@@ -5178,7 +5252,7 @@ fn usage_events_query(
              FROM usage_events e
              LEFT JOIN runs r ON r.id = e.run_id
              WHERE (?1 IS NULL OR e.run_id = ?1)
-               AND (?2 IS NULL OR e.at >= ?2)
+               AND (?2 IS NULL OR julianday(e.at) >= julianday(?2))
                AND (?3 IS NULL OR r.repo = ?3)
                AND (?5 = 1 OR (
                    e.archived_at IS NULL
@@ -7669,6 +7743,28 @@ mod tests {
         // Legacy rows are preserved verbatim rather than dropped, so a backfill
         // never makes a denied path canonical or silently weakens a scope.
         assert_eq!(canonicalize_legacy_task_files(&files), files);
+    }
+
+    #[test]
+    fn usage_since_compares_instants_not_lexical_offsets() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("offset usage", "/repo"))
+            .unwrap();
+        store
+            .record_usage_event(NewUsageEvent {
+                event: serde_json::json!({
+                    "at": "2026-01-01T00:00:00+00:00",
+                    "run_id": run.id.as_str(),
+                    "kind": telemetry_kinds::SCOPE_WAIT,
+                    "waited_ms": 3_u64
+                }),
+            })
+            .unwrap();
+        let totals = store
+            .usage_totals(Some("2026-01-01T00:00:00.000Z"), Some("/repo"))
+            .unwrap();
+        assert_eq!(totals.events, 1);
     }
 
     #[test]

@@ -2492,4 +2492,19 @@ mod tests {
         assert!(!record.repeated);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn task_create_args_accept_explicit_dependencies() {
+        let args: TaskCreateArgs = serde_json::from_value(serde_json::json!({
+            "run_id": "run_1",
+            "title": "dependent task",
+            "files": ["src/a.rs"],
+            "depends_on": ["tsk_1", "tsk_2"]
+        }))
+        .expect("task_create args");
+        assert_eq!(
+            args.depends_on,
+            Some(vec!["tsk_1".to_owned(), "tsk_2".to_owned()])
+        );
+    }
 }

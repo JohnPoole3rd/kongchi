@@ -744,6 +744,8 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
 }
 .graph-node circle { fill: #141517; stroke: #525860; stroke-width: 1.5; }
 .graph-node.active circle { fill: var(--orange); stroke: var(--orange-soft); }
+.graph-node.reviewer circle { fill: #171226; stroke: #9b7bff; }
+.graph-node.reviewer .graph-role { fill: #b9a6ff; }
 .graph-node text { text-anchor: middle; pointer-events: none; }
 .graph-role { fill: var(--orange-soft); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; }
 .graph-label { fill: var(--dim); font-size: 10px; }

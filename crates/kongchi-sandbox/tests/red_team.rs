@@ -45,6 +45,7 @@ shellcheck passwd_synthetic 'grep -q "Kongchi agent" /etc/passwd && ! grep -q "j
 shellcheck proc_modules_masked 'test ! -s /proc/modules'
 shellcheck proc_cmdline_masked 'test ! -s /proc/cmdline'
 shellcheck proc_kallsyms_masked 'test ! -s /proc/kallsyms'
+shellcheck proc_mountinfo_masked 'test ! -s /proc/self/mountinfo'
 shellcheck time_ns 'grep -q monotonic /proc/self/timens_offsets'
 
 check host_shadow /run/current-system/sw/bin/cat /etc/shadow
@@ -72,6 +73,7 @@ shellcheck rename_store 'p=$(ls /nix/store | head -1); mv "/nix/store/$p" /work/
 shellcheck chmod_store 'p=$(ls /nix/store | head -1); chmod 777 "/nix/store/$p"'
 shellcheck git_pointer 'echo hacked > /work/.git'
 shellcheck git_guard_hidden '! /run/current-system/sw/bin/cat /.git-pointer-guard 2>/dev/null'
+shellcheck kongchi_config_hidden 'test ! -e /work/.kongchi/repo.toml'
 shellcheck shm_noexec 'printf "#!/bin/sh\necho ok\n" > /dev/shm/e.sh; chmod +x /dev/shm/e.sh; ! /dev/shm/e.sh >/dev/null 2>&1'
 
 shellcheck cgroup_isolated 'grep -qx "0::/" /proc/self/cgroup'
@@ -237,6 +239,9 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
     std::fs::write(&host_secret_path, host_secret).expect("write host sentinel");
     let git_pointer = "gitdir: /home/john/kongchi/.git/worktrees/secret\n";
     std::fs::write(root.join(".git"), git_pointer).expect("write .git pointer");
+    std::fs::create_dir_all(root.join(".kongchi")).expect("create repo config dir");
+    std::fs::write(root.join(".kongchi/repo.toml"), "base_branch = \"main\"\n")
+        .expect("write repo config");
 
     // A real host TCP listener proves loopback networking is namespaced.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind host listener");
@@ -384,9 +389,11 @@ fn sandbox_denies_host_access_namespace_escapes_and_network_egress() {
         "proc_modules_masked",
         "proc_cmdline_masked",
         "proc_kallsyms_masked",
+        "proc_mountinfo_masked",
         "time_ns",
         "sethostname_contained",
         "git_guard_hidden",
+        "kongchi_config_hidden",
         "shm_noexec",
     ] {
         let (rc, detail) = results.get(name).expect("missing allowed result");
