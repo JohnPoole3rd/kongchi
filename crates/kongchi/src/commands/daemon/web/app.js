@@ -27,7 +27,6 @@ const state = {
   integrationClosed: new Set(),
   pendingTasks: new Map(),
   loading: true,
-  lastUpdated: 0,
   hostToken: null,
   refreshSeq: 0,
   agentsAll: false,
@@ -216,22 +215,6 @@ window.addEventListener("hashchange", () => {
 
 $("add-repo").addEventListener("click", () => openAddRepo());
 
-// On-demand refresh: the status pill doubles as a refresh control, so the
-// console does not need a faster (and noisier) poll to feel live.
-const refreshStatus = $("refresh-status");
-if (refreshStatus) {
-  refreshStatus.title = "Click to refresh now";
-  refreshStatus.setAttribute("role", "button");
-  refreshStatus.tabIndex = 0;
-  refreshStatus.addEventListener("click", () => refresh());
-  refreshStatus.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      refresh();
-    }
-  });
-}
-
 /* ------------------------------------------------------------------- data */
 
 function unchanged(tab, data) {
@@ -287,8 +270,6 @@ async function refresh({ silent = false } = {}) {
     else if (tab === "settings" && !$("modal").open) await renderSettings(seq);
     if (seq !== state.refreshSeq) return;
     state.loading = false;
-    state.lastUpdated = Date.now();
-    renderRefreshStatus();
     requestAnimationFrame(() => {
       window.scrollTo(0, scroll);
       if (focused) document.querySelector(`[data-focus="${focused}"]`)?.focus({ preventScroll: true });
@@ -315,17 +296,6 @@ function errorView(title, error, retry) {
     h("p", { text: error?.message || String(error) }),
     button("Retry", retry, "btn orange"),
   ));
-}
-
-function renderRefreshStatus() {
-  const node = $("refresh-status");
-  if (!node) return;
-  if (!state.lastUpdated) {
-    node.textContent = "connecting";
-    return;
-  }
-  const time = new Date(state.lastUpdated).toLocaleTimeString();
-  node.textContent = `live · ${time}`;
 }
 
 function renderHeader() {
@@ -2175,14 +2145,22 @@ function renderAgentsData(data) {
         : "Updates every 5 seconds · active sessions only",
     ),
     section("Agent sessions", table(
-      ["Role", "Session state", "Task", "Task state", "Started"],
-      pageSessions.map((item) => [
-        h("span", { class: "nowrap", title: item.session.role, text: item.session.role }),
-        chip(item.session.state),
-        h("span", { class: "truncate", title: item.task?.title || item.session.task_id, text: short(item.task?.title || item.session.task_id, 52) }),
-        item.task ? chip(item.task.state) : h("span", { class: "dim", text: "—" }),
-        fmtTime(item.session.created_at),
-      ]),
+      ["Role", "Session state", "Task", "Task state", "Started", ""],
+      pageSessions.map((item) => {
+        const control = agentSessionControl(item);
+        return [
+          h("span", { class: "nowrap", title: item.session.role, text: item.session.role }),
+          chip(item.session.state),
+          h("span", { class: "truncate", title: item.task?.title || item.session.task_id, text: short(item.task?.title || item.session.task_id, 52) }),
+          item.task ? chip(item.task.state) : h("span", { class: "dim", text: "—" }),
+          fmtTime(item.session.created_at),
+          h("div", { class: "actions" },
+            button("Inspect", () => inspectSession(control), "btn small"),
+            button("Stop", () => stopSession(control), "btn small danger",
+              state.actionBusy || !["starting", "running"].includes(item.session.state)),
+          ),
+        ];
+      }),
     ), pager, `${sessions.length} recent session${sessions.length === 1 ? "" : "s"}${pageCount > 1 ? ` · showing ${pageStart + 1}–${pageEnd}` : ""}`),
   );
   updateOpenAgentCard();
@@ -2426,7 +2404,6 @@ const diag = {
   broker: null, brokerError: "", brokerLimit: 50, brokerBusy: false, clearBusy: false,
   loading: false,
 };
-const sessionsUi = { items: null, error: "", busy: false, stopping: new Set() };
 const hostConfigUi = { daemon_url: "", broker_url: "", doc: "", filename: "", error: "", fields: {}, busy: false };
 
 const DIAG_SECRET_KEY = /(token|secret|password|credential|authorization|api[_-]?key)s?$/i;
@@ -2512,32 +2489,6 @@ function diagRows(entries) {
   );
 }
 
-function normalizeSessions(data) {
-  const list = Array.isArray(data?.sessions)
-    ? data.sessions
-    : Array.isArray(data?.items)
-      ? data.items
-      : Array.isArray(data)
-        ? data
-        : [];
-  return list.map((raw) => {
-    const session = raw?.session || raw || {};
-    const task = raw?.task || session.task || null;
-    return {
-      id: session.id || session.session_id || raw?.id || "",
-      role: session.role || raw?.role || "—",
-      state: session.state || raw?.state || "unknown",
-      taskId: session.task_id || task?.id || raw?.task_id || "",
-      taskTitle: task?.title || session.task_title || raw?.task_title || "",
-      repo: raw?.repo || session.repo || "",
-      startedAt: session.started_at || session.created_at || raw?.started_at || "",
-      lastActivity: session.last_activity || raw?.last_activity || session.updated_at || "",
-      pid: session.pid ?? raw?.pid ?? null,
-      raw,
-    };
-  }).filter((item) => item.id);
-}
-
 async function loadDiagnostics(seq) {
   if (diag.loading) return;
   diag.loading = true;
@@ -2547,21 +2498,14 @@ async function loadDiagnostics(seq) {
     api("/api/v1/diagnostics/info"),
     api("/api/v1/diagnostics/config"),
     api(`/api/v1/diagnostics/broker/requests?limit=${diag.brokerLimit}${state.repo ? `&repo=${encodeURIComponent(state.repo)}` : ""}`),
-    api(`/api/v1/agent-sessions${repoQuery()}`),
   ]);
   diag.loading = false;
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "diagnostics")) return;
-  const [doctor, info, config, broker, sessions] = results;
+  const [doctor, info, config, broker] = results;
   if (doctor.status === "fulfilled") { diag.doctor = doctor.value; diag.doctorError = ""; } else diag.doctorError = doctor.reason?.message || String(doctor.reason);
   if (info.status === "fulfilled") { diag.info = info.value; diag.infoError = ""; } else diag.infoError = info.reason?.message || String(info.reason);
   if (config.status === "fulfilled") { diag.config = config.value; diag.configError = ""; } else diag.configError = config.reason?.message || String(config.reason);
   if (broker.status === "fulfilled") { diag.broker = broker.value; diag.brokerError = ""; } else diag.brokerError = broker.reason?.message || String(broker.reason);
-  if (sessions.status === "fulfilled") {
-    sessionsUi.items = normalizeSessions(sessions.value);
-    sessionsUi.error = "";
-  } else {
-    sessionsUi.error = sessions.reason?.message || String(sessions.reason);
-  }
   renderDiagnosticsView();
 }
 
@@ -2624,19 +2568,19 @@ async function runSandboxProbe() {
   }
 }
 
-async function loadSessions() {
-  if (sessionsUi.busy) return;
-  sessionsUi.busy = true;
-  sessionsUi.error = "";
-  renderDiagnosticsView();
-  try {
-    sessionsUi.items = normalizeSessions(await api(`/api/v1/agent-sessions${repoQuery()}`));
-  } catch (error) {
-    sessionsUi.error = error.message;
-  } finally {
-    sessionsUi.busy = false;
-    renderDiagnosticsView();
-  }
+function agentSessionControl(item) {
+  return {
+    id: item.session.session_id || item.session.id,
+    role: item.session.role,
+    state: item.session.state,
+    taskId: item.session.task_id,
+    taskTitle: item.task?.title,
+    repo: item.run?.repo,
+    startedAt: item.session.created_at,
+    lastActivity: item.session.ended_at,
+    pid: null,
+    raw: item,
+  };
 }
 
 async function inspectSession(session) {
@@ -2674,10 +2618,9 @@ async function inspectSession(session) {
 }
 
 async function stopSession(session) {
-  if (sessionsUi.stopping.has(session.id)) return;
+  if (state.actionBusy) return;
   if (!confirm(`Stop the ${session.role} session ${session.id}?\n\nKongchi terminates the agent process and leaves the task in a truthful state. Stopping an already stopped session is safe to repeat.`)) return;
-  sessionsUi.stopping.add(session.id);
-  renderDiagnosticsView();
+  state.actionBusy = true;
   try {
     const result = await api(`/api/v1/agent-sessions/${encodeURIComponent(session.id)}/stop${repoQuery()}`, { method: "POST" });
     if (result?.already_stopped === true) toast("Session already stopped (already_stopped)");
@@ -2689,10 +2632,9 @@ async function stopSession(session) {
       toast(error.message, true);
     }
   } finally {
-    sessionsUi.stopping.delete(session.id);
-    renderDiagnosticsView();
+    state.actionBusy = false;
+    await refresh();
   }
-  await loadSessions();
 }
 
 function hostDocumentText(data) {
@@ -3024,40 +2966,6 @@ function hostConfigSection() {
   );
 }
 
-function sessionsSection() {
-  if (sessionsUi.error) {
-    return section("Agent sessions", diagErrorBlock(sessionsUi.error, loadSessions), button("Retry", loadSessions, "btn small"));
-  }
-  if (!sessionsUi.items) {
-    return section("Agent sessions",
-      h("div", { class: "empty", text: sessionsUi.busy ? "Loading agent sessions…" : "No sessions loaded." }),
-      button("Load sessions", loadSessions, "btn small", sessionsUi.busy),
-    );
-  }
-  const rows = sessionsUi.items.map((session) => [
-    h("strong", { text: session.role }),
-    chip(session.state),
-    h("div", { class: "cell-stack" },
-      h("span", { class: "truncate", title: redactText(session.taskTitle || session.taskId), text: short(redactText(session.taskTitle || session.taskId || "—"), 42) }),
-      session.pid === null || session.pid === undefined
-        ? null
-        : h("span", { class: "mono dim", text: `pid ${session.pid}` }),
-    ),
-    session.repo ? h("span", { title: redactText(session.repo), text: short(repoName(redactText(session.repo)), 28) }) : h("span", { class: "dim", text: "—" }),
-    fmtTime(session.startedAt),
-    h("div", { class: "actions" },
-      button("Inspect", () => inspectSession(session), "btn small", sessionsUi.stopping.has(session.id)),
-      button(sessionsUi.stopping.has(session.id) ? "Stopping…" : "Stop", () => stopSession(session), "btn small danger", sessionsUi.stopping.has(session.id)),
-    ),
-  ]);
-  return section("Agent sessions", table(
-    ["Role", "Session state", "Task", "Repository", "Started", ""],
-    rows,
-    "No agent sessions in this scope.",
-  ), button(sessionsUi.busy ? "Loading…" : "Refresh", loadSessions, "btn small", sessionsUi.busy),
-  `${sessionsUi.items.length} recent session${sessionsUi.items.length === 1 ? "" : "s"} · stop is idempotent`);
-}
-
 function renderDiagnosticsView() {
   if (state.tab !== "diagnostics") return;
   view.replaceChildren(
@@ -3071,7 +2979,6 @@ function renderDiagnosticsView() {
     sandboxSection(),
     brokerHistorySection(),
     hostConfigSection(),
-    sessionsSection(),
   );
 }
 

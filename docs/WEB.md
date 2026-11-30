@@ -67,7 +67,10 @@ layer.
 - **Agents** — a live network graph of active agents and inter-agent message
   links, with a pulse when a new message is sent, plus recent sessions. The
   session list shows recent sessions for the selected repository, paged at 20
-  per page.
+  per page, with **Inspect** and **Stop** actions.
+- **Diagnostics** — doctor output, host info and config, the sandbox probe,
+  broker history, and external host-config generation. Agent sessions live in
+  the Agents tab.
 - **Usage** — total spend, run and task counts, spend by repository, broker
   request/error counts, and provider traffic. Model spend is recorded in USD.
 - **Operator** — the repo-scoped operator chat. The operator plans and
@@ -94,15 +97,15 @@ layer.
 
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
 The header shows managed OpenCode status (including “restart needed”), broker
-and MCP state, a live-refresh timestamp, and the inbox count. One five-second
-cycle refreshes the visible tab (Overview, Runs, Notes, Inbox, Agents,
-Diagnostics, Usage, Operator, or Settings). It pauses while the page is hidden,
-an action or chat turn is busy, or a modal is open. Selecting a tab (or clicking
-the active tab) refreshes immediately, and the status pill plus the Overview,
-Runs, and Usage Refresh buttons request an on-demand refresh. The Agents tab
-defaults to active sessions; “show all” includes recent inactive sessions.
-Usage provides telemetry windows, review churn, provider traffic, and an
-on-demand archive view that is loaded separately from the five-second poll.
+and MCP state, and the inbox count. One five-second cycle refreshes the visible
+tab (Overview, Runs, Notes, Inbox, Agents, Diagnostics, Usage, Operator, or
+Settings). It pauses while the page is hidden, an action or chat turn is busy,
+or a modal is open. Selecting a tab (or clicking the active tab) refreshes
+immediately, and the Overview, Runs, Usage, and Archive Refresh buttons request
+an on-demand refresh. The Agents tab defaults to active sessions; “show all”
+includes recent inactive sessions. Usage provides telemetry windows, review
+churn, provider traffic, and an on-demand archive view that is loaded separately
+from the five-second poll.
 
 ## Agent activity
 
