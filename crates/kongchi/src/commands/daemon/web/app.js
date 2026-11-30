@@ -245,6 +245,7 @@ async function refresh({ silent = false } = {}) {
   // suppress the next Usage render and leave the previous tab's DOM visible.
   if (tab !== "usage") state.usageRendered = false;
   document.body.classList.toggle("operator-mode", tab === "operator");
+  document.body.classList.toggle("git-tab", tab === "git");
   const scroll = window.scrollY;
   const focused = document.activeElement?.dataset?.focus;
   try {
@@ -402,6 +403,13 @@ function selectRepo(path) {
   state.archiveSeq += 1;
   state.noteSelection = "";
   state.noteCollapsed = new Set();
+  state.git = null;
+  state.gitError = "";
+  state.gitSelection = null;
+  state.gitDiff = null;
+  state.gitDiffError = "";
+  state.gitDiffKey = "";
+  state.gitView = "branches";
   setRepoInUrl(path);
   renderRepoTabs();
   refresh();
@@ -931,6 +939,7 @@ async function cleanupOrphans() {
 /* --------------------------------------------------------------------- git */
 
 const GIT_LANE_COLORS = ["#ff8a3d", "#59d18c", "#6ea8fe", "#c99bff", "#f2c94c", "#ff7b9c"];
+const GIT_COMMIT_ROW_HEIGHT = 44;
 
 function openGitDiff(kind, id, path = null, label = "") {
   state.gitSelection = { kind, id, path: path || null, label };
@@ -974,67 +983,72 @@ function layoutGitCommits(commits) {
   return rows;
 }
 
-function gitGraphCell(row, width) {
-  const height = 34;
-  const laneX = (lane) => 10 + lane * 13;
-  const svg = svgEl("svg", {
-    class: "git-graph-svg",
-    width,
-    height,
-    viewBox: `0 0 ${width} ${height}`,
-    "aria-hidden": "true",
-  });
-  const count = Math.max(row.before.length, row.after.length, row.lane + 1);
-  for (let lane = 0; lane < count; lane += 1) {
-    if (!row.before[lane] && !row.after[lane]) continue;
-    svg.append(svgEl("line", {
-      x1: laneX(lane),
-      x2: laneX(lane),
-      y1: 0,
-      y2: height,
-      stroke: gitLaneColor(lane),
-      "stroke-width": 1.5,
-      opacity: 0.55,
-    }));
-  }
-  svg.append(svgEl("circle", {
-    cx: laneX(row.lane),
-    cy: height / 2,
-    r: 4.2,
-    fill: gitLaneColor(row.lane),
-    stroke: "#0b0c0d",
-    "stroke-width": 1.5,
-  }));
-  return svg;
-}
-
 function gitCommitGraph(commits) {
   if (!commits.length) {
     return h("div", { class: "empty", text: "No commits in this repository yet." });
   }
   const rows = layoutGitCommits(commits);
+  const rowBySha = new Map(rows.map((row, index) => [row.commit.sha, index]));
   const maxLane = rows.reduce((max, row) => Math.max(max, row.before.length, row.after.length, row.lane + 1), 1);
   const width = Math.min(150, 18 + maxLane * 13);
-  return h("div", { class: "git-commits" }, ...rows.map((row) => {
-    const commit = row.commit;
-    return h("button", {
-      class: `git-commit${state.gitSelection?.kind === "commit" && state.gitSelection.id === commit.sha ? " selected" : ""}`,
-      type: "button",
-      title: commit.sha,
-      onclick: () => openGitDiff("commit", commit.sha, null, commit.subject),
-    },
-      h("span", { class: "git-graph-cell", style: `width:${width}px` }, gitGraphCell(row, width)),
-      h("span", { class: "git-commit-copy" },
-        h("span", { class: "git-subject", text: commit.subject || "(no subject)" }),
-        h("span", { class: "git-commit-meta" },
-          h("span", { class: "mono", text: commit.short }),
-          h("span", { text: commit.author }),
-          h("span", { text: fmtTime(commit.date) }),
-          ...(commit.refs || []).map((ref) => h("span", { class: "git-ref", text: ref })),
+  const height = rows.length * GIT_COMMIT_ROW_HEIGHT;
+  const laneX = (lane) => 10 + lane * 13;
+  const rowY = (index) => index * GIT_COMMIT_ROW_HEIGHT + GIT_COMMIT_ROW_HEIGHT / 2;
+  const svg = svgEl("svg", {
+    class: "git-graph-overlay",
+    width,
+    height,
+    viewBox: `0 0 ${width} ${height}`,
+    "aria-hidden": "true",
+  });
+  rows.forEach((row, index) => {
+    for (const parent of row.commit.parents || []) {
+      const parentIndex = rowBySha.get(parent);
+      if (parentIndex === undefined || parentIndex <= index) continue;
+      const x1 = laneX(row.lane);
+      const y1 = rowY(index);
+      const x2 = laneX(rows[parentIndex].lane);
+      const y2 = rowY(parentIndex);
+      const mid = (y1 + y2) / 2;
+      svg.append(svgEl("path", {
+        d: `M ${x1} ${y1} C ${x1} ${mid}, ${x2} ${mid}, ${x2} ${y2}`,
+        fill: "none",
+        stroke: gitLaneColor(row.lane),
+        "stroke-width": 1.5,
+        opacity: 0.7,
+      }));
+    }
+  });
+  rows.forEach((row, index) => {
+    svg.append(svgEl("circle", {
+      cx: laneX(row.lane),
+      cy: rowY(index),
+      r: 4.2,
+      fill: gitLaneColor(row.lane),
+      stroke: "#0b0c0d",
+      "stroke-width": 1.5,
+    }));
+  });
+  return h("div", { class: "git-commits", style: `--git-graph-width:${width}px` },
+    ...rows.map((row) => {
+      const commit = row.commit;
+      return h("button", {
+        class: `git-commit${state.gitSelection?.kind === "commit" && state.gitSelection.id === commit.sha ? " selected" : ""}`,
+        type: "button",
+        title: `${commit.sha}\n${commit.author}\n${commit.subject}`,
+        onclick: () => openGitDiff("commit", commit.sha, null, commit.subject),
+      },
+        h("span", { class: "git-commit-copy" },
+          h("span", { class: "git-subject", text: commit.subject || "(no subject)" }),
+          h("span", { class: "git-commit-meta" },
+            h("span", { class: "mono", text: commit.short }),
+            ...(commit.refs || []).map((ref) => h("span", { class: "git-ref", text: ref })),
+          ),
         ),
-      ),
-    );
-  }));
+      );
+    }),
+    svg,
+  );
 }
 
 function gitBranchesView() {
@@ -1221,6 +1235,10 @@ function renderGitView() {
   }
   const git = state.git;
   const branchCount = (git.branches || []).length;
+  const previousRail = view.querySelector(".git-rail-body");
+  const previousDiff = view.querySelector(".git-diff-scroll");
+  const railScroll = previousRail?.scrollTop || 0;
+  const diffScroll = previousDiff?.scrollTop || 0;
   view.replaceChildren(
     h("div", { class: "view-toolbar" },
       h("span", { class: "dim", text: `${branchCount} branches · HEAD ${git.head || "detached"} · ${(git.commits || []).length} commits` }),
@@ -1241,6 +1259,12 @@ function renderGitView() {
       gitDiffPanel(),
     ),
   );
+  requestAnimationFrame(() => {
+    const nextRail = view.querySelector(".git-rail-body");
+    if (nextRail) nextRail.scrollTop = railScroll;
+    const nextDiff = view.querySelector(".git-diff-scroll");
+    if (nextDiff) nextDiff.scrollTop = diffScroll;
+  });
 }
 
 async function loadGitDiff(seq) {
