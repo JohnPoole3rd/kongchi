@@ -35,6 +35,7 @@ const state = {
   gitError: "",
   gitLoading: false,
   gitView: "branches",
+  gitBranch: null,
   gitSelection: null,
   gitDiff: null,
   gitDiffError: "",
@@ -405,10 +406,12 @@ function selectRepo(path) {
   state.noteCollapsed = new Set();
   state.git = null;
   state.gitError = "";
+  state.gitBranch = null;
   state.gitSelection = null;
   state.gitDiff = null;
   state.gitDiffError = "";
   state.gitDiffKey = "";
+  state.gitDiffSeq += 1;
   state.gitView = "branches";
   setRepoInUrl(path);
   renderRepoTabs();
@@ -941,12 +944,14 @@ async function cleanupOrphans() {
 const GIT_LANE_COLORS = ["#ff8a3d", "#59d18c", "#6ea8fe", "#c99bff", "#f2c94c", "#ff7b9c"];
 const GIT_COMMIT_ROW_HEIGHT = 44;
 
-function openGitDiff(kind, id, path = null, label = "") {
+function openGitDiff(kind, id, path = null, label = "", branch = null) {
   state.gitSelection = { kind, id, path: path || null, label };
+  state.gitBranch = branch;
   state.gitView = kind === "commit" ? "branches" : "changes";
   state.gitDiff = null;
   state.gitDiffError = "";
   state.gitDiffKey = "";
+  state.gitDiffSeq += 1;
   if (state.tab === "git") refresh();
   else location.hash = "git";
 }
@@ -1056,10 +1061,10 @@ function gitBranchesView() {
   return h("div", { class: "git-rail-body" },
     h("div", { class: "git-section-label", text: "Branches" }),
     ...(git.branches || []).map((branch) => h("button", {
-      class: `git-branch${branch.current ? " current" : ""}`,
+      class: `git-branch${branch.current ? " current" : ""}${state.gitBranch === branch.name ? " selected" : ""}`,
       type: "button",
       title: branch.sha,
-      onclick: () => openGitDiff("commit", branch.sha, null, branch.name),
+      onclick: () => openGitDiff("commit", branch.sha, null, branch.name, branch.name),
     },
       h("span", { class: "git-branch-dot", style: `background:${branch.current ? "var(--orange)" : "var(--muted)"}` }),
       h("span", { class: "git-branch-name", text: branch.name }),
@@ -1167,9 +1172,11 @@ function gitDiffPanel() {
   const data = state.gitDiff;
   const clear = button("Clear", () => {
     state.gitSelection = null;
+    state.gitBranch = null;
     state.gitDiff = null;
     state.gitDiffError = "";
     state.gitDiffKey = "";
+    state.gitDiffSeq += 1;
     renderGitView();
   }, "btn small ghost");
   const header = h("div", { class: "git-diff-head" },
@@ -1267,7 +1274,7 @@ function renderGitView() {
   });
 }
 
-async function loadGitDiff(seq) {
+async function loadGitDiff() {
   const selection = state.gitSelection;
   if (!selection) {
     state.gitDiff = null;
@@ -1287,7 +1294,6 @@ async function loadGitDiff(seq) {
     if (selection.path) params.set("path", selection.path);
     const data = await api(`/api/v1/ui/git/diff?${params.toString()}`);
     if (token !== state.gitDiffSeq) return;
-    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "git")) return;
     state.gitDiff = data;
   } catch (error) {
     if (token !== state.gitDiffSeq) return;
@@ -1324,7 +1330,10 @@ async function renderGit(seq) {
   const key = state.gitSelection
     ? `${state.gitSelection.kind}:${state.gitSelection.id}:${state.gitSelection.path || ""}`
     : "";
-  if (key && key !== state.gitDiffKey) await loadGitDiff(seq);
+  if (key && (key !== state.gitDiffKey
+    || (!state.gitDiff && !state.gitDiffLoading && !state.gitDiffError))) {
+    await loadGitDiff();
+  }
 }
 
 /* -------------------------------------------------------------------- notes */
