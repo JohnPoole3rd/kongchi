@@ -555,7 +555,6 @@ tr:hover td { background: #111315; }
 .git-branch:hover,
 .git-change:hover,
 .git-commit:hover { background: var(--panel-2); }
-.git-branch.current { background: rgba(255, 106, 0, 0.08); }
 .git-branch.selected { background: var(--line-hot); box-shadow: inset 2px 0 var(--orange); }
 .git-branch-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; }
 .git-branch-name {

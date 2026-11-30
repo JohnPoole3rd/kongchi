@@ -1061,7 +1061,7 @@ function gitBranchesView() {
   return h("div", { class: "git-rail-body" },
     h("div", { class: "git-section-label", text: "Branches" }),
     ...(git.branches || []).map((branch) => h("button", {
-      class: `git-branch${branch.current ? " current" : ""}${state.gitBranch === branch.name ? " selected" : ""}`,
+      class: `git-branch${state.gitBranch === branch.name ? " selected" : ""}`,
       type: "button",
       title: branch.sha,
       onclick: () => openGitDiff("commit", branch.sha, null, branch.name, branch.name),
@@ -1069,7 +1069,6 @@ function gitBranchesView() {
       h("span", { class: "git-branch-dot", style: `background:${branch.current ? "var(--orange)" : "var(--muted)"}` }),
       h("span", { class: "git-branch-name", text: branch.name }),
       h("span", { class: "git-branch-meta" },
-        branch.current ? h("span", { class: "chip", text: "HEAD" }) : null,
         h("span", { class: "mono dim", text: short(branch.sha, 8) }),
       ),
     )),
@@ -1242,13 +1241,14 @@ function renderGitView() {
   }
   const git = state.git;
   const branchCount = (git.branches || []).length;
+  const viewing = state.gitBranch && state.gitBranch !== git.head ? ` · viewing ${state.gitBranch}` : "";
   const previousRail = view.querySelector(".git-rail-body");
   const previousDiff = view.querySelector(".git-diff-scroll");
   const railScroll = previousRail?.scrollTop || 0;
   const diffScroll = previousDiff?.scrollTop || 0;
   view.replaceChildren(
     h("div", { class: "view-toolbar" },
-      h("span", { class: "dim", text: `${branchCount} branches · HEAD ${git.head || "detached"} · ${(git.commits || []).length} commits` }),
+      h("span", { class: "dim", text: `${branchCount} branches · checked out ${git.head || "detached"}${viewing} · ${(git.commits || []).length} commits` }),
       button(state.gitLoading ? "Refreshing…" : "Refresh", () => refresh(), "btn small", state.gitLoading),
     ),
     h("div", { class: "git-layout" },
