@@ -397,6 +397,7 @@ nix build --no-link .#checks.x86_64-linux.kongchi
 | [`docs/SANDBOX.md`](docs/SANDBOX.md) | Sandbox threat model, controls, and tests |
 | [`docs/BROKER.md`](docs/BROKER.md) | Broker proxy, tokens, OAuth, and audit |
 | [`docs/CONCURRENCY.md`](docs/CONCURRENCY.md) | Measured 60-agent concurrency |
+| [`docs/FULL_NIX.md`](docs/FULL_NIX.md) | Proposed operator-selected Nix package environments |
 | [`docs/FUTURE.md`](docs/FUTURE.md) | Deliberate follow-ups |
 
 ---
