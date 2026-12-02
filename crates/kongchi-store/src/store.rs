@@ -2440,6 +2440,7 @@ impl Store {
                  WHERE (?1 IS NULL OR r.repo = ?1)
                    AND r.repo NOT IN (SELECT path FROM removed_repos)
                    AND r.id NOT IN (SELECT run_id FROM archived_runs)
+                   AND t.id NOT IN (SELECT task_id FROM archived_tasks)
                    AND instr(lower(t.title || ' ' || t.id), ?2) > 0
                  ORDER BY t.updated_at DESC, t.id DESC LIMIT ?3",
             )?;
@@ -2487,6 +2488,7 @@ impl Store {
                  WHERE (?1 IS NULL OR r.repo = ?1)
                    AND r.repo NOT IN (SELECT path FROM removed_repos)
                    AND r.id NOT IN (SELECT run_id FROM archived_runs)
+                   AND t.id NOT IN (SELECT task_id FROM archived_tasks)
                    AND instr(lower(COALESCE(rv.notes, '') || ' ' || rv.verdict || ' ' ||
                                    rv.findings_json), ?2) > 0
                  ORDER BY rv.created_at DESC, rv.id DESC LIMIT ?3",
@@ -2513,6 +2515,8 @@ impl Store {
                  WHERE (?1 IS NULL OR r.repo = ?1)
                    AND r.repo NOT IN (SELECT path FROM removed_repos)
                    AND r.id NOT IN (SELECT run_id FROM archived_runs)
+                   AND m.from_task_id NOT IN (SELECT task_id FROM archived_tasks)
+                   AND m.to_task_id NOT IN (SELECT task_id FROM archived_tasks)
                    AND instr(lower(m.body || ' ' || m.kind), ?2) > 0
                  ORDER BY m.created_at DESC, m.id DESC LIMIT ?3",
             )?;
@@ -2542,6 +2546,7 @@ impl Store {
                  WHERE (?1 IS NULL OR r.repo = ?1)
                    AND r.repo NOT IN (SELECT path FROM removed_repos)
                    AND r.id NOT IN (SELECT run_id FROM archived_runs)
+                   AND t.id NOT IN (SELECT task_id FROM archived_tasks)
                    AND instr(lower(c.files_json), ?2) > 0
                  ORDER BY c.created_at DESC, c.id DESC LIMIT ?3",
             )?;
@@ -2616,7 +2621,10 @@ impl Store {
              FROM changesets c
              JOIN tasks t ON t.id = c.task_id
              JOIN runs r ON r.id = t.run_id
-             WHERE r.repo = ?1 AND instr(lower(c.files_json), ?2) > 0
+             WHERE r.repo = ?1
+               AND r.id NOT IN (SELECT run_id FROM archived_runs)
+               AND t.id NOT IN (SELECT task_id FROM archived_tasks)
+               AND instr(lower(c.files_json), ?2) > 0
              ORDER BY c.created_at DESC, c.id DESC LIMIT ?3",
         )?;
         let rows = statement.query_map(params![repo, &needle, scan_limit], |row| {
