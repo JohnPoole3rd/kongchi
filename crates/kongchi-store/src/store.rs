@@ -9,13 +9,15 @@ use uuid::Uuid;
 use crate::error::{Result, StoreError};
 use crate::model::{
     review_verdicts, task_states, telemetry_kinds, AgentContext, AgentContextSection, AgentMessage,
-    AgentSession, ArchiveCounts, ArchivedRun, ArchivedTask, BrokerLease, BrokerRequest, ChangeSet,
-    Evidence, Finding, MergeConflict, NewAgentContext, NewAgentMessage, NewEvidence,
-    NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent, OperatorMessage, RepoEntry,
-    RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review,
-    ReviewChurn, ReviewerSpend, Run, ScopeConflict, Task, TaskDependency, TaskDispatchState,
-    TaskEdit, TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport, UsageRunSummary,
-    UsageTotals, Worktree, REVIEW_ERROR_VERDICT,
+    AgentSession, AgentTranscript, ArchiveCounts, ArchivedRun, ArchivedTask, BrokerLease,
+    BrokerRequest, ChangeSet, Evidence, FileHit, Finding, MergeConflict, NewAgentContext,
+    NewAgentMessage, NewAgentTranscript, NewEvidence, NewOperatorMessage, NewReview, NewRun,
+    NewTask, NewUsageEvent, OperatorMessage, RepoEntry, RepoNote, RepoPlaybook,
+    RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review, ReviewChurn, ReviewerSpend,
+    Run, RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults, SearchReview,
+    SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome,
+    TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals, Worktree,
+    REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -352,6 +354,20 @@ CREATE TABLE IF NOT EXISTS agent_contexts (
 
 CREATE INDEX IF NOT EXISTS agent_contexts_task_idx
     ON agent_contexts(task_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS agent_transcripts (
+    id TEXT PRIMARY KEY,
+    agent_session_id TEXT NOT NULL UNIQUE REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    run_id TEXT REFERENCES runs(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    messages_json TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS agent_transcripts_task_idx
+    ON agent_transcripts(task_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS agent_messages (
     id TEXT PRIMARY KEY,
@@ -2325,6 +2341,568 @@ impl Store {
         let rows = statement.query_map(params![task_id], map_agent_context)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// Persist the raw OpenCode message stream for one agent session. A later
+    /// capture for the same session replaces the stored stream.
+    pub fn create_agent_transcript(&self, input: NewAgentTranscript) -> Result<AgentTranscript> {
+        let conn = self.lock()?;
+        let (task_id, role, run_id): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT s.task_id, s.role, t.run_id
+                 FROM agent_sessions s
+                 JOIN tasks t ON t.id = s.task_id
+                 WHERE s.id = ?1",
+                params![input.agent_session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("agent session {}", input.agent_session_id))
+            })?;
+        let id = format!("trn_{}", Uuid::new_v4().simple());
+        let now = now();
+        let messages_json = serde_json::to_string(&input.messages).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO agent_transcripts
+             (id, agent_session_id, task_id, run_id, role, messages_json, bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(agent_session_id) DO UPDATE SET
+                 messages_json = excluded.messages_json,
+                 bytes = excluded.bytes,
+                 created_at = excluded.created_at",
+            params![
+                id,
+                input.agent_session_id,
+                task_id,
+                input.run_id.or(run_id),
+                role,
+                messages_json,
+                input.bytes.min(i64::MAX as u64) as i64,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.agent_transcript(&input.agent_session_id)?
+            .ok_or_else(|| StoreError::NotFound(input.agent_session_id))
+    }
+
+    pub fn agent_transcript(&self, agent_session_id: &str) -> Result<Option<AgentTranscript>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, agent_session_id, task_id, run_id, role,
+                    messages_json, bytes, created_at
+             FROM agent_transcripts WHERE agent_session_id = ?1",
+            params![agent_session_id],
+            map_agent_transcript,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Search runs, tasks, notes, reviews, messages, and changed files.
+    /// A query is matched case-insensitively with `instr`, so `%` and `_` are
+    /// literal characters rather than SQL wildcards.
+    pub fn search(&self, repo: Option<&str>, query: &str, limit: usize) -> Result<SearchResults> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(SearchResults::default());
+        }
+        let needle = query.to_lowercase();
+        let limit = limit.clamp(1, 50) as i64;
+        let conn = self.lock()?;
+        let mut results = SearchResults::default();
+
+        {
+            let mut statement = conn.prepare(
+                "SELECT id, goal, repo, state, updated_at FROM runs
+                 WHERE (?1 IS NULL OR repo = ?1)
+                   AND repo NOT IN (SELECT path FROM removed_repos)
+                   AND id NOT IN (SELECT run_id FROM archived_runs)
+                   AND instr(lower(goal || ' ' || id), ?2) > 0
+                 ORDER BY updated_at DESC, id DESC LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![repo, &needle, limit], |row| {
+                Ok(SearchRun {
+                    id: row.get(0)?,
+                    goal: row.get(1)?,
+                    repo: row.get(2)?,
+                    state: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })?;
+            results.runs = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        }
+        {
+            let mut statement = conn.prepare(
+                "SELECT t.id, t.title, t.state, t.role, t.run_id, r.goal, r.repo, t.updated_at
+                 FROM tasks t JOIN runs r ON r.id = t.run_id
+                 WHERE (?1 IS NULL OR r.repo = ?1)
+                   AND r.repo NOT IN (SELECT path FROM removed_repos)
+                   AND r.id NOT IN (SELECT run_id FROM archived_runs)
+                   AND instr(lower(t.title || ' ' || t.id), ?2) > 0
+                 ORDER BY t.updated_at DESC, t.id DESC LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![repo, &needle, limit], |row| {
+                Ok(SearchTask {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    state: row.get(2)?,
+                    role: row.get(3)?,
+                    run_id: row.get(4)?,
+                    run_goal: row.get(5)?,
+                    repo: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })?;
+            results.tasks = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        }
+        {
+            let mut statement = conn.prepare(
+                "SELECT repo, path, title, body, updated_at FROM repo_notes
+                 WHERE (?1 IS NULL OR repo = ?1) AND deleted_at IS NULL
+                   AND repo NOT IN (SELECT path FROM removed_repos)
+                   AND instr(lower(path || ' ' || COALESCE(title, '') || ' ' || body), ?2) > 0
+                 ORDER BY updated_at DESC, path ASC LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![repo, &needle, limit], |row| {
+                let body: String = row.get(3)?;
+                Ok(SearchNote {
+                    repo: row.get(0)?,
+                    path: row.get(1)?,
+                    title: row.get(2)?,
+                    body: search_snippet(&body, query, 160),
+                    updated_at: row.get(4)?,
+                })
+            })?;
+            results.notes = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        }
+        {
+            let mut statement = conn.prepare(
+                "SELECT rv.task_id, t.title, t.run_id, r.repo, rv.verdict,
+                        COALESCE(rv.notes, ''), rv.created_at
+                 FROM reviews rv
+                 JOIN tasks t ON t.id = rv.task_id
+                 JOIN runs r ON r.id = t.run_id
+                 WHERE (?1 IS NULL OR r.repo = ?1)
+                   AND r.repo NOT IN (SELECT path FROM removed_repos)
+                   AND r.id NOT IN (SELECT run_id FROM archived_runs)
+                   AND instr(lower(COALESCE(rv.notes, '') || ' ' || rv.verdict || ' ' ||
+                                   rv.findings_json), ?2) > 0
+                 ORDER BY rv.created_at DESC, rv.id DESC LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![repo, &needle, limit], |row| {
+                let notes: String = row.get(5)?;
+                Ok(SearchReview {
+                    task_id: row.get(0)?,
+                    task_title: row.get(1)?,
+                    run_id: row.get(2)?,
+                    repo: row.get(3)?,
+                    verdict: row.get(4)?,
+                    notes: search_snippet(&notes, query, 180),
+                    created_at: row.get(6)?,
+                })
+            })?;
+            results.reviews = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        }
+        {
+            let mut statement = conn.prepare(
+                "SELECT m.id, m.run_id, m.from_task_id, m.to_task_id, m.from_operator,
+                        m.kind, m.body, m.created_at
+                 FROM agent_messages m JOIN runs r ON r.id = m.run_id
+                 WHERE (?1 IS NULL OR r.repo = ?1)
+                   AND r.repo NOT IN (SELECT path FROM removed_repos)
+                   AND r.id NOT IN (SELECT run_id FROM archived_runs)
+                   AND instr(lower(m.body || ' ' || m.kind), ?2) > 0
+                 ORDER BY m.created_at DESC, m.id DESC LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![repo, &needle, limit], |row| {
+                let body: String = row.get(6)?;
+                Ok(SearchMessage {
+                    id: row.get(0)?,
+                    run_id: row.get(1)?,
+                    from_task_id: row.get(2)?,
+                    to_task_id: row.get(3)?,
+                    from_operator: row.get::<_, i64>(4)? != 0,
+                    kind: row.get(5)?,
+                    body: search_snippet(&body, query, 180),
+                    created_at: row.get(7)?,
+                })
+            })?;
+            results.messages = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        }
+        {
+            let scan_limit = (limit * 4).clamp(limit, 200);
+            let mut statement = conn.prepare(
+                "SELECT c.id, c.task_id, t.title, t.state, t.run_id, r.goal, r.repo,
+                        c.head_sha, c.files_json, c.created_at
+                 FROM changesets c
+                 JOIN tasks t ON t.id = c.task_id
+                 JOIN runs r ON r.id = t.run_id
+                 WHERE (?1 IS NULL OR r.repo = ?1)
+                   AND r.repo NOT IN (SELECT path FROM removed_repos)
+                   AND r.id NOT IN (SELECT run_id FROM archived_runs)
+                   AND instr(lower(c.files_json), ?2) > 0
+                 ORDER BY c.created_at DESC, c.id DESC LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![repo, &needle, scan_limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                ))
+            })?;
+            for row in rows {
+                let (
+                    changeset_id,
+                    task_id,
+                    task_title,
+                    task_state,
+                    run_id,
+                    run_goal,
+                    file_repo,
+                    head_sha,
+                    files_json,
+                    created_at,
+                ) = row?;
+                for path in serde_json::from_str::<Vec<String>>(&files_json).unwrap_or_default() {
+                    if !path.to_lowercase().contains(&needle) {
+                        continue;
+                    }
+                    results.files.push(FileHit {
+                        path,
+                        task_id: task_id.clone(),
+                        task_title: task_title.clone(),
+                        task_state: task_state.clone(),
+                        run_id: run_id.clone(),
+                        run_goal: run_goal.clone(),
+                        repo: file_repo.clone(),
+                        changeset_id: changeset_id.clone(),
+                        head_sha: head_sha.clone(),
+                        created_at: created_at.clone(),
+                    });
+                    if results.files.len() >= limit as usize {
+                        break;
+                    }
+                }
+                if results.files.len() >= limit as usize {
+                    break;
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Every change set that touched one exact path, newest first.
+    pub fn file_history(&self, repo: &str, path: &str, limit: usize) -> Result<Vec<FileHit>> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needle = path.to_lowercase();
+        let limit = limit.clamp(1, 100) as i64;
+        let scan_limit = (limit * 4).clamp(limit, 400);
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT c.id, c.task_id, t.title, t.state, t.run_id, r.goal, r.repo,
+                    c.head_sha, c.files_json, c.created_at
+             FROM changesets c
+             JOIN tasks t ON t.id = c.task_id
+             JOIN runs r ON r.id = t.run_id
+             WHERE r.repo = ?1 AND instr(lower(c.files_json), ?2) > 0
+             ORDER BY c.created_at DESC, c.id DESC LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![repo, &needle, scan_limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let (
+                changeset_id,
+                task_id,
+                task_title,
+                task_state,
+                run_id,
+                run_goal,
+                file_repo,
+                head_sha,
+                files_json,
+                created_at,
+            ) = row?;
+            if serde_json::from_str::<Vec<String>>(&files_json)
+                .unwrap_or_default()
+                .iter()
+                .any(|file| file.eq_ignore_ascii_case(path))
+            {
+                hits.push(FileHit {
+                    path: path.to_owned(),
+                    task_id,
+                    task_title,
+                    task_state,
+                    run_id,
+                    run_goal,
+                    repo: file_repo,
+                    changeset_id,
+                    head_sha,
+                    created_at,
+                });
+                if hits.len() >= limit as usize {
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// A bounded, newest-first activity timeline for one run.
+    pub fn run_activity(&self, run_id: &str, limit: usize) -> Result<Vec<RunActivity>> {
+        let limit = limit.clamp(1, 500);
+        let conn = self.lock()?;
+        let mut events = Vec::new();
+        if let Ok((created, approved)) = conn.query_row(
+            "SELECT created_at, plan_approved_at FROM runs WHERE id = ?1",
+            params![run_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        ) {
+            events.push(RunActivity {
+                kind: "run".into(),
+                at: created,
+                task_id: None,
+                task_title: None,
+                summary: "Run created".into(),
+                detail: None,
+            });
+            if let Some(at) = approved {
+                events.push(RunActivity {
+                    kind: "run".into(),
+                    at,
+                    task_id: None,
+                    task_title: None,
+                    summary: "Plan approved; draft tasks released".into(),
+                    detail: None,
+                });
+            }
+        }
+        {
+            let mut statement = conn.prepare(
+                "SELECT id, title, state, created_at, updated_at
+                 FROM tasks WHERE run_id = ?1 ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = statement.query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (task_id, title, state, created, updated) = row?;
+                let changed = updated != created;
+                events.push(RunActivity {
+                    kind: "task".into(),
+                    at: created,
+                    task_id: Some(task_id.clone()),
+                    task_title: Some(title.clone()),
+                    summary: format!("Task created: {title}"),
+                    detail: None,
+                });
+                if changed {
+                    events.push(RunActivity {
+                        kind: "task".into(),
+                        at: updated,
+                        task_id: Some(task_id),
+                        task_title: Some(title),
+                        summary: format!("Task state: {state}"),
+                        detail: None,
+                    });
+                }
+            }
+        }
+        {
+            let mut statement = conn.prepare(
+                "SELECT c.task_id, t.title, c.summary, c.head_sha, c.files_json, c.created_at
+                 FROM changesets c JOIN tasks t ON t.id = c.task_id
+                 WHERE t.run_id = ?1 ORDER BY c.created_at ASC, c.id ASC",
+            )?;
+            let rows = statement.query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (task_id, title, summary, head, files_json, at) = row?;
+                let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+                events.push(RunActivity {
+                    kind: "changeset".into(),
+                    at,
+                    task_id: Some(task_id),
+                    task_title: Some(title),
+                    summary: format!("Change set submitted: {summary}"),
+                    detail: Some(format!(
+                        "head {head} · {}",
+                        clip_chars(&files.join(", "), 240)
+                    )),
+                });
+            }
+        }
+        {
+            let mut statement = conn.prepare(
+                "SELECT rv.task_id, t.title, rv.verdict, COALESCE(rv.notes, ''), rv.created_at
+                 FROM reviews rv JOIN tasks t ON t.id = rv.task_id
+                 WHERE t.run_id = ?1 ORDER BY rv.created_at ASC, rv.id ASC",
+            )?;
+            let rows = statement.query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (task_id, title, verdict, notes, at) = row?;
+                events.push(RunActivity {
+                    kind: "review".into(),
+                    at,
+                    task_id: Some(task_id),
+                    task_title: Some(title),
+                    summary: format!("Review: {verdict}"),
+                    detail: Some(clip_chars(&notes, 300)),
+                });
+            }
+        }
+        {
+            let mut statement = conn.prepare(
+                "SELECT e.task_id, t.title, e.name, e.exit_code, e.created_at
+                 FROM evidence e JOIN tasks t ON t.id = e.task_id
+                 WHERE t.run_id = ?1 ORDER BY e.created_at ASC, e.id ASC",
+            )?;
+            let rows = statement.query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (task_id, title, name, exit_code, at) = row?;
+                events.push(RunActivity {
+                    kind: "check".into(),
+                    at,
+                    task_id: Some(task_id),
+                    task_title: Some(title),
+                    summary: format!("Check {name}: exit {}", exit_code.unwrap_or(-1)),
+                    detail: None,
+                });
+            }
+        }
+        {
+            let mut statement = conn.prepare(
+                "SELECT s.task_id, t.title, s.role, s.state, s.created_at, s.ended_at
+                 FROM agent_sessions s JOIN tasks t ON t.id = s.task_id
+                 WHERE t.run_id = ?1 ORDER BY s.created_at ASC, s.id ASC",
+            )?;
+            let rows = statement.query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (task_id, title, role, state, at, ended_at) = row?;
+                events.push(RunActivity {
+                    kind: "agent".into(),
+                    at,
+                    task_id: Some(task_id.clone()),
+                    task_title: Some(title.clone()),
+                    summary: format!("{role} started"),
+                    detail: None,
+                });
+                if let Some(at) = ended_at {
+                    events.push(RunActivity {
+                        kind: "agent".into(),
+                        at,
+                        task_id: Some(task_id),
+                        task_title: Some(title),
+                        summary: format!("{role} {state}"),
+                        detail: None,
+                    });
+                }
+            }
+        }
+        {
+            let mut statement = conn.prepare(
+                "SELECT m.from_task_id, m.to_task_id, ft.title, tt.title, m.from_operator,
+                        m.kind, m.body, m.created_at
+                 FROM agent_messages m
+                 JOIN tasks ft ON ft.id = m.from_task_id
+                 JOIN tasks tt ON tt.id = m.to_task_id
+                 WHERE m.run_id = ?1 ORDER BY m.created_at ASC, m.id ASC",
+            )?;
+            let rows = statement.query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })?;
+            for row in rows {
+                let (_from_id, to_id, from_title, to_title, from_operator, kind, body, at) = row?;
+                let (task_id, task_title, summary) = if from_operator != 0 {
+                    (to_id, to_title, "Operator message".to_owned())
+                } else {
+                    (to_id, to_title, format!("{kind} message from {from_title}"))
+                };
+                events.push(RunActivity {
+                    kind: "message".into(),
+                    at,
+                    task_id: Some(task_id),
+                    task_title: Some(task_title),
+                    summary,
+                    detail: Some(clip_chars(&body, 300)),
+                });
+            }
+        }
+        events.sort_by(|left, right| right.at.cmp(&left.at));
+        events.truncate(limit);
+        Ok(events)
     }
 
     /// Every agent session left in `starting` or `running`. Used at daemon
@@ -4946,6 +5524,54 @@ fn map_agent_context(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentContext> 
         bytes: row.get::<_, i64>(7)?.max(0) as u64,
         estimated_tokens: row.get::<_, i64>(8)?.max(0) as u64,
         created_at: row.get(9)?,
+    })
+}
+
+/// Clip a string to a character count without splitting UTF-8.
+fn clip_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_owned();
+    }
+    let end = value
+        .char_indices()
+        .nth(max_chars)
+        .map(|(index, _)| index)
+        .unwrap_or(value.len());
+    format!("{}…", &value[..end])
+}
+
+/// Return a bounded window around the first case-insensitive match.
+fn search_snippet(value: &str, query: &str, max_chars: usize) -> String {
+    let lower = value.to_lowercase();
+    let needle = query.to_lowercase();
+    let Some(byte_index) = lower.find(&needle) else {
+        return clip_chars(value, max_chars);
+    };
+    let match_char = lower[..byte_index].chars().count();
+    let total = value.chars().count();
+    let start = match_char.saturating_sub(max_chars / 3);
+    let end = (start + max_chars).min(total);
+    let mut snippet: String = value.chars().skip(start).take(end - start).collect();
+    if start > 0 {
+        snippet.insert(0, '…');
+    }
+    if end < total {
+        snippet.push('…');
+    }
+    snippet
+}
+
+fn map_agent_transcript(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTranscript> {
+    let messages_json: String = row.get(5)?;
+    Ok(AgentTranscript {
+        id: row.get(0)?,
+        agent_session_id: row.get(1)?,
+        task_id: row.get(2)?,
+        run_id: row.get(3)?,
+        role: row.get(4)?,
+        messages: serde_json::from_str(&messages_json).unwrap_or(serde_json::Value::Null),
+        bytes: row.get::<_, i64>(6)?.max(0) as u64,
+        created_at: row.get(7)?,
     })
 }
 
@@ -7584,6 +8210,206 @@ mod tests {
             "Task scope: src/a.js"
         );
         assert_eq!(store.list_agent_contexts(&task.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn agent_transcript_round_trips_and_replaces_the_stream() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("transcript", "/repo"))
+            .unwrap();
+        let task = create_scoped_task(&store, &run.id, "transcript task", &["src/a.js"]);
+        let session = store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_transcript", None)
+            .unwrap();
+        let first = store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id.clone(),
+                run_id: None,
+                messages: serde_json::json!({
+                    "data": [{"type": "assistant", "content": [{"type": "text", "text": "first"}]}]
+                }),
+                bytes: 12,
+            })
+            .unwrap();
+        assert_eq!(first.task_id, task.id);
+        assert_eq!(first.role, "kongchi-implementer");
+        assert_eq!(first.run_id.as_deref(), Some(run.id.as_str()));
+        assert_eq!(first.messages["data"][0]["content"][0]["text"], "first");
+
+        let second = store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id.clone(),
+                run_id: Some(run.id.clone()),
+                messages: serde_json::json!({"data": [{"type": "assistant", "content": "second"}]}),
+                bytes: 20,
+            })
+            .unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.messages["data"][0]["content"], "second");
+        assert_eq!(
+            store
+                .agent_transcript(&session.id)
+                .unwrap()
+                .unwrap()
+                .messages["data"][0]["content"],
+            "second"
+        );
+    }
+
+    #[test]
+    fn search_and_file_history_cover_runs_tasks_notes_reviews_messages_and_files() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("alpha run", "/repo")).unwrap();
+        let other_run = store.create_run(NewRun::new("beta run", "/other")).unwrap();
+        let task = create_scoped_task(&store, &run.id, "alpha task", &["src/alpha.rs"]);
+        let sibling = create_scoped_task(&store, &run.id, "sibling", &["src/sibling.rs"]);
+        let other = create_scoped_task(&store, &other_run.id, "beta task", &["src/beta.rs"]);
+        let changeset = store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head",
+                "alpha change",
+                "hash",
+                &["src/alpha.rs".into()],
+            )
+            .unwrap();
+        store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: changeset.head_sha.clone(),
+                reviewer: "kongchi-reviewer".into(),
+                verdict: "approve".into(),
+                confidence: 1.0,
+                notes: Some("alpha review notes".into()),
+                findings: vec![],
+            })
+            .unwrap();
+        let session = store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_search", None)
+            .unwrap();
+        store
+            .create_agent_message(NewAgentMessage {
+                run_id: run.id.clone(),
+                from_task_id: task.id.clone(),
+                from_session_id: session.session_id.clone(),
+                to_task_id: sibling.id.clone(),
+                kind: "note".into(),
+                body: "alpha message body".into(),
+            })
+            .unwrap();
+        store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/repo",
+                path: "build/alpha-note",
+                title: Some("Alpha note"),
+                body: "alpha note body",
+                tags: &[],
+                author_kind: "human",
+                author_task_id: None,
+                author_role: Some("human"),
+                expected_revision: None,
+                pinned: None,
+            })
+            .unwrap();
+        store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/other",
+                path: "build/beta-note",
+                title: Some("Beta note"),
+                body: "beta note body",
+                tags: &[],
+                author_kind: "human",
+                author_task_id: None,
+                author_role: Some("human"),
+                expected_revision: None,
+                pinned: None,
+            })
+            .unwrap();
+
+        let results = store.search(Some("/repo"), "alpha", 10).unwrap();
+        assert!(results.runs.iter().any(|entry| entry.id == run.id));
+        assert!(results.tasks.iter().any(|entry| entry.id == task.id));
+        assert!(results
+            .notes
+            .iter()
+            .any(|entry| entry.path == "build/alpha-note"));
+        assert!(results.reviews.iter().any(|entry| entry.task_id == task.id));
+        assert!(results
+            .messages
+            .iter()
+            .any(|entry| entry.body.contains("alpha message")));
+        assert!(results
+            .files
+            .iter()
+            .any(|entry| entry.path == "src/alpha.rs"));
+        assert!(!results.tasks.iter().any(|entry| entry.id == other.id));
+
+        let hits = store.file_history("/repo", "src/alpha.rs", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].task_id, task.id);
+        assert!(store
+            .file_history("/repo", "src/beta.rs", 10)
+            .unwrap()
+            .is_empty());
+
+        // Removing a repository hides its history from global search too.
+        store.add_repo("/other", "other").unwrap();
+        store.remove_repo("/other").unwrap();
+        let hidden = store.search(None, "beta", 10).unwrap();
+        assert!(hidden.runs.is_empty());
+        assert!(hidden.tasks.is_empty());
+        assert!(hidden.notes.is_empty());
+    }
+
+    #[test]
+    fn run_activity_combines_tasks_changesets_reviews_and_messages() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("activity", "/repo")).unwrap();
+        let task = create_scoped_task(&store, &run.id, "activity task", &["src/a.rs"]);
+        let sibling = create_scoped_task(&store, &run.id, "sibling", &["src/b.rs"]);
+        let changeset = store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head",
+                "activity change",
+                "hash",
+                &["src/a.rs".into()],
+            )
+            .unwrap();
+        store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: changeset.head_sha,
+                reviewer: "kongchi-reviewer".into(),
+                verdict: "approve".into(),
+                confidence: 1.0,
+                notes: Some("looks good".into()),
+                findings: vec![],
+            })
+            .unwrap();
+        let session = store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_activity", None)
+            .unwrap();
+        store
+            .create_agent_message(NewAgentMessage {
+                run_id: run.id.clone(),
+                from_task_id: task.id.clone(),
+                from_session_id: session.session_id,
+                to_task_id: sibling.id,
+                kind: "note".into(),
+                body: "activity message".into(),
+            })
+            .unwrap();
+
+        let activity = store.run_activity(&run.id, 100).unwrap();
+        assert!(activity.iter().any(|event| event.kind == "task"));
+        assert!(activity.iter().any(|event| event.kind == "changeset"));
+        assert!(activity.iter().any(|event| event.kind == "review"));
+        assert!(activity.iter().any(|event| event.kind == "agent"));
+        assert!(activity.iter().any(|event| event.kind == "message"));
     }
 
     #[test]

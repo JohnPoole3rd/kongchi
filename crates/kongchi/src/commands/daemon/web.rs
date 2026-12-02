@@ -12,7 +12,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use kongchi_core::{KongchiConfig, RepoConfig};
+use kongchi_core::{KongchiConfig, Paths, RepoConfig};
 use kongchi_git::Repo;
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::{
@@ -35,6 +35,9 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/assets/logo.svg", get(logo))
         .route("/api/v1/ui/overview", get(overview))
         .route("/api/v1/ui/runs", get(runs))
+        .route("/api/v1/ui/search", get(search))
+        .route("/api/v1/ui/files", get(file_history))
+        .route("/api/v1/ui/repos/preflight", get(repo_preflight))
         .route(
             "/api/v1/ui/repos/branches/cleanup",
             post(cleanup_orphan_branches),
@@ -230,6 +233,23 @@ async fn logo() -> Response {
 struct RepoQuery {
     #[serde(default)]
     repo: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    q: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct FileHistoryQuery {
+    repo: String,
+    path: String,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -438,6 +458,159 @@ async fn runs(
     ))
 }
 
+async fn search(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let text = query.q.trim();
+    if text.is_empty() {
+        return Err(ApiError::bad_request("q must not be empty"));
+    }
+    if text.chars().count() > 200 {
+        return Err(ApiError::bad_request("q must be 200 characters or fewer"));
+    }
+    let repo = match query.repo.as_deref().filter(|path| !path.trim().is_empty()) {
+        Some(path) => Some(validate_repo(path)?.to_string_lossy().into_owned()),
+        None => None,
+    };
+    let results = state
+        .store
+        .search(repo.as_deref(), text, query.limit.unwrap_or(10))?;
+    Ok(Json(json!(results)))
+}
+
+async fn file_history(
+    State(state): State<AppState>,
+    Query(query): Query<FileHistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = validate_repo(&query.repo)?.to_string_lossy().into_owned();
+    let path = query.path.trim();
+    if path.is_empty() {
+        return Err(ApiError::bad_request("path must not be empty"));
+    }
+    let hits = state
+        .store
+        .file_history(&repo, path, query.limit.unwrap_or(50))?;
+    Ok(Json(json!({ "repo": repo, "path": path, "hits": hits })))
+}
+
+async fn repo_preflight(
+    State(state): State<AppState>,
+    Query(query): Query<RepoQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let raw = query
+        .repo
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("repo is required"))?;
+    let path = Path::new(raw)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(raw));
+    let mut checks = Vec::new();
+    let mut push = |name: &str, status: &str, detail: String| {
+        checks.push(json!({"name": name, "status": status, "detail": detail}));
+    };
+
+    let repo = Repo::discover(&path);
+    let mut discovered = None;
+    match &repo {
+        Ok(found) => {
+            discovered = Some(found.root().to_path_buf());
+            push(
+                "git repository",
+                "ok",
+                found.root().to_string_lossy().into_owned(),
+            );
+        }
+        Err(error) => push("git repository", "failed", error.to_string()),
+    }
+
+    let config_path = Paths::repo_config(&path);
+    let config = match kongchi_core::RepoConfig::load_or_default(&config_path) {
+        Ok((config, exists)) => {
+            push(
+                "repo config",
+                "ok",
+                if exists {
+                    config_path.to_string_lossy().into_owned()
+                } else {
+                    "not present; using defaults".to_owned()
+                },
+            );
+            Some(config)
+        }
+        Err(error) => {
+            push("repo config", "failed", error.to_string());
+            None
+        }
+    };
+
+    if let (Ok(repo), Some(config)) = (&repo, &config) {
+        match repo.branch_exists(&config.base_branch) {
+            Ok(true) => push(
+                "base branch",
+                "ok",
+                format!("{} exists", config.base_branch),
+            ),
+            Ok(false) => push(
+                "base branch",
+                "failed",
+                format!("{} does not exist", config.base_branch),
+            ),
+            Err(error) => push("base branch", "failed", error.to_string()),
+        }
+        if config.checks.is_empty() {
+            push(
+                "checks",
+                "warn",
+                "no checks configured; changes will be unverified".to_owned(),
+            );
+        } else {
+            push(
+                "checks",
+                "ok",
+                format!("{} configured", config.checks.len()),
+            );
+        }
+    }
+
+    if host_settings(&state).is_some() {
+        push("OpenCode host", "ok", "ready".to_owned());
+    } else {
+        push(
+            "OpenCode host",
+            "failed",
+            "not configured or not ready".to_owned(),
+        );
+    }
+
+    let probe =
+        kongchi_sandbox::probe_with_cgroup_limits(&crate::commands::sandbox_limits(&state.config));
+    push(
+        "sandbox",
+        if probe.required_ok { "ok" } else { "failed" },
+        if probe.issues.is_empty() {
+            format!(
+                "{} · landlock abi {}",
+                probe.kernel,
+                probe.landlock_abi.unwrap_or(0)
+            )
+        } else {
+            probe.issues.join("; ")
+        },
+    );
+
+    let ok = checks
+        .iter()
+        .all(|check| check.get("status").and_then(Value::as_str) != Some("failed"));
+    Ok(Json(json!({
+        "repo": discovered.unwrap_or(path),
+        "ok": ok,
+        "config_path": config_path,
+        "checks": checks,
+        "config": config,
+    })))
+}
+
 async fn cleanup_orphan_branches(
     State(state): State<AppState>,
     Query(query): Query<RepoQuery>,
@@ -547,6 +720,7 @@ async fn overview(
     Ok(Json(json!({
         "scheduler": {
             "enabled": state.config.scheduler.enabled,
+            "paused": state.scheduler_paused.load(std::sync::atomic::Ordering::Relaxed),
             "max_concurrent": state.max_concurrent.load(std::sync::atomic::Ordering::Relaxed),
             "auto_review": state.config.scheduler.auto_review,
             "auto_merge": state.config.scheduler.auto_merge,

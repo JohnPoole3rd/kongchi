@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::process::{ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +19,8 @@ use kongchi_git::Repo;
 use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::model::{
-    task_states, AgentContextSection, NewAgentContext, NewUsageEvent, ReviewerSpend,
+    task_states, AgentContextSection, NewAgentContext, NewAgentTranscript, NewUsageEvent,
+    ReviewerSpend,
 };
 use kongchi_store::{
     AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewOperatorMessage, NewReview, NewRun,
@@ -96,6 +98,9 @@ struct AppState {
     broker: Option<crate::broker::BrokerState>,
     managed_host: Arc<std::sync::RwLock<Option<Arc<ManagedHost>>>>,
     max_concurrent: Arc<std::sync::atomic::AtomicU32>,
+    /// Live dispatch pause toggled from the console. In-memory by design:
+    /// restarting the daemon resumes automation.
+    scheduler_paused: Arc<AtomicBool>,
 }
 
 pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
@@ -176,6 +181,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         broker: Some(broker),
         managed_host: managed_host.clone(),
         max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(max_concurrent)),
+        scheduler_paused: Arc::new(AtomicBool::new(false)),
     };
 
     tracing::info!(
@@ -280,6 +286,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             "/api/v1/diagnostics/broker/requests",
             get(diagnostics::broker_history).delete(diagnostics::clear_broker_history),
         )
+        .route("/api/v1/scheduler", get(get_scheduler).post(set_scheduler))
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{id}", get(get_run).delete(delete_run))
         .route(
@@ -288,10 +295,15 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         )
         .route("/api/v1/runs/{id}/plan", get(get_run_plan))
         .route("/api/v1/runs/{id}/plan/approve", post(approve_plan))
+        .route("/api/v1/runs/{id}/workspace", get(get_run_workspace))
+        .route("/api/v1/runs/{id}/health", get(get_run_health))
+        .route("/api/v1/runs/{id}/report", get(get_run_report))
+        .route("/api/v1/runs/{id}/duplicate", post(duplicate_run))
         .route("/api/v1/runs/{id}/land", post(land_run))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route("/api/v1/runs/{id}/cleanup", post(cleanup_run))
         .route("/api/v1/runs/{id}/tasks", get(list_tasks).post(create_task))
+        .route("/api/v1/runs/{id}/tasks/bulk", post(bulk_task_action))
         .route("/api/v1/tasks/{id}", get(get_task).patch(update_task_state))
         .route(
             "/api/v1/tasks/{id}/worktree",
@@ -311,11 +323,17 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/tasks/{id}/packet", get(get_packet))
         .route("/api/v1/tasks/{id}/merge", post(merge_task))
         .route("/api/v1/tasks/{id}/dispatch", post(dispatch_task))
+        .route("/api/v1/tasks/{id}/messages", post(send_task_message))
+        .route("/api/v1/tasks/{id}/verify", post(verify_task_now))
         .route("/api/v1/agent-sessions", get(list_agent_sessions))
         .route("/api/v1/agent-sessions/{id}", get(get_agent_session))
         .route(
             "/api/v1/agent-sessions/{id}/context",
             get(get_agent_session_context),
+        )
+        .route(
+            "/api/v1/agent-sessions/{id}/transcript",
+            get(get_agent_session_transcript),
         )
         .route("/api/v1/agent-sessions/{id}/stop", post(stop_agent_session))
         .route("/api/v1/host-config", get(host_config));
@@ -521,6 +539,32 @@ fn ensure_details_repo(query: &DetailsQuery, run: &Run) -> Result<(), ApiError> 
         return Err(ApiError::not_found(format!("run {} not found", run.id)));
     }
     Ok(())
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SchedulerPauseRequest {
+    paused: bool,
+}
+
+fn scheduler_value(state: &AppState) -> Value {
+    json!({
+        "enabled": state.config.scheduler.enabled,
+        "paused": state.scheduler_paused.load(Ordering::Relaxed),
+        "max_concurrent": state.max_concurrent.load(Ordering::Relaxed),
+    })
+}
+
+async fn get_scheduler(State(state): State<AppState>) -> Json<Value> {
+    Json(scheduler_value(&state))
+}
+
+async fn set_scheduler(
+    State(state): State<AppState>,
+    Json(input): Json<SchedulerPauseRequest>,
+) -> Json<Value> {
+    state.scheduler_paused.store(input.paused, Ordering::SeqCst);
+    tracing::info!(paused = input.paused, "scheduler pause changed");
+    Json(scheduler_value(&state))
 }
 
 async fn get_run(
@@ -1047,6 +1091,707 @@ async fn approve_plan(
         .map_err(ApiError::from)
 }
 
+fn task_state_counts(tasks: &[Task]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for task in tasks {
+        *counts.entry(task.state.clone()).or_default() += 1;
+    }
+    counts
+}
+
+fn run_landing_value(state: &AppState, run: &Run, tasks: &[Task]) -> Value {
+    let unfinished: Vec<&Task> = tasks
+        .iter()
+        .filter(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
+        .collect();
+    let landed = run.state == "done";
+    let ready = !landed && !tasks.is_empty() && unfinished.is_empty();
+    let blockers: Vec<Value> = unfinished
+        .iter()
+        .map(|task| {
+            let scope_wait = if task.state == "ready" {
+                state.store.scope_blocker(&task.id).ok().flatten()
+            } else {
+                None
+            };
+            json!({
+                "id": task.id,
+                "title": task.title,
+                "role": task.role,
+                "state": task.state,
+                "scope_wait_on": scope_wait.map(|blocker| json!({
+                    "id": blocker.id,
+                    "title": blocker.title,
+                })),
+            })
+        })
+        .collect();
+    let integrator = tasks.iter().find(|task| task.role == "integrator");
+    let integration_closed = run.state == "done"
+        || run.state == "deleting"
+        || integrator.is_some_and(|task| task.state != "cancelled");
+    let branches_remaining = Repo::discover(&run.repo)
+        .ok()
+        .and_then(|repo| repo.branches_with_prefix("kongchi/").ok())
+        .map(|branches| {
+            branches
+                .iter()
+                .filter(|branch| branch_run_id(branch) == Some(run.id.as_str()))
+                .count()
+        })
+        .unwrap_or(0);
+    json!({
+        "target_branch": run.base_branch,
+        "run_branch": format!("kongchi/run/{}", run.id),
+        "ready": ready,
+        "landed": landed,
+        "blockers": blockers,
+        "counts": task_state_counts(tasks),
+        "task_count": tasks.len(),
+        "branches_remaining": branches_remaining,
+        "integration": {
+            "closed": integration_closed,
+            "task_id": integrator.map(|task| task.id.clone()),
+            "state": integrator.map(|task| task.state.clone()),
+        },
+    })
+}
+
+/// Explain why a run is or is not moving. This is intentionally assembled
+/// from existing scheduler facts so the console never needs a parallel state
+/// machine.
+fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
+    let tasks = state.store.list_tasks(&run.id)?;
+    let active_agents = state.store.list_active_agents()?;
+    let mut agents_by_task: BTreeMap<String, usize> = BTreeMap::new();
+    for agent in &active_agents {
+        *agents_by_task.entry(agent.task_id.clone()).or_default() += 1;
+    }
+    let reviewer = state.store.reviewer_spend(&run.id)?;
+    let max_concurrent = state.max_concurrent.load(Ordering::Relaxed).max(1);
+    let paused = state.scheduler_paused.load(Ordering::Relaxed);
+    let counts = task_state_counts(&tasks);
+    let ready_count = counts.get("ready").copied().unwrap_or(0);
+    let run_budget_exhausted = run.budget_usd > 0.0 && run.spent_usd >= run.budget_usd;
+    let reviewer_budget_exhausted =
+        reviewer.budget_usd > 0.0 && reviewer.spent_usd >= reviewer.budget_usd;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut global_reasons = Vec::new();
+    if !state.config.scheduler.enabled {
+        global_reasons.push("scheduler is disabled in configuration".to_owned());
+    }
+    if paused {
+        global_reasons.push("automation is paused from the console".to_owned());
+    }
+    if state.config.scheduler.enabled
+        && !paused
+        && ready_count > 0
+        && active_agents.len() >= max_concurrent as usize
+    {
+        global_reasons.push(format!("all {max_concurrent} agent slots are busy"));
+    }
+    if run_budget_exhausted {
+        global_reasons.push(format!(
+            "run budget is exhausted (${:.4} of ${:.4})",
+            run.spent_usd, run.budget_usd
+        ));
+    }
+    if reviewer_budget_exhausted {
+        global_reasons.push(format!(
+            "reviewer budget is exhausted (${:.4} of ${:.4})",
+            reviewer.spent_usd, reviewer.budget_usd
+        ));
+    }
+
+    let task_values: Vec<Value> = tasks
+        .iter()
+        .map(|task| {
+            let dependencies = state.store.task_dependency_ids(&task.id)?;
+            let mut unmet = Vec::new();
+            for dependency in &dependencies {
+                if let Some(item) = state.store.get_task(dependency)? {
+                    if item.state != "merged" {
+                        unmet.push(json!({
+                            "id": item.id,
+                            "title": item.title,
+                            "state": item.state,
+                        }));
+                    }
+                }
+            }
+            let scope_blocker = if task.state == "ready" {
+                state.store.scope_blocker(&task.id)?
+            } else {
+                None
+            };
+            let dispatch = state.store.task_dispatch_state(&task.id)?;
+            let task_budget_exhausted = task.budget_usd > 0.0 && task.spent_usd >= task.budget_usd;
+            let next_attempt_at = dispatch
+                .as_ref()
+                .and_then(|value| value.next_attempt_at.clone());
+            let reason = match task.state.as_str() {
+                "merged" | "cancelled" => None,
+                "draft" => Some("draft: queue it to start".to_owned()),
+                "blocked" => Some(
+                    dispatch
+                        .as_ref()
+                        .and_then(|value| value.reason.clone())
+                        .unwrap_or_else(|| "blocked; inspect the last failure".to_owned()),
+                ),
+                "changes_requested" => {
+                    Some("reviewer requested changes; retry the implementer".to_owned())
+                }
+                "review_error" => Some("review failed; retry the review".to_owned()),
+                "awaiting_human_merge" => {
+                    Some("review complete; a human merge is required".to_owned())
+                }
+                "approved" => Some(if state.config.scheduler.auto_merge {
+                    "approved; automatic merge is pending".to_owned()
+                } else {
+                    "approved; merge it to continue".to_owned()
+                }),
+                "assigned" => Some("assigned; waiting for the agent session to start".to_owned()),
+                "running" => Some("an agent is running".to_owned()),
+                "submitted" => Some("submitted; verification is running".to_owned()),
+                "reviewing" => Some("a reviewer is running".to_owned()),
+                "ready" => {
+                    if run_budget_exhausted {
+                        Some("ready; run budget is exhausted".to_owned())
+                    } else if task_budget_exhausted {
+                        Some("ready; task budget is exhausted".to_owned())
+                    } else if !unmet.is_empty() {
+                        Some(format!(
+                            "waiting on {} unmerged dependenc{}",
+                            unmet.len(),
+                            if unmet.len() == 1 { "y" } else { "ies" }
+                        ))
+                    } else if let Some(blocker) = &scope_blocker {
+                        Some(format!(
+                            "waiting on overlapping scope owned by {}",
+                            blocker.title
+                        ))
+                    } else if next_attempt_at
+                        .as_deref()
+                        .is_some_and(|at| at > now.as_str())
+                    {
+                        Some(format!(
+                            "retry backoff until {}",
+                            next_attempt_at.as_deref().unwrap_or("later")
+                        ))
+                    } else if !state.config.scheduler.enabled {
+                        Some("ready; scheduler is disabled in configuration".to_owned())
+                    } else if paused {
+                        Some("ready; automation is paused from the console".to_owned())
+                    } else if active_agents.len() >= max_concurrent as usize {
+                        Some("ready; waiting for a free agent slot".to_owned())
+                    } else {
+                        Some("ready; the scheduler will dispatch it on the next tick".to_owned())
+                    }
+                }
+                other => Some(format!("state {other}")),
+            };
+            Ok(json!({
+                "task": task,
+                "files": state.store.task_files(&task.id)?,
+                "depends_on": dependencies,
+                "unmet_dependencies": unmet,
+                "scope_blocker": scope_blocker.map(|blocker| json!({
+                    "id": blocker.id,
+                    "title": blocker.title,
+                    "state": blocker.state,
+                })),
+                "dispatch": dispatch,
+                "next_attempt_at": next_attempt_at,
+                "active_agents": agents_by_task.get(&task.id).copied().unwrap_or(0),
+                "reason": reason,
+            }))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+
+    Ok(json!({
+        "run": run,
+        "scheduler": {
+            "enabled": state.config.scheduler.enabled,
+            "paused": paused,
+            "max_concurrent": max_concurrent,
+            "active_agents": active_agents.len(),
+        },
+        "budget": {
+            "run_budget_usd": run.budget_usd,
+            "run_spent_usd": run.spent_usd,
+            "run_exhausted": run_budget_exhausted,
+            "reviewer_budget_usd": reviewer.budget_usd,
+            "reviewer_spent_usd": reviewer.spent_usd,
+            "reviewer_exhausted": reviewer_budget_exhausted,
+        },
+        "counts": counts,
+        "reasons": global_reasons,
+        "tasks": task_values,
+    }))
+}
+
+async fn get_run_health(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    run_health_value(&state, &run).map(Json)
+}
+
+async fn get_run_workspace(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    let tasks = state.store.list_tasks(&run.id)?;
+    let mut task_values = Vec::with_capacity(tasks.len());
+    for task in &tasks {
+        task_values.push(json!({
+            "task": task,
+            "files": state.store.task_files(&task.id)?,
+            "depends_on": state.store.task_dependency_ids(&task.id)?,
+        }));
+    }
+    let conflicts = state.store.plan_scope_conflicts(&run.id)?;
+    let repo_config_path = kongchi_core::Paths::repo_config(std::path::Path::new(&run.repo));
+    let (repo_config, _) = kongchi_core::RepoConfig::load_or_default(&repo_config_path)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let plan_note = state
+        .store
+        .get_repo_note(&run.repo, &format!("plans/{}", run.id))?
+        .map(|note| {
+            json!({
+                "path": note.path,
+                "revision": note.revision,
+                "body": clip_text(&note.body, 12_000),
+            })
+        });
+    Ok(Json(json!({
+        "run": run,
+        "tasks": task_values,
+        "conflicts": conflicts,
+        "checks": repo_config.checks,
+        "plan_note": plan_note,
+        "landing": run_landing_value(&state, &run, &tasks),
+        "health": run_health_value(&state, &run)?,
+        "activity": state.store.run_activity(&run.id, 120)?,
+    })))
+}
+
+async fn get_run_report(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    let tasks = state.store.list_tasks(&run.id)?;
+    let repo_config_path = kongchi_core::Paths::repo_config(std::path::Path::new(&run.repo));
+    let (repo_config, _) = kongchi_core::RepoConfig::load_or_default(&repo_config_path)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let plan_note = state
+        .store
+        .get_repo_note(&run.repo, &format!("plans/{}", run.id))?;
+    let landing = run_landing_value(&state, &run, &tasks);
+    let mut task_values = Vec::with_capacity(tasks.len());
+    let mut markdown = format!(
+        "# Run {}\n\nGoal: {}\n\nRepository: {}\nState: {}\nMode: {}\nBase branch: {}\nSpend: ${:.4} / ${:.4}\nReviewer spend: ${:.4} / ${:.4}\n\n## Tasks\n",
+        run.id,
+        run.goal,
+        run.repo,
+        run.state,
+        run.mode,
+        run.base_branch,
+        run.spent_usd,
+        run.budget_usd,
+        state.store.reviewer_spend(&run.id)?.spent_usd,
+        state.store.reviewer_spend(&run.id)?.budget_usd,
+    );
+    for task in &tasks {
+        let files = state.store.task_files(&task.id)?;
+        let depends_on = state.store.task_dependency_ids(&task.id)?;
+        let changeset = state.store.get_changeset(&task.id)?;
+        let reviews = state.store.list_reviews(&task.id)?;
+        let latest_review = reviews.last().cloned();
+        let evidence = state.store.list_evidence(&task.id)?;
+        let (passed, failed, unverified) = if let Some(changeset) = &changeset {
+            let relevant: Vec<&Evidence> = evidence
+                .iter()
+                .filter(|item| {
+                    item.kind == "verify"
+                        && item.changeset_id.as_deref() == Some(changeset.id.as_str())
+                })
+                .collect();
+            (
+                relevant
+                    .iter()
+                    .filter(|item| item.exit_code == Some(0))
+                    .count(),
+                relevant
+                    .iter()
+                    .filter(|item| item.exit_code.is_some_and(|code| code != 0))
+                    .count(),
+                relevant
+                    .iter()
+                    .filter(|item| item.exit_code.is_none())
+                    .count(),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        task_values.push(json!({
+            "task": task,
+            "files": files,
+            "depends_on": depends_on,
+            "changeset": changeset,
+            "latest_review": latest_review,
+            "verification": {
+                "passed": passed,
+                "failed": failed,
+                "unverified": unverified,
+            },
+        }));
+        markdown.push_str(&format!(
+            "\n- [{}] {} ({}) — ${:.4} / ${:.4}\n",
+            task.state, task.title, task.role, task.spent_usd, task.budget_usd
+        ));
+        if !files.is_empty() {
+            markdown.push_str(&format!("  - files: {}\n", files.join(", ")));
+        }
+        if !depends_on.is_empty() {
+            markdown.push_str(&format!("  - depends on: {}\n", depends_on.join(", ")));
+        }
+        if let Some(review) = &latest_review {
+            markdown.push_str(&format!(
+                "  - review: {} ({})\n",
+                review.verdict, review.head_sha
+            ));
+            if let Some(notes) = &review.notes {
+                markdown.push_str(&format!(
+                    "  - review notes: {}\n",
+                    clip_text(notes, 600).replace('\n', " ")
+                ));
+            }
+            for finding in &review.findings {
+                markdown.push_str(&format!(
+                    "  - finding: {} at {}:{} — {}\n",
+                    finding.severity,
+                    finding.file.as_deref().unwrap_or("?"),
+                    finding
+                        .line
+                        .map(|line| line.to_string())
+                        .unwrap_or_default(),
+                    finding.title
+                ));
+            }
+        }
+        if passed + failed + unverified > 0 {
+            markdown.push_str(&format!(
+                "  - checks: {passed} passed, {failed} failed, {unverified} unverified\n"
+            ));
+        }
+    }
+    markdown.push_str("\n## Repository checks\n");
+    if repo_config.checks.is_empty() {
+        markdown.push_str("\nNo checks configured.\n");
+    } else {
+        for check in &repo_config.checks {
+            markdown.push_str(&format!("\n- `{check}`"));
+        }
+        markdown.push('\n');
+    }
+    if let Some(note) = &plan_note {
+        markdown.push_str("\n## Plan note\n\n");
+        markdown.push_str(&clip_text(&note.body, 8_000));
+        markdown.push('\n');
+    }
+    Ok(Json(json!({
+        "run": run,
+        "landing": landing,
+        "checks": repo_config.checks,
+        "tasks": task_values,
+        "plan_note": plan_note.map(|note| json!({
+            "path": note.path,
+            "revision": note.revision,
+            "body": clip_text(&note.body, 12_000),
+        })),
+        "markdown": markdown,
+    })))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DuplicateRunRequest {
+    #[serde(default)]
+    goal: Option<String>,
+    #[serde(default)]
+    base_branch: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+async fn duplicate_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<DuplicateRunRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let source = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    let goal = input
+        .goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(source.goal.as_str())
+        .to_owned();
+    if goal.chars().count() > MAX_RUN_GOAL_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "goal must be {MAX_RUN_GOAL_CHARS} characters or fewer"
+        )));
+    }
+    let mode = input.mode.unwrap_or_else(|| "plan_approval".into());
+    if !matches!(mode.as_str(), "auto" | "plan_approval") {
+        return Err(ApiError::bad_request("mode must be auto or plan_approval"));
+    }
+    let branch = input
+        .base_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(source.base_branch.as_str())
+        .to_owned();
+    if branch.starts_with('-')
+        || branch.is_empty()
+        || branch
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(ApiError::bad_request(
+            "base_branch must be a non-empty git branch name without whitespace",
+        ));
+    }
+    let repo = Repo::discover(&source.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", source.repo)))?;
+    if !repo
+        .branch_exists(&branch)
+        .map_err(|error| ApiError::internal(format!("checking base_branch {branch}: {error}")))?
+    {
+        return Err(ApiError::bad_request(format!(
+            "base_branch {branch} does not exist in {}",
+            source.repo
+        )));
+    }
+    let base_sha = repo
+        .branch_head(&branch)
+        .map_err(|error| ApiError::internal(format!("resolving base_branch {branch}: {error}")))?;
+    let run = state.store.create_run(NewRun {
+        goal,
+        repo: repo.root().to_string_lossy().into_owned(),
+        base_branch: branch,
+        base_sha: Some(base_sha),
+        risk: source.risk.clone(),
+        budget_usd: source.budget_usd,
+        mode,
+    })?;
+    let source_tasks = state.store.list_tasks(&source.id)?;
+    let mut id_map = BTreeMap::new();
+    let mut copied = 0usize;
+    for task in &source_tasks {
+        if task.state == "cancelled" || task.role == "integrator" {
+            continue;
+        }
+        let files = state.store.task_files(&task.id)?;
+        let created = state.store.create_task_with_files(
+            NewTask {
+                run_id: run.id.clone(),
+                title: task.title.clone(),
+                role: task.role.clone(),
+                risk: task.risk.clone(),
+                priority: task.priority,
+                budget_usd: task.budget_usd,
+            },
+            &files,
+        )?;
+        id_map.insert(task.id.clone(), created.id);
+        copied += 1;
+    }
+    for task in &source_tasks {
+        let Some(new_id) = id_map.get(&task.id) else {
+            continue;
+        };
+        let dependencies: Vec<String> = state
+            .store
+            .task_dependency_ids(&task.id)?
+            .into_iter()
+            .filter_map(|dependency| id_map.get(&dependency).cloned())
+            .collect();
+        if !dependencies.is_empty() {
+            state.store.set_task_dependencies(new_id, &dependencies)?;
+        }
+    }
+    for (old_id, new_id) in &id_map {
+        let prefix = format!("tasks/{old_id}");
+        let notes = state
+            .store
+            .list_repo_notes(&source.repo, Some(&prefix), 100)?;
+        for note in notes {
+            let Some(suffix) = note.path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if suffix.is_empty() {
+                continue;
+            }
+            let path = format!("tasks/{new_id}{suffix}");
+            let _ = state.store.write_repo_note(RepoNoteWrite {
+                repo: &source.repo,
+                path: &path,
+                title: Some(note.title.as_str()),
+                body: &note.body,
+                tags: &note.tags,
+                author_kind: "operator",
+                author_task_id: None,
+                author_role: Some("operator"),
+                expected_revision: None,
+                pinned: None,
+            });
+        }
+    }
+    if let Some(note) = state
+        .store
+        .get_repo_note(&source.repo, &format!("plans/{}", source.id))?
+    {
+        let path = format!("plans/{}", run.id);
+        let _ = state.store.write_repo_note(RepoNoteWrite {
+            repo: &source.repo,
+            path: &path,
+            title: Some(note.title.as_str()),
+            body: &note.body,
+            tags: &note.tags,
+            author_kind: "operator",
+            author_task_id: None,
+            author_role: Some("operator"),
+            expected_revision: None,
+            pinned: None,
+        });
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "run": run,
+            "source_run_id": source.id,
+            "copied_tasks": copied,
+        })),
+    ))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct BulkTaskRequest {
+    action: String,
+    #[serde(default)]
+    task_ids: Vec<String>,
+}
+
+async fn bulk_task_action(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(input): Json<BulkTaskRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {run_id} not found")))?;
+    let mut tasks = state.store.list_tasks(&run.id)?;
+    tasks.retain(|task| !matches!(task.state.as_str(), "merged" | "cancelled"));
+    if !input.task_ids.is_empty() {
+        let selected: std::collections::HashSet<&str> =
+            input.task_ids.iter().map(String::as_str).collect();
+        tasks.retain(|task| selected.contains(task.id.as_str()));
+    }
+    let action = input.action.as_str();
+    if !matches!(
+        action,
+        "queue" | "retry" | "retry_review" | "cancel" | "merge"
+    ) {
+        return Err(ApiError::bad_request(
+            "action must be queue, retry, retry_review, cancel, or merge",
+        ));
+    }
+    let mut results = Vec::new();
+    let mut applied = 0usize;
+    for task in &tasks {
+        let outcome: Result<Task, ApiError> = match action {
+            "queue" => {
+                if task.state == "draft" {
+                    let updated = state.store.update_task_state(&task.id, "ready")?;
+                    let _ = state.store.clear_task_dispatch_state(&task.id);
+                    Ok(updated)
+                } else {
+                    Err(ApiError::conflict(format!(
+                        "task {} is {}, not draft",
+                        task.id, task.state
+                    )))
+                }
+            }
+            "retry" => {
+                if matches!(task.state.as_str(), "changes_requested" | "blocked") {
+                    let updated = state.store.update_task_state(&task.id, "ready")?;
+                    let _ = state.store.clear_task_dispatch_state(&task.id);
+                    Ok(updated)
+                } else {
+                    Err(ApiError::conflict(format!(
+                        "task {} is {}, not retryable",
+                        task.id, task.state
+                    )))
+                }
+            }
+            "retry_review" => retry_review_inner(&state, task).await,
+            "cancel" => cancel_task_atomic(&state, &task.id).await,
+            "merge" => merge_task_inner(&state, task)
+                .await
+                .map(|result| result.task),
+            _ => unreachable!(),
+        };
+        match outcome {
+            Ok(updated) => {
+                applied += 1;
+                results.push(json!({
+                    "task_id": task.id,
+                    "ok": true,
+                    "state": updated.state,
+                }));
+            }
+            Err(error) => {
+                results.push(json!({
+                    "task_id": task.id,
+                    "ok": false,
+                    "error": error.message,
+                    "code": error.code,
+                }));
+            }
+        }
+    }
+    Ok(Json(json!({
+        "action": action,
+        "applied": applied,
+        "skipped": results.len().saturating_sub(applied),
+        "results": results,
+    })))
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct CreateTaskRequest {
     title: String,
@@ -1407,6 +2152,34 @@ async fn get_agent_session_context(
     })))
 }
 
+async fn get_agent_session_transcript(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(session) = find_agent_session(&state, &id)? else {
+        return Err(ApiError::not_found(format!("agent session {id} not found")));
+    };
+    let item = agent_session_payload(&state, &session)?
+        .ok_or_else(|| ApiError::not_found(format!("agent session {id} not found")))?;
+    if query
+        .repo
+        .as_deref()
+        .is_some_and(|repo| item["repo"].as_str() != Some(repo))
+    {
+        return Err(ApiError::not_found(format!("agent session {id} not found")));
+    }
+    let transcript = state.store.agent_transcript(&session.id)?.ok_or_else(|| {
+        ApiError::not_found(format!("no transcript recorded for agent session {id}"))
+    })?;
+    Ok(Json(json!({
+        "session": item["session"],
+        "task": item["task"],
+        "repo": item["repo"],
+        "transcript": transcript,
+    })))
+}
+
 async fn stop_agent_session(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1439,6 +2212,7 @@ async fn stop_agent_session(
         password,
     ))
     .map_err(|error| ApiError::internal(format!("creating OpenCode client: {error}")))?;
+    capture_agent_transcript(&state, &client, &session.session_id).await;
     let _ = client.delete_session(&session.session_id).await;
     let _ = state
         .store
@@ -1538,6 +2312,7 @@ async fn cancel_task_sessions(state: &AppState, task: &Task) {
             continue;
         }
         if let Some(client) = &client {
+            capture_agent_transcript(state, client, &session.session_id).await;
             let _ = client.delete_session(&session.session_id).await;
         }
         if let Some(workspaces) = &state.mcp_workspaces {
@@ -1977,6 +2752,10 @@ async fn retry_review(
         .store
         .get_task(&id)?
         .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    retry_review_inner(&state, &task).await.map(Json)
+}
+
+async fn retry_review_inner(state: &AppState, task: &Task) -> Result<Task, ApiError> {
     if task.state == "merged" {
         return Err(ApiError::conflict("merged tasks cannot be re-reviewed"));
     }
@@ -2005,12 +2784,10 @@ async fn retry_review(
         .discard_abstain_reviews(&task.id, &changeset.head_sha)?;
     // Conditional requeue: a cancellation that wins the race is never
     // resurrected as `submitted`.
-    let Some(task) = state.store.requeue_for_review(&task.id)? else {
-        return Err(ApiError::conflict(
-            "task changed state while retrying the review",
-        ));
-    };
-    Ok(Json(task))
+    state
+        .store
+        .requeue_for_review(&task.id)?
+        .ok_or_else(|| ApiError::conflict("task changed state while retrying the review"))
 }
 
 async fn list_reviews(
@@ -2061,6 +2838,114 @@ async fn get_packet(
         reviews,
         messages,
     }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TaskMessageRequest {
+    body: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    retry: bool,
+}
+
+async fn send_task_message(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+    Json(input): Json<TaskMessageRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    let run = state
+        .store
+        .get_run(&task.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    ensure_details_repo(&query, &run)?;
+    let body = input.body.trim();
+    if body.is_empty() {
+        return Err(ApiError::bad_request("message body must not be empty"));
+    }
+    if body.len() > 16 * 1024 {
+        return Err(ApiError::bad_request("message body exceeds 16 KiB"));
+    }
+    let kind = input
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("note");
+    if kind.chars().count() > 32 {
+        return Err(ApiError::bad_request(
+            "message kind must be 32 characters or fewer",
+        ));
+    }
+    if input.retry && !matches!(task.state.as_str(), "changes_requested" | "blocked") {
+        return Err(ApiError::conflict(format!(
+            "task {} is {}; only changes_requested or blocked tasks can be retried",
+            task.id, task.state
+        )));
+    }
+    let message = state
+        .store
+        .create_operator_agent_message(&task.id, &run.repo, kind, body)?;
+    let updated = if input.retry {
+        let updated = state.store.update_task_state(&task.id, "ready")?;
+        let _ = state.store.clear_task_dispatch_state(&task.id);
+        updated
+    } else {
+        task
+    };
+    Ok(Json(json!({
+        "message": message,
+        "task": updated,
+        "queued": input.retry,
+    })))
+}
+
+async fn verify_task_now(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    let run = state
+        .store
+        .get_run(&task.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    ensure_details_repo(&query, &run)?;
+    if matches!(task.state.as_str(), "merged" | "cancelled") {
+        return Err(ApiError::conflict(format!(
+            "task {} is {} and cannot be verified",
+            task.id, task.state
+        )));
+    }
+    if is_verifying(&state, &task.id) {
+        return Err(ApiError::conflict(format!(
+            "task {} is already being verified",
+            task.id
+        )));
+    }
+    let changeset = state
+        .store
+        .get_changeset(&task.id)?
+        .ok_or_else(|| ApiError::conflict("task has no change set to verify"))?;
+    if state.store.get_worktree(&task.id)?.is_none() {
+        return Err(ApiError::conflict(
+            "task has no active worktree; its change set can no longer be verified in place",
+        ));
+    }
+    mark_verifying(&state, &task.id);
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        verify_task(state_clone, run, task, changeset).await;
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({"queued": true}))))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -2917,6 +3802,7 @@ async fn dispatch_inner(
     record_agent_context(state, &agent_session, Some(&run.id), &prompt, &sections);
 
     if let Err(error) = client.prompt(&session_id, &prompt).await {
+        capture_agent_transcript(state, &client, &session_id).await;
         let _ = state.store.finish_agent_session(&session_id, "failed");
         workspaces.remove(&session_id).await;
         let _ = client.delete_session(&session_id).await;
@@ -3263,6 +4149,7 @@ impl ImplementerMonitor {
     }
 
     async fn cleanup(self, agent_state: &str) {
+        capture_agent_transcript(&self.state, &self.client, &self.session_id).await;
         let _ = self
             .state
             .store
@@ -3904,6 +4791,9 @@ fn dispatchable_tasks(
 }
 
 async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
+    if state.scheduler_paused.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let host = host_settings(state);
     let max = state
         .max_concurrent
@@ -5708,6 +6598,46 @@ fn record_agent_context(
     }
 }
 
+/// Best-effort capture of the OpenCode message stream before the session is
+/// deleted. Transcript capture must never block cleanup.
+async fn capture_agent_transcript(state: &AppState, client: &OpencodeClient, session_id: &str) {
+    const MAX_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
+    let Ok(Ok(messages)) =
+        tokio::time::timeout(Duration::from_secs(15), client.messages(session_id)).await
+    else {
+        return;
+    };
+    let Ok(Some(session)) = state.store.find_agent_session(session_id) else {
+        return;
+    };
+    let Ok(serialized) = serde_json::to_vec(&messages) else {
+        return;
+    };
+    let bytes = serialized.len() as u64;
+    let messages = if serialized.len() <= MAX_TRANSCRIPT_BYTES {
+        messages
+    } else {
+        json!({
+            "truncated": true,
+            "bytes": bytes,
+            "reason": "transcript exceeded the 4 MiB capture cap",
+        })
+    };
+    if let Err(error) = state.store.create_agent_transcript(NewAgentTranscript {
+        agent_session_id: session.id.clone(),
+        run_id: None,
+        messages,
+        bytes,
+    }) {
+        tracing::warn!(
+            session = %session_id,
+            task = %session.task_id,
+            error = %error,
+            "recording agent transcript"
+        );
+    }
+}
+
 fn repo_context_prompt(state: &AppState, repo: &str, notes: Option<NoteGuidance>) -> String {
     let mut text = String::new();
     if let Ok(Some(playbook)) = state.store.get_repo_playbook(repo) {
@@ -6163,6 +7093,7 @@ async fn dispatch_review(
     record_agent_context(state, &agent_session, Some(&run.id), &prompt, &sections);
 
     if let Err(error) = client.prompt(&session_id, &prompt).await {
+        capture_agent_transcript(state, &client, &session_id).await;
         let _ = state.store.finish_agent_session(&session_id, "failed");
         if let Some(workspaces) = &state.mcp_workspaces {
             workspaces.remove(&session_id).await;
@@ -6377,6 +7308,7 @@ async fn monitor_review(
         }
     }
 
+    capture_agent_transcript(&state, &client, &session_id).await;
     let _ = state.store.finish_agent_session(&session_id, "completed");
     if let Some(workspaces) = &state.mcp_workspaces {
         workspaces.remove(&session_id).await;
@@ -6797,6 +7729,7 @@ mod tests {
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(
                 KongchiConfig::default().scheduler.max_concurrent,
             )),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -7164,6 +8097,683 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("at least one active task"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_pause_endpoint_toggles_the_live_gate() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("pause", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "paused task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/scheduler",
+            Some(json!({"paused": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["paused"], true);
+        assert!(state.scheduler_paused.load(Ordering::Relaxed));
+        scheduler_tick(&state).await.unwrap();
+        assert_eq!(
+            state.store.get_task(&task.id).unwrap().unwrap().state,
+            "ready"
+        );
+
+        let (_, value) = request_json(state.clone(), Method::GET, "/api/v1/scheduler", None).await;
+        assert_eq!(value["paused"], true);
+        let (_, value) = request_json(
+            state,
+            Method::POST,
+            "/api/v1/scheduler",
+            Some(json!({"paused": false})),
+        )
+        .await;
+        assert_eq!(value["paused"], false);
+    }
+
+    #[tokio::test]
+    async fn run_health_explains_dependencies_scopes_and_pause() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("health", "/repo"))
+            .unwrap();
+        let first = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "first".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 20,
+                    budget_usd: 0.1,
+                },
+                &["src/shared.rs".to_owned()],
+            )
+            .unwrap();
+        let dependent = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "dependent".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 0.1,
+                },
+                &["src/shared.rs".to_owned()],
+            )
+            .unwrap();
+        let overlapping = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "overlapping".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 5,
+                    budget_usd: 0.1,
+                },
+                &["src/shared.rs".to_owned()],
+            )
+            .unwrap();
+        state
+            .store
+            .set_task_dependencies(&dependent.id, std::slice::from_ref(&first.id))
+            .unwrap();
+        for task in [&first, &dependent, &overlapping] {
+            state.store.update_task_state(&task.id, "ready").unwrap();
+        }
+        state.scheduler_paused.store(true, Ordering::SeqCst);
+
+        let health = get_json(state, &format!("/api/v1/runs/{}/health?repo=/repo", run.id)).await;
+        assert_eq!(health["scheduler"]["paused"], true);
+        assert!(health["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.as_str().unwrap().contains("paused")));
+        let tasks = health["tasks"].as_array().unwrap();
+        let dependent_entry = tasks
+            .iter()
+            .find(|entry| entry["task"]["id"].as_str() == Some(dependent.id.as_str()))
+            .unwrap();
+        assert!(dependent_entry["reason"]
+            .as_str()
+            .unwrap()
+            .contains("dependenc"));
+        let overlap_entry = tasks
+            .iter()
+            .find(|entry| entry["task"]["id"].as_str() == Some(overlapping.id.as_str()))
+            .unwrap();
+        assert!(overlap_entry["reason"]
+            .as_str()
+            .unwrap()
+            .contains("overlapping scope"));
+    }
+
+    #[tokio::test]
+    async fn workspace_and_report_endpoints_expose_the_run_shape() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("workspace", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "workspace task".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 20,
+                    budget_usd: 0.2,
+                },
+                &["src/workspace.rs".to_owned()],
+            )
+            .unwrap();
+        let dependent = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "workspace dependent".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 0.2,
+                },
+                &["src/workspace.rs".to_owned()],
+            )
+            .unwrap();
+        state
+            .store
+            .set_task_dependencies(&dependent.id, std::slice::from_ref(&task.id))
+            .unwrap();
+        let changeset = state
+            .store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head",
+                "workspace change",
+                "hash",
+                &["src/workspace.rs".into()],
+            )
+            .unwrap();
+        state
+            .store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: changeset.head_sha,
+                reviewer: "kongchi-reviewer".into(),
+                verdict: "approve".into(),
+                confidence: 1.0,
+                notes: Some("workspace review".into()),
+                findings: vec![],
+            })
+            .unwrap();
+        state
+            .store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/repo",
+                path: &format!("plans/{}", run.id),
+                title: Some("Workspace plan"),
+                body: "workspace plan body",
+                tags: &[],
+                author_kind: "agent",
+                author_task_id: None,
+                author_role: Some("architect"),
+                expected_revision: None,
+                pinned: None,
+            })
+            .unwrap();
+
+        let workspace = get_json(
+            state.clone(),
+            &format!("/api/v1/runs/{}/workspace?repo=/repo", run.id),
+        )
+        .await;
+        assert_eq!(workspace["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(workspace["conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(workspace["health"]["run"]["id"], run.id);
+        assert_eq!(workspace["landing"]["target_branch"], "main");
+        assert_eq!(workspace["plan_note"]["body"], "workspace plan body");
+        assert!(!workspace["activity"].as_array().unwrap().is_empty());
+
+        let report = get_json(state, &format!("/api/v1/runs/{}/report?repo=/repo", run.id)).await;
+        assert!(report["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("workspace task"));
+        assert!(report["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("workspace review"));
+        assert_eq!(report["tasks"][0]["verification"]["passed"], 0);
+    }
+
+    #[tokio::test]
+    async fn duplicate_run_copies_tasks_dependencies_scopes_and_plan_note() {
+        let repo = test_git_repo("duplicate-run");
+        let state = test_state();
+        let created = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "duplicate me",
+                "repo": repo.to_string_lossy(),
+                "base_branch": "main",
+                "mode": "auto",
+                "risk": "low",
+                "budget_usd": 1.0
+            })),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::CREATED);
+        let source_id = created.1["id"].as_str().unwrap().to_string();
+        let first = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: source_id.clone(),
+                    title: "first".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 20,
+                    budget_usd: 0.1,
+                },
+                &["src/one.rs".to_owned()],
+            )
+            .unwrap();
+        let second = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: source_id.clone(),
+                    title: "second".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 0.1,
+                },
+                &["src/two.rs".to_owned()],
+            )
+            .unwrap();
+        state
+            .store
+            .set_task_dependencies(&second.id, std::slice::from_ref(&first.id))
+            .unwrap();
+        state
+            .store
+            .create_task(NewTask {
+                run_id: source_id.clone(),
+                title: "final integration".into(),
+                role: "integrator".into(),
+                risk: "low".into(),
+                priority: 5,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state
+            .store
+            .write_repo_note(RepoNoteWrite {
+                repo: &repo.to_string_lossy(),
+                path: &format!("plans/{source_id}"),
+                title: Some("Plan"),
+                body: "duplicate plan body",
+                tags: &[],
+                author_kind: "agent",
+                author_task_id: None,
+                author_role: Some("architect"),
+                expected_revision: None,
+                pinned: None,
+            })
+            .unwrap();
+        state
+            .store
+            .write_repo_note(RepoNoteWrite {
+                repo: &repo.to_string_lossy(),
+                path: &format!("tasks/{}/spec", first.id),
+                title: Some("Spec"),
+                body: "duplicate spec body",
+                tags: &[],
+                author_kind: "agent",
+                author_task_id: Some(&first.id),
+                author_role: Some("implementer"),
+                expected_revision: None,
+                pinned: None,
+            })
+            .unwrap();
+
+        let (status, duplicated) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{source_id}/duplicate"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(duplicated["copied_tasks"], 2);
+        assert_eq!(duplicated["run"]["mode"], "plan_approval");
+        let new_id = duplicated["run"]["id"].as_str().unwrap();
+        let tasks = state.store.list_tasks(new_id).unwrap();
+        assert_eq!(tasks.len(), 2);
+        let copied_second = tasks.iter().find(|task| task.title == "second").unwrap();
+        assert_eq!(
+            state.store.task_files(&copied_second.id).unwrap(),
+            vec!["src/two.rs"]
+        );
+        assert_eq!(
+            state
+                .store
+                .task_dependency_ids(&copied_second.id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(state
+            .store
+            .get_repo_note(&repo.to_string_lossy(), &format!("plans/{new_id}"))
+            .unwrap()
+            .is_some());
+        let copied_first = tasks.iter().find(|task| task.title == "first").unwrap();
+        let spec = state
+            .store
+            .get_repo_note(
+                &repo.to_string_lossy(),
+                &format!("tasks/{}/spec", copied_first.id),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(spec.body, "duplicate spec body");
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[tokio::test]
+    async fn bulk_task_action_queues_and_cancels_with_per_task_results() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("bulk", "/repo"))
+            .unwrap();
+        let first = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "first".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        let second = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "second".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 5,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        let merged = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "merged".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 1,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state.store.update_task_state(&merged.id, "merged").unwrap();
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/tasks/bulk", run.id),
+            Some(json!({
+                "action": "queue",
+                "task_ids": [first.id, second.id, merged.id]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["applied"], 2);
+        assert_eq!(
+            state.store.get_task(&first.id).unwrap().unwrap().state,
+            "ready"
+        );
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/tasks/bulk", run.id),
+            Some(json!({"action": "cancel", "task_ids": [first.id]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["applied"], 1);
+        assert_eq!(
+            state.store.get_task(&first.id).unwrap().unwrap().state,
+            "cancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_message_endpoint_sends_a_note_and_requeues_retryable_tasks() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("message", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "message task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "changes_requested")
+            .unwrap();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/tasks/{}/messages?repo=/repo", task.id),
+            Some(json!({"body": "please use the smaller fix", "retry": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["queued"], true);
+        assert_eq!(value["task"]["state"], "ready");
+        assert_eq!(
+            state
+                .store
+                .list_agent_messages(&task.id, false, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let (status, _) = request_json(
+            state,
+            Method::POST,
+            &format!("/api/v1/tasks/{}/messages?repo=/repo", task.id),
+            Some(json!({"body": "not retryable", "retry": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn transcript_endpoint_returns_the_captured_stream() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("transcript", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "transcript task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        let session = state
+            .store
+            .create_agent_session(
+                &task.id,
+                "kongchi-implementer",
+                "ses_transcript_route",
+                None,
+            )
+            .unwrap();
+        state
+            .store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id,
+                run_id: Some(run.id),
+                messages: json!({"data": [{"type": "assistant", "content": "captured"}]}),
+                bytes: 42,
+            })
+            .unwrap();
+        let value = get_json(
+            state.clone(),
+            "/api/v1/agent-sessions/ses_transcript_route/transcript?repo=/repo",
+        )
+        .await;
+        assert_eq!(
+            value["transcript"]["messages"]["data"][0]["content"],
+            "captured"
+        );
+        assert_eq!(value["transcript"]["role"], "kongchi-implementer");
+        let (status, _) = request_json(
+            state,
+            Method::GET,
+            "/api/v1/agent-sessions/ses_transcript_route/transcript?repo=/other",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn search_file_history_and_preflight_endpoints_are_usable() {
+        let repo = test_git_repo("search-route");
+        std::fs::create_dir_all(repo.join(".kongchi")).unwrap();
+        std::fs::write(
+            repo.join(".kongchi/repo.toml"),
+            "base_branch = \"main\"\nchecks = [\"true\"]\n",
+        )
+        .unwrap();
+        let repo_path = repo.to_string_lossy().into_owned();
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("search marker", &repo_path))
+            .unwrap();
+        let task = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "search marker task".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 0.1,
+                },
+                &["src/search.rs".to_owned()],
+            )
+            .unwrap();
+        state
+            .store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head",
+                "search marker change",
+                "hash",
+                &["src/search.rs".into()],
+            )
+            .unwrap();
+        state
+            .store
+            .write_repo_note(RepoNoteWrite {
+                repo: &repo_path,
+                path: "build/search-marker",
+                title: Some("search marker note"),
+                body: "search marker body",
+                tags: &[],
+                author_kind: "human",
+                author_task_id: None,
+                author_role: Some("human"),
+                expected_revision: None,
+                pinned: None,
+            })
+            .unwrap();
+
+        let repo_query =
+            url::form_urlencoded::byte_serialize(repo_path.as_bytes()).collect::<String>();
+        let search = get_json(
+            state.clone(),
+            &format!("/api/v1/ui/search?q=search&repo={repo_query}"),
+        )
+        .await;
+        assert!(search["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"].as_str() == Some(task.id.as_str())));
+        assert!(!search["files"].as_array().unwrap().is_empty());
+        assert!(!search["notes"].as_array().unwrap().is_empty());
+
+        let files = get_json(
+            state.clone(),
+            &format!("/api/v1/ui/files?repo={repo_query}&path=src%2Fsearch.rs"),
+        )
+        .await;
+        assert_eq!(files["hits"].as_array().unwrap().len(), 1);
+
+        let preflight = get_json(
+            state,
+            &format!("/api/v1/ui/repos/preflight?repo={repo_query}"),
+        )
+        .await;
+        assert!(preflight["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["name"] == "base branch" && check["status"] == "ok"));
+        assert!(preflight["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["name"] == "checks" && check["status"] == "ok"));
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[tokio::test]
+    async fn verify_endpoint_rejects_tasks_without_a_verifiable_changeset() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("verify", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "verify task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        let (status, _) = request_json(
+            state,
+            Method::POST,
+            &format!("/api/v1/tasks/{}/verify?repo=/repo", task.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
     }
 
     #[tokio::test]
@@ -7544,6 +9154,7 @@ mod tests {
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
         };
         let conflict =
             create_conflict_resolution(&state, &run, &task, &run_head, &task_head, "task-branch")
@@ -7625,6 +9236,7 @@ mod tests {
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
         };
 
         store.update_task_state(&resolution.id, "blocked").unwrap();
@@ -7839,6 +9451,7 @@ mod tests {
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
         };
         let run = state
             .store
@@ -9796,6 +11409,7 @@ mod tests {
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
         };
         let run = state
             .store
@@ -9904,6 +11518,7 @@ mod tests {
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
         };
         let known = state
             .store
@@ -11201,6 +12816,7 @@ mod tests {
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(
                 KongchiConfig::default().scheduler.max_concurrent,
             )),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
         }
     }
 

@@ -163,6 +163,116 @@ pub struct NewAgentContext {
     pub estimated_tokens: u64,
 }
 
+/// The raw OpenCode message stream captured for one agent session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTranscript {
+    pub id: String,
+    pub agent_session_id: String,
+    pub task_id: String,
+    pub run_id: Option<String>,
+    pub role: String,
+    pub messages: serde_json::Value,
+    pub bytes: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAgentTranscript {
+    pub agent_session_id: String,
+    pub run_id: Option<String>,
+    pub messages: serde_json::Value,
+    pub bytes: u64,
+}
+
+/// One recorded event in a run's activity timeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunActivity {
+    pub kind: String,
+    pub at: String,
+    pub task_id: Option<String>,
+    pub task_title: Option<String>,
+    pub summary: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SearchResults {
+    pub runs: Vec<SearchRun>,
+    pub tasks: Vec<SearchTask>,
+    pub notes: Vec<SearchNote>,
+    pub reviews: Vec<SearchReview>,
+    pub messages: Vec<SearchMessage>,
+    pub files: Vec<FileHit>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchRun {
+    pub id: String,
+    pub goal: String,
+    pub repo: String,
+    pub state: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchTask {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub role: String,
+    pub run_id: String,
+    pub run_goal: String,
+    pub repo: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchNote {
+    pub repo: String,
+    pub path: String,
+    pub title: Option<String>,
+    pub body: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchReview {
+    pub task_id: String,
+    pub task_title: String,
+    pub run_id: String,
+    pub repo: String,
+    pub verdict: String,
+    pub notes: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchMessage {
+    pub id: String,
+    pub run_id: String,
+    pub from_task_id: String,
+    pub to_task_id: String,
+    pub from_operator: bool,
+    pub kind: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// One task change set that touched a path, used by file search/history.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileHit {
+    pub path: String,
+    pub task_id: String,
+    pub task_title: String,
+    pub task_state: String,
+    pub run_id: String,
+    pub run_goal: String,
+    pub repo: String,
+    pub changeset_id: String,
+    pub head_sha: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAgentMessage {
     pub run_id: String,
