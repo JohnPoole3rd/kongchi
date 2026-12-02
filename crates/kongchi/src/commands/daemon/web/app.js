@@ -42,6 +42,11 @@ const state = {
   gitDiffLoading: false,
   gitDiffKey: "",
   gitDiffSeq: 0,
+  plannerRunId: "",
+  plannerData: null,
+  plannerError: "",
+  plannerSelection: null,
+  plannerBusy: false,
   usageSince: "",
   usageSinceAt: "",
   usageReady: false,
@@ -264,6 +269,7 @@ async function refresh({ silent = false } = {}) {
       state.archiveError = null;
       state.archiveLoading = false;
       state.archiveSeq += 1;
+      resetPlanner();
       setRepoInUrl(state.repo);
       renderRepoTabs();
       if (state.repo) return refresh({ silent: true });
@@ -413,6 +419,7 @@ function selectRepo(path) {
   state.gitDiffKey = "";
   state.gitDiffSeq += 1;
   state.gitView = "branches";
+  resetPlanner();
   setRepoInUrl(path);
   renderRepoTabs();
   refresh();
@@ -483,6 +490,9 @@ function renderOverview() {
         h("span", { class: "num", text: summary.tasks ?? 0 }),
         h("span", { class: "num", text: fmtUSD(item.spent_usd) }),
         h("div", { class: "actions" },
+          item.state === "plan_review"
+            ? button("Open planner", () => openPlanner(item.id), "btn small", state.actionBusy)
+            : null,
           item.state === "plan_review" ? button("Approve plan", () => runAction(item.id, "approve-plan"), "btn small", state.actionBusy) : null,
           item.state === "done"
             ? h("span", { class: "dim", text: "landed" })
@@ -600,6 +610,7 @@ function renderRunCard(item) {
     );
   } else if (run.state === "plan_review") {
     actions = h("div", { class: "actions" },
+      button("Open planner", () => openPlanner(run.id), "btn small"),
       button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small"),
     );
   } else {
@@ -878,6 +889,10 @@ async function openTaskDetails(taskId) {
 }
 
 async function renderRuns(seq) {
+  if (state.plannerRunId) {
+    await renderPlanner(seq);
+    return;
+  }
   const data = await api(`/api/v1/ui/runs${repoQuery()}`);
   if (seq !== state.refreshSeq || state.tab !== "runs") return;
   const items = data.runs || [];
@@ -937,6 +952,414 @@ async function cleanupOrphans() {
     state.actionBusy = false;
   }
   await refresh({ silent: true });
+}
+
+/* ---------------------------------------------------------------- planner */
+
+function openPlanner(runId) {
+  state.plannerRunId = runId;
+  state.plannerData = null;
+  state.plannerError = "";
+  state.plannerSelection = null;
+  if (state.tab === "runs") refresh();
+  else location.hash = "runs";
+}
+
+function resetPlanner() {
+  state.plannerRunId = "";
+  state.plannerData = null;
+  state.plannerError = "";
+  state.plannerSelection = null;
+  state.plannerBusy = false;
+}
+
+function closePlanner() {
+  resetPlanner();
+  refresh();
+}
+
+function plannerDepths(tasks) {
+  const byId = new Map(tasks.map((item) => [item.task.id, item]));
+  const memo = new Map();
+  const visit = (id, stack = new Set()) => {
+    if (memo.has(id)) return memo.get(id);
+    if (stack.has(id)) return 0;
+    const item = byId.get(id);
+    if (!item) return 0;
+    stack.add(id);
+    let depth = 0;
+    for (const dependency of item.depends_on || []) {
+      if (!byId.has(dependency)) continue;
+      depth = Math.max(depth, visit(dependency, stack) + 1);
+    }
+    stack.delete(id);
+    memo.set(id, depth);
+    return depth;
+  };
+  for (const item of tasks) visit(item.task.id);
+  return memo;
+}
+
+function plannerGraph(planner) {
+  const items = planner.tasks || [];
+  if (!items.length) {
+    return h("div", { class: "empty" },
+      h("p", { text: "No tasks yet." }),
+      h("p", { class: "dim", text: "Add the first task, then connect dependencies and scopes." }),
+    );
+  }
+  const depths = plannerDepths(items);
+  const columns = new Map();
+  const ordered = [...items].sort((left, right) =>
+    right.task.priority - left.task.priority || left.task.created_at.localeCompare(right.task.created_at));
+  for (const item of ordered) {
+    const depth = depths.get(item.task.id) || 0;
+    if (!columns.has(depth)) columns.set(depth, []);
+    columns.get(depth).push(item);
+  }
+  const nodeWidth = 232;
+  const nodeHeight = 94;
+  const gapX = 74;
+  const gapY = 16;
+  const positions = new Map();
+  for (const [depth, itemsAtDepth] of columns) {
+    itemsAtDepth.forEach((item, index) => {
+      positions.set(item.task.id, {
+        x: 20 + depth * (nodeWidth + gapX),
+        y: 20 + index * (nodeHeight + gapY),
+      });
+    });
+  }
+  const width = 20 + (Math.max(0, ...columns.keys()) + 1) * (nodeWidth + gapX);
+  const height = 20 + Math.max(1, ...[...columns.values()].map((itemsAtDepth) => itemsAtDepth.length)) * (nodeHeight + gapY);
+  const conflictIds = new Set();
+  for (const conflict of planner.conflicts || []) {
+    conflictIds.add(conflict.left_task_id);
+    conflictIds.add(conflict.right_task_id);
+  }
+  const svg = svgEl("svg", {
+    class: "planner-edges",
+    width,
+    height,
+    viewBox: `0 0 ${width} ${height}`,
+    "aria-hidden": "true",
+  });
+  for (const item of items) {
+    const to = positions.get(item.task.id);
+    if (!to) continue;
+    for (const dependency of item.depends_on || []) {
+      const from = positions.get(dependency);
+      if (!from) continue;
+      const x1 = from.x + nodeWidth;
+      const y1 = from.y + nodeHeight / 2;
+      const x2 = to.x;
+      const y2 = to.y + nodeHeight / 2;
+      const mid = (x1 + x2) / 2;
+      svg.append(svgEl("path", {
+        d: `M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}`,
+        fill: "none",
+        stroke: "var(--orange-dim)",
+        "stroke-width": 1.5,
+      }));
+    }
+  }
+  const nodes = items.map((item) => {
+    const position = positions.get(item.task.id);
+    const selected = state.plannerSelection === item.task.id;
+    const conflict = conflictIds.has(item.task.id);
+    return h("button", {
+      class: `planner-node${selected ? " selected" : ""}${conflict ? " conflict" : ""}`,
+      type: "button",
+      title: item.task.title,
+      style: `left:${position.x}px;top:${position.y}px;width:${nodeWidth}px;height:${nodeHeight}px`,
+      onclick: () => {
+        state.plannerSelection = item.task.id;
+        renderPlannerView();
+      },
+    },
+      h("span", { class: "planner-node-title", text: short(item.task.title, 58) }),
+      h("span", { class: "planner-node-meta" },
+        chip(item.task.state),
+        h("span", { text: item.task.role }),
+        h("span", { text: fmtUSD(item.task.budget_usd) }),
+      ),
+      h("span", { class: "planner-node-scope", text: (item.files || []).join(", ") || "no file scope" }),
+      (item.depends_on || []).length
+        ? h("span", { class: "planner-node-deps", text: `${item.depends_on.length} dependenc${item.depends_on.length === 1 ? "y" : "ies"}` })
+        : null,
+    );
+  });
+  return h("div", { class: "planner-graph-scroll" },
+    h("div", { class: "planner-graph", style: `width:${width}px;height:${height}px` }, svg, ...nodes),
+  );
+}
+
+function plannerEditor(planner) {
+  const items = planner.tasks || [];
+  const isNew = state.plannerSelection === "__new__";
+  const item = items.find((entry) => entry.task.id === state.plannerSelection);
+  if (!isNew && !item) {
+    return h("aside", { class: "planner-editor" },
+      h("h3", { text: "Task editor" }),
+      h("div", { class: "empty" },
+        h("p", { text: "Select a task in the graph." }),
+        button("Add task", () => { state.plannerSelection = "__new__"; renderPlannerView(); }, "btn orange"),
+      ),
+    );
+  }
+  const task = isNew ? {} : item.task;
+  const files = isNew ? [] : item.files || [];
+  const dependsOn = isNew ? [] : item.depends_on || [];
+  const roleOptions = ["implementer", "architect", "reviewer", "redteam", "integrator"]
+    .map((role) => [role, role]);
+  if (task.role && !roleOptions.some(([role]) => role === task.role)) roleOptions.unshift([task.role, task.role]);
+  const dependencyFields = items
+    .filter((entry) => entry.task.id !== task.id)
+    .map((entry) => h("label", { class: "check" },
+      h("input", {
+        type: "checkbox",
+        id: `planner-dep-${entry.task.id}`,
+        checked: dependsOn.includes(entry.task.id),
+      }),
+      h("span", { text: short(entry.task.title, 58) }),
+    ));
+  const save = async () => {
+    if (state.plannerBusy) return;
+    const dependencyIds = items
+      .filter((entry) => $(`planner-dep-${entry.task.id}`)?.checked)
+      .map((entry) => entry.task.id);
+    const priorityText = val("planner-priority").trim();
+    const budgetText = val("planner-budget").trim();
+    const priority = priorityText === "" ? 50 : Number(priorityText);
+    const budget = budgetText === "" ? 0 : Number(budgetText);
+    const payload = {
+      title: val("planner-title").trim(),
+      priority: Number.isFinite(priority) ? priority : 50,
+      budget_usd: Number.isFinite(budget) ? budget : 0,
+      files: lines("planner-files"),
+      depends_on: dependencyIds,
+    };
+    if (isNew) {
+      payload.role = val("planner-role");
+      payload.risk = val("planner-risk");
+    }
+    state.plannerBusy = true;
+    renderPlannerView();
+    try {
+      const saved = isNew
+        ? await api(`/api/v1/runs/${encodeURIComponent(planner.run.id)}/tasks`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+        : await api(`/api/v1/tasks/${encodeURIComponent(task.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        });
+      state.plannerSelection = saved.id;
+      state.plannerData = null;
+      await loadPlanner();
+      toast(isNew ? "Task added to plan" : "Task saved");
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      state.plannerBusy = false;
+      renderPlannerView();
+    }
+  };
+  const cancelTask = async () => {
+    if (!task.id || state.plannerBusy) return;
+    if (!confirm(`Cancel ${task.title}?`)) return;
+    state.plannerBusy = true;
+    try {
+      await api(`/api/v1/tasks/${encodeURIComponent(task.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ state: "cancelled" }),
+      });
+      state.plannerSelection = null;
+      state.plannerData = null;
+      await loadPlanner();
+      toast("Task cancelled");
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      state.plannerBusy = false;
+      renderPlannerView();
+    }
+  };
+  return h("aside", { class: "planner-editor" },
+    h("div", { class: "planner-editor-head" },
+      h("h3", { text: isNew ? "New task" : short(task.title, 42) }),
+      button(isNew ? "Cancel new" : "Add task", () => {
+        state.plannerSelection = isNew ? null : "__new__";
+        renderPlannerView();
+      }, "btn small ghost", state.plannerBusy),
+    ),
+    h("div", { class: "form-grid one" },
+      fieldText("planner-title", "Title", task.title || "", "text", undefined, 200),
+      isNew
+        ? fieldSelect("planner-role", "Role", task.role || "implementer", roleOptions)
+        : h("div", { class: "planner-readonly" },
+          h("span", { class: "label", text: "Role" }),
+          h("span", { text: task.role }),
+          h("span", { class: "label", text: "Risk" }),
+          h("span", { text: task.risk }),
+          h("span", { class: "dim", text: "Role and risk are fixed after creation." }),
+        ),
+      isNew
+        ? fieldSelect("planner-risk", "Risk", task.risk || "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]])
+        : null,
+      fieldText("planner-priority", "Priority (higher first)", task.priority ?? 50, "number"),
+      fieldText("planner-budget", "Budget (USD)", task.budget_usd ?? 0.25, "number", "any"),
+      fieldText("planner-files", "Owned files / scope (one per line)", toLines(files), "textarea"),
+      h("div", { class: "field" },
+        h("label", { text: "Depends on" }),
+        h("div", { class: "planner-deps" },
+          dependencyFields.length ? dependencyFields : h("span", { class: "dim", text: "No other tasks." }),
+        ),
+      ),
+    ),
+    h("div", { class: "planner-editor-actions" },
+      button(isNew ? "Add task" : "Save task", save, "btn orange",
+        state.plannerBusy || (!isNew && ["merged", "cancelled"].includes(task.state))),
+      task.id && !["merged", "cancelled"].includes(task.state)
+        ? button("Cancel task", cancelTask, "btn small danger", state.plannerBusy)
+        : null,
+    ),
+  );
+}
+
+function plannerValidation(planner) {
+  const validation = planner.validation || {};
+  const errors = Array.isArray(validation.errors) ? validation.errors : [];
+  const warnings = Array.isArray(validation.warnings) ? validation.warnings : [];
+  return h("div", { class: "planner-validation" },
+    errors.length
+      ? h("div", { class: "task-status bad" },
+        h("strong", { text: "Plan has blocking issues" }),
+        ...errors.map((error) => h("span", { text: error })),
+      )
+      : null,
+    warnings.length
+      ? h("div", { class: "task-status warn" },
+        h("strong", { text: "Plan warnings" }),
+        ...warnings.map((warning) => h("span", { text: warning })),
+      )
+      : null,
+    !errors.length && !warnings.length
+      ? h("div", { class: "task-status good" }, h("strong", { text: "Plan is ready" }))
+      : null,
+    (planner.checks || []).length
+      ? h("div", { class: "planner-checks" },
+        h("span", { class: "label", text: "Repository checks" }),
+        ...(planner.checks || []).map((check) => h("code", { text: check })),
+      )
+      : h("div", { class: "dim", text: "No repository checks configured." }),
+  );
+}
+
+function plannerPlanNote(planner) {
+  if (!planner.plan_note?.body) {
+    return h("div", { class: "dim", text: "No architect plan note is present for this run." });
+  }
+  return h("details", { class: "planner-note" },
+    h("summary", { text: `Architect plan · revision ${planner.plan_note.revision}` }),
+    h("pre", { class: "context-pre", text: planner.plan_note.body }),
+  );
+}
+
+function renderPlannerView() {
+  if (state.tab !== "runs" || !state.plannerRunId) return;
+  if (state.plannerError) {
+    view.replaceChildren(
+      h("div", { class: "view-toolbar" },
+        button("← Runs", closePlanner, "btn small ghost"),
+      ),
+      errorView("Planner", state.plannerError, () => {
+        state.plannerData = null;
+        refresh();
+      }),
+    );
+    return;
+  }
+  if (!state.plannerData) {
+    view.replaceChildren(loadingView("Planner"));
+    return;
+  }
+  const planner = state.plannerData;
+  const validation = planner.validation || {};
+  const run = planner.run || {};
+  view.replaceChildren(
+    h("div", { class: "view-toolbar" },
+      button("← Runs", closePlanner, "btn small ghost"),
+      h("span", { class: "dim", text: run.goal || "Plan" }),
+      button("Refresh", () => {
+        state.plannerData = null;
+        refresh();
+      }, "btn small ghost", state.plannerBusy),
+      button("Approve plan", async () => {
+        if (!validation.can_approve || state.plannerBusy) {
+          toast(validation.errors?.[0] || "Plan is not ready", true);
+          return;
+        }
+        if (!confirm("Approve this plan and release its draft tasks?")) return;
+        state.plannerBusy = true;
+        try {
+          await api(`/api/v1/runs/${encodeURIComponent(run.id)}/plan/approve`, { method: "POST" });
+          toast("Plan approved");
+          state.plannerRunId = "";
+          state.plannerData = null;
+          state.plannerSelection = null;
+          await refresh();
+        } catch (error) {
+          toast(error.message, true);
+        } finally {
+          state.plannerBusy = false;
+        }
+      }, "btn orange", !validation.can_approve || state.plannerBusy),
+    ),
+    h("div", { class: "planner-layout" },
+      h("div", { class: "planner-board" },
+        h("div", { class: "planner-board-head" },
+          h("div", {},
+            h("strong", { text: run.goal || "Task graph" }),
+            h("div", { class: "dim", text: `${run.id} · ${run.state} · ${(planner.tasks || []).length} task(s)` }),
+          ),
+          button("Add task", () => {
+            state.plannerSelection = "__new__";
+            renderPlannerView();
+          }, "btn small", state.plannerBusy),
+        ),
+        plannerGraph(planner),
+        plannerValidation(planner),
+        plannerPlanNote(planner),
+      ),
+      plannerEditor(planner),
+    ),
+  );
+}
+
+async function loadPlanner(seq) {
+  if (!state.plannerRunId) return;
+  try {
+    const data = await api(`/api/v1/runs/${encodeURIComponent(state.plannerRunId)}/plan${repoQuery()}`);
+    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "runs")) return;
+    state.plannerData = data;
+    const ids = (data.tasks || []).map((item) => item.task.id);
+    if (state.plannerSelection !== "__new__" && !ids.includes(state.plannerSelection)) {
+      state.plannerSelection = ids[0] || null;
+    }
+    state.plannerError = "";
+    renderPlannerView();
+  } catch (error) {
+    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "runs")) return;
+    state.plannerError = error.message;
+    renderPlannerView();
+  }
+}
+
+async function renderPlanner(seq) {
+  if (state.plannerData && document.querySelector(".planner-layout")) return;
+  await loadPlanner(seq);
 }
 
 /* --------------------------------------------------------------------- git */

@@ -535,6 +535,15 @@ pub struct TaskDependency {
     pub created_at: String,
 }
 
+/// Two planned tasks that claim overlapping file scopes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopeConflict {
+    pub left_task_id: String,
+    pub right_task_id: String,
+    pub left_file: String,
+    pub right_file: String,
+}
+
 /// Reviewer spend tracked separately from implementer task and run budgets.
 ///
 /// `budget_usd == 0` means uncapped, matching the run-budget convention. The

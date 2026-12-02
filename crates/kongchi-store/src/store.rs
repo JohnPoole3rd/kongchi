@@ -13,9 +13,9 @@ use crate::model::{
     Evidence, Finding, MergeConflict, NewAgentContext, NewAgentMessage, NewEvidence,
     NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent, OperatorMessage, RepoEntry,
     RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review,
-    ReviewChurn, ReviewerSpend, Run, Task, TaskDependency, TaskDispatchState, TaskEdit,
-    TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals,
-    Worktree, REVIEW_ERROR_VERDICT,
+    ReviewChurn, ReviewerSpend, Run, ScopeConflict, Task, TaskDependency, TaskDispatchState,
+    TaskEdit, TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport, UsageRunSummary,
+    UsageTotals, Worktree, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -1305,6 +1305,38 @@ impl Store {
         Ok(files_json
             .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
             .unwrap_or_default())
+    }
+
+    /// Overlapping file scopes among the run's planned tasks. The scheduler
+    /// serializes these tasks; the planner surfaces them before approval.
+    pub fn plan_scope_conflicts(&self, run_id: &str) -> Result<Vec<ScopeConflict>> {
+        let tasks: Vec<Task> = self
+            .list_tasks(run_id)?
+            .into_iter()
+            .filter(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
+            .collect();
+        let mut files = Vec::with_capacity(tasks.len());
+        for task in &tasks {
+            files.push(self.task_files(&task.id)?);
+        }
+        let mut conflicts = Vec::new();
+        for left in 0..tasks.len() {
+            for right in (left + 1)..tasks.len() {
+                for left_file in &files[left] {
+                    for right_file in &files[right] {
+                        if task_files_overlap(left_file, right_file) {
+                            conflicts.push(ScopeConflict {
+                                left_task_id: tasks[left].id.clone(),
+                                right_task_id: tasks[right].id.clone(),
+                                left_file: left_file.clone(),
+                                right_file: right_file.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(conflicts)
     }
 
     /// Add an explicit dependency edge. Both tasks must exist in the same run,
@@ -6041,6 +6073,32 @@ mod tests {
             .mark_review_awaiting_human(&task.id)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn plan_scope_conflicts_reports_overlaps_and_ignores_cancelled_tasks() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("plan conflicts", "/repo"))
+            .unwrap();
+        let broad = create_scoped_task(&store, &run.id, "broad", &["src/**"]);
+        let narrow = create_scoped_task(&store, &run.id, "narrow", &["src/main.rs"]);
+        let docs = create_scoped_task(&store, &run.id, "docs", &["docs/**"]);
+        let cancelled = create_scoped_task(&store, &run.id, "cancelled", &["src/main.rs"]);
+        store.update_task_state(&cancelled.id, "cancelled").unwrap();
+
+        let conflicts = store.plan_scope_conflicts(&run.id).unwrap();
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        let conflict = &conflicts[0];
+        assert_eq!(conflict.left_task_id, broad.id);
+        assert_eq!(conflict.right_task_id, narrow.id);
+        assert_eq!(conflict.left_file, "src/**");
+        assert_eq!(conflict.right_file, "src/main.rs");
+
+        // Cancelling one side removes the warning but keeps the other task.
+        store.update_task_state(&narrow.id, "cancelled").unwrap();
+        assert!(store.plan_scope_conflicts(&run.id).unwrap().is_empty());
+        assert_eq!(store.task_files(&docs.id).unwrap(), vec!["docs/**"]);
     }
 
     #[test]

@@ -93,6 +93,38 @@ async function seedRepo(repo, label) {
     body: `${label} NOTE-MARKER\n${"note body ".repeat(600)}`,
     tags: ["ui-soak"],
   });
+
+  const plan = await api("POST", "/api/v1/runs", {
+    goal: `${label}-PLAN-ONLY-MARKER`,
+    repo,
+    base_branch: "main",
+    mode: "plan_approval",
+    risk: "low",
+    budget_usd: 0.5,
+  });
+  const planBase = await api("POST", `/api/v1/runs/${plan.id}/tasks`, {
+    title: `${label}-PLAN-BASE`,
+    role: "implementer",
+    risk: "low",
+    priority: 20,
+    budget_usd: 0.1,
+    files: [`src/${label.toLowerCase()}-plan.txt`],
+  });
+  await api("POST", `/api/v1/runs/${plan.id}/tasks`, {
+    title: `${label}-PLAN-DEPENDENT`,
+    role: "implementer",
+    risk: "low",
+    priority: 10,
+    budget_usd: 0.1,
+    files: [`src/${label.toLowerCase()}-plan.txt`],
+    depends_on: [planBase.id],
+  });
+  await api("PUT", "/api/v1/ui/repos/notes", {
+    repo,
+    path: `plans/${plan.id}`,
+    title: `${label} plan`,
+    body: `${label} PLAN-NOTE-MARKER`,
+  });
 }
 
 async function main() {
@@ -183,6 +215,43 @@ async function main() {
       "Git commit diff did not list changed files");
     await page.getByRole("button", { name: "Changes", exact: true }).click();
     await page.waitForSelector(".git-rail-body", { timeout: 15000 });
+
+    // Planner: a plan_review run opens as an editable graph and approves.
+    await page.locator('#main-tabs [data-tab="runs"]').click();
+    const planCard = page.locator(".section", { hasText: "REPO-A-PLAN-ONLY-MARKER" });
+    await planCard.waitFor({ timeout: 15000 });
+    await planCard.getByRole("button", { name: "Open planner" }).click();
+    await page.waitForSelector(".planner-layout", { timeout: 15000 });
+    check((await page.locator(".planner-node").count()) === 2,
+      "planner did not render both planned tasks");
+    check((await page.locator(".planner-edges path").count()) === 1,
+      "planner did not render the dependency edge");
+    check((await page.locator(".planner-node.conflict").count()) === 2,
+      "planner did not flag the overlapping scopes");
+    check((await page.locator(".planner-validation").innerText()).includes("overlapping file scope"),
+      "planner did not show the scope-conflict warning");
+    await page.locator(".planner-node", { hasText: "REPO-A-PLAN-DEPENDENT" }).click();
+    check(await page.locator(".planner-deps input").isChecked(),
+      "planner dependency checkbox was not checked for the dependent task");
+    await page.locator(".planner-note summary").click();
+    check((await page.locator(".planner-note").innerText()).includes("REPO-A PLAN-NOTE-MARKER"),
+      "planner did not show the architect plan note");
+
+    const runsBefore = await api("GET", `/api/v1/ui/runs?repo=${encodeURIComponent(repoA)}`);
+    const planRun = (runsBefore.runs || [])
+      .map((entry) => entry.run || entry)
+      .find((run) => run.goal === "REPO-A-PLAN-ONLY-MARKER");
+    check(planRun?.state === "plan_review", "seeded plan run was not awaiting approval");
+    if (planRun) {
+      page.once("dialog", (dialog) => dialog.accept());
+      await page.getByRole("button", { name: "Approve plan", exact: true }).click();
+      await page.waitForSelector(".planner-layout", { state: "detached", timeout: 15000 });
+      const planAfter = await api("GET", `/api/v1/runs/${planRun.id}`);
+      check(planAfter.state === "running", "approving the plan did not start the run");
+      const planTasks = await api("GET", `/api/v1/runs/${planRun.id}/tasks`);
+      check(planTasks.every((task) => task.state === "ready"),
+        "approving the plan did not release every draft task");
+    }
 
     // Rapid tab churn: Usage must not leave another tab's DOM in place.
     for (const tab of ["git", "notes", "agents", "diagnostics", "usage", "overview", "usage"]) {

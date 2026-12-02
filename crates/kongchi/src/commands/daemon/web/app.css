@@ -1221,3 +1221,171 @@ body.operator-mode .chat-log {
   color: var(--text);
 }
 .view-toolbar select:focus { outline: none; border-color: var(--orange); }
+
+/* planner */
+.planner-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  gap: 14px;
+  align-items: start;
+}
+.planner-board {
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 12px;
+}
+.planner-board-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.planner-board-head strong { font-size: 13px; }
+.planner-board-head .dim { font-size: 10px; margin-top: 3px; }
+.planner-graph-scroll {
+  max-height: 58vh;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: #0b0c0d;
+}
+.planner-graph { position: relative; }
+.planner-edges { position: absolute; inset: 0; pointer-events: none; }
+.planner-node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+}
+.planner-node:hover { border-color: var(--orange-dim); }
+.planner-node:focus-visible { outline: 2px solid var(--orange); outline-offset: 1px; }
+.planner-node.selected {
+  border-color: var(--orange);
+  box-shadow: inset 3px 0 0 var(--orange);
+}
+.planner-node.conflict { border-color: var(--yellow); }
+.planner-node-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.planner-node-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 10px;
+}
+.planner-node-scope {
+  width: 100%;
+  padding-right: 62px;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: 10px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.planner-node-deps {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  color: var(--orange-soft);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.planner-editor {
+  position: sticky;
+  top: 80px;
+  max-height: calc(100vh - 98px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 12px;
+}
+.planner-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.planner-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.planner-deps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: #0b0c0d;
+  padding: 6px 8px;
+}
+.planner-deps .check { font-size: 11px; }
+.planner-validation { margin-top: 10px; }
+.planner-validation .task-status:last-child { margin-bottom: 0; }
+.planner-checks {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.planner-checks .label {
+  color: var(--dim);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+.planner-checks code {
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--orange-soft);
+  padding: 2px 5px;
+  font-size: 10px;
+}
+.planner-note { margin-top: 10px; }
+.planner-note summary { cursor: pointer; color: var(--orange-soft); font-size: 11px; }
+.planner-readonly {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  border: 1px solid var(--line);
+  background: #0b0c0d;
+  padding: 7px 9px;
+  font-size: 11px;
+}
+.planner-readonly .label {
+  color: var(--dim);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.planner-readonly .dim { flex-basis: 100%; font-size: 10px; }
+
+@media (max-width: 1100px) {
+  .planner-layout { grid-template-columns: 1fr; }
+  .planner-editor { position: static; max-height: none; }
+  .planner-graph-scroll { max-height: 50vh; }
+}

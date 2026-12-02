@@ -23,9 +23,16 @@ layer.
   CLI (goal, base branch, mode, risk, budget). Each open run has **Add task**
   (title, files/scope, role, risk, priority, budget, optional immediate queue),
   and task cards expose **Details** with the change set, evidence, reviews,
-  agent messages, and the task's owned files. Overlapping file scopes in the
-  same run are serialized: the later task waits until the owner merges or is
-  cancelled, and the Runs view shows `waiting on …`. When no checks are
+  agent messages, and the task's owned files. Plan-approval runs expose
+  **Open planner**, an editable task graph. It lays out tasks by dependency
+  depth, draws every edge, flags overlapping file scopes, shows the repository
+  checks, and expands the architect's `plans/<run-id>` note. Selecting a task
+  edits its title, priority, budget, and owned files and checks its
+  dependencies; **Approve plan** stays disabled while the plan has blocking
+  issues, such as no tasks, and otherwise releases every draft task to the
+  scheduler. Overlapping file
+  scopes in the same run are serialized: the later task waits until the owner
+  merges or is cancelled, and the Runs view shows `waiting on …`. When no checks are
   configured or detected, the card
   shows **unverified**: review can continue, but automatic merge is blocked
   until a human merges it or adds checks. A run whose tasks are all merged or cancelled has a **Land**

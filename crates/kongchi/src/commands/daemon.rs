@@ -286,6 +286,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             "/api/v1/runs/{id}/reviewer-budget",
             get(get_reviewer_budget).post(set_reviewer_budget),
         )
+        .route("/api/v1/runs/{id}/plan", get(get_run_plan))
         .route("/api/v1/runs/{id}/plan/approve", post(approve_plan))
         .route("/api/v1/runs/{id}/land", post(land_run))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
@@ -957,6 +958,82 @@ async fn land_run(
         bundle: bundle_path.display().to_string(),
         cleanup,
     }))
+}
+
+async fn get_run_plan(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    let tasks = state.store.list_tasks(&run.id)?;
+    let mut task_values = Vec::with_capacity(tasks.len());
+    for task in &tasks {
+        task_values.push(json!({
+            "task": task,
+            "files": state.store.task_files(&task.id)?,
+            "depends_on": state.store.task_dependency_ids(&task.id)?,
+        }));
+    }
+    let conflicts = state.store.plan_scope_conflicts(&run.id)?;
+    let repo_config_path = kongchi_core::Paths::repo_config(std::path::Path::new(&run.repo));
+    let (repo_config, _) = kongchi_core::RepoConfig::load_or_default(&repo_config_path)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let plan_note = state
+        .store
+        .get_repo_note(&run.repo, &format!("plans/{}", run.id))?
+        .map(|note| {
+            json!({
+                "path": note.path,
+                "revision": note.revision,
+                "body": clip_text(&note.body, 12_000),
+            })
+        });
+    let planned: Vec<&Task> = tasks
+        .iter()
+        .filter(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
+        .collect();
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    if run.state != "plan_review" {
+        errors.push("the run is not awaiting plan approval".to_owned());
+    }
+    if planned.is_empty() {
+        errors.push("add at least one active task before approving the plan".to_owned());
+    }
+    if planned.iter().any(|task| task.state != "draft") {
+        warnings.push("only draft tasks are released when the plan is approved".to_owned());
+    }
+    if !conflicts.is_empty() {
+        warnings.push(format!(
+            "{} overlapping file scope pair(s); the scheduler will serialize those tasks",
+            conflicts.len()
+        ));
+    }
+    let task_budget: f64 = planned.iter().map(|task| task.budget_usd).sum();
+    if run.budget_usd > 0.0 && task_budget > run.budget_usd {
+        warnings.push(format!(
+            "active task budgets total ${:.2}, above the run budget ${:.2}",
+            task_budget, run.budget_usd
+        ));
+    }
+    let can_approve = errors.is_empty();
+    Ok(Json(json!({
+        "run": run,
+        "tasks": task_values,
+        "conflicts": conflicts,
+        "checks": repo_config.checks,
+        "plan_note": plan_note,
+        "validation": {
+            "errors": errors,
+            "warnings": warnings,
+            "can_approve": can_approve,
+        }
+    })))
 }
 
 async fn approve_plan(
@@ -6948,6 +7025,145 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn run_plan_endpoint_reports_tasks_scopes_and_approval_state() {
+        let state = test_state();
+        let mut input = NewRun::new("planner plan", "/repo");
+        input.mode = "plan_approval".into();
+        input.budget_usd = 1.0;
+        let run = state.store.create_run(input).unwrap();
+        let first = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "build api".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 20,
+                    budget_usd: 0.2,
+                },
+                &["src/**".to_owned()],
+            )
+            .unwrap();
+        let second = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "build api entrypoint".into(),
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 10,
+                    budget_usd: 0.2,
+                },
+                &["src/main.rs".to_owned()],
+            )
+            .unwrap();
+        state
+            .store
+            .set_task_dependencies(&second.id, std::slice::from_ref(&first.id))
+            .unwrap();
+        state
+            .store
+            .write_repo_note(RepoNoteWrite {
+                repo: "/repo",
+                path: &format!("plans/{}", run.id),
+                title: Some("Plan"),
+                body: "1. build api\n2. build entrypoint",
+                tags: &[],
+                author_kind: "agent",
+                author_task_id: None,
+                author_role: Some("architect"),
+                expected_revision: None,
+                pinned: None,
+            })
+            .unwrap();
+
+        let uri = format!("/api/v1/runs/{}/plan?repo=/repo", run.id);
+        let plan = get_json(state.clone(), &uri).await;
+        assert_eq!(plan["run"]["id"], run.id);
+        let tasks = plan["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2);
+        let first_entry = tasks
+            .iter()
+            .find(|entry| entry["task"]["id"].as_str() == Some(first.id.as_str()))
+            .unwrap();
+        assert_eq!(first_entry["files"][0], "src/**");
+        let second_entry = tasks
+            .iter()
+            .find(|entry| entry["task"]["id"].as_str() == Some(second.id.as_str()))
+            .unwrap();
+        assert_eq!(second_entry["depends_on"][0], first.id);
+        assert_eq!(plan["conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            plan["plan_note"]["body"],
+            "1. build api\n2. build entrypoint"
+        );
+        assert_eq!(plan["validation"]["can_approve"], true);
+        assert_eq!(plan["validation"]["errors"].as_array().unwrap().len(), 0);
+        assert_eq!(plan["validation"]["warnings"].as_array().unwrap().len(), 1);
+
+        let (status, _) = request_json(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/runs/{}/plan?repo=/other", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, approved) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/plan/approve", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(approved["state"], "running");
+        let plan = get_json(state.clone(), &uri).await;
+        assert_eq!(plan["validation"]["can_approve"], false);
+        assert!(plan["validation"]["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("not awaiting plan approval"));
+        let tasks = plan["tasks"].as_array().unwrap();
+        assert!(tasks
+            .iter()
+            .all(|entry| entry["task"]["state"].as_str() == Some("ready")));
+
+        // An all-cancelled plan has nothing to release and must not approve.
+        let mut empty_input = NewRun::new("empty plan", "/repo");
+        empty_input.mode = "plan_approval".into();
+        let empty_run = state.store.create_run(empty_input).unwrap();
+        let cancelled = state
+            .store
+            .create_task(NewTask {
+                run_id: empty_run.id.clone(),
+                title: "cancelled plan task".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&cancelled.id, "cancelled")
+            .unwrap();
+        let empty_plan = get_json(
+            state,
+            &format!("/api/v1/runs/{}/plan?repo=/repo", empty_run.id),
+        )
+        .await;
+        assert_eq!(empty_plan["validation"]["can_approve"], false);
+        assert!(empty_plan["validation"]["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("at least one active task"));
     }
 
     #[tokio::test]
