@@ -175,15 +175,16 @@ The web console is the intended day-to-day interface. The CLI is for setup and a
 
 | Tab | What it is for |
 |---|---|
-| **Overview** | Active agents, task digests, recent runs, spend, and what needs attention |
-| **Runs** | Create runs, plan and edit task graphs, inspect details, land or clean up |
+| **Overview** | Active agents, task digests, recent runs, spend, live pause, and what needs attention |
+| **Runs** | Create runs, plan and edit task graphs, inspect run health, bulk-operate tasks, review landing reports, duplicate runs, land or clean up |
+| **Search** | Search runs, tasks, notes, reviews, messages, and changed files across repositories; `Ctrl/Cmd+K` opens it |
 | **Git** | Branch/commit graph and line-numbered diffs for commits, runs, and tasks |
 | **Notes** | Shared repo notes and the human-approved playbook |
 | **Inbox** | Tasks that need a human: blocked, changes requested, approved, playbook proposals |
-| **Agents** | Live agent graph, session context X-ray, active-only sessions by default, and recent messages |
+| **Agents** | Live agent graph, session context X-ray, persisted transcripts, active-only sessions by default, and recent messages |
 | **Usage** | Spend, telemetry windows, review churn, provider traffic, and the on-demand archive |
 | **Operator** | Repo-scoped chat with the operator |
-| **Settings** | Models, providers, broker clients, repository checks, automation |
+| **Settings** | Models, providers, broker clients, repository checks, preflight, automation, and desktop notifications |
 
 The console is loopback-only by design; [`docs/WEB.md`](docs/WEB.md) describes the polling and refresh contract.
 

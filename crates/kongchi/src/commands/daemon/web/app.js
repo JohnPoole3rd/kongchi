@@ -1,4 +1,4 @@
-const TABS = ["overview", "runs", "git", "notes", "inbox", "agents", "diagnostics", "usage", "operator", "settings"];
+const TABS = ["overview", "runs", "search", "git", "notes", "inbox", "agents", "diagnostics", "usage", "operator", "settings"];
 const SETTINGS_TABS = [
   ["general", "General"],
   ["models", "Models"],
@@ -13,7 +13,7 @@ const [initialTab, initialSettingsRaw] = initialHash.split("/");
 const normalizeSettingsTab = (id) => (id === "global" ? "general" : id === "hosts" ? "clients" : id);
 const initialSettings = normalizeSettingsTab(initialSettingsRaw);
 const state = {
-  tab: TABS.includes(initialTab) ? initialTab : "overview",
+  tab: initialTab === "tasks" ? "runs" : TABS.includes(initialTab) ? initialTab : "overview",
   repo: new URLSearchParams(location.search).get("repo") || "",
   repos: [],
   overview: null,
@@ -47,6 +47,26 @@ const state = {
   plannerError: "",
   plannerSelection: null,
   plannerBusy: false,
+  runWorkspaceId: initialTab === "runs" && initialSettingsRaw ? initialSettingsRaw : "",
+  runWorkspaceData: null,
+  runWorkspaceError: "",
+  runWorkspaceLoading: false,
+  runWorkspaceSeq: 0,
+  runBulkSelection: new Set(),
+  runBulkBusy: false,
+  searchQuery: "",
+  searchResults: null,
+  searchLoading: false,
+  searchSeq: 0,
+  searchFocus: false,
+  searchRepoOnly: false,
+  pendingNotePath: "",
+  pendingTaskId: initialTab === "tasks" ? initialSettingsRaw : "",
+  schedulerPaused: false,
+  inboxCount: 0,
+  lastInboxCount: 0,
+  inboxSeen: false,
+  notificationsEnabled: localStorage.getItem("kongchi.notifications") === "1",
   usageSince: "",
   usageSinceAt: "",
   usageReady: false,
@@ -216,13 +236,30 @@ document.querySelectorAll("#main-tabs .tab").forEach((tab) => {
 
 window.addEventListener("hashchange", () => {
   const [next, sub] = location.hash.replace("#", "").split("/");
-  if (!TABS.includes(next)) return;
-  if (next !== state.tab) state.usageRendered = false;
-  state.tab = next;
+  if (next === "tasks" && sub) {
+    state.pendingTaskId = sub;
+    state.tab = "runs";
+  } else if (TABS.includes(next)) {
+    if (next !== state.tab) state.usageRendered = false;
+    state.tab = next;
+    if (next === "runs") {
+      state.runWorkspaceId = sub || "";
+      if (!sub) state.renderedTab = "";
+      if (sub) {
+        state.plannerRunId = "";
+        state.runWorkspaceData = null;
+      }
+    } else {
+      state.runWorkspaceId = "";
+      state.plannerRunId = "";
+    }
+  } else {
+    return;
+  }
   const normalized = normalizeSettingsTab(sub);
   if (normalized && SETTINGS_TABS.some(([id]) => id === normalized)) state.settingsTab = normalized;
   document.querySelectorAll("#main-tabs .tab").forEach((item) => {
-    const active = item.dataset.tab === next;
+    const active = item.dataset.tab === state.tab;
     item.classList.toggle("active", active);
     item.setAttribute("aria-selected", String(active));
   });
@@ -259,6 +296,8 @@ async function refresh({ silent = false } = {}) {
     if (seq !== state.refreshSeq) return;
     state.overview = overview;
     state.autoMerge = Boolean(state.overview.scheduler?.auto_merge);
+    state.schedulerPaused = Boolean(state.overview.scheduler?.paused);
+    updateInboxAttention(Number(state.overview.counts?.inbox ?? 0));
     state.repos = state.overview.repos || [];
     const selectedStillExists = state.repos.some((repo) => repo.path === state.repo);
     if (!selectedStillExists) {
@@ -270,6 +309,10 @@ async function refresh({ silent = false } = {}) {
       state.archiveLoading = false;
       state.archiveSeq += 1;
       resetPlanner();
+      resetRunWorkspace();
+      if (location.hash.startsWith("#runs/") || location.hash.startsWith("#tasks/")) {
+        history.replaceState(null, "", "#runs");
+      }
       setRepoInUrl(state.repo);
       renderRepoTabs();
       if (state.repo) return refresh({ silent: true });
@@ -277,8 +320,15 @@ async function refresh({ silent = false } = {}) {
     renderRepoTabs();
     renderHeader();
     if (state.tab !== tab) return;
+    if (state.pendingTaskId) {
+      const pending = state.pendingTaskId;
+      state.pendingTaskId = "";
+      await openTaskLink(pending);
+      return;
+    }
     if (tab === "overview") renderOverview();
     else if (tab === "runs") await renderRuns(seq);
+    else if (tab === "search") await renderSearch(seq);
     else if (tab === "git") await renderGit(seq);
     else if (tab === "notes") await renderNotes(seq);
     else if (tab === "inbox") await renderInbox(seq);
@@ -315,6 +365,25 @@ function errorView(title, error, retry) {
     h("p", { text: error?.message || String(error) }),
     button("Retry", retry, "btn orange"),
   ));
+}
+
+function updateInboxAttention(count) {
+  const previous = state.lastInboxCount;
+  const shouldNotify = state.inboxSeen && count > previous;
+  state.inboxCount = count;
+  state.lastInboxCount = count;
+  state.inboxSeen = true;
+  document.title = count > 0 ? `(${count}) Kongchi console` : "Kongchi console";
+  if (!shouldNotify || !state.notificationsEnabled || !document.hidden) return;
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    new Notification("Kongchi", {
+      body: `${count} item${count === 1 ? "" : "s"} need attention`,
+      tag: "kongchi-inbox",
+    });
+  } catch (_error) {
+    /* notification failures must not break the poll */
+  }
 }
 
 function renderHeader() {
@@ -420,6 +489,10 @@ function selectRepo(path) {
   state.gitDiffSeq += 1;
   state.gitView = "branches";
   resetPlanner();
+  resetRunWorkspace();
+  if (location.hash.startsWith("#runs/") || location.hash.startsWith("#tasks/")) {
+    history.replaceState(null, "", "#runs");
+  }
   setRepoInUrl(path);
   renderRepoTabs();
   refresh();
@@ -452,7 +525,8 @@ function renderOverview() {
   const digests = overview.run_summaries || [];
   const children = [
     h("div", { class: "view-toolbar" },
-      h("span", { class: "dim", text: "One batched poll · no per-run task queries" }),
+      h("span", { class: "dim", text: state.schedulerPaused ? "Automation is paused" : "One batched poll · no per-run task queries" }),
+      button(state.schedulerPaused ? "Resume automation" : "Pause automation", toggleSchedulerPause, "btn small", state.actionBusy),
       button("Refresh", () => refresh(), "btn small"),
     ),
     h("div", { class: "grid cols-4" },
@@ -490,6 +564,8 @@ function renderOverview() {
         h("span", { class: "num", text: summary.tasks ?? 0 }),
         h("span", { class: "num", text: fmtUSD(item.spent_usd) }),
         h("div", { class: "actions" },
+          button("Open run", () => openRunWorkspace(item.id), "btn small"),
+          button("Health", () => openRunHealth(item), "btn small ghost"),
           item.state === "plan_review"
             ? button("Open planner", () => openPlanner(item.id), "btn small", state.actionBusy)
             : null,
@@ -564,15 +640,19 @@ async function deleteRun(run) {
   }
   if (!confirm(`Delete run ${run.id}?\n\nIts tasks, branches, and worktrees will be removed. This cannot be undone.`)) return;
   state.actionBusy = true;
+  let deleted = false;
   try {
     await api(`/api/v1/runs/${run.id}`, { method: "DELETE" });
     toast("Run deleted");
-    state.renderedTab = "";
-    await refresh({ silent: true });
+    deleted = true;
   } catch (error) {
     toast(error.message, true);
   } finally {
     state.actionBusy = false;
+  }
+  if (deleted) {
+    state.renderedTab = "";
+    await refresh({ silent: true });
   }
 }
 
@@ -643,6 +723,9 @@ function renderRunCard(item) {
     h("div", { class: "run-meta" },
       h("span", { class: `chip ${status.key}`, text: status.label }),
       h("span", { class: "mono dim", text: run.id }),
+      button("Open run", () => openRunWorkspace(run.id), "btn small"),
+      button("Health", () => openRunHealth(run), "btn small ghost"),
+      button("Report", () => openRunReport(run.id), "btn small ghost"),
       button("Details", () => openRunDetails(run), "btn small ghost", state.actionBusy),
       !landed ? button("Diff", () => openGitDiff("run", run.id, null, run.goal), "btn small ghost") : null,
       addTaskButton,
@@ -672,15 +755,62 @@ function renderRunCard(item) {
   return section(run.goal, children, actions, short(run.id, 20));
 }
 
+function preflightView(data) {
+  if (!data) return h("div", { class: "dim", text: "Preflight unavailable." });
+  return h("div", { class: "preflight" },
+    h("div", { class: "preflight-head" },
+      h("strong", { text: data.ok ? "Repository is ready" : "Repository has blocking issues" }),
+      data.config?.base_branch ? h("span", { class: "dim", text: `base ${data.config.base_branch}` }) : null,
+    ),
+    ...(data.checks || []).map((check) => h("div", { class: `preflight-row ${check.status}` },
+      h("span", { class: "preflight-status", text: check.status }),
+      h("span", { class: "preflight-name", text: check.name }),
+      h("span", { class: "dim preflight-detail", text: check.detail }),
+    )),
+  );
+}
+
+async function openPreflight(path = state.repo) {
+  if (!path) {
+    toast("Select a repository first", true);
+    return;
+  }
+  const generation = openLoadingModal("Repository preflight");
+  try {
+    const data = await api(`/api/v1/ui/repos/preflight?repo=${encodeURIComponent(path)}`);
+    if (generation !== modalGeneration || !$("modal").open) return;
+    $("modal").close();
+    openInfoModal("Repository preflight", [
+      diagRows([
+        ["Repository", path],
+        ["Config", data.config_path || "—"],
+        ["Base branch", data.config?.base_branch || "—"],
+        ["Checks", (data.config?.checks || []).length],
+      ]),
+      preflightView(data),
+    ]);
+  } catch (error) {
+    if (generation === modalGeneration) {
+      $("modal").close();
+      toast(error.message, true);
+    }
+  }
+}
+
 async function openNewRun() {
   if (!state.repo) {
     toast("Select a repository first", true);
     return;
   }
   let settings = { base_branch: "main" };
+  let preflight = null;
   try {
-    const data = await api(`/api/v1/ui/repos/settings?path=${encodeURIComponent(state.repo)}`);
-    settings = data.settings || settings;
+    const [settingsData, preflightData] = await Promise.all([
+      api(`/api/v1/ui/repos/settings?path=${encodeURIComponent(state.repo)}`),
+      api(`/api/v1/ui/repos/preflight?repo=${encodeURIComponent(state.repo)}`).catch(() => null),
+    ]);
+    settings = settingsData.settings || settings;
+    preflight = preflightData;
   } catch (_error) {
     /* use defaults */
   }
@@ -689,6 +819,7 @@ async function openNewRun() {
       h("label", { text: "Repository" }),
       h("div", { class: "mono dim", text: state.repo }),
     ),
+    preflightView(preflight),
     fieldText("run-goal", "Goal (one short sentence)", "", "text", undefined, 600),
     fieldText("run-base", "Base branch", settings.base_branch || "main"),
     fieldSelect("run-mode", "Mode", "auto", [["auto", "automatic"], ["plan_approval", "plan approval"]]),
@@ -842,10 +973,27 @@ async function openTaskDetails(taskId) {
         row("Head", changeset.head_sha),
         row("Summary", changeset.summary),
         row("Files", (changeset.files || []).join(", ")),
-        button("Open diff in Git", () => {
+        h("div", { class: "actions" },
+          button("Open diff in Git", () => {
+            $("modal").close();
+            openGitDiff("task", task.id, null, task.title);
+          }, "btn small"),
+          !["merged", "cancelled"].includes(task.state)
+            ? button("Re-run checks", () => verifyTaskNow(task), "btn small ghost")
+            : null,
+        ),
+      ));
+    }
+    if (!["merged", "cancelled"].includes(task.state)) {
+      nodes.push(h("div", { class: "actions" },
+        button("Nudge agent", () => {
           $("modal").close();
-          openGitDiff("task", task.id, null, task.title);
+          openNudge(task);
         }, "btn small"),
+        button("Edit task", () => {
+          $("modal").close();
+          openTaskEditor(task.id);
+        }, "btn small ghost"),
       ));
     }
     if (evidence.length) {
@@ -864,7 +1012,29 @@ async function openTaskDetails(taskId) {
           h("summary", { text: `${review.verdict} · ${fmtTime(review.created_at)}` }),
           h("div", { class: "review-note markdown" }, renderMarkdown(review.notes || "(no notes)")),
           (review.findings || []).length
-            ? h("pre", { class: "detail-pre", text: JSON.stringify(review.findings, null, 2) })
+            ? h("div", { class: "review-findings" },
+              ...review.findings.map((finding) => h("div", { class: "review-finding" },
+                h("div", { class: "review-finding-head" },
+                  chip(finding.severity || "finding"),
+                  h("strong", { text: finding.title || "Finding" }),
+                ),
+                h("div", { class: "dim", text: `${finding.file || "?"}:${finding.line ?? "?"}` }),
+                finding.detail ? h("p", { text: finding.detail }) : null,
+                finding.suggestion ? h("p", { class: "dim", text: `Suggestion: ${finding.suggestion}` }) : null,
+                h("div", { class: "actions" },
+                  finding.file
+                    ? button("Open diff", () => {
+                      $("modal").close();
+                      openGitDiff("task", task.id, finding.file, task.title);
+                    }, "btn small ghost")
+                    : null,
+                  button("Create follow-up task", () => {
+                    $("modal").close();
+                    openFindingFollowUp(task, finding);
+                  }, "btn small"),
+                ),
+              )),
+            )
             : null,
         )),
       ));
@@ -891,6 +1061,10 @@ async function openTaskDetails(taskId) {
 async function renderRuns(seq) {
   if (state.plannerRunId) {
     await renderPlanner(seq);
+    return;
+  }
+  if (state.runWorkspaceId) {
+    await renderRunWorkspace(seq);
     return;
   }
   const data = await api(`/api/v1/ui/runs${repoQuery()}`);
@@ -929,6 +1103,7 @@ async function renderRuns(seq) {
   }
   view.replaceChildren(
     h("div", { class: "view-toolbar" },
+      button("Preflight", () => openPreflight(), "btn small ghost", state.actionBusy || !state.repo),
       button("New run", openNewRun, "btn orange", state.actionBusy || !state.repo),
     ),
     ...children,
@@ -954,6 +1129,207 @@ async function cleanupOrphans() {
   await refresh({ silent: true });
 }
 
+/* ------------------------------------------------------------------ search */
+
+let searchTimer = null;
+
+function scheduleSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => loadSearch(), 250);
+}
+
+function searchResultRow(title, meta, snippet, onclick) {
+  return h("button", { class: "search-result", type: "button", onclick },
+    h("span", { class: "search-result-title", text: title }),
+    h("span", { class: "search-result-meta", text: meta }),
+    snippet ? h("span", { class: "search-result-snippet", text: snippet }) : null,
+  );
+}
+
+function renderSearchResults() {
+  const host = $("search-results");
+  if (!host) return;
+  if (state.searchLoading) {
+    host.replaceChildren(h("div", { class: "empty", text: "Searching…" }));
+    return;
+  }
+  const data = state.searchResults;
+  if (!state.searchQuery.trim()) {
+    host.replaceChildren(h("div", { class: "empty" },
+      h("p", { text: "Search across runs, tasks, notes, reviews, messages, and changed files." }),
+      h("p", { class: "dim", text: "Searches every repository unless “This repository only” is checked." }),
+    ));
+    return;
+  }
+  if (!data) {
+    host.replaceChildren(h("div", { class: "empty", text: "Type to search." }));
+    return;
+  }
+  const groups = [];
+  const add = (title, rows) => {
+    if (!rows.length) return;
+    groups.push(section(title, h("div", { class: "search-list" }, ...rows)));
+  };
+  add("Runs", (data.runs || []).map((run) =>
+    searchResultRow(run.goal, `${repoName(run.repo)} · ${run.state} · ${fmtTime(run.updated_at)}`, short(run.id, 28),
+      () => openSearchRun(run))));
+  add("Tasks", (data.tasks || []).map((task) =>
+    searchResultRow(task.title, `${repoName(task.repo)} · ${task.state} · ${task.role}`, short(task.run_goal, 120),
+      () => openTaskLink(task.id))));
+  add("Notes", (data.notes || []).map((note) =>
+    searchResultRow(note.title || note.path, `${repoName(note.repo)} · ${note.path}`, note.body,
+      () => openSearchNote(note))));
+  add("Reviews", (data.reviews || []).map((review) =>
+    searchResultRow(`${review.verdict}: ${review.task_title}`, `${repoName(review.repo)} · ${fmtTime(review.created_at)}`, review.notes,
+      () => openTaskLink(review.task_id))));
+  add("Messages", (data.messages || []).map((message) =>
+    searchResultRow(`${message.from_operator ? "operator" : message.from_task_id} → ${message.to_task_id}`, `${message.kind} · ${fmtTime(message.created_at)}`, message.body,
+      () => openTaskLink(message.to_task_id))));
+  add("Files", (data.files || []).map((file) =>
+    searchResultRow(file.path, `${repoName(file.repo)} · ${file.task_title} · ${file.task_state}`, short(file.run_goal, 120),
+      () => openFileHistory(file.repo, file.path))));
+  host.replaceChildren(groups.length
+    ? h("div", { class: "search-groups" }, ...groups)
+    : h("div", { class: "empty", text: "No matches." }));
+}
+
+async function loadSearch() {
+  const query = state.searchQuery.trim();
+  if (!query) {
+    state.searchResults = null;
+    state.searchLoading = false;
+    renderSearchResults();
+    return;
+  }
+  const generation = ++state.searchSeq;
+  state.searchLoading = true;
+  renderSearchResults();
+  try {
+    const params = new URLSearchParams({ q: query, limit: "8" });
+    if (state.searchRepoOnly && state.repo) params.set("repo", state.repo);
+    const data = await api(`/api/v1/ui/search?${params.toString()}`);
+    if (generation !== state.searchSeq) return;
+    state.searchResults = data;
+  } catch (error) {
+    if (generation !== state.searchSeq) return;
+    state.searchResults = null;
+    toast(error.message, true);
+  } finally {
+    if (generation === state.searchSeq) {
+      state.searchLoading = false;
+      renderSearchResults();
+    }
+  }
+}
+
+function renderSearch(seq) {
+  if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "search")) return;
+  const existing = document.querySelector(".search-page");
+  if (existing) {
+    renderSearchResults();
+    return;
+  }
+  const input = h("input", {
+    id: "search-input",
+    type: "search",
+    class: "search-input",
+    placeholder: "Search goals, tasks, notes, reviews, messages, files…",
+    value: state.searchQuery,
+    autocomplete: "off",
+    oninput: (event) => {
+      state.searchQuery = event.target.value;
+      state.searchResults = null;
+      scheduleSearch();
+    },
+    onkeydown: (event) => {
+      if (event.key === "Enter") {
+        clearTimeout(searchTimer);
+        loadSearch();
+      }
+    },
+  });
+  const repoOnly = h("input", {
+    id: "search-repo-only",
+    type: "checkbox",
+    checked: state.searchRepoOnly,
+    onchange: (event) => {
+      state.searchRepoOnly = event.target.checked;
+      state.searchResults = null;
+      loadSearch();
+    },
+  });
+  view.replaceChildren(
+    h("div", { class: "search-page" },
+      h("div", { class: "search-bar" },
+        input,
+        h("label", { class: "check search-scope" }, repoOnly, h("span", { text: "This repository only" })),
+        button("Search", () => { clearTimeout(searchTimer); loadSearch(); }, "btn orange"),
+      ),
+      h("div", { id: "search-results" },
+        state.searchResults ? null : h("div", { class: "empty", text: "Type to search." })),
+    ),
+  );
+  if (state.searchQuery.trim() && !state.searchResults) loadSearch();
+  else renderSearchResults();
+  requestAnimationFrame(() => input.focus());
+}
+
+function openSearchRun(run) {
+  if (!state.repos.some((repo) => repo.path === run.repo)) {
+    toast("That repository is not in the sidebar", true);
+    return;
+  }
+  if (run.repo !== state.repo) {
+    state.repo = run.repo;
+    setRepoInUrl(run.repo);
+    renderRepoTabs();
+  }
+  openRunWorkspace(run.id);
+}
+
+function openSearchNote(note) {
+  state.pendingNotePath = note.path;
+  state.noteSelection = note.path;
+  if (note.repo !== state.repo) selectRepo(note.repo);
+  location.hash = "notes";
+  refresh();
+}
+
+async function openFileHistory(repo, path) {
+  const generation = openLoadingModal(`History ${short(path, 48)}`);
+  try {
+    const params = new URLSearchParams({ repo, path, limit: "50" });
+    const data = await api(`/api/v1/ui/files?${params.toString()}`);
+    if (generation !== modalGeneration || !$("modal").open) return;
+    $("modal").close();
+    const hits = data.hits || [];
+    openInfoModal(`History ${short(path, 48)}`, [
+      diagRows([
+        ["Repository", repo],
+        ["Path", path],
+        ["Change sets", hits.length],
+      ]),
+      hits.length
+        ? h("div", { class: "search-list" }, ...hits.map((hit) =>
+          searchResultRow(
+            hit.task_title,
+            `${hit.task_state} · ${fmtTime(hit.created_at)} · ${short(hit.head_sha, 10)}`,
+            short(hit.run_goal, 140),
+            () => {
+              $("modal").close();
+              openTaskLink(hit.task_id);
+            },
+          )))
+        : h("div", { class: "empty", text: "No recorded change set touched this path." }),
+    ]);
+  } catch (error) {
+    if (generation === modalGeneration) {
+      $("modal").close();
+      toast(error.message, true);
+    }
+  }
+}
+
 /* ---------------------------------------------------------------- planner */
 
 function openPlanner(runId) {
@@ -961,6 +1337,7 @@ function openPlanner(runId) {
   state.plannerData = null;
   state.plannerError = "";
   state.plannerSelection = null;
+  state.renderedTab = "";
   if (state.tab === "runs") refresh();
   else location.hash = "runs";
 }
@@ -975,6 +1352,7 @@ function resetPlanner() {
 
 function closePlanner() {
   resetPlanner();
+  state.renderedTab = "";
   refresh();
 }
 
@@ -1000,12 +1378,11 @@ function plannerDepths(tasks) {
   return memo;
 }
 
-function plannerGraph(planner) {
-  const items = planner.tasks || [];
+function taskGraph(items, conflicts, selectedId, onSelect, emptyDetail = "") {
   if (!items.length) {
     return h("div", { class: "empty" },
       h("p", { text: "No tasks yet." }),
-      h("p", { class: "dim", text: "Add the first task, then connect dependencies and scopes." }),
+      h("p", { class: "dim", text: emptyDetail }),
     );
   }
   const depths = plannerDepths(items);
@@ -1033,7 +1410,7 @@ function plannerGraph(planner) {
   const width = 20 + (Math.max(0, ...columns.keys()) + 1) * (nodeWidth + gapX);
   const height = 20 + Math.max(1, ...[...columns.values()].map((itemsAtDepth) => itemsAtDepth.length)) * (nodeHeight + gapY);
   const conflictIds = new Set();
-  for (const conflict of planner.conflicts || []) {
+  for (const conflict of conflicts || []) {
     conflictIds.add(conflict.left_task_id);
     conflictIds.add(conflict.right_task_id);
   }
@@ -1065,17 +1442,14 @@ function plannerGraph(planner) {
   }
   const nodes = items.map((item) => {
     const position = positions.get(item.task.id);
-    const selected = state.plannerSelection === item.task.id;
+    const selected = selectedId === item.task.id;
     const conflict = conflictIds.has(item.task.id);
     return h("button", {
       class: `planner-node${selected ? " selected" : ""}${conflict ? " conflict" : ""}`,
       type: "button",
       title: item.task.title,
       style: `left:${position.x}px;top:${position.y}px;width:${nodeWidth}px;height:${nodeHeight}px`,
-      onclick: () => {
-        state.plannerSelection = item.task.id;
-        renderPlannerView();
-      },
+      onclick: () => onSelect(item.task.id),
     },
       h("span", { class: "planner-node-title", text: short(item.task.title, 58) }),
       h("span", { class: "planner-node-meta" },
@@ -1091,6 +1465,16 @@ function plannerGraph(planner) {
   });
   return h("div", { class: "planner-graph-scroll" },
     h("div", { class: "planner-graph", style: `width:${width}px;height:${height}px` }, svg, ...nodes),
+  );
+}
+
+function plannerGraph(planner) {
+  return taskGraph(
+    planner.tasks || [],
+    planner.conflicts || [],
+    state.plannerSelection,
+    (id) => { state.plannerSelection = id; renderPlannerView(); },
+    "Add the first task, then connect dependencies and scopes.",
   );
 }
 
@@ -1360,6 +1744,605 @@ async function loadPlanner(seq) {
 async function renderPlanner(seq) {
   if (state.plannerData && document.querySelector(".planner-layout")) return;
   await loadPlanner(seq);
+}
+
+/* ------------------------------------------------------------ run workspace */
+
+function resetRunWorkspace() {
+  state.runWorkspaceId = "";
+  state.runWorkspaceData = null;
+  state.runWorkspaceError = "";
+  state.runWorkspaceLoading = false;
+  state.runWorkspaceSeq += 1;
+  state.runBulkSelection = new Set();
+  state.runBulkBusy = false;
+}
+
+function openRunWorkspace(runId) {
+  if (state.runWorkspaceId !== runId) {
+    state.runWorkspaceData = null;
+    state.runWorkspaceError = "";
+    state.runBulkSelection = new Set();
+    state.runWorkspaceSeq += 1;
+  }
+  state.runWorkspaceId = runId;
+  state.plannerRunId = "";
+  state.plannerData = null;
+  state.renderedTab = "";
+  if (state.tab !== "runs") {
+    location.hash = `runs/${runId}`;
+    return;
+  }
+  if (location.hash !== `#runs/${runId}`) {
+    location.hash = `runs/${runId}`;
+    return;
+  }
+  refresh();
+}
+
+function closeRunWorkspace() {
+  resetRunWorkspace();
+  state.renderedTab = "";
+  location.hash = "runs";
+}
+
+async function openTaskLink(taskId) {
+  try {
+    const task = await api(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
+    const run = await api(`/api/v1/runs/${encodeURIComponent(task.run_id)}`);
+    if (!state.repos.some((repo) => repo.path === run.repo)) {
+      toast("That repository is not in the sidebar", true);
+      location.hash = "runs";
+      return;
+    }
+    if (run.repo !== state.repo) {
+      state.repo = run.repo;
+      setRepoInUrl(run.repo);
+      renderRepoTabs();
+    }
+    state.tab = "runs";
+    state.runWorkspaceId = task.run_id;
+    state.runWorkspaceData = null;
+    state.runWorkspaceError = "";
+    state.plannerRunId = "";
+    history.replaceState(null, "", `#runs/${task.run_id}`);
+    document.querySelectorAll("#main-tabs .tab").forEach((item) => {
+      const active = item.dataset.tab === "runs";
+      item.classList.toggle("active", active);
+      item.setAttribute("aria-selected", String(active));
+    });
+    await refresh();
+    openTaskDetails(taskId);
+  } catch (error) {
+    toast(error.message, true);
+    location.hash = "runs";
+  }
+}
+
+function runTaskAttention(task) {
+  const reason = String(task.reason || "");
+  return Boolean(reason)
+    && !/^(an agent is running|assigned;|submitted;|a reviewer is running|ready; the scheduler will dispatch)/.test(reason);
+}
+
+function runHealthView(health) {
+  const reasons = Array.isArray(health?.reasons) ? health.reasons : [];
+  const tasks = (health?.tasks || []).filter((entry) => runTaskAttention(entry));
+  const nodes = [];
+  if (reasons.length) {
+    nodes.push(h("div", { class: "task-status bad" },
+      h("strong", { text: "Automation blockers" }),
+      ...reasons.map((reason) => h("span", { text: reason })),
+    ));
+  } else {
+    nodes.push(h("div", { class: "task-status good" },
+      h("strong", { text: "Automatic dispatch is available" }),
+      h("span", { text: `${health?.scheduler?.active_agents ?? 0} / ${health?.scheduler?.max_concurrent ?? "—"} agent slots in use` }),
+    ));
+  }
+  if (tasks.length) {
+    nodes.push(table(
+      ["Task", "State", "Why it is waiting"],
+      tasks.slice(0, 80).map((entry) => [
+        h("button", { class: "link-button", type: "button", title: entry.task.title, onclick: () => openTaskDetails(entry.task.id) },
+          short(entry.task.title, 70)),
+        chip(entry.task.state),
+        h("span", { class: "dim", text: entry.reason }),
+      ]),
+      "No task-level blockers.",
+    ));
+  }
+  return h("div", { class: "run-health" }, ...nodes);
+}
+
+async function openRunHealth(run) {
+  const generation = openLoadingModal(`Health ${short(run.id, 18)}`);
+  try {
+    const data = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/health${repoQuery()}`);
+    if (generation !== modalGeneration || !$("modal").open) return;
+    $("modal").close();
+    openInfoModal(`Health ${short(run.id, 18)}`, [
+      diagRows([
+        ["Run", data.run?.id || run.id],
+        ["State", data.run?.state || run.state],
+        ["Scheduler", data.scheduler?.enabled ? (data.scheduler?.paused ? "paused" : "enabled") : "disabled"],
+        ["Agent slots", `${data.scheduler?.active_agents ?? 0} / ${data.scheduler?.max_concurrent ?? "—"}`],
+        ["Run budget", `${fmtUSD(data.budget?.run_spent_usd)} / ${fmtUSD(data.budget?.run_budget_usd)}`],
+        ["Reviewer budget", `${fmtUSD(data.budget?.reviewer_spent_usd)} / ${fmtUSD(data.budget?.reviewer_budget_usd)}`],
+      ]),
+      runHealthView(data),
+    ]);
+  } catch (error) {
+    if (generation === modalGeneration) {
+      $("modal").close();
+      toast(error.message, true);
+    }
+  }
+}
+
+function bulkEligible(tasks, action) {
+  if (action === "queue") return tasks.filter((entry) => entry.task.state === "draft");
+  if (action === "retry") {
+    return tasks.filter((entry) => ["changes_requested", "blocked"].includes(entry.task.state));
+  }
+  if (action === "retry_review") {
+    return tasks.filter((entry) => ["changes_requested", "blocked", "review_error"].includes(entry.task.state));
+  }
+  if (action === "cancel") {
+    return tasks.filter((entry) => !["merged", "cancelled"].includes(entry.task.state));
+  }
+  if (action === "merge") {
+    return tasks.filter((entry) => ["approved", "awaiting_human_merge"].includes(entry.task.state));
+  }
+  return [];
+}
+
+async function bulkTaskAction(action) {
+  if (state.runBulkBusy) return;
+  const data = state.runWorkspaceData;
+  if (!data) return;
+  const eligible = bulkEligible(data.tasks || [], action);
+  const selected = state.runBulkSelection.size
+    ? (data.tasks || []).filter((entry) => state.runBulkSelection.has(entry.task.id))
+    : eligible;
+  const ids = selected
+    .filter((entry) => eligible.some((candidate) => candidate.task.id === entry.task.id))
+    .map((entry) => entry.task.id);
+  if (!ids.length) {
+    toast(`No eligible tasks for ${action.replace("_", " ")}`, true);
+    return;
+  }
+  const label = {
+    queue: "Queue drafts",
+    retry: "Retry failed tasks",
+    retry_review: "Retry reviews",
+    cancel: "Cancel tasks",
+    merge: "Merge tasks",
+  }[action] || action;
+  if (!confirm(`${label}: ${ids.length} task${ids.length === 1 ? "" : "s"}?`)) return;
+  state.runBulkBusy = true;
+  try {
+    const result = await api(`/api/v1/runs/${encodeURIComponent(data.run.id)}/tasks/bulk`, {
+      method: "POST",
+      body: JSON.stringify({ action, task_ids: ids }),
+    });
+    toast(`${label}: ${result.applied} applied, ${result.skipped} skipped`);
+    state.runBulkSelection = new Set();
+    state.runWorkspaceData = null;
+    await loadRunWorkspace();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.runBulkBusy = false;
+    renderRunWorkspaceView();
+  }
+}
+
+function runTaskTable(data) {
+  const tasks = data.tasks || [];
+  const selection = state.runBulkSelection;
+  const rows = tasks.map((entry) => {
+    const task = entry.task;
+    const terminal = ["merged", "cancelled"].includes(task.state);
+    return [
+      terminal
+        ? h("span", { class: "dim", text: "—" })
+        : h("input", {
+          type: "checkbox",
+          class: "run-task-select",
+          checked: selection.has(task.id),
+          onchange: (event) => {
+            if (event.target.checked) selection.add(task.id);
+            else selection.delete(task.id);
+            const count = $("run-bulk-count");
+            if (count) count.textContent = String(selection.size);
+          },
+        }),
+      h("button", { class: "link-button", type: "button", title: task.title, onclick: () => openTaskDetails(task.id) },
+        short(task.title, 76)),
+      chip(task.state),
+      h("span", { class: "dim", text: task.role }),
+      h("span", { class: "num", text: fmtUSD(task.spent_usd) }),
+      h("span", { class: "dim", text: (entry.depends_on || []).length ? `${entry.depends_on.length} dep` : "—" }),
+      h("div", { class: "actions" },
+        button("Details", () => openTaskDetails(task.id), "btn small ghost"),
+        terminal ? null : button("Nudge", () => openNudge(task), "btn small ghost"),
+        terminal ? null : button("Edit", () => openTaskEditor(task.id), "btn small ghost"),
+      ),
+    ];
+  });
+  return h("div", {},
+    h("div", { class: "bulk-bar" },
+      h("span", { class: "dim", text: "Selected " }, h("strong", { id: "run-bulk-count", text: String(selection.size) })),
+      button("Queue drafts", () => bulkTaskAction("queue"), "btn small", state.runBulkBusy),
+      button("Retry failed", () => bulkTaskAction("retry"), "btn small", state.runBulkBusy),
+      button("Retry reviews", () => bulkTaskAction("retry_review"), "btn small", state.runBulkBusy),
+      button("Merge selected", () => bulkTaskAction("merge"), "btn small", state.runBulkBusy),
+      button("Cancel selected", () => bulkTaskAction("cancel"), "btn small danger", state.runBulkBusy),
+      button("Clear", () => {
+        state.runBulkSelection = new Set();
+        document.querySelectorAll(".run-task-select").forEach((node) => { node.checked = false; });
+        const count = $("run-bulk-count");
+        if (count) count.textContent = "0";
+      }, "btn small ghost"),
+    ),
+    table(
+      ["", "Task", "State", "Role", "Spend", "Deps", ""],
+      rows,
+      "No tasks yet.",
+    ),
+  );
+}
+
+function runActivityView(activity) {
+  const items = activity || [];
+  if (!items.length) return h("div", { class: "empty", text: "No activity recorded yet." });
+  return h("div", { class: "activity-list" },
+    ...items.slice(0, 80).map((entry) => h("div", { class: "activity-row" },
+      h("span", { class: "activity-time dim", text: fmtTime(entry.at) }),
+      chip(entry.kind),
+      entry.task_id
+        ? h("button", { class: "link-button activity-task", type: "button", title: entry.task_title || entry.task_id, onclick: () => openTaskDetails(entry.task_id) },
+          short(entry.task_title || entry.task_id, 44))
+        : h("span", { class: "dim", text: "—" }),
+      h("div", { class: "activity-event" },
+        h("span", { text: entry.summary }),
+        entry.detail ? h("span", { class: "activity-detail", title: entry.detail, text: entry.detail }) : null,
+      ),
+    )),
+  );
+}
+
+function renderRunWorkspaceView() {
+  if (state.tab !== "runs" || !state.runWorkspaceId) return;
+  if (state.runWorkspaceError) {
+    view.replaceChildren(
+      h("div", { class: "view-toolbar" },
+        button("← Runs", closeRunWorkspace, "btn small ghost"),
+      ),
+      errorView("Run", state.runWorkspaceError, () => {
+        state.runWorkspaceData = null;
+        refresh();
+      }),
+    );
+    return;
+  }
+  if (!state.runWorkspaceData) {
+    view.replaceChildren(loadingView("Run"));
+    return;
+  }
+  const data = state.runWorkspaceData;
+  const run = data.run || {};
+  const health = data.health || {};
+  const landing = data.landing || {};
+  const counts = health.counts || {};
+  const open = (data.tasks || []).filter((entry) => !["merged", "cancelled"].includes(entry.task.state)).length;
+  const toolbar = h("div", { class: "view-toolbar" },
+    button("← Runs", closeRunWorkspace, "btn small ghost"),
+    h("span", { class: "dim", text: run.goal || "Run" }),
+    button("Refresh", () => {
+      state.runWorkspaceData = null;
+      loadRunWorkspace();
+    }, "btn small ghost"),
+    button("Health", () => openRunHealth(run), "btn small ghost"),
+    button("Report", () => openRunReport(run.id), "btn small ghost"),
+    button("Duplicate", () => duplicateRun(run), "btn small ghost"),
+    run.state === "plan_review" ? button("Open planner", () => openPlanner(run.id), "btn small") : null,
+    run.state === "plan_review" ? button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small") : null,
+    landing.ready ? button("Land", () => runAction(run.id, "land"), "btn orange") : null,
+    button(state.schedulerPaused ? "Resume automation" : "Pause automation", toggleSchedulerPause, "btn small ghost"),
+    !["done", "cancelled", "deleting"].includes(run.state)
+      ? button("Cancel run", () => runAction(run.id, "cancel"), "btn small danger")
+      : null,
+  );
+  view.replaceChildren(
+    toolbar,
+    h("div", { class: "grid cols-4" },
+      card("Tasks", String((data.tasks || []).length), `${open} open · ${counts.merged ?? 0} merged`, true),
+      card("Spend", fmtUSD(run.spent_usd), `of ${fmtUSD(run.budget_usd)}`),
+      card("Agents", String(health.scheduler?.active_agents ?? 0), `limit ${health.scheduler?.max_concurrent ?? "—"}`),
+      card("Checks", (data.checks || []).length ? String((data.checks || []).length) : "none",
+        (data.checks || []).length ? "configured" : "changes stay unverified", (data.checks || []).length === 0),
+    ),
+    section("Run health", runHealthView(health)),
+    section("Dependency graph", taskGraph(
+      data.tasks || [],
+      data.conflicts || [],
+      null,
+      (id) => openTaskDetails(id),
+      "Plan tasks to see the dependency graph.",
+    )),
+    section("Tasks", runTaskTable(data)),
+    section("Activity", runActivityView(data.activity)),
+    data.plan_note?.body
+      ? section("Plan note", h("details", { class: "planner-note", open: true },
+        h("summary", { text: `Architect plan · revision ${data.plan_note.revision}` }),
+        h("pre", { class: "context-pre", text: data.plan_note.body }),
+      ))
+      : section("Plan note", h("div", { class: "dim", text: "No architect plan note is present for this run." })),
+  );
+}
+
+async function loadRunWorkspace(seq) {
+  if (!state.runWorkspaceId) return;
+  const requested = state.runWorkspaceId;
+  const generation = ++state.runWorkspaceSeq;
+  try {
+    const data = await api(`/api/v1/runs/${encodeURIComponent(requested)}/workspace${repoQuery()}`);
+    if (generation !== state.runWorkspaceSeq || state.runWorkspaceId !== requested) return;
+    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "runs")) return;
+    state.runWorkspaceData = data;
+    state.runWorkspaceError = "";
+    renderRunWorkspaceView();
+  } catch (error) {
+    if (generation !== state.runWorkspaceSeq || state.runWorkspaceId !== requested) return;
+    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "runs")) return;
+    state.runWorkspaceError = error.message;
+    state.runWorkspaceData = null;
+    renderRunWorkspaceView();
+  }
+}
+
+async function renderRunWorkspace(seq) {
+  await loadRunWorkspace(seq);
+}
+
+async function openRunReport(runId) {
+  const generation = openLoadingModal(`Report ${short(runId, 18)}`);
+  try {
+    const data = await api(`/api/v1/runs/${encodeURIComponent(runId)}/report${repoQuery()}`);
+    if (generation !== modalGeneration || !$("modal").open) return;
+    $("modal").close();
+    const landing = data.landing || {};
+    const tasks = data.tasks || [];
+    const nodes = [
+      diagRows([
+        ["Run", data.run?.id || runId],
+        ["Goal", data.run?.goal],
+        ["State", data.run?.state],
+        ["Target", landing.target_branch],
+        ["Run branch", landing.run_branch],
+        ["Task counts", Object.entries(landing.counts || {}).map(([key, value]) => `${key} ${value}`).join(" · ")],
+        ["Spend", `${fmtUSD(data.run?.spent_usd)} / ${fmtUSD(data.run?.budget_usd)}`],
+      ]),
+      h("div", { class: "actions" },
+        button("Copy Markdown", () => copyText(data.markdown || ""), "btn small"),
+        button("Download .md", () => downloadText(`kongchi-${data.run?.id || runId}.md`, data.markdown || ""), "btn small ghost"),
+        landing.ready ? button("Land", () => {
+          $("modal").close();
+          runAction(data.run.id, "land");
+        }, "btn orange") : null,
+      ),
+      table(
+        ["Task", "State", "Review", "Checks"],
+        tasks.map((entry) => [
+          short(entry.task?.title || entry.task?.id, 64),
+          chip(entry.task?.state || "unknown"),
+          entry.latest_review?.verdict || "—",
+          `${entry.verification?.passed ?? 0}P / ${entry.verification?.failed ?? 0}F / ${entry.verification?.unverified ?? 0}U`,
+        ]),
+        "No tasks.",
+      ),
+      h("details", { class: "planner-note", open: true },
+        h("summary", { text: "Markdown report" }),
+        h("pre", { class: "context-pre", text: data.markdown || "" }),
+      ),
+    ];
+    openInfoModal(`Report ${short(runId, 18)}`, nodes);
+  } catch (error) {
+    if (generation === modalGeneration) {
+      $("modal").close();
+      toast(error.message, true);
+    }
+  }
+}
+
+function downloadText(filename, text) {
+  const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = h("a", { href: url, download: filename });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function duplicateRun(run) {
+  if (state.actionBusy) return;
+  if (!confirm(`Duplicate ${run.goal} into a new plan-approval run?`)) return;
+  state.actionBusy = true;
+  let createdId = "";
+  try {
+    const data = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/duplicate`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    toast(`Created ${short(data.run.id, 18)} with ${data.copied_tasks} task${data.copied_tasks === 1 ? "" : "s"}`);
+    createdId = data.run.id;
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  if (createdId) openPlanner(createdId);
+}
+
+async function toggleSchedulerPause() {
+  if (state.actionBusy) return;
+  const paused = !state.schedulerPaused;
+  state.actionBusy = true;
+  let changed = false;
+  try {
+    const data = await api("/api/v1/scheduler", {
+      method: "POST",
+      body: JSON.stringify({ paused }),
+    });
+    state.schedulerPaused = Boolean(data.paused);
+    toast(state.schedulerPaused ? "Automation paused" : "Automation resumed");
+    changed = true;
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  if (changed) {
+    state.runWorkspaceData = null;
+    state.renderedTab = "";
+    await refresh({ silent: true });
+  }
+}
+
+async function toggleNotifications() {
+  if (state.notificationsEnabled) {
+    state.notificationsEnabled = false;
+    localStorage.setItem("kongchi.notifications", "0");
+    toast("Desktop notifications disabled");
+    state.renderedTab = "";
+    await refresh({ silent: true });
+    return;
+  }
+  if (!("Notification" in window)) {
+    toast("This browser does not support desktop notifications", true);
+    return;
+  }
+  const permission = await Notification.requestPermission();
+  if (permission !== "granted") {
+    toast("Notification permission was not granted", true);
+    return;
+  }
+  state.notificationsEnabled = true;
+  localStorage.setItem("kongchi.notifications", "1");
+  toast("Desktop notifications enabled");
+  state.renderedTab = "";
+  await refresh({ silent: true });
+}
+
+async function verifyTaskNow(task) {
+  try {
+    if ($("modal").open) $("modal").close();
+    await api(`/api/v1/tasks/${encodeURIComponent(task.id)}/verify${repoQuery()}`, { method: "POST" });
+    toast("Checks queued");
+    state.runWorkspaceData = null;
+    await refresh({ silent: true });
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function openFindingFollowUp(task, finding) {
+  const fallbackTitle = finding.title || "review finding";
+  const title = `Address review: ${fallbackTitle}`.slice(0, 200);
+  const body = [
+    `Review finding from task ${task.id} (${task.title}).`,
+    "",
+    `Severity: ${finding.severity || "unknown"}`,
+    `File: ${finding.file || "unknown"}`,
+    `Line: ${finding.line ?? "unknown"}`,
+    "",
+    `Finding: ${fallbackTitle}`,
+    finding.detail ? `\nDetail: ${finding.detail}` : "",
+    finding.suggestion ? `\nSuggestion: ${finding.suggestion}` : "",
+  ].join("\n");
+  openModal("Create follow-up task", [
+    fieldText("followup-title", "Title", title, "text", undefined, 200),
+    fieldText("followup-files", "Owned files / scope (one per line)", finding.file || "", "textarea"),
+    fieldText("followup-budget", "Budget (USD)", "0.25", "number", "any"),
+    fieldText("followup-priority", "Priority (higher first)", "50", "number"),
+    fieldText("followup-queue", "Queue immediately", false, "checkbox"),
+    h("div", { class: "hint" },
+      h("p", { text: `The new task depends on ${task.id}.` }),
+      h("pre", { class: "detail-pre", text: body }),
+    ),
+  ], async () => {
+    const created = await api(`/api/v1/runs/${encodeURIComponent(task.run_id)}/tasks`, {
+      method: "POST",
+      body: JSON.stringify({
+        title: val("followup-title").trim(),
+        role: "implementer",
+        risk: "low",
+        priority: Number(val("followup-priority")) || 50,
+        budget_usd: Number(val("followup-budget")) || 0,
+        files: lines("followup-files"),
+        depends_on: [task.id],
+      }),
+    });
+    let warning = "";
+    try {
+      await api("/api/v1/ui/repos/notes", {
+        method: "PUT",
+        body: JSON.stringify({
+          repo: state.repo,
+          path: `tasks/${created.id}/spec`,
+          title: fallbackTitle,
+          body,
+          expected_revision: null,
+        }),
+      });
+    } catch (error) {
+      warning = error.message;
+    }
+    if (checked("followup-queue")) {
+      await api(`/api/v1/tasks/${encodeURIComponent(created.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ state: "ready" }),
+      });
+    }
+    toast(warning
+      ? `Follow-up created; spec note failed: ${warning}`
+      : checked("followup-queue") ? "Follow-up created and queued" : "Follow-up created", Boolean(warning));
+    state.renderedTab = "";
+    state.runWorkspaceData = null;
+    await refresh({ silent: true });
+  }, (form) => {
+    const submit = form.querySelector('button[type="submit"]');
+    if (submit) submit.textContent = "Create task";
+  });
+}
+
+async function openNudge(task) {
+  const retryable = ["changes_requested", "blocked"].includes(task.state);
+  openModal(`Message ${short(task.title, 36)}`, [
+    h("p", { class: "hint", text: `Task ${task.id} · ${task.state}. Messages are durable and appear in the task's next prompt.` }),
+    h("div", { class: "field" },
+      h("label", { for: "nudge-body", text: "Message" }),
+      h("textarea", { id: "nudge-body", rows: "5", placeholder: "What should the agent know or fix?" }),
+    ),
+    retryable ? fieldText("nudge-retry", "Queue for retry after sending", true, "checkbox") : null,
+  ], async () => {
+    const body = val("nudge-body").trim();
+    if (!body) throw new Error("Message must not be empty");
+    await api(`/api/v1/tasks/${encodeURIComponent(task.id)}/messages${repoQuery()}`, {
+      method: "POST",
+      body: JSON.stringify({ body, retry: retryable && checked("nudge-retry") }),
+    });
+    toast(retryable && checked("nudge-retry") ? "Message sent; task queued" : "Message sent");
+    state.renderedTab = "";
+    state.runWorkspaceData = null;
+    await refresh({ silent: true });
+  }, (form) => {
+    const submit = form.querySelector('button[type="submit"]');
+    if (submit) submit.textContent = retryable ? "Send and queue" : "Send message";
+  });
 }
 
 /* --------------------------------------------------------------------- git */
@@ -1952,6 +2935,11 @@ async function renderNotes(seq) {
   state.notesData = notesData;
   state.playbookData = playbookData;
   const notes = notesData.notes || [];
+  if (state.pendingNotePath) {
+    const pending = state.pendingNotePath;
+    state.pendingNotePath = "";
+    if (notes.some((note) => note.path === pending)) state.noteSelection = pending;
+  }
   if (!notes.some((note) => note.path === state.noteSelection)) {
     state.noteSelection = notes.find((note) => note.pinned)?.path || notes[0]?.path || "";
   }
@@ -2497,6 +3485,7 @@ function taskCard(item) {
       h("div", { class: "actions" },
         primary,
         button("Details", () => openTaskDetails(task.id), "btn small ghost"),
+        canCancel ? button("Nudge", () => openNudge(task), "btn small ghost", busy) : null,
         changeset ? button("View diff", () => openGitDiff("task", task.id, null, task.title), "btn small ghost") : null,
         canEdit ? button("Edit", () => openTaskEditor(task.id), "btn small ghost", busy) : null,
         canRetryReview ? button("Retry review", (event) => taskAction(task.id, "retry-review", null, event.currentTarget), "btn small", busy) : null,
@@ -3012,6 +4001,7 @@ function renderAgentsData(data) {
           h("div", { class: "actions" },
             button("Inspect", () => inspectSession(control), "btn small"),
             button("Context", () => inspectContext(control), "btn small ghost"),
+            button("Transcript", () => inspectTranscript(control), "btn small ghost"),
             button("Stop", () => stopSession(control), "btn small danger",
               state.actionBusy || !["starting", "running"].includes(item.session.state)),
           ),
@@ -3508,6 +4498,95 @@ async function inspectContext(session) {
         : h("div", { class: "empty", text: "No context sections recorded for this session." }),
     ];
     openInfoModal(`Context ${short(session.id, 18)}`, nodes);
+  } catch (error) {
+    if (generation === modalGeneration) {
+      $("modal").close();
+      toast(error.message, true);
+    }
+  }
+}
+
+function transcriptParts(message) {
+  const content = message?.content ?? message?.parts;
+  if (Array.isArray(content)) return content;
+  if (typeof content === "string" && content.trim()) return [{ type: "text", text: content }];
+  return [];
+}
+
+function transcriptMessageNode(message, index) {
+  const role = message?.role || message?.type || message?.info?.role || "message";
+  const created = message?.time?.created ?? message?.created ?? message?.info?.time?.created;
+  const parts = transcriptParts(message);
+  const body = parts.length
+    ? parts.map((part) => {
+      const type = part?.type || "part";
+      if (type === "text" && part.text) {
+        return h("pre", { class: "context-pre", text: part.text });
+      }
+      if (type === "tool_use" || type === "tool_call" || type === "tool") {
+        const name = part.name || part.tool || part?.state?.title || "tool";
+        const detail = part.input ?? part.args ?? part.state ?? part;
+        return h("div", { class: "transcript-tool" },
+          h("div", { class: "transcript-tool-head" },
+            h("strong", { text: name }),
+            part.status ? chip(part.status) : null,
+          ),
+          h("pre", { class: "context-pre", text: JSON.stringify(detail, null, 2) }),
+        );
+      }
+      if (type === "tool_result" || type === "tool-result") {
+        const output = part.output ?? part.result ?? part.content ?? part;
+        return h("div", { class: "transcript-tool" },
+          h("div", { class: "transcript-tool-head" }, h("strong", { text: "tool result" })),
+          h("pre", { class: "context-pre", text: typeof output === "string" ? output : JSON.stringify(output, null, 2) }),
+        );
+      }
+      return h("pre", { class: "context-pre", text: JSON.stringify(part, null, 2) });
+    })
+    : [h("pre", { class: "context-pre", text: JSON.stringify(message, null, 2) })];
+  return h("details", { class: "transcript-message", open: index === 0 },
+    h("summary", {},
+      h("strong", { text: role }),
+      created ? h("span", { class: "dim", text: ` · ${fmtTime(created)}` }) : null,
+    ),
+    h("div", { class: "transcript-body" }, ...body),
+  );
+}
+
+function transcriptView(messages) {
+  const list = Array.isArray(messages?.data)
+    ? messages.data
+    : Array.isArray(messages)
+      ? messages
+      : Array.isArray(messages?.messages)
+        ? messages.messages
+        : [];
+  if (!list.length) {
+    return h("div", { class: "empty", text: "No transcript messages were captured." });
+  }
+  return h("div", { class: "transcript" }, ...list.map((message, index) => transcriptMessageNode(message, index)));
+}
+
+async function inspectTranscript(session) {
+  const generation = openLoadingModal(`Transcript ${short(session.id, 18)}`);
+  try {
+    const data = await api(`/api/v1/agent-sessions/${encodeURIComponent(session.id)}/transcript${repoQuery()}`);
+    if (generation !== modalGeneration || !$("modal").open) return;
+    $("modal").close();
+    const transcript = data?.transcript || {};
+    openInfoModal(`Transcript ${short(session.id, 18)}`, [
+      diagRows([
+        ["Session", data?.session?.id || session.id],
+        ["Role", transcript.role || session.role],
+        ["Task", data?.task?.title || transcript.task_id],
+        ["Captured", fmtTime(transcript.created_at)],
+        ["Size", `${transcript.bytes ?? 0} B`],
+      ]),
+      h("div", { class: "actions" },
+        button("Copy raw JSON", () => copyText(JSON.stringify(transcript.messages ?? {}, null, 2)), "btn small"),
+      ),
+      transcriptView(transcript.messages),
+    ]);
   } catch (error) {
     if (generation === modalGeneration) {
       $("modal").close();
@@ -4153,6 +5232,16 @@ function generalPanel(settings) {
             h("span", { class: "settings-action-name", text: "Kongchi" }),
             button("Restart Kongchi", restartKongchi, "btn small danger", state.actionBusy || (state.overview?.counts?.active_agents ?? 0) > 0),
             h("span", { class: "settings-action-note", text: "Active agents and operator turns block restart." }),
+          ),
+          h("div", { class: "settings-action-row" },
+            h("span", { class: "settings-action-name", text: "Desktop notifications" }),
+            button(state.notificationsEnabled ? "Disable notifications" : "Enable notifications", toggleNotifications, "btn small"),
+            h("span", { class: "settings-action-note", text: "Notify when the inbox grows while this tab is hidden." }),
+          ),
+          h("div", { class: "settings-action-row" },
+            h("span", { class: "settings-action-name", text: "Live automation" }),
+            button(state.schedulerPaused ? "Resume" : "Pause", toggleSchedulerPause, "btn small"),
+            h("span", { class: "settings-action-note", text: "Pause dispatch immediately; restarting Kongchi resumes it." }),
           ),
         ]),
         settingsSection("Automation", [
@@ -5218,6 +6307,17 @@ async function sendChat(event) {
 
 /* -------------------------------------------------------------------- boot */
 
+document.querySelectorAll("#main-tabs .tab").forEach((item) => {
+  const active = item.dataset.tab === state.tab;
+  item.classList.toggle("active", active);
+  item.setAttribute("aria-selected", String(active));
+});
+document.addEventListener("keydown", (event) => {
+  if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k") return;
+  event.preventDefault();
+  if (state.tab === "search") $("search-input")?.focus();
+  else location.hash = "search";
+});
 view.replaceChildren(section("Loading", h("div", { class: "empty", text: "Reading local state…" })));
 refresh();
 // One 5 s cadence for data views. Settings and diagnostics are static forms,

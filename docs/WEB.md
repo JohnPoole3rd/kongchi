@@ -30,7 +30,17 @@ layer.
   edits its title, priority, budget, and owned files and checks its
   dependencies; **Approve plan** stays disabled while the plan has blocking
   issues, such as no tasks, and otherwise releases every draft task to the
-  scheduler. Overlapping file
+  scheduler. **Open run** opens a full run workspace for any state: a live
+  dependency graph, run health, a selectable task table with bulk queue, retry,
+  retry-review, merge, and cancel actions, an activity timeline, and the plan
+  note. **Health** explains scheduler pauses, agent-slot saturation, budget
+  stops, unmet dependencies, scope waits, and retry backoff. **Report** builds a
+  landing review with task states, reviews, check counts, spend, and a
+  copyable/downloadable Markdown run report; **Duplicate** copies the plan,
+  tasks, dependencies, scopes, and plan/spec notes into a new plan-approval run.
+  Task details add structured review findings, **Create follow-up task**,
+  **Nudge agent**, and **Re-run checks**. Run and task links are deep-linkable
+  through `#runs/<id>` and `#tasks/<id>`. Overlapping file
   scopes in the same run are serialized: the later task waits until the owner
   merges or is cancelled, and the Runs view shows `waiting on …`. When no checks are
   configured or detected, the card
@@ -45,6 +55,11 @@ layer.
   refused while any of that run's agents are active. Branches left by runs
   that no longer exist in the database are listed as orphan branches and can
   be removed from the same tab.
+- **Search** — searches run goals, task titles, note paths/bodies, review
+  notes and findings, agent messages, and changed file paths. It searches all
+  repositories by default, with a **This repository only** filter. Selecting a
+  result switches to the owning repository and opens the run workspace, task
+  details, note, or file history. `Ctrl/Cmd+K` opens Search.
 - **Git** — a read-only branch and commit browser for the selected repository.
   The left rail shows local branches and a lane graph of recent commits, with a
   **Changes** view for runs and task change sets. Selecting a branch, commit,
@@ -80,9 +95,11 @@ layer.
 - **Agents** — a live network graph of active agents and inter-agent message
   links, with a pulse when a new message is sent, plus recent sessions. The
   session list shows recent sessions for the selected repository, paged at 20
-  per page, with **Inspect**, **Context**, and **Stop** actions. **Context**
-  shows the exact labeled prompt sections the agent received, with byte and
-  estimated-token counts for each section.
+  per page, with **Inspect**, **Context**, **Transcript**, and **Stop** actions.
+  **Context** shows the exact labeled prompt sections the agent received, with
+  byte and estimated-token counts for each section. **Transcript** shows the
+  OpenCode message stream captured before the session was deleted, including
+  assistant text and tool calls/results.
 - **Diagnostics** — doctor output, host info and config, the sandbox probe,
   broker history, and external host-config generation. Agent sessions live in
   the Agents tab.
@@ -95,12 +112,16 @@ layer.
   adjust the task without polling.
 - **Settings** — sub-tabs for **General**, **Models**, **Providers**,
   **Broker clients**, **Repository**, and **Advanced**. General covers the
-  managed OpenCode restart, automation toggles, parallel agent sessions, and a
-  **Restart Kongchi** action. Restart is refused while agents or an operator
+  managed OpenCode restart, automation toggles, a live **Pause/Resume**
+  dispatch gate, desktop-notification permission, parallel agent sessions, and
+  a **Restart Kongchi** action. Restart is refused while agents or an operator
   turn are active. Models sets role models; providers/API keys/OAuth and
   broker clients are managed live; Repository edits that repo’s
-  `.kongchi/repo.toml`; Advanced holds scheduler timing and sandbox limits;
-  broker networking lives under Broker clients.
+  `.kongchi/repo.toml` and offers **Preflight**, which checks the git root,
+  config, base branch, configured checks, OpenCode host, and sandbox probe.
+  Advanced holds scheduler timing and sandbox limits; broker networking lives
+  under Broker clients. New runs also show the repository preflight before
+  creation.
 - **Repository sidebar** — one entry per repository. A repository is always
   selected; the first repository is selected automatically. Selecting a repo
   filters the inbox, runs, and overview, scopes the operator, and pre-selects
@@ -113,9 +134,9 @@ layer.
 Settings tabs are deep-linkable (`#settings/hosts`, `#settings/providers`, …).
 The header shows managed OpenCode status (including “restart needed”), broker
 and MCP state, and the inbox count. One five-second cycle refreshes the visible
-tab (Overview, Runs, Git, Notes, Inbox, Agents, Diagnostics, Usage, Operator,
-or Settings). It pauses while the page is hidden, an action or chat turn is
-busy, or a modal is open. Selecting a tab (or clicking the active tab) refreshes
+tab (Overview, Runs, Search, Git, Notes, Inbox, Agents, Diagnostics, Usage,
+Operator, or Settings). It pauses while the page is hidden, an action or chat
+turn is busy, or a modal is open. Selecting a tab (or clicking the active tab) refreshes
 immediately, and the Overview, Runs, Git, Usage, and Archive Refresh buttons
 request an on-demand refresh. The Agents tab defaults to active sessions; “show all”
 includes recent inactive sessions. Usage provides telemetry windows, review

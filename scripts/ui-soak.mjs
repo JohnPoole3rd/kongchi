@@ -125,6 +125,25 @@ async function seedRepo(repo, label) {
     title: `${label} plan`,
     body: `${label} PLAN-NOTE-MARKER`,
   });
+
+  const bulk = await api("POST", "/api/v1/runs", {
+    goal: `${label}-BULK-ONLY-MARKER`,
+    repo,
+    base_branch: "main",
+    mode: "auto",
+    risk: "low",
+    budget_usd: 0.5,
+  });
+  for (let index = 0; index < 2; index += 1) {
+    await api("POST", `/api/v1/runs/${bulk.id}/tasks`, {
+      title: `${label}-BULK-TASK-${index}`,
+      role: "implementer",
+      risk: "low",
+      priority: 10 - index,
+      budget_usd: 0.1,
+      files: [`src/${label.toLowerCase()}-bulk-${index}.txt`],
+    });
+  }
 }
 
 async function main() {
@@ -138,6 +157,7 @@ async function main() {
   });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
   const page = await context.newPage();
+  page.on("dialog", (dialog) => dialog.accept());
   page.on("pageerror", (error) => pageErrors.push(String(error)));
   page.on("console", (message) => {
     if (message.type() === "error") consoleErrors.push(message.text());
@@ -216,9 +236,35 @@ async function main() {
     await page.getByRole("button", { name: "Changes", exact: true }).click();
     await page.waitForSelector(".git-rail-body", { timeout: 15000 });
 
-    // Planner: a plan_review run opens as an editable graph and approves.
+    // Run workspace: graph, health, task table, activity, and a report.
     await page.locator('#main-tabs [data-tab="runs"]').click();
     const planCard = page.locator(".section", { hasText: "REPO-A-PLAN-ONLY-MARKER" });
+    await planCard.waitFor({ timeout: 15000 });
+    await planCard.getByRole("button", { name: "Open run" }).click();
+    await page.waitForSelector(".planner-graph", { timeout: 15000 });
+    check((await page.locator(".planner-node").count()) === 2,
+      "run workspace did not render the task graph");
+    check((await page.locator(".bulk-bar").count()) === 1,
+      "run workspace did not render bulk actions");
+    check((await page.locator(".run-health").innerText()).includes("WHY IT IS WAITING"),
+      "run workspace did not render run health");
+    check((await page.locator(".section", { hasText: "ACTIVITY" }).innerText()).includes("Run created"),
+      "run workspace did not render activity");
+    await page.getByRole("button", { name: "Health", exact: true }).click();
+    await page.waitForSelector("#modal[open]", { timeout: 15000 });
+    await page.waitForTimeout(400);
+    check((await page.locator("#modal").innerText()).includes("RUN BUDGET"),
+      "run health modal did not report the budget");
+    await page.locator("#modal button", { hasText: "Close" }).click();
+    await page.getByRole("button", { name: "Report", exact: true }).click();
+    await page.waitForSelector("#modal[open]", { timeout: 15000 });
+    await page.waitForTimeout(500);
+    check((await page.locator("#modal").innerText()).includes("Markdown report"),
+      "run report modal did not render the Markdown report");
+    await page.locator("#modal button", { hasText: "Close" }).click();
+    await page.getByRole("button", { name: "← Runs" }).click();
+
+    // Planner: a plan_review run opens as an editable graph and approves.
     await planCard.waitFor({ timeout: 15000 });
     await planCard.getByRole("button", { name: "Open planner" }).click();
     await page.waitForSelector(".planner-layout", { timeout: 15000 });
@@ -233,8 +279,8 @@ async function main() {
     await page.locator(".planner-node", { hasText: "REPO-A-PLAN-DEPENDENT" }).click();
     check(await page.locator(".planner-deps input").isChecked(),
       "planner dependency checkbox was not checked for the dependent task");
-    await page.locator(".planner-note summary").click();
-    check((await page.locator(".planner-note").innerText()).includes("REPO-A PLAN-NOTE-MARKER"),
+    await page.locator("#view .planner-note summary").click();
+    check((await page.locator("#view .planner-note").innerText()).includes("REPO-A PLAN-NOTE-MARKER"),
       "planner did not show the architect plan note");
 
     const runsBefore = await api("GET", `/api/v1/ui/runs?repo=${encodeURIComponent(repoA)}`);
@@ -243,7 +289,6 @@ async function main() {
       .find((run) => run.goal === "REPO-A-PLAN-ONLY-MARKER");
     check(planRun?.state === "plan_review", "seeded plan run was not awaiting approval");
     if (planRun) {
-      page.once("dialog", (dialog) => dialog.accept());
       await page.getByRole("button", { name: "Approve plan", exact: true }).click();
       await page.waitForSelector(".planner-layout", { state: "detached", timeout: 15000 });
       const planAfter = await api("GET", `/api/v1/runs/${planRun.id}`);
@@ -251,6 +296,109 @@ async function main() {
       const planTasks = await api("GET", `/api/v1/runs/${planRun.id}/tasks`);
       check(planTasks.every((task) => task.state === "ready"),
         "approving the plan did not release every draft task");
+    }
+
+    // Global search and cross-repository navigation.
+    const runSearch = async (query) => {
+      await page.locator('#main-tabs [data-tab="search"]').click();
+      await page.waitForSelector("#search-input", { timeout: 15000 });
+      await page.locator("#search-input").fill(query);
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(900);
+    };
+    await runSearch("REPO-A-PLAN-ONLY-MARKER");
+    check((await page.locator("#search-results").innerText()).includes("REPO-A-PLAN-ONLY-MARKER"),
+      "search did not find the plan run");
+    await page.locator(".search-result", { hasText: "REPO-A-PLAN-ONLY-MARKER" }).first().click();
+    await page.waitForSelector(".planner-graph", { timeout: 15000 });
+    await page.getByRole("button", { name: "← Runs" }).click();
+    await runSearch("REPO-B NOTE-MARKER");
+    await page.locator(".search-result", { hasText: "REPO-B large note" }).first().click();
+    await page.waitForTimeout(1200);
+    check((await page.locator(".repo-tab.active").innerText()) === "repo-b",
+      "note search did not switch to the note repository");
+    check((await page.locator(".note-tree-note.active").innerText()).includes("REPO-B large note"),
+      "note search did not select the matching note");
+    await page.locator(".repo-tab", { hasText: "repo-a" }).click();
+    await page.locator(".repo-tab.active", { hasText: "repo-a" }).waitFor({ timeout: 15000 });
+
+    // Bulk queue and cancel a dedicated run.
+    await page.locator('#main-tabs [data-tab="runs"]').click();
+    const bulkCard = page.locator(".section", { hasText: "REPO-A-BULK-ONLY-MARKER" });
+    await bulkCard.waitFor({ timeout: 15000 });
+    await bulkCard.getByRole("button", { name: "Open run" }).click();
+    await page.waitForSelector(".bulk-bar", { timeout: 15000 });
+    const runsForBulk = await api("GET", `/api/v1/ui/runs?repo=${encodeURIComponent(repoA)}`);
+    const bulkRun = (runsForBulk.runs || [])
+      .map((entry) => entry.run || entry)
+      .find((run) => run.goal === "REPO-A-BULK-ONLY-MARKER");
+    check(Boolean(bulkRun), "bulk run was not seeded");
+    await page.getByRole("button", { name: "Nudge", exact: true }).first().click();
+    await page.locator("#nudge-body").fill("UI soak nudge");
+    await page.locator("#modal button[type=submit]").click();
+    await page.waitForTimeout(600);
+    check((await page.locator("#toast").innerText()).includes("Message sent"),
+      "nudge did not send a task message");
+    await page.getByRole("button", { name: "Queue drafts", exact: true }).click();
+    await page.waitForTimeout(1200);
+    if (bulkRun) {
+      const queued = await api("GET", `/api/v1/runs/${bulkRun.id}/tasks`);
+      check(queued.every((task) => task.state === "ready"),
+        "bulk queue did not release every draft");
+      const boxes = page.locator(".run-task-select");
+      await boxes.nth(0).check();
+      await boxes.nth(1).check();
+      await page.getByRole("button", { name: "Cancel selected", exact: true }).click();
+      await page.waitForTimeout(1200);
+      const cancelled = await api("GET", `/api/v1/runs/${bulkRun.id}/tasks`);
+      check(cancelled.every((task) => task.state === "cancelled"),
+        "bulk cancel did not cancel every selected task");
+    }
+    await page.getByRole("button", { name: "← Runs" }).click();
+
+    // Live pause and repository preflight.
+    await page.locator('#main-tabs [data-tab="overview"]').click();
+    await page.waitForTimeout(500);
+    await page.getByRole("button", { name: "Pause automation", exact: true }).click();
+    await page.waitForTimeout(500);
+    check((await api("GET", "/api/v1/scheduler")).paused === true,
+      "pause automation did not reach the scheduler API");
+    await page.getByRole("button", { name: "Resume automation", exact: true }).click();
+    await page.waitForTimeout(500);
+    check((await api("GET", "/api/v1/scheduler")).paused === false,
+      "resume automation did not reach the scheduler API");
+    await page.locator('#main-tabs [data-tab="runs"]').click();
+    await page.getByRole("button", { name: "Preflight", exact: true }).click();
+    await page.waitForSelector("#modal[open]", { timeout: 15000 });
+    await page.waitForTimeout(500);
+    check((await page.locator("#modal").innerText()).includes("git repository"),
+      "preflight did not report the repository checks");
+    await page.locator("#modal button", { hasText: "Close" }).click();
+
+    // A task deep link opens the run workspace and the task details.
+    const runsForLink = await api("GET", `/api/v1/ui/runs?repo=${encodeURIComponent(repoA)}`);
+    const planRunForLink = (runsForLink.runs || [])
+      .map((entry) => entry.run || entry)
+      .find((run) => run.goal === "REPO-A-PLAN-ONLY-MARKER");
+    check(Boolean(planRunForLink), "plan run was not available for a deep link");
+    if (planRunForLink) {
+      const linkedTasks = await api("GET", `/api/v1/runs/${planRunForLink.id}/tasks`);
+      const linkedTask = linkedTasks[0];
+      await page.goto(`${base}/?repo=${encodeURIComponent(repoA)}#tasks/${linkedTask.id}`, {
+        waitUntil: "networkidle",
+      });
+      await page.waitForSelector("#modal[open]", { timeout: 15000 });
+      check((await page.locator("#modal").innerText()).includes(linkedTask.title),
+        "task deep link did not open the task details");
+      await page.locator("#modal button", { hasText: "Close" }).click();
+      await page.waitForSelector(".planner-graph", { timeout: 15000 });
+      const beforeDuplicate = (await api("GET", `/api/v1/ui/runs?repo=${encodeURIComponent(repoA)}`)).runs.length;
+      await page.getByRole("button", { name: "Duplicate", exact: true }).click();
+      await page.waitForSelector(".planner-layout", { timeout: 15000 });
+      const afterDuplicate = (await api("GET", `/api/v1/ui/runs?repo=${encodeURIComponent(repoA)}`)).runs.length;
+      check(afterDuplicate === beforeDuplicate + 1,
+        "duplicate run did not create a new plan");
+      await page.getByRole("button", { name: "← Runs" }).click();
     }
 
     // Rapid tab churn: Usage must not leave another tab's DOM in place.
