@@ -17,7 +17,9 @@ use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
 use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_opencode::{Endpoint, OpencodeClient};
-use kongchi_store::model::{task_states, NewUsageEvent, ReviewerSpend};
+use kongchi_store::model::{
+    task_states, AgentContextSection, NewAgentContext, NewUsageEvent, ReviewerSpend,
+};
 use kongchi_store::{
     AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewOperatorMessage, NewReview, NewRun,
     NewTask, RepoNoteWrite, Review, Run, Store, StoreError, Task, TaskEdit, Worktree,
@@ -310,6 +312,10 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/tasks/{id}/dispatch", post(dispatch_task))
         .route("/api/v1/agent-sessions", get(list_agent_sessions))
         .route("/api/v1/agent-sessions/{id}", get(get_agent_session))
+        .route(
+            "/api/v1/agent-sessions/{id}/context",
+            get(get_agent_session_context),
+        )
         .route("/api/v1/agent-sessions/{id}/stop", post(stop_agent_session))
         .route("/api/v1/host-config", get(host_config));
 
@@ -1294,6 +1300,34 @@ async fn get_agent_session(
         return Err(ApiError::not_found(format!("agent session {id} not found")));
     }
     Ok(Json(item))
+}
+
+async fn get_agent_session_context(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(session) = find_agent_session(&state, &id)? else {
+        return Err(ApiError::not_found(format!("agent session {id} not found")));
+    };
+    let item = agent_session_payload(&state, &session)?
+        .ok_or_else(|| ApiError::not_found(format!("agent session {id} not found")))?;
+    if query
+        .repo
+        .as_deref()
+        .is_some_and(|repo| item["repo"].as_str() != Some(repo))
+    {
+        return Err(ApiError::not_found(format!("agent session {id} not found")));
+    }
+    let context = state.store.agent_context(&session.id)?.ok_or_else(|| {
+        ApiError::not_found(format!("no context recorded for agent session {id}"))
+    })?;
+    Ok(Json(json!({
+        "session": item["session"],
+        "task": item["task"],
+        "repo": item["repo"],
+        "context": context,
+    })))
 }
 
 async fn stop_agent_session(
@@ -2710,7 +2744,7 @@ async fn dispatch_inner(
     };
     workspaces.insert(session_id.clone(), workspace).await;
 
-    let prompt = options
+    let base_prompt = options
         .prompt
         .unwrap_or_else(|| implementer_prompt(&task, &run));
     let snapshot = format!(
@@ -2724,8 +2758,11 @@ async fn dispatch_inner(
         worktree.head_sha.as_deref().unwrap_or("uncommitted"),
         chrono::Utc::now().to_rfc3339()
     );
-    let (context, prepared_context) = if matches!(task.role.as_str(), "redteam" | "red-team") {
-        (String::new(), None)
+    let mut sections = Vec::new();
+    push_context_section(&mut sections, "Role instruction", "role", base_prompt);
+    push_context_section(&mut sections, "Worktree snapshot", "workspace", snapshot);
+    let prepared_context = if matches!(task.role.as_str(), "redteam" | "red-team") {
+        None
     } else {
         let integrator_handoffs = if task.role == "integrator" {
             run_handoff_prompt(state, &run.repo, &run.id, &task.id)
@@ -2739,17 +2776,39 @@ async fn dispatch_inner(
             &task.id,
             ContextAudience::Implementer,
         );
-        let context = format!(
-            "{}{}{}{}{}",
+        push_context_section(
+            &mut sections,
+            "Repository guidance",
+            "repo_context",
             repo_context_prompt(state, &run.repo, Some(NoteGuidance::ReadWrite)),
-            prepared_context.text.as_str(),
-            task_scope_prompt(state, &task.id),
-            integrator_handoffs,
-            unread_message_prompt(state, &task.id)
         );
-        (context, Some(prepared_context))
+        push_context_section(
+            &mut sections,
+            "Run plan and notes",
+            "context",
+            prepared_context.text.clone(),
+        );
+        push_context_section(
+            &mut sections,
+            "Task scope",
+            "scope",
+            task_scope_prompt(state, &task.id),
+        );
+        push_context_section(
+            &mut sections,
+            "Integrator handoffs",
+            "handoffs",
+            integrator_handoffs,
+        );
+        push_context_section(
+            &mut sections,
+            "Unread messages",
+            "messages",
+            unread_message_prompt(state, &task.id),
+        );
+        Some(prepared_context)
     };
-    let prompt = format!("{prompt}{snapshot}{context}");
+    let prompt = join_context_sections(&sections);
     record_telemetry(
         state,
         crate::telemetry::TelemetryEvent::prompt_size(
@@ -2762,19 +2821,23 @@ async fn dispatch_inner(
 
     // Register the session before prompting so the MCP role gate can resolve
     // read-only roles on the very first tool call.
-    if let Err(error) =
-        state
+    let agent_session =
+        match state
             .store
             .create_agent_session(&task.id, &agent, &session_id, Some(&options.server))
-    {
-        workspaces.remove(&session_id).await;
-        let _ = client.delete_session(&session_id).await;
-        let _ = std::fs::remove_dir_all(&empty_dir);
-        restore_task_state(state, &task, &original_state);
-        return Err(ApiError::internal(format!(
-            "recording agent session: {error}"
-        )));
-    }
+        {
+            Ok(session) => session,
+            Err(error) => {
+                workspaces.remove(&session_id).await;
+                let _ = client.delete_session(&session_id).await;
+                let _ = std::fs::remove_dir_all(&empty_dir);
+                restore_task_state(state, &task, &original_state);
+                return Err(ApiError::internal(format!(
+                    "recording agent session: {error}"
+                )));
+            }
+        };
+    record_agent_context(state, &agent_session, Some(&run.id), &prompt, &sections);
 
     if let Err(error) = client.prompt(&session_id, &prompt).await {
         let _ = state.store.finish_agent_session(&session_id, "failed");
@@ -5515,6 +5578,59 @@ const NOTE_WRITE_RULE: &str = " Write durable facts only with note_write; do not
 const NOTE_READ_ONLY_RULE: &str = " Reviewer sessions are read-only: report findings in the review JSON instead of writing, moving, or deleting notes.";
 const NOTE_PEER_RULE: &str = " Use peer_list to see the other tasks in this run, and message_send to coordinate shared files, handoffs, or merge conflicts with them.";
 
+fn push_context_section(
+    sections: &mut Vec<AgentContextSection>,
+    label: &str,
+    kind: &str,
+    text: String,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let bytes = text.len() as u64;
+    sections.push(AgentContextSection {
+        label: label.to_owned(),
+        kind: kind.to_owned(),
+        text,
+        bytes,
+        estimated_tokens: crate::telemetry::estimate_tokens(bytes),
+    });
+}
+
+fn join_context_sections(sections: &[AgentContextSection]) -> String {
+    sections
+        .iter()
+        .map(|section| section.text.as_str())
+        .collect()
+}
+
+fn record_agent_context(
+    state: &AppState,
+    session: &AgentSession,
+    run_id: Option<&str>,
+    prompt: &str,
+    sections: &[AgentContextSection],
+) {
+    let bytes = prompt.len() as u64;
+    let result = state.store.create_agent_context(NewAgentContext {
+        agent_session_id: session.id.clone(),
+        run_id: run_id.map(str::to_owned),
+        prompt: prompt.to_owned(),
+        sections: sections.to_vec(),
+        bytes,
+        estimated_tokens: crate::telemetry::estimate_tokens(bytes),
+    });
+    if let Err(error) = result {
+        tracing::warn!(
+            session = %session.id,
+            task = %session.task_id,
+            role = %session.role,
+            error = %error,
+            "recording agent context"
+        );
+    }
+}
+
 fn repo_context_prompt(state: &AppState, repo: &str, notes: Option<NoteGuidance>) -> String {
     let mut text = String::new();
     if let Ok(Some(playbook)) = state.store.get_repo_playbook(repo) {
@@ -5905,12 +6021,15 @@ async fn dispatch_review(
     if let Some(workspaces) = &state.mcp_workspaces {
         workspaces.insert(session_id.clone(), workspace).await;
     }
-    state
-        .store
-        .create_agent_session(&task.id, "kongchi-reviewer", &session_id, Some(server))?;
+    let agent_session = state.store.create_agent_session(
+        &task.id,
+        "kongchi-reviewer",
+        &session_id,
+        Some(server),
+    )?;
 
     let files = clip_text(&changeset.files.join(", "), REVIEW_FILES_MAX_BYTES);
-    let prompt = reviewer_prompt(task, &run, &changeset.head_sha, &files, &diff);
+    let reviewer = reviewer_prompt(task, &run, &changeset.head_sha, &files, &diff);
     let verification = verification_review_prompt(
         state,
         task,
@@ -5925,14 +6044,46 @@ async fn dispatch_review(
         &task.id,
         ContextAudience::Reviewer,
     );
-    let prompt = format!(
-        "{prompt}{}{}{}{}{}\n\nReply now with the JSON object only.",
+    let mut sections = Vec::new();
+    push_context_section(&mut sections, "Reviewer instruction", "role", reviewer);
+    push_context_section(
+        &mut sections,
+        "Repository guidance",
+        "repo_context",
         repo_context_prompt(state, &run.repo, Some(NoteGuidance::ReadOnly)),
-        prepared_context.text.as_str(),
-        task_scope_prompt(state, &task.id),
-        handoff_prompt(state, &run.repo, &task.id),
-        verification
     );
+    push_context_section(
+        &mut sections,
+        "Run plan and notes",
+        "context",
+        prepared_context.text.clone(),
+    );
+    push_context_section(
+        &mut sections,
+        "Task scope",
+        "scope",
+        task_scope_prompt(state, &task.id),
+    );
+    push_context_section(
+        &mut sections,
+        "Task handoff",
+        "handoff",
+        handoff_prompt(state, &run.repo, &task.id),
+    );
+    push_context_section(
+        &mut sections,
+        "Verification evidence",
+        "verification",
+        verification,
+    );
+    push_context_section(
+        &mut sections,
+        "Response instruction",
+        "instruction",
+        "\n\nReply now with the JSON object only.".to_owned(),
+    );
+    let prompt = join_context_sections(&sections);
+    record_agent_context(state, &agent_session, Some(&run.id), &prompt, &sections);
 
     if let Err(error) = client.prompt(&session_id, &prompt).await {
         let _ = state.store.finish_agent_session(&session_id, "failed");
@@ -6740,6 +6891,63 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["already_stopped"], true);
+    }
+
+    #[tokio::test]
+    async fn agent_context_endpoint_returns_captured_sections() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("context", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "context".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        let session = state
+            .store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_context", None)
+            .unwrap();
+        state
+            .store
+            .create_agent_context(NewAgentContext {
+                agent_session_id: session.id,
+                run_id: Some(run.id),
+                prompt: "role\nscope".into(),
+                sections: vec![AgentContextSection {
+                    label: "Task scope".into(),
+                    kind: "scope".into(),
+                    text: "scope".into(),
+                    bytes: 5,
+                    estimated_tokens: 2,
+                }],
+                bytes: 10,
+                estimated_tokens: 3,
+            })
+            .unwrap();
+
+        let detail = get_json(
+            state.clone(),
+            "/api/v1/agent-sessions/ses_context/context?repo=/repo",
+        )
+        .await;
+        assert_eq!(detail["context"]["sections"][0]["label"], "Task scope");
+        assert_eq!(detail["context"]["role"], "kongchi-implementer");
+        let (status, _) = request_json(
+            state,
+            Method::GET,
+            "/api/v1/agent-sessions/ses_context/context?repo=/other",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

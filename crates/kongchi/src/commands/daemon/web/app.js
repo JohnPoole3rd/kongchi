@@ -2588,6 +2588,7 @@ function renderAgentsData(data) {
           fmtTime(item.session.created_at),
           h("div", { class: "actions" },
             button("Inspect", () => inspectSession(control), "btn small"),
+            button("Context", () => inspectContext(control), "btn small ghost"),
             button("Stop", () => stopSession(control), "btn small danger",
               state.actionBusy || !["starting", "running"].includes(item.session.state)),
           ),
@@ -3041,6 +3042,49 @@ async function inspectSession(session) {
         h("pre", { class: "detail-pre", text: redactedJson(redactBodyTree(data)) }),
       ),
     ]);
+  } catch (error) {
+    if (generation === modalGeneration) {
+      $("modal").close();
+      toast(error.message, true);
+    }
+  }
+}
+
+async function inspectContext(session) {
+  const generation = openLoadingModal(`Context ${short(session.id, 18)}`);
+  try {
+    const data = await api(`/api/v1/agent-sessions/${encodeURIComponent(session.id)}/context${repoQuery()}`);
+    if (generation !== modalGeneration || !$("modal").open) return;
+    $("modal").close();
+    const context = data?.context || {};
+    const sections = Array.isArray(context.sections) ? context.sections : [];
+    const nodes = [
+      diagRows([
+        ["Session", data?.session?.id || session.id],
+        ["Role", context.role || session.role],
+        ["Task", data?.task?.title || context.task_id],
+        ["Captured", fmtTime(context.created_at)],
+        ["Prompt", `${context.bytes ?? 0} B · ~${context.estimated_tokens ?? 0} tokens`],
+      ]),
+      h("div", { class: "actions" },
+        button("Copy full prompt", () => copyText(context.prompt || ""), "btn small"),
+      ),
+      sections.length
+        ? h("div", { class: "context-sections" },
+          ...sections.map((section, index) => h("details", { class: "context-section", open: index === 0 },
+            h("summary", {},
+              h("span", { text: section.label || section.kind || "Context" }),
+              h("span", { class: "dim", text: ` · ${section.bytes ?? 0} B · ~${section.estimated_tokens ?? 0} tokens` }),
+            ),
+            h("div", { class: "context-section-body" },
+              button("Copy section", () => copyText(section.text || ""), "btn small ghost"),
+              h("pre", { class: "context-pre", text: section.text || "(empty)" }),
+            ),
+          )),
+        )
+        : h("div", { class: "empty", text: "No context sections recorded for this session." }),
+    ];
+    openInfoModal(`Context ${short(session.id, 18)}`, nodes);
   } catch (error) {
     if (generation === modalGeneration) {
       $("modal").close();

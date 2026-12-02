@@ -8,13 +8,14 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    review_verdicts, task_states, telemetry_kinds, AgentMessage, AgentSession, ArchiveCounts,
-    ArchivedRun, ArchivedTask, BrokerLease, BrokerRequest, ChangeSet, Evidence, Finding,
-    MergeConflict, NewAgentMessage, NewEvidence, NewOperatorMessage, NewReview, NewRun, NewTask,
-    NewUsageEvent, OperatorMessage, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
-    RepoPlaybookVersion, RetainedScope, Review, ReviewChurn, ReviewerSpend, Run, Task,
-    TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome, TaskFailureState, UsageEvent,
-    UsageReport, UsageRunSummary, UsageTotals, Worktree, REVIEW_ERROR_VERDICT,
+    review_verdicts, task_states, telemetry_kinds, AgentContext, AgentContextSection, AgentMessage,
+    AgentSession, ArchiveCounts, ArchivedRun, ArchivedTask, BrokerLease, BrokerRequest, ChangeSet,
+    Evidence, Finding, MergeConflict, NewAgentContext, NewAgentMessage, NewEvidence,
+    NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent, OperatorMessage, RepoEntry,
+    RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review,
+    ReviewChurn, ReviewerSpend, Run, Task, TaskDependency, TaskDispatchState, TaskEdit,
+    TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals,
+    Worktree, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -335,6 +336,22 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
 );
 
 CREATE INDEX IF NOT EXISTS agent_sessions_task_idx ON agent_sessions(task_id, role, state);
+
+CREATE TABLE IF NOT EXISTS agent_contexts (
+    id TEXT PRIMARY KEY,
+    agent_session_id TEXT NOT NULL UNIQUE REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    run_id TEXT REFERENCES runs(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    sections_json TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    estimated_tokens INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS agent_contexts_task_idx
+    ON agent_contexts(task_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS agent_messages (
     id TEXT PRIMARY KEY,
@@ -2206,6 +2223,74 @@ impl Store {
              FROM agent_sessions WHERE task_id = ?1 ORDER BY created_at ASC, id ASC",
         )?;
         let rows = statement.query_map(params![task_id], map_agent)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Persist the exact prompt and its labeled sections for one agent session.
+    pub fn create_agent_context(&self, input: NewAgentContext) -> Result<AgentContext> {
+        let conn = self.lock()?;
+        let (task_id, role, run_id): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT s.task_id, s.role, t.run_id
+                 FROM agent_sessions s
+                 JOIN tasks t ON t.id = s.task_id
+                 WHERE s.id = ?1",
+                params![input.agent_session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("agent session {}", input.agent_session_id))
+            })?;
+        let id = format!("ctx_{}", Uuid::new_v4().simple());
+        let now = now();
+        let sections_json = serde_json::to_string(&input.sections).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO agent_contexts
+             (id, agent_session_id, task_id, run_id, role, prompt, sections_json,
+              bytes, estimated_tokens, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                input.agent_session_id,
+                task_id,
+                input.run_id.or(run_id),
+                role,
+                input.prompt,
+                sections_json,
+                input.bytes.min(i64::MAX as u64) as i64,
+                input.estimated_tokens.min(i64::MAX as u64) as i64,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.agent_context(&input.agent_session_id)?
+            .ok_or_else(|| StoreError::NotFound(id))
+    }
+
+    pub fn agent_context(&self, agent_session_id: &str) -> Result<Option<AgentContext>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, agent_session_id, task_id, run_id, role, prompt,
+                    sections_json, bytes, estimated_tokens, created_at
+             FROM agent_contexts WHERE agent_session_id = ?1",
+            params![agent_session_id],
+            map_agent_context,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_agent_contexts(&self, task_id: &str) -> Result<Vec<AgentContext>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, agent_session_id, task_id, run_id, role, prompt,
+                    sections_json, bytes, estimated_tokens, created_at
+             FROM agent_contexts WHERE task_id = ?1
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map(params![task_id], map_agent_context)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
@@ -4815,6 +4900,23 @@ fn map_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSession> {
     })
 }
 
+fn map_agent_context(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentContext> {
+    let sections_json: String = row.get(6)?;
+    Ok(AgentContext {
+        id: row.get(0)?,
+        agent_session_id: row.get(1)?,
+        task_id: row.get(2)?,
+        run_id: row.get(3)?,
+        role: row.get(4)?,
+        prompt: row.get(5)?,
+        sections: serde_json::from_str::<Vec<AgentContextSection>>(&sections_json)
+            .unwrap_or_default(),
+        bytes: row.get::<_, i64>(7)?.max(0) as u64,
+        estimated_tokens: row.get::<_, i64>(8)?.max(0) as u64,
+        created_at: row.get(9)?,
+    })
+}
+
 fn map_broker_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerRequest> {
     Ok(BrokerRequest {
         id: row.get(0)?,
@@ -7388,6 +7490,42 @@ mod tests {
         store.finish_agent_session("s4", "finished").unwrap();
         store.finish_agent_session("s5", "finished").unwrap();
         assert_eq!(store.count_active_reviewers().unwrap(), 0);
+    }
+
+    #[test]
+    fn agent_context_round_trips_with_sections() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("context", "/repo")).unwrap();
+        let task = create_scoped_task(&store, &run.id, "context task", &["src/a.js"]);
+        let session = store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_ctx", None)
+            .unwrap();
+        let section = AgentContextSection {
+            label: "Task scope".into(),
+            kind: "scope".into(),
+            text: "src/a.js".into(),
+            bytes: 8,
+            estimated_tokens: 2,
+        };
+        let context = store
+            .create_agent_context(NewAgentContext {
+                agent_session_id: session.id.clone(),
+                run_id: Some(run.id.clone()),
+                prompt: "Task scope: src/a.js".into(),
+                sections: vec![section.clone()],
+                bytes: 21,
+                estimated_tokens: 6,
+            })
+            .unwrap();
+        assert_eq!(context.task_id, task.id);
+        assert_eq!(context.role, "kongchi-implementer");
+        assert_eq!(context.run_id.as_deref(), Some(run.id.as_str()));
+        assert_eq!(context.sections, vec![section]);
+        assert_eq!(
+            store.agent_context(&session.id).unwrap().unwrap().prompt,
+            "Task scope: src/a.js"
+        );
+        assert_eq!(store.list_agent_contexts(&task.id).unwrap().len(), 1);
     }
 
     #[test]

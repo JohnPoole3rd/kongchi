@@ -73,7 +73,9 @@ layer.
 - **Agents** — a live network graph of active agents and inter-agent message
   links, with a pulse when a new message is sent, plus recent sessions. The
   session list shows recent sessions for the selected repository, paged at 20
-  per page, with **Inspect** and **Stop** actions.
+  per page, with **Inspect**, **Context**, and **Stop** actions. **Context**
+  shows the exact labeled prompt sections the agent received, with byte and
+  estimated-token counts for each section.
 - **Diagnostics** — doctor output, host info and config, the sandbox probe,
   broker history, and external host-config generation. Agent sessions live in
   the Agents tab.

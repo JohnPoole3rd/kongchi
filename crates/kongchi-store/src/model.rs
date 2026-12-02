@@ -128,6 +128,41 @@ pub struct AgentSession {
     pub ended_at: Option<String>,
 }
 
+/// One labeled slice of the exact prompt context sent to an agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentContextSection {
+    pub label: String,
+    pub kind: String,
+    pub text: String,
+    pub bytes: u64,
+    pub estimated_tokens: u64,
+}
+
+/// The prompt and section breakdown captured for one agent session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentContext {
+    pub id: String,
+    pub agent_session_id: String,
+    pub task_id: String,
+    pub run_id: Option<String>,
+    pub role: String,
+    pub prompt: String,
+    pub sections: Vec<AgentContextSection>,
+    pub bytes: u64,
+    pub estimated_tokens: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAgentContext {
+    pub agent_session_id: String,
+    pub run_id: Option<String>,
+    pub prompt: String,
+    pub sections: Vec<AgentContextSection>,
+    pub bytes: u64,
+    pub estimated_tokens: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAgentMessage {
     pub run_id: String,
