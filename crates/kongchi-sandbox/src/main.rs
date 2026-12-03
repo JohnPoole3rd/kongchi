@@ -4,12 +4,16 @@ use std::process::ExitCode;
 use kongchi_sandbox::{probe, run_command};
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args_os().skip(1);
     let Some(command) = args.next() else {
         usage();
         return ExitCode::FAILURE;
     };
-    match command.as_str() {
+    let Some(command) = command.to_str() else {
+        eprintln!("command must be valid UTF-8");
+        return ExitCode::FAILURE;
+    };
+    match command {
         "probe" => {
             println!("{:#?}", probe());
             ExitCode::SUCCESS
@@ -19,11 +23,21 @@ fn main() -> ExitCode {
             let mut worktree: Option<PathBuf> = None;
             let mut command: Vec<String> = Vec::new();
             while let Some(arg) = args.next() {
-                match arg.as_str() {
+                let Some(arg) = arg.to_str() else {
+                    eprintln!("__enter arguments must be valid UTF-8");
+                    return ExitCode::FAILURE;
+                };
+                match arg {
                     "--root" => rootfs = args.next().map(PathBuf::from),
                     "--worktree" => worktree = args.next().map(PathBuf::from),
                     "--" => {
-                        command.extend(args);
+                        for rest in args.by_ref() {
+                            let Ok(rest) = rest.into_string() else {
+                                eprintln!("__enter command arguments must be valid UTF-8");
+                                return ExitCode::FAILURE;
+                            };
+                            command.push(rest);
+                        }
                         break;
                     }
                     _ => {
@@ -50,7 +64,11 @@ fn main() -> ExitCode {
             let mut limits = kongchi_sandbox::CgroupLimits::default();
             let mut command: Vec<String> = Vec::new();
             while let Some(arg) = args.next() {
-                match arg.as_str() {
+                let Some(arg) = arg.to_str() else {
+                    eprintln!("arguments must be valid UTF-8");
+                    return ExitCode::FAILURE;
+                };
+                match arg {
                     "--root" => {
                         let Some(value) = args.next() else {
                             eprintln!("--root needs a path");
@@ -61,6 +79,10 @@ fn main() -> ExitCode {
                     "--timeout" => {
                         let Some(value) = args.next() else {
                             eprintln!("--timeout needs seconds");
+                            return ExitCode::FAILURE;
+                        };
+                        let Ok(value) = value.into_string() else {
+                            eprintln!("--timeout needs valid UTF-8");
                             return ExitCode::FAILURE;
                         };
                         match value.parse::<u64>() {
@@ -85,6 +107,10 @@ fn main() -> ExitCode {
                             eprintln!("--memory-max needs bytes");
                             return ExitCode::FAILURE;
                         };
+                        let Ok(value) = value.into_string() else {
+                            eprintln!("--memory-max needs valid UTF-8");
+                            return ExitCode::FAILURE;
+                        };
                         match value.parse::<u64>() {
                             Ok(value) => limits.memory_max_bytes = value,
                             Err(_) => {
@@ -98,6 +124,10 @@ fn main() -> ExitCode {
                             eprintln!("--pids-max needs a count");
                             return ExitCode::FAILURE;
                         };
+                        let Ok(value) = value.into_string() else {
+                            eprintln!("--pids-max needs valid UTF-8");
+                            return ExitCode::FAILURE;
+                        };
                         match value.parse::<u64>() {
                             Ok(value) => limits.pids_max = value,
                             Err(_) => {
@@ -109,6 +139,10 @@ fn main() -> ExitCode {
                     "--cpu-max" => {
                         let Some(value) = args.next() else {
                             eprintln!("--cpu-max needs \"quota period\" in microseconds");
+                            return ExitCode::FAILURE;
+                        };
+                        let Ok(value) = value.into_string() else {
+                            eprintln!("--cpu-max needs valid UTF-8");
                             return ExitCode::FAILURE;
                         };
                         let parts: Vec<&str> = value.split_whitespace().collect();
@@ -130,7 +164,13 @@ fn main() -> ExitCode {
                         }
                     }
                     "--" => {
-                        command.extend(args);
+                        for rest in args.by_ref() {
+                            let Ok(rest) = rest.into_string() else {
+                                eprintln!("command arguments must be valid UTF-8");
+                                return ExitCode::FAILURE;
+                            };
+                            command.push(rest);
+                        }
                         break;
                     }
                     other => {

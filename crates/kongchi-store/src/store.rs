@@ -405,6 +405,8 @@ CREATE TABLE IF NOT EXISTS repo_devshells (
     requested_at TEXT NOT NULL,
     approved_by TEXT,
     approved_at TEXT,
+    rejected_by TEXT,
+    rejected_at TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (repo, source_hash)
 );
@@ -663,6 +665,8 @@ impl Store {
         ensure_column(&conn, "runs", "base_sha", "TEXT")?;
         ensure_column(&conn, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
         ensure_column(&conn, "runs", "plan_approved_at", "TEXT")?;
+        ensure_column(&conn, "repo_devshells", "rejected_by", "TEXT")?;
+        ensure_column(&conn, "repo_devshells", "rejected_at", "TEXT")?;
         ensure_column(
             &conn,
             "runs",
@@ -3090,7 +3094,7 @@ impl Store {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT repo, source_hash, source_sha, status, env_hash, error,
-                    requested_at, approved_by, approved_at, updated_at
+                    requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
              FROM repo_devshells WHERE repo = ?1 AND source_hash = ?2",
             params![repo, source_hash],
             map_repo_devshell,
@@ -3104,7 +3108,7 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT repo, source_hash, source_sha, status, env_hash, error,
-                    requested_at, approved_by, approved_at, updated_at
+                    requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
              FROM repo_devshells WHERE repo = ?1
              ORDER BY updated_at DESC, source_hash ASC LIMIT ?2",
         )?;
@@ -3136,6 +3140,9 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
     }
 
+    /// Record a human decision outside a capture. Approvals performed through
+    /// the capture path use `finish_repo_devshell_capture` instead, which also
+    /// binds the ready environment to the approval.
     pub fn decide_repo_devshell(
         &self,
         repo: &str,
@@ -3145,14 +3152,25 @@ impl Store {
     ) -> Result<RepoDevshell> {
         let now = now();
         let conn = self.lock()?;
-        let status = if approved { "approved" } else { "rejected" };
-        let changed = conn.execute(
-            "UPDATE repo_devshells
-             SET status = ?1, approved_by = ?2, approved_at = ?3, error = NULL,
-                 updated_at = ?3
-             WHERE repo = ?4 AND source_hash = ?5",
-            params![status, actor, now, repo, source_hash],
-        )?;
+        let changed = if approved {
+            conn.execute(
+                "UPDATE repo_devshells
+                 SET status = 'approved', approved_by = ?1, approved_at = ?2,
+                     rejected_by = NULL, rejected_at = NULL, error = NULL,
+                     updated_at = ?2
+                 WHERE repo = ?3 AND source_hash = ?4",
+                params![actor, now, repo, source_hash],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE repo_devshells
+                 SET status = 'rejected', approved_by = NULL, approved_at = NULL,
+                     rejected_by = ?1, rejected_at = ?2, error = NULL,
+                     updated_at = ?2
+                 WHERE repo = ?3 AND source_hash = ?4",
+                params![actor, now, repo, source_hash],
+            )?
+        };
         if changed == 0 {
             return Err(StoreError::NotFound(format!(
                 "devshell {source_hash} for {repo}"
@@ -3163,6 +3181,9 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
     }
 
+    /// Claim the revision for capture. A second capture cannot start while one
+    /// is already in flight; this makes rejection during a build meaningful
+    /// because only the original capture can finish afterwards.
     pub fn set_repo_devshell_building(
         &self,
         repo: &str,
@@ -3173,43 +3194,51 @@ impl Store {
         let changed = conn.execute(
             "UPDATE repo_devshells
              SET status = 'building', error = NULL, updated_at = ?1
-             WHERE repo = ?2 AND source_hash = ?3",
+             WHERE repo = ?2 AND source_hash = ?3 AND status <> 'building'",
             params![now, repo, source_hash],
         )?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(format!(
-                "devshell {source_hash} for {repo}"
-            )));
-        }
         drop(conn);
+        if changed == 0 {
+            return match self.repo_devshell(repo, source_hash)? {
+                Some(_) => Err(StoreError::Conflict(format!(
+                    "devshell {source_hash} for {repo} is already being captured"
+                ))),
+                None => Err(StoreError::NotFound(format!(
+                    "devshell {source_hash} for {repo}"
+                ))),
+            };
+        }
         self.repo_devshell(repo, source_hash)?
             .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
     }
 
-    pub fn set_repo_devshell_env(
+    /// Finish a successful capture only if the revision is still building. A
+    /// human rejection or a concurrent decision wins; the caller receives the
+    /// current row and must not treat it as approved.
+    pub fn finish_repo_devshell_capture(
         &self,
         repo: &str,
         source_hash: &str,
         env_hash: &str,
+        actor: &str,
     ) -> Result<RepoDevshell> {
         let now = now();
         let conn = self.lock()?;
-        let changed = conn.execute(
+        conn.execute(
             "UPDATE repo_devshells
-             SET status = 'approved', env_hash = ?1, error = NULL, updated_at = ?2
-             WHERE repo = ?3 AND source_hash = ?4",
-            params![env_hash, now, repo, source_hash],
+             SET status = 'approved', env_hash = ?1, approved_by = ?2,
+                 approved_at = ?3, rejected_by = NULL, rejected_at = NULL,
+                 error = NULL, updated_at = ?3
+             WHERE repo = ?4 AND source_hash = ?5 AND status = 'building'",
+            params![env_hash, actor, now, repo, source_hash],
         )?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(format!(
-                "devshell {source_hash} for {repo}"
-            )));
-        }
         drop(conn);
         self.repo_devshell(repo, source_hash)?
             .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
     }
 
+    /// Record a failed capture only if the revision is still building. A
+    /// rejection that happened while the build was running is preserved.
     pub fn set_repo_devshell_error(
         &self,
         repo: &str,
@@ -3218,17 +3247,12 @@ impl Store {
     ) -> Result<RepoDevshell> {
         let now = now();
         let conn = self.lock()?;
-        let changed = conn.execute(
+        conn.execute(
             "UPDATE repo_devshells
              SET status = 'failed', error = ?1, updated_at = ?2
-             WHERE repo = ?3 AND source_hash = ?4",
+             WHERE repo = ?3 AND source_hash = ?4 AND status = 'building'",
             params![error, now, repo, source_hash],
         )?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(format!(
-                "devshell {source_hash} for {repo}"
-            )));
-        }
         drop(conn);
         self.repo_devshell(repo, source_hash)?
             .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
@@ -5935,7 +5959,9 @@ fn map_repo_devshell(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoDevshell> 
         requested_at: row.get(6)?,
         approved_by: row.get(7)?,
         approved_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        rejected_by: row.get(9)?,
+        rejected_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -8815,20 +8841,51 @@ mod tests {
             .ensure_repo_devshell("/repo", "source-hash", "base-sha")
             .unwrap();
         assert_eq!(revision.status, "pending");
+        let building = store
+            .set_repo_devshell_building("/repo", "source-hash")
+            .unwrap();
+        assert_eq!(building.status, "building");
         let approved = store
-            .decide_repo_devshell("/repo", "source-hash", true, "human")
+            .finish_repo_devshell_capture("/repo", "source-hash", "pkg-test", "human")
             .unwrap();
         assert_eq!(approved.status, "approved");
         assert_eq!(approved.approved_by.as_deref(), Some("human"));
-        store
-            .set_repo_devshell_env("/repo", "source-hash", "pkg-test")
-            .unwrap();
-        let stored = store
-            .repo_devshell("/repo", "source-hash")
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.env_hash.as_deref(), Some("pkg-test"));
+        assert_eq!(approved.env_hash.as_deref(), Some("pkg-test"));
         assert_eq!(store.list_repo_devshells("/repo", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn devshell_rejection_during_capture_is_authoritative() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .ensure_repo_devshell("/repo", "source-hash", "base-sha")
+            .unwrap();
+        store
+            .set_repo_devshell_building("/repo", "source-hash")
+            .unwrap();
+        assert!(matches!(
+            store.set_repo_devshell_building("/repo", "source-hash"),
+            Err(StoreError::Conflict(_))
+        ));
+        let rejected = store
+            .decide_repo_devshell("/repo", "source-hash", false, "human")
+            .unwrap();
+        assert_eq!(rejected.status, "rejected");
+        assert_eq!(rejected.rejected_by.as_deref(), Some("human"));
+        assert_eq!(rejected.approved_by, None);
+        assert_eq!(rejected.approved_at, None);
+
+        let finished = store
+            .finish_repo_devshell_capture("/repo", "source-hash", "late-env", "human")
+            .unwrap();
+        assert_eq!(finished.status, "rejected");
+        assert_eq!(finished.env_hash, None);
+        assert_eq!(finished.approved_by, None);
+        let failed = store
+            .set_repo_devshell_error("/repo", "source-hash", "late error")
+            .unwrap();
+        assert_eq!(failed.status, "rejected");
+        assert_eq!(failed.error, None);
     }
 
     #[test]

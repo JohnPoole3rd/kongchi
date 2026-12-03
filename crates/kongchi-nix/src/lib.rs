@@ -57,6 +57,21 @@ pub fn check_runtime(config: &NixConfig) -> anyhow::Result<NixRuntime> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
+    let sandbox = std::process::Command::new(binary)
+        .args(["config", "show", "sandbox"])
+        .output()
+        .with_context(|| format!("checking {binary} build sandbox configuration"))?;
+    if !sandbox.status.success() {
+        bail!(
+            "{binary} config show sandbox failed: {}",
+            String::from_utf8_lossy(&sandbox.stderr).trim()
+        );
+    }
+    let sandbox = String::from_utf8_lossy(&sandbox.stdout);
+    let sandbox = sandbox.trim().to_ascii_lowercase();
+    if sandbox != "true" && sandbox != "relaxed" {
+        bail!("Nix build sandbox is {sandbox:?}; enable it before using package or devshell environments");
+    }
     let nixpkgs = resolve_nixpkgs(config)?;
     validate_packages(config, &config.packages)?;
     Ok(NixRuntime {
@@ -293,6 +308,9 @@ async fn build_package_env(
             &out_link.to_string_lossy(),
             "--extra-experimental-features",
             "nix-command flakes",
+            "--option",
+            "sandbox",
+            "true",
             // The expression is generated from a pinned store path, never
             // caller-provided Nix source. Pure evaluation rejects absolute
             // store paths in this form.
@@ -388,6 +406,9 @@ pub async fn approve_devshell(
     source_hash: &str,
     actor: &str,
 ) -> anyhow::Result<RepoDevshell> {
+    if config.repo_devshell == RepoDevshellMode::Off {
+        bail!("repository devshells are disabled by policy");
+    }
     if store.repo_devshell(repo, source_hash)?.is_none() {
         return Err(anyhow!("devshell revision {source_hash} was not detected"));
     }
@@ -396,11 +417,13 @@ pub async fn approve_devshell(
     let row = store.set_repo_devshell_building(repo, source_hash)?;
     match capture_devshell(config, paths, store, &row).await {
         Ok(env) => {
-            store.decide_repo_devshell(repo, source_hash, true, actor)?;
-            store.set_repo_devshell_env(repo, source_hash, &env.hash)?;
-            store
-                .repo_devshell(repo, source_hash)?
-                .ok_or_else(|| anyhow!("devshell revision disappeared"))
+            let row = store.finish_repo_devshell_capture(repo, source_hash, &env.hash, actor)?;
+            if row.status != "approved" || row.env_hash.as_deref() != Some(env.hash.as_str()) {
+                bail!(
+                    "devshell revision {source_hash} was rejected or superseded while capture was running"
+                );
+            }
+            Ok(row)
         }
         Err(error) => {
             let _ = store.set_repo_devshell_error(repo, source_hash, &format!("{error:#}"));
@@ -503,6 +526,9 @@ async fn capture_devshell_in_worktree(
             "--profile",
             &profile.to_string_lossy(),
             "--no-write-lock-file",
+            "--option",
+            "sandbox",
+            "true",
             "--extra-experimental-features",
             "nix-command flakes",
             "--command",
@@ -550,6 +576,7 @@ async fn capture_devshell_in_worktree(
     let Some(_) = env.get("PATH") else {
         bail!("repository devshell did not produce a PATH");
     };
+    sanitize_devshell_env(&mut env);
     let env_hash = hash_env(&env);
     let hash = format!("devshell-{}-{}", row.source_hash, env_hash);
     let env_file = env_file_path(paths, &hash);
@@ -578,32 +605,129 @@ pub async fn detect_devshell(repo: &str, base_sha: &str) -> anyhow::Result<Optio
         return Ok(None);
     }
     let listing = git_output(repo, &["ls-tree", "-r", "--name-only", base_sha])?;
-    let mut paths = listing
-        .lines()
-        .filter(|path| path.ends_with(".nix") || *path == "flake.lock")
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths.truncate(MAX_DEVSHELL_FILES);
+    let paths = devshell_paths(&listing)?;
     let mut hasher = Sha256::new();
+    // Revisions are scoped to the exact base commit. Nix can read any tracked
+    // file, so a hash over only `*.nix` cannot authorize a different commit.
+    hasher.update(b"kongchi-devshell-v2\0");
+    hasher.update(base_sha.as_bytes());
+    hasher.update(b"\0");
     let mut total = 0usize;
     for path in &paths {
         let Some(bytes) = git_show(repo, base_sha, path)? else {
-            continue;
+            bail!("repository devshell file {path} disappeared while hashing");
         };
         total = total.saturating_add(bytes.len());
         if total > MAX_DEVSHELL_BYTES {
             bail!("repository devshell definition exceeds {MAX_DEVSHELL_BYTES} bytes");
         }
+        hasher.update((path.len() as u64).to_le_bytes());
         hasher.update(path.as_bytes());
-        hasher.update(b"\0");
+        hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
-        hasher.update(b"\0");
     }
     Ok(Some(DevshellSource {
         source_hash: hex(&hasher.finalize()),
         source_sha: base_sha.to_owned(),
     }))
+}
+
+/// The approval hash must cover a complete, locked definition. A missing lock
+/// file would let `nix develop` resolve inputs from the network after approval,
+/// and silently skipping files past the cap would let changes escape the hash.
+fn devshell_paths(listing: &str) -> anyhow::Result<Vec<String>> {
+    let mut paths = listing
+        .lines()
+        .filter(|path| path.ends_with(".nix") || *path == "flake.lock")
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if !paths.iter().any(|path| path == "flake.lock") {
+        bail!("repository devshell requires a committed flake.lock");
+    }
+    if paths.len() > MAX_DEVSHELL_FILES {
+        bail!(
+            "repository devshell has {} Nix files, exceeding the {MAX_DEVSHELL_FILES} file limit",
+            paths.len()
+        );
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// A captured devshell must not be able to redirect trusted verification
+/// commands at task-writable paths. Keep only immutable system/store roots in
+/// search paths, and drop compiler/tool overrides that point elsewhere.
+fn sanitize_devshell_env(env: &mut BTreeMap<String, String>) {
+    const PATH_KEYS: [&str; 14] = [
+        "PATH",
+        "PKG_CONFIG_PATH",
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "LIBRARY_PATH",
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "NODE_PATH",
+        "PERL5LIB",
+        "GEM_PATH",
+        "RUBYLIB",
+        "XDG_DATA_DIRS",
+        "MANPATH",
+    ];
+    for key in PATH_KEYS {
+        let Some(value) = env.get(key).cloned() else {
+            continue;
+        };
+        let mut parts = Vec::new();
+        for part in value.split(':') {
+            if is_trusted_env_path(part) && !parts.iter().any(|seen| seen == part) {
+                parts.push(part.to_owned());
+            }
+        }
+        if key == "PATH" {
+            for part in DEFAULT_PATH.split(':') {
+                if !parts.iter().any(|seen| seen == part) {
+                    parts.push(part.to_owned());
+                }
+            }
+        }
+        if parts.is_empty() {
+            env.remove(key);
+        } else {
+            env.insert(key.to_owned(), parts.join(":"));
+        }
+    }
+    if let Some(value) = env.get("LOCALE_ARCHIVE") {
+        if !is_trusted_env_path(value) {
+            env.remove("LOCALE_ARCHIVE");
+        }
+    }
+    let remove = env
+        .iter()
+        .filter(|(key, value)| {
+            key.starts_with("NIX_")
+                && (value.contains("/work")
+                    || value.contains("/tmp")
+                    || value.contains("/home/agent")
+                    || value.contains("/dev/shm")
+                    || value.contains("../")
+                    || value.starts_with("./")
+                    || value.starts_with('/') && !is_trusted_env_path(value))
+        })
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    for key in remove {
+        env.remove(&key);
+    }
+}
+
+fn is_trusted_env_path(value: &str) -> bool {
+    value.starts_with("/nix/store/")
+        || value.starts_with("/run/current-system/")
+        || value.starts_with("/usr/")
+        || value.starts_with("/bin/")
+        || value.starts_with("/lib/")
+        || value.starts_with("/lib64/")
 }
 
 fn allow_devshell_key(key: &str) -> bool {
@@ -873,6 +997,53 @@ mod tests {
         assert!(!allow_devshell_key("BASH_ENV"));
     }
 
+    #[test]
+    fn devshell_environment_drops_task_writable_paths() {
+        let mut env = BTreeMap::from([
+            (
+                "PATH".to_owned(),
+                "/work/bin:relative/bin:/nix/store/tool/bin:/tmp/evil".to_owned(),
+            ),
+            (
+                "LD_LIBRARY_PATH".to_owned(),
+                "/work/lib:/nix/store/lib".to_owned(),
+            ),
+            ("PYTHONPATH".to_owned(), "/work/python".to_owned()),
+            ("NIX_CC".to_owned(), "/work/evil-cc".to_owned()),
+            (
+                "NIX_CFLAGS_COMPILE".to_owned(),
+                "-I/nix/store/include".to_owned(),
+            ),
+        ]);
+        sanitize_devshell_env(&mut env);
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/nix/store/tool/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin")
+        );
+        assert_eq!(
+            env.get("LD_LIBRARY_PATH").map(String::as_str),
+            Some("/nix/store/lib")
+        );
+        assert!(!env.contains_key("PYTHONPATH"));
+        assert!(!env.contains_key("NIX_CC"));
+        assert_eq!(
+            env.get("NIX_CFLAGS_COMPILE").map(String::as_str),
+            Some("-I/nix/store/include")
+        );
+    }
+
+    #[test]
+    fn devshell_hash_listing_fails_closed() {
+        assert!(devshell_paths("flake.nix\nflake.lock\nnix/helper.nix\n").is_ok());
+        assert!(devshell_paths("flake.nix\nnix/helper.nix\n").is_err());
+        let too_many = (0..=MAX_DEVSHELL_FILES)
+            .map(|index| format!("nix/{index}.nix"))
+            .chain(std::iter::once("flake.lock".to_owned()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(devshell_paths(&too_many).is_err());
+    }
+
     #[tokio::test]
     async fn detects_devshell_revisions_from_git_and_hashes_nix_files() {
         let dir = std::env::temp_dir().join(format!("kongchi-nix-detect-{}", uuid::Uuid::new_v4()));
@@ -943,6 +1114,33 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(first.source_hash, second.source_hash);
+        assert_eq!(second.source_sha, sha);
+
+        std::fs::write(dir.join("README.md"), "documentation only\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&[
+            "-c",
+            "user.name=Kongchi Test",
+            "-c",
+            "user.email=test@kongchi.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "docs",
+        ]);
+        let sha = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let sha = String::from_utf8(sha.stdout).unwrap().trim().to_owned();
+        let third = detect_devshell(dir.to_string_lossy().as_ref(), &sha)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(second.source_hash, third.source_hash);
+        assert_eq!(third.source_sha, sha);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

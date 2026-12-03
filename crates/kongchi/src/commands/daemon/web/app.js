@@ -1987,6 +1987,9 @@ function runNixView(nix, run) {
         devshell.approved_by
           ? h("div", { class: "dim", text: `Approved by ${devshell.approved_by} · ${fmtTime(devshell.approved_at)}` })
           : null,
+        devshell.rejected_by
+          ? h("div", { class: "dim", text: `Rejected by ${devshell.rejected_by} · ${fmtTime(devshell.rejected_at)}` })
+          : null,
         (["pending", "building", "failed", "rejected"].includes(devshell.status)
           || (devshell.status === "approved" && !devshell.env_hash))
           ? h("div", { class: "actions" },

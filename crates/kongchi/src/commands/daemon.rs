@@ -411,6 +411,9 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             bind = %state.bind,
             "operator console disabled: bind the daemon to loopback to enable the web UI"
         );
+        // The unauthenticated control API must not be reachable through a
+        // non-loopback listener. MCP keeps its bearer-authenticated routes.
+        router = router.layer(middleware::from_fn(restrict_non_loopback_control));
     }
     // The console guard is a loopback boundary for the whole control plane,
     // not only the /ui routes. MCP also passes through it.
@@ -418,6 +421,20 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .layer(middleware::from_fn(web::guard_console))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
+}
+
+async fn restrict_non_loopback_control(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path == "/health"
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
+        || path == "/api/v1/mcp/sessions"
+        || path.starts_with("/api/v1/mcp/sessions/")
+    {
+        next.run(request).await
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }
 
 async fn require_bearer(State(token): State<String>, request: Request, next: Next) -> Response {
@@ -12137,6 +12154,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn control_api_is_hidden_on_a_non_loopback_bind() {
+        let mut state = test_state();
+        state.bind = "0.0.0.0:8787".into();
+        let response = app(state, None)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let mut state = test_state();
+        state.bind = "0.0.0.0:8787".into();
+        let response = app(state, None)
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

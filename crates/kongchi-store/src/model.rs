@@ -320,6 +320,8 @@ pub struct RepoDevshell {
     pub requested_at: String,
     pub approved_by: Option<String>,
     pub approved_at: Option<String>,
+    pub rejected_by: Option<String>,
+    pub rejected_at: Option<String>,
     pub updated_at: String,
 }
 

@@ -119,9 +119,20 @@ reason to keep the environment representation extensible from the start.
 ### 1a. Trusted repository devshells
 
 When `repo_devshell` is `ask` or `trusted`, Kongchi inspects the run's base
-commit for `flake.nix` and a `devShell` definition. It hashes the tracked Nix
-files at that commit (`*.nix` plus `flake.lock`) and stores a revision in
-`repo_devshells` keyed by `(repo, source_hash)`.
+commit for `flake.nix` and a `devShell` definition. The revision must commit a
+`flake.lock`; otherwise it fails closed instead of allowing `nix develop` to
+resolve inputs from the network after approval. Kongchi hashes the base commit
+ID together with every tracked `.nix` file and `flake.lock`, and stores a
+revision in `repo_devshells` keyed by `(repo, source_hash)`. More than 1000 Nix
+files is an error rather than a truncated hash.
+
+Scoping the hash to the base commit matters because Nix can read any tracked
+file, not only `*.nix`. The commit ID is Git's cryptographic commitment to the
+full tree, so the revision also binds the non-Nix files that `nix develop` may
+read. A commit that changes a README, a shell fragment used by a `shellHook`, or
+any other tracked file is a different revision and needs a fresh human
+approval. Reusing an approval across commits based only on the Nix file
+contents would let a human approve one tree and capture another.
 
 Revision states:
 
@@ -131,17 +142,21 @@ Revision states:
 - `failed` — capture failed; the error is stored.
 - `rejected` — a human declined this revision.
 
-The source hash is the approval boundary. Changing `flake.nix`, `flake.lock`,
-or any tracked `.nix` file creates a new pending revision. Old task snapshots
-keep working; new tasks fall back to operator packages until the new revision
-is approved.
+The source hash is the approval boundary. Any new base commit creates a new
+pending revision; changes to `flake.nix`, `flake.lock`, or any tracked `.nix`
+file also change the hash. Old task snapshots keep working; new tasks fall back
+to operator packages until the new revision is approved.
 
 Approval is a human action. The operator can see the status and may create a
 normal task to improve the repository's devShell, but it cannot approve a
 revision itself. Capture uses a clean worktree at the run base commit, not the
 task worktree, and records a `nix develop --profile` GC root. The captured
 environment is allowlisted before it reaches the sandbox; host variables and
-loader hooks such as `LD_PRELOAD` are excluded.
+loader hooks such as `LD_PRELOAD` are excluded. Only one capture can run for a
+revision at a time. A rejection recorded while a capture is in flight is
+authoritative: the late capture result is discarded and cannot overwrite the
+rejected state. Approval and rejection actors/timestamps are recorded
+separately.
 
 If an approved devshell environment is ready it takes precedence over selected
 packages. Otherwise Kongchi uses selected packages, then the baseline
@@ -299,9 +314,18 @@ KONGCHI_SANDBOX_ENV_FILE=<data_dir>/nix/envs/<hash>.json
 ```
 
 The launcher reads and validates the file before `pivot_root`; the file itself
-is not visible inside the sandbox. It accepts a bounded object of string keys
-and values, rejects names such as `LD_PRELOAD`, `LD_AUDIT`, `GCONV_PATH`, and
-`BASH_ENV`, and does not inherit arbitrary host environment variables.
+is not visible inside the sandbox. The path must be absolute, point at a
+regular file outside the task worktree, and be at most 256 KiB. Symlinks and
+special files such as FIFOs are rejected. The launcher accepts only the
+environment names in the Kongchi allowlist, not a denylist of known loader
+hooks, and does not inherit arbitrary host environment variables.
+
+Captured devshell `PATH`, library, interpreter, and compiler search paths are
+filtered to immutable `/nix/store`, `/run/current-system`, and system roots.
+Relative entries and task-writable locations such as `/work`, `/tmp`, and
+`/home/agent` are dropped, and the baseline `PATH` is appended. This keeps an
+approved devshell from redirecting trusted verification commands at binaries
+or libraries the task can replace.
 
 The package environment file sets:
 
@@ -434,17 +458,18 @@ Rules:
   the caller. Internal `--impure` is used only with the generated pinned
   expression.
 - A repository devshell is evaluated only from the run's base commit, never
-  from an agent-modified task worktree. Its source hash covers tracked Nix
-  files and `flake.lock`; every new hash requires human approval before
-  capture or use.
+  from an agent-modified task worktree. Its source hash covers the base commit
+  ID plus tracked Nix files and `flake.lock`; every new base commit or hash
+  requires human approval before capture or use.
 - Devshell capture can execute repository shell hooks on the host. This is why
   approval is human-only and revision-bound, and why unapproved revisions fall
   back to packages/base rather than running.
 - Captured devshell environment names and values pass an allowlist before they
-  reach the sandbox; loader hooks are rejected.
+  reach the sandbox; loader hooks and task-writable search paths are rejected.
 - Pin nixpkgs. Do not use an unpinned channel.
-- Require the Nix build sandbox where the host supports it; report a warning
-  or fail if `sandbox = false` and the deployment requires it.
+- Require the Nix build sandbox. Preflight fails when `nix config show sandbox`
+  reports it disabled, and every package/devshell invocation requests
+  `--option sandbox true`.
 - Disallow unfree and broken packages by default; make them explicit config
   opt-ins.
 - Bound the number of packages, total selector bytes, build time, and captured

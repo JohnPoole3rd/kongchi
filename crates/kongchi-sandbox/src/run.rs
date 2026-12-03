@@ -423,7 +423,7 @@ mod linux {
     }
 
     pub fn enter(rootfs: &Path, worktree: &Path, command: &[String]) -> io::Result<i32> {
-        let extra_env = load_extra_env()?;
+        let extra_env = load_extra_env(worktree)?;
         mount_private().map_err(|error| with_step("make mounts private", error))?;
         build_root(worktree, rootfs).map_err(|error| with_step("build rootfs", error))?;
         mount_fs(
@@ -593,22 +593,190 @@ mod linux {
         Ok(())
     }
 
-    pub(super) fn load_extra_env() -> io::Result<BTreeMap<String, String>> {
+    /// The launcher only accepts the environment names that Kongchi's Nix
+    /// writer emits. This is deliberately a true allowlist rather than a
+    /// denylist of known loader hooks.
+    fn allow_extra_env_key(key: &str) -> bool {
+        key == "PATH"
+            || key == "PKG_CONFIG_PATH"
+            || key == "CPATH"
+            || key == "C_INCLUDE_PATH"
+            || key == "CPLUS_INCLUDE_PATH"
+            || key == "LIBRARY_PATH"
+            || key == "LD_LIBRARY_PATH"
+            || key == "PYTHONPATH"
+            || key == "NODE_PATH"
+            || key == "PERL5LIB"
+            || key == "GEM_PATH"
+            || key == "RUBYLIB"
+            || key == "LOCALE_ARCHIVE"
+            || key == "XDG_DATA_DIRS"
+            || key == "MANPATH"
+            || key.starts_with("NIX_")
+    }
+
+    fn trusted_extra_env_path(value: &str) -> bool {
+        value.starts_with("/nix/store/")
+            || value.starts_with("/run/current-system/")
+            || value.starts_with("/usr/")
+            || value.starts_with("/bin/")
+            || value.starts_with("/lib/")
+            || value.starts_with("/lib64/")
+    }
+
+    /// Apply the same path policy as the Nix writer. This is a second layer so
+    /// an old or hand-written env file cannot point verification tooling at a
+    /// path the task can replace.
+    fn sanitize_extra_env(env: &mut BTreeMap<String, String>) {
+        const PATH_KEYS: [&str; 14] = [
+            "PATH",
+            "PKG_CONFIG_PATH",
+            "CPATH",
+            "C_INCLUDE_PATH",
+            "CPLUS_INCLUDE_PATH",
+            "LIBRARY_PATH",
+            "LD_LIBRARY_PATH",
+            "PYTHONPATH",
+            "NODE_PATH",
+            "PERL5LIB",
+            "GEM_PATH",
+            "RUBYLIB",
+            "XDG_DATA_DIRS",
+            "MANPATH",
+        ];
+        for key in PATH_KEYS {
+            let Some(value) = env.get(key).cloned() else {
+                continue;
+            };
+            let mut parts = Vec::new();
+            for part in value.split(':') {
+                if trusted_extra_env_path(part) && !parts.iter().any(|seen| seen == part) {
+                    parts.push(part.to_owned());
+                }
+            }
+            if key == "PATH" {
+                for part in
+                    "/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin"
+                        .split(':')
+                {
+                    if !parts.iter().any(|seen| seen == part) {
+                        parts.push(part.to_owned());
+                    }
+                }
+            }
+            if parts.is_empty() {
+                env.remove(key);
+            } else {
+                env.insert(key.to_owned(), parts.join(":"));
+            }
+        }
+        if let Some(value) = env.get("LOCALE_ARCHIVE") {
+            if !trusted_extra_env_path(value) {
+                env.remove("LOCALE_ARCHIVE");
+            }
+        }
+        let remove = env
+            .iter()
+            .filter(|(key, value)| {
+                key.starts_with("NIX_")
+                    && (value.contains("/work")
+                        || value.contains("/tmp")
+                        || value.contains("/home/agent")
+                        || value.contains("/dev/shm")
+                        || value.contains("../")
+                        || value.starts_with("./")
+                        || value.starts_with('/') && !trusted_extra_env_path(value))
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in remove {
+            env.remove(&key);
+        }
+    }
+
+    pub(super) fn load_extra_env(worktree: &Path) -> io::Result<BTreeMap<String, String>> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::path::PathBuf;
+
         const MAX_ENV_BYTES: u64 = 256 * 1024;
-        let Ok(path) = std::env::var(crate::SandboxExtras::ENV_FILE) else {
+        let Some(path) = std::env::var_os(crate::SandboxExtras::ENV_FILE) else {
             return Ok(BTreeMap::new());
         };
-        if path.trim().is_empty() {
-            return Ok(BTreeMap::new());
+        let path = PathBuf::from(path);
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sandbox environment file path is empty",
+            ));
         }
-        let metadata = std::fs::metadata(&path)?;
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sandbox environment file path must be absolute",
+            ));
+        }
+
+        // Resolve the worktree once. The env file must live outside it: a task
+        // can write to its worktree, so accepting that location would let it
+        // tamper with the environment source or point the host-side reader at
+        // an arbitrary file through a symlink.
+        let worktree = std::fs::canonicalize(worktree)?;
+        if path.starts_with(&worktree) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sandbox environment file must be outside the worktree",
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sandbox environment file must be a regular file",
+            ));
+        }
         if metadata.len() > MAX_ENV_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("sandbox environment file exceeds {MAX_ENV_BYTES} bytes"),
             ));
         }
-        let text = std::fs::read_to_string(&path)?;
+        let canonical = std::fs::canonicalize(&path)?;
+        if canonical.starts_with(&worktree) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sandbox environment file must be outside the worktree",
+            ));
+        }
+
+        // O_NOFOLLOW closes the gap between the metadata check and the open.
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sandbox environment file must be a regular file",
+            ));
+        }
+        let mut text = String::new();
+        file.by_ref()
+            .take(MAX_ENV_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("reading sandbox environment file: {error}"),
+                )
+            })?;
+        if text.len() as u64 > MAX_ENV_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sandbox environment file exceeds {MAX_ENV_BYTES} bytes"),
+            ));
+        }
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -633,12 +801,7 @@ mod linux {
                     format!("invalid sandbox environment key {key:?}"),
                 ));
             }
-            if key == crate::SandboxExtras::ENV_FILE
-                || matches!(
-                    key.as_str(),
-                    "LD_PRELOAD" | "LD_AUDIT" | "GCONV_PATH" | "BASH_ENV"
-                )
-            {
+            if !allow_extra_env_key(key) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("sandbox environment key {key} is not allowed"),
@@ -658,6 +821,7 @@ mod linux {
             }
             env.insert(key.clone(), value.to_owned());
         }
+        sanitize_extra_env(&mut env);
         Ok(env)
     }
 
@@ -933,6 +1097,11 @@ mod linux {
             "diskstats",
             "kcore",
             "mountinfo",
+            "mounts",
+            "self/mountinfo",
+            "self/mounts",
+            "thread-self/mountinfo",
+            "thread-self/mounts",
         ] {
             let target = rootfs.join("proc").join(name);
             if target.exists() {
@@ -1418,56 +1587,140 @@ mod linux {
 #[cfg(all(test, target_os = "linux"))]
 mod env_tests {
     use super::linux::load_extra_env;
+    use std::ffi::CString;
     use std::io::Write;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     static LOCK: Mutex<()> = Mutex::new(());
 
-    fn write_env(body: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "kongchi-env-test-{}-{}.json",
+    fn unique(prefix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
+        ))
+    }
+
+    fn worktree() -> PathBuf {
+        let path = unique("kongchi-sandbox-worktree");
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn write_env(body: &str) -> PathBuf {
+        let path = unique("kongchi-env-test").with_extension("json");
         let mut file = std::fs::File::create(&path).unwrap();
         file.write_all(body.as_bytes()).unwrap();
         path
     }
 
+    fn load(path: &Path, worktree: &Path) -> std::io::Result<super::BTreeMap<String, String>> {
+        std::env::set_var(crate::SandboxExtras::ENV_FILE, path);
+        let result = load_extra_env(worktree);
+        std::env::remove_var(crate::SandboxExtras::ENV_FILE);
+        result
+    }
+
     #[test]
     fn reads_allowlisted_environment_pairs() {
         let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
         let path = write_env(r#"{"PATH":"/nix/store/test/bin","PYTHONPATH":"/nix/store/py"}"#);
-        std::env::set_var(crate::SandboxExtras::ENV_FILE, &path);
-        let env = load_extra_env().unwrap();
+        let env = load(&path, &worktree).unwrap();
         assert_eq!(
             env.get("PATH").map(String::as_str),
-            Some("/nix/store/test/bin")
+            Some("/nix/store/test/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin")
         );
         assert_eq!(
             env.get("PYTHONPATH").map(String::as_str),
             Some("/nix/store/py")
         );
-        std::env::remove_var(crate::SandboxExtras::ENV_FILE);
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(worktree);
     }
 
     #[test]
-    fn rejects_loader_hooks_and_invalid_keys() {
+    fn drops_task_writable_search_paths() {
         let _guard = LOCK.lock().unwrap();
-        let path = write_env(r#"{"LD_PRELOAD":"/nix/store/evil.so"}"#);
-        std::env::set_var(crate::SandboxExtras::ENV_FILE, &path);
-        assert!(load_extra_env().is_err());
-        std::env::remove_var(crate::SandboxExtras::ENV_FILE);
+        let worktree = worktree();
+        let path = write_env(
+            r#"{"PATH":"/work/bin:/nix/store/tool/bin","LD_LIBRARY_PATH":"/work/lib:/nix/store/lib","PYTHONPATH":"/work/py","NIX_CC":"/work/cc"}"#,
+        );
+        let env = load(&path, &worktree).unwrap();
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/nix/store/tool/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin")
+        );
+        assert_eq!(
+            env.get("LD_LIBRARY_PATH").map(String::as_str),
+            Some("/nix/store/lib")
+        );
+        assert!(!env.contains_key("PYTHONPATH"));
+        assert!(!env.contains_key("NIX_CC"));
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(worktree);
+    }
 
-        let path = write_env(r#"{"PATH":"/nix/store/test/bin","BAD-KEY":"x"}"#);
-        std::env::set_var(crate::SandboxExtras::ENV_FILE, &path);
-        assert!(load_extra_env().is_err());
-        std::env::remove_var(crate::SandboxExtras::ENV_FILE);
+    #[test]
+    fn rejects_loader_hooks_and_keys_outside_the_allowlist() {
+        let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
+        for body in [
+            r#"{"LD_PRELOAD":"/nix/store/evil.so"}"#,
+            r#"{"BASH_ENV":"/work/hook"}"#,
+            r#"{"HOME":"/work/home"}"#,
+            r#"{"SHELLOPTS":"xtrace"}"#,
+            r#"{"PATH":"/nix/store/test/bin","BAD-KEY":"x"}"#,
+            r#"{"KONGCHI_SANDBOX_ENV_FILE":"/tmp/other.json"}"#,
+        ] {
+            let path = write_env(body);
+            assert!(load(&path, &worktree).is_err(), "accepted {body}");
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn rejects_unsafe_env_file_paths() {
+        let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
+
+        let inside = worktree.join("env.json");
+        std::fs::write(&inside, r#"{"PATH":"/nix/store/test/bin"}"#).unwrap();
+        assert!(load(&inside, &worktree).is_err());
+        let _ = std::fs::remove_file(&inside);
+
+        let target = write_env(r#"{"PATH":"/nix/store/test/bin"}"#);
+        let link = unique("kongchi-env-link").with_extension("json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(load(&link, &worktree).is_err());
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+
+        assert!(load(Path::new("relative.json"), &worktree).is_err());
+        assert!(load(Path::new(""), &worktree).is_err());
+
+        let fifo = unique("kongchi-env-fifo");
+        let fifo_c = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        let created = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(created, 0, "mkfifo: {}", std::io::Error::last_os_error());
+        assert!(load(&fifo, &worktree).is_err());
+        let _ = std::fs::remove_file(&fifo);
+
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn rejects_files_whose_actual_size_exceeds_the_bound() {
+        let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
+        let path = write_env(&" ".repeat(256 * 1024 + 1));
+        assert!(load(&path, &worktree).is_err());
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(worktree);
     }
 }

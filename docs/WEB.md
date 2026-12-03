@@ -246,9 +246,16 @@ automatically.
 
 ## Security notes
 
-- Web routes are mounted only when the daemon’s bound address is loopback.
+- Web routes and the unauthenticated control API are mounted only when the
+  daemon’s bound address is loopback. A non-loopback bind keeps `/health` and
+  the bearer-authenticated MCP routes, and returns 404 for the rest of the API.
 - The console uses the same unauthenticated loopback API as the rest of the
   daemon. Do not place it behind a plain reverse proxy without authentication.
+  The loopback boundary is a single-user trust boundary: any local process that
+  can reach the port can call the API. In particular, approving a repository
+  devshell runs repository shell hooks as the daemon user. Use a dedicated
+  unprivileged daemon account on a multi-user host, or add authentication in
+  front of the daemon.
 - The loopback request guard applies to the whole daemon API, not only the
   console routes: a loopback `Host` (or `localhost`), a matching loopback
   `Origin` when one is sent, `Sec-Fetch-Site: same-origin`/`none`, and
