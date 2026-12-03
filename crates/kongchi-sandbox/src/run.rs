@@ -684,7 +684,7 @@ mod linux {
                         || value.contains("/home/agent")
                         || value.contains("/dev/shm")
                         || value.contains("../")
-                        || value.starts_with("./")
+                        || value.contains("./")
                         || value.starts_with('/') && !trusted_extra_env_path(value))
             })
             .map(|(key, _)| key.clone())
@@ -1654,7 +1654,7 @@ mod env_tests {
         let _guard = LOCK.lock().unwrap();
         let worktree = worktree();
         let path = write_env(
-            r#"{"PATH":"/work/bin:/nix/store/tool/bin","LD_LIBRARY_PATH":"/work/lib:/nix/store/lib","PYTHONPATH":"/work/py","NIX_CC":"/work/cc"}"#,
+            r#"{"PATH":"/work/bin:/nix/store/tool/bin","LD_LIBRARY_PATH":"/work/lib:/nix/store/lib","PYTHONPATH":"/work/py","NIX_CC":"/work/cc","NIX_LDFLAGS":"-L./lib"}"#,
         );
         let env = load(&path, &worktree).unwrap();
         assert_eq!(
@@ -1667,6 +1667,7 @@ mod env_tests {
         );
         assert!(!env.contains_key("PYTHONPATH"));
         assert!(!env.contains_key("NIX_CC"));
+        assert!(!env.contains_key("NIX_LDFLAGS"));
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir_all(worktree);
     }

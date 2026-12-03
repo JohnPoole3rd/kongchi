@@ -711,7 +711,7 @@ fn sanitize_devshell_env(env: &mut BTreeMap<String, String>) {
                     || value.contains("/home/agent")
                     || value.contains("/dev/shm")
                     || value.contains("../")
-                    || value.starts_with("./")
+                    || value.contains("./")
                     || value.starts_with('/') && !is_trusted_env_path(value))
         })
         .map(|(key, _)| key.clone())
@@ -1014,8 +1014,10 @@ mod tests {
                 "NIX_CFLAGS_COMPILE".to_owned(),
                 "-I/nix/store/include".to_owned(),
             ),
+            ("NIX_LDFLAGS".to_owned(), "-L./lib".to_owned()),
         ]);
         sanitize_devshell_env(&mut env);
+        assert!(!env.contains_key("NIX_LDFLAGS"));
         assert_eq!(
             env.get("PATH").map(String::as_str),
             Some("/nix/store/tool/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin")
