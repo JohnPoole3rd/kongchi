@@ -31,10 +31,20 @@
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = with pkgs; [ pkg-config makeWrapper ];
           buildInputs = with pkgs; [ sqlite.out ];
+          # The `checks` derivation runs the test suite. The installable
+          # package should not run host-dependent integration tests.
+          doCheck = false;
+          cargoBuildFlags = [ "--workspace" ];
+          preBuild = ''
+            export PATH=${pkgs.lib.makeBinPath [ pkgs.cmake pkgs.ninja ]}:$PATH
+            unset AWS_LC_SYS_USE_SYSTEM
+          '';
           postInstall = ''
             wrapProgram $out/bin/kongchi \
               --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.nix ]} \
               --set-default KONGCHI_NIXPKGS ${nixpkgs}
+            sandbox_bin="$(find target -type f -path '*/release/kongchi-sandbox' | head -n1)"
+            install -Dm755 "$sandbox_bin" $out/bin/kongchi-sandbox
           '';
           meta.mainProgram = "kongchi";
         };
