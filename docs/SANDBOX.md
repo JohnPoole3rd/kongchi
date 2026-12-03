@@ -24,7 +24,7 @@ tested.
   and `/etc/hosts` are synthetic, so the host user list and addresses do not
   leak. Host-global proc files (`/proc/sys`, `/proc/modules`, `/proc/kallsyms`,
   `/proc/cmdline`, `/proc/partitions`, `/proc/diskstats`, `/proc/kcore`) are
-  masked.
+  masked, as are the setup process's own `mountinfo`/`mounts` entries.
 - **Writable scope**: only `/work` (the task worktree), `/tmp`, `/home/agent`,
   and `/dev` are writable. The worktree `.git` pointer is replaced with a
   disposable copy so the host repository metadata cannot be corrupted.
@@ -230,8 +230,13 @@ turn newly discovered vectors into additional cases in `tests/red_team.rs`.
   `test -c` work (`null` discards, `zero` returns zeros, `full` returns
   `ENOSPC`), but `lstat`/`find -type c` see symlinks, and a process that closes
   fd 3..7 loses the corresponding pseudo-device. No privileged helper is used.
-- `/proc/self/mountinfo` is masked. The `.git` pointer guard is mode `000` and
-  unreadable, so it no longer leaks the host gitdir path.
+- The setup process's `/proc/self/mountinfo` and `/proc/self/mounts` are
+  masked. Each descendant gets a fresh `/proc/<pid>/mountinfo` inode, so a
+  command that runs as a child can still read host mount source paths and
+  device names. This is information disclosure only; it does not grant
+  filesystem access. Fully hiding it would require a filtered procfs view that
+  would break normal `/proc/self` tools. The `.git` pointer guard is mode `000`
+  and unreadable, so it no longer leaks the host gitdir path.
 - `/tmp` remains executable so tools can run scripts from scratch space;
   `/dev/shm` is `noexec`.
 - Resource limits use rlimits unless cgroup controllers are delegated. Memory

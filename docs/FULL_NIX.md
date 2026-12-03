@@ -155,8 +155,10 @@ environment is allowlisted before it reaches the sandbox; host variables and
 loader hooks such as `LD_PRELOAD` are excluded. Only one capture can run for a
 revision at a time. A rejection recorded while a capture is in flight is
 authoritative: the late capture result is discarded and cannot overwrite the
-rejected state. Approval and rejection actors/timestamps are recorded
-separately.
+rejected state. Rejection prevents future use but does not revoke task
+snapshots or environments that were already captured; cancel those tasks if
+their environment must stop being used. Approval and rejection
+actors/timestamps are recorded separately.
 
 If an approved devshell environment is ready it takes precedence over selected
 packages. Otherwise Kongchi uses selected packages, then the baseline

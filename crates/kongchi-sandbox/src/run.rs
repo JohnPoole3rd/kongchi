@@ -1086,6 +1086,12 @@ mod linux {
     }
 
     /// Mask host-global proc files that leak kernel/module/disk information.
+    ///
+    /// `/proc/self` bind mounts apply to the PID that exists at setup time.
+    /// Descendants get fresh `/proc/<pid>/mountinfo` inodes and can still read
+    /// mount source paths. That is information disclosure only; it does not
+    /// grant filesystem access. Fully hiding it would require replacing procfs
+    /// with a filtered view, which would break normal `/proc/self` tools.
     fn mask_proc_files(rootfs: &Path) -> io::Result<()> {
         let empty = rootfs.join(".proc-empty");
         std::fs::write(&empty, [])?;
