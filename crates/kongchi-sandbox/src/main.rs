@@ -71,6 +71,13 @@ fn main() -> ExitCode {
                             }
                         }
                     }
+                    "--env-file" => {
+                        let Some(value) = args.next() else {
+                            eprintln!("--env-file needs a path");
+                            return ExitCode::FAILURE;
+                        };
+                        std::env::set_var(kongchi_sandbox::SandboxExtras::ENV_FILE, value);
+                    }
                     "--no-cgroup" => limits.enabled = false,
                     "--cgroup-manager" => limits.manager = true,
                     "--memory-max" => {
@@ -157,6 +164,6 @@ fn usage() {
         "       kongchi-sandbox run --root <task-worktree> [--timeout seconds] \\\n\
          \x20           [--no-cgroup] [--cgroup-manager] [--memory-max bytes] \\\n\
          \x20           [--pids-max count] [--cpu-max \"quota_us period_us\"] \\\n\
-         \x20           -- <command...>"
+         \x20           [--env-file path] -- <command...>"
     );
 }

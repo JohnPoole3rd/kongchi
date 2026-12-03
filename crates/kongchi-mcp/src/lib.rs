@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kongchi_sandbox::{CgroupLimits, SandboxSizes};
+use kongchi_sandbox::{CgroupLimits, SandboxExtras, SandboxSizes};
 use kongchi_store::{
     NewOperatorMessage, NewRun, NewTask, RepoNote, RepoNoteMove, RepoNoteWrite, Store, StoreError,
 };
@@ -107,6 +107,8 @@ pub struct KongchiMcp {
     sandbox_sizes: SandboxSizes,
     messaging: Option<Arc<Messaging>>,
     store: Option<Arc<Store>>,
+    nix_config: Option<kongchi_core::NixConfig>,
+    nix_paths: Option<kongchi_core::Paths>,
     read_cache: Arc<ReadCache>,
     budgets: Arc<BudgetTracker>,
 }
@@ -124,6 +126,8 @@ impl KongchiMcp {
             messaging: None,
             store: None,
             read_cache: Arc::new(ReadCache::new()),
+            nix_config: None,
+            nix_paths: None,
             budgets: Arc::new(BudgetTracker::new()),
         }
     }
@@ -140,6 +144,8 @@ impl KongchiMcp {
             messaging: None,
             store: None,
             read_cache: Arc::new(ReadCache::new()),
+            nix_config: None,
+            nix_paths: None,
             budgets: Arc::new(BudgetTracker::new()),
         }
     }
@@ -157,6 +163,8 @@ impl KongchiMcp {
             messaging: None,
             store: None,
             read_cache: Arc::new(ReadCache::new()),
+            nix_config: None,
+            nix_paths: None,
             budgets: Arc::new(BudgetTracker::new()),
         }
     }
@@ -199,6 +207,17 @@ impl KongchiMcp {
     /// Give the operator bridge access to runs and tasks.
     pub fn with_store(mut self, store: Arc<Store>) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Give the operator bridge package-environment selection.
+    pub fn with_nix_env(
+        mut self,
+        config: kongchi_core::NixConfig,
+        paths: kongchi_core::Paths,
+    ) -> Self {
+        self.nix_config = Some(config);
+        self.nix_paths = Some(paths);
         self
     }
 
@@ -443,6 +462,21 @@ impl KongchiMcp {
     ) -> Result<Workspace, McpError> {
         self.reject_read_only_role(ctx)?;
         self.workspace(ctx).await
+    }
+
+    fn task_nix_env_file(&self, ctx: &RequestContext<RoleServer>) -> Option<PathBuf> {
+        let store = self.store.as_ref()?;
+        let session_id = ctx
+            .meta
+            .get(SESSION_META_KEY)
+            .and_then(|value| value.as_str())?;
+        let session = store.find_agent_session(session_id).ok().flatten()?;
+        let env = store.task_nix_env(&session.task_id).ok().flatten()?;
+        if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() {
+            Some(PathBuf::from(env.env_file))
+        } else {
+            None
+        }
     }
 
     async fn workspace(&self, ctx: &RequestContext<RoleServer>) -> Result<Workspace, McpError> {
@@ -801,6 +835,15 @@ pub struct RunGetArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct RunNixPackagesArgs {
+    pub run_id: String,
+    /// Nixpkgs attribute paths such as `nodejs_22` or `jq`. An empty list
+    /// clears the run-specific selection.
+    #[serde(default)]
+    pub packages: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct TaskUpdateArgs {
     pub task_id: String,
     /// draft, ready, blocked, or cancelled.
@@ -1103,6 +1146,9 @@ impl KongchiMcp {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(env_file) = self.task_nix_env_file(&ctx) {
+            command.env(SandboxExtras::ENV_FILE, env_file);
+        }
 
         let child = command.spawn().map_err(|error| {
             McpError::internal_error(
@@ -1856,6 +1902,107 @@ impl KongchiMcp {
             ));
         }
         ok_json(&run)
+    }
+
+    #[tool(
+        description = "Read a run's operator-selected Nix packages and repository devshell status. Operator bridge only."
+    )]
+    async fn nix_env_status(
+        &self,
+        Parameters(args): Parameters<RunGetArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let run = store
+            .get_run(&args.run_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("run {} not found", args.run_id), None)
+            })?;
+        if run.repo != repo {
+            return Err(McpError::invalid_params(
+                "run belongs to a different repository",
+                None,
+            ));
+        }
+        let config = self.nix_config.as_ref().ok_or_else(|| {
+            McpError::invalid_params("Nix environment selection is not enabled", None)
+        })?;
+        let packages = store
+            .run_nix_packages(&run.id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let devshell = kongchi_nix::devshell_status(config, &store, &run)
+            .await
+            .map_err(|error| McpError::invalid_params(format!("{error:#}"), None))?;
+        ok_json(&json!({
+            "run_id": run.id,
+            "run_packages": packages,
+            "devshell": devshell,
+            "policy": format!("{:?}", config.repo_devshell).to_lowercase(),
+            "note": "New devshell revisions require human approval in the console.",
+        }))
+    }
+
+    #[tool(
+        description = "Set the Nix packages available to a run's task sandboxes. Packages are nixpkgs attribute paths such as nodejs_22 or jq. Kongchi builds and injects the environment; no repository flake is required. Operator bridge only."
+    )]
+    async fn nix_packages_set(
+        &self,
+        Parameters(args): Parameters<RunNixPackagesArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let run = store
+            .get_run(&args.run_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("run {} not found", args.run_id), None)
+            })?;
+        if run.repo != repo {
+            return Err(McpError::invalid_params(
+                "run belongs to a different repository",
+                None,
+            ));
+        }
+        if matches!(run.state.as_str(), "done" | "cancelled" | "deleting") {
+            return Err(McpError::invalid_params(
+                format!(
+                    "run {} is {}; its environment can no longer be changed",
+                    run.id, run.state
+                ),
+                None,
+            ));
+        }
+        let config = self
+            .nix_config
+            .clone()
+            .ok_or_else(|| McpError::invalid_params("Nix is not configured", None))?;
+        let paths = self
+            .nix_paths
+            .clone()
+            .ok_or_else(|| McpError::invalid_params("Nix paths are not configured", None))?;
+        let packages = kongchi_nix::validate_packages(&config, &args.packages)
+            .map_err(|error| McpError::invalid_params(format!("{error:#}"), None))?;
+        let env = if packages.is_empty() {
+            None
+        } else {
+            Some(
+                kongchi_nix::ensure_package_env(&config, &paths, &store, &packages)
+                    .await
+                    .map_err(|error| {
+                        McpError::internal_error(format!("building Nix packages: {error:#}"), None)
+                    })?,
+            )
+        };
+        store
+            .set_run_nix_packages(&run.id, &packages)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        ok_json(&json!({
+            "run_id": run.id,
+            "packages": packages,
+            "environment": env,
+            "note": "Applies to new task dispatches; active tasks keep their environment snapshot. An approved repository devshell takes precedence.",
+        }))
     }
 
     #[tool(

@@ -92,6 +92,25 @@ impl Default for SandboxSizes {
     }
 }
 
+/// Optional environment additions for one sandbox command. The launcher reads
+/// the file on the host before entering the namespace and applies only that
+/// allowlisted environment to the task process.
+#[derive(Debug, Clone, Default)]
+pub struct SandboxExtras {
+    pub env_file: Option<std::path::PathBuf>,
+}
+
+impl SandboxExtras {
+    pub const ENV_FILE: &'static str = "KONGCHI_SANDBOX_ENV_FILE";
+
+    pub fn env_pairs(&self) -> Vec<(&'static str, String)> {
+        self.env_file
+            .as_ref()
+            .map(|path| vec![(Self::ENV_FILE, path.to_string_lossy().into_owned())])
+            .unwrap_or_default()
+    }
+}
+
 impl SandboxSizes {
     pub const ENV_ROOTFS: &'static str = "KONGCHI_SANDBOX_ROOTFS_MB";
     pub const ENV_TMP: &'static str = "KONGCHI_SANDBOX_TMP_MB";

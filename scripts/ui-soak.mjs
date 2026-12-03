@@ -246,6 +246,8 @@ async function main() {
       "run workspace did not render the task graph");
     check((await page.locator(".bulk-bar").count()) === 1,
       "run workspace did not render bulk actions");
+    check((await page.locator(".nix-environment").count()) === 1,
+      "run workspace did not render the Nix environment panel");
     check((await page.locator(".run-health").innerText()).includes("WHY IT IS WAITING"),
       "run workspace did not render run health");
     check((await page.locator(".section", { hasText: "ACTIVITY" }).innerText()).includes("Run created"),

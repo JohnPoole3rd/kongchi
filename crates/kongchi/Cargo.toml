@@ -20,6 +20,7 @@ clap.workspace = true
 kongchi-core = { path = "../kongchi-core" }
 kongchi-git = { path = "../kongchi-git" }
 kongchi-mcp = { path = "../kongchi-mcp" }
+kongchi-nix = { path = "../kongchi-nix" }
 kongchi-opencode = { path = "../kongchi-opencode" }
 kongchi-sandbox = { path = "../kongchi-sandbox" }
 kongchi-store = { path = "../kongchi-store" }

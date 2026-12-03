@@ -1158,6 +1158,7 @@ dependencies = [
  "kongchi-core",
  "kongchi-git",
  "kongchi-mcp",
+ "kongchi-nix",
  "kongchi-opencode",
  "kongchi-sandbox",
  "kongchi-store",
@@ -1203,6 +1204,8 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "kongchi-core",
+ "kongchi-nix",
  "kongchi-sandbox",
  "kongchi-store",
  "kongchi-tools",
@@ -1210,6 +1213,20 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kongchi-nix"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "kongchi-core",
+ "kongchi-store",
+ "serde_json",
+ "sha2",
  "tokio",
  "tracing",
  "uuid",
@@ -1234,6 +1251,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

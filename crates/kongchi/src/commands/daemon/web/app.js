@@ -54,6 +54,7 @@ const state = {
   runWorkspaceSeq: 0,
   runBulkSelection: new Set(),
   runBulkBusy: false,
+  nixBusy: false,
   searchQuery: "",
   searchResults: null,
   searchLoading: false,
@@ -1756,6 +1757,7 @@ function resetRunWorkspace() {
   state.runWorkspaceSeq += 1;
   state.runBulkSelection = new Set();
   state.runBulkBusy = false;
+  state.nixBusy = false;
 }
 
 function openRunWorkspace(runId) {
@@ -1840,6 +1842,12 @@ function runHealthView(health) {
       h("span", { text: `${health?.scheduler?.active_agents ?? 0} / ${health?.scheduler?.max_concurrent ?? "—"} agent slots in use` }),
     ));
   }
+  if (health?.nix) {
+    nodes.push(h("div", { class: "task-status info" },
+      h("strong", { text: `Environment: ${health.nix.source || "baseline"}` }),
+      ...(health.nix.warnings || []).map((warning) => h("span", { text: warning })),
+    ));
+  }
   if (tasks.length) {
     nodes.push(table(
       ["Task", "State", "Why it is waiting"],
@@ -1878,6 +1886,127 @@ async function openRunHealth(run) {
       toast(error.message, true);
     }
   }
+}
+
+async function saveNixPackages(run) {
+  if (state.nixBusy) return;
+  const packages = lines("nix-packages");
+  state.nixBusy = true;
+  renderRunWorkspaceView();
+  try {
+    await api(`/api/v1/runs/${encodeURIComponent(run.id)}/nix${repoQuery()}`, {
+      method: "PUT",
+      body: JSON.stringify({ packages }),
+    });
+    toast(packages.length ? "Nix environment built" : "Nix packages cleared");
+    state.runWorkspaceData = null;
+    await loadRunWorkspace();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.nixBusy = false;
+    renderRunWorkspaceView();
+  }
+}
+
+async function decideDevshell(run, devshell, approve) {
+  if (state.nixBusy) return;
+  if (approve && !confirm(
+    `Approve repository devshell revision ${short(devshell.source_hash, 16)}?\n\n`
+    + `Kongchi will evaluate the repository flake from base commit ${short(devshell.source_sha, 16)} on the host and capture its environment. This can run repository-provided shell hooks.`,
+  )) return;
+  state.nixBusy = true;
+  renderRunWorkspaceView();
+  try {
+    await api("/api/v1/devshells", {
+      method: "POST",
+      body: JSON.stringify({
+        repo: run.repo,
+        source_hash: devshell.source_hash,
+        approve,
+      }),
+    });
+    toast(approve ? "Devshell approved and captured" : "Devshell revision rejected");
+    state.runWorkspaceData = null;
+    await loadRunWorkspace();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.nixBusy = false;
+    renderRunWorkspaceView();
+  }
+}
+
+function runNixView(nix, run) {
+  if (!nix) {
+    return h("div", { class: "dim", text: "No Nix environment information is available." });
+  }
+  const source = {
+    devshell: "approved repository devshell",
+    packages: "operator-selected Nix packages",
+    baseline: "baseline sandbox environment",
+  }[nix.source] || nix.source || "baseline";
+  const packageEnv = nix.package_env;
+  const devshell = nix.devshell;
+  const nodes = [
+    h("div", { class: "nix-source" },
+      h("span", { class: "label", text: "Active source" }),
+      h("strong", { text: source }),
+      nix.runtime_error ? h("span", { class: "task-status bad", text: nix.runtime_error }) : null,
+    ),
+    h("div", { class: "field" },
+      h("label", { for: "nix-packages", text: "Run Nix packages (one attribute per line)" }),
+      h("textarea", {
+        id: "nix-packages",
+        rows: "4",
+        text: (nix.run_packages || []).join("\n"),
+        placeholder: "Optional: one nixpkgs attribute per line",
+      }),
+      h("div", { class: "hint", text: (nix.effective_packages || []).length
+        ? `Effective packages: ${(nix.effective_packages || []).join(", ")}`
+        : "No package overrides; global defaults may still apply." }),
+    ),
+    h("div", { class: "actions" },
+      button("Save and build environment", () => saveNixPackages(run), "btn orange", state.nixBusy),
+    ),
+    packageEnv
+      ? h("div", { class: `task-status ${packageEnv.state === "failed" ? "bad" : packageEnv.state === "ready" ? "good" : "warn"}` },
+        h("strong", { text: `Package environment: ${packageEnv.state}` }),
+        packageEnv.store_path ? h("span", { class: "mono", text: packageEnv.store_path }) : null,
+        packageEnv.error ? h("span", { text: packageEnv.error }) : null,
+      )
+      : null,
+    devshell
+      ? h("div", { class: "devshell-card" },
+        h("div", { class: "devshell-head" },
+          h("strong", { text: `Repository devshell: ${devshell.status}` }),
+          h("span", { class: "mono dim", title: devshell.source_hash, text: short(devshell.source_hash, 16) }),
+        ),
+        h("div", { class: "dim", text: `Base commit ${short(devshell.source_sha, 20)}` }),
+        devshell.error ? h("div", { class: "task-status bad", text: devshell.error }) : null,
+        devshell.approved_by
+          ? h("div", { class: "dim", text: `Approved by ${devshell.approved_by} · ${fmtTime(devshell.approved_at)}` })
+          : null,
+        (["pending", "building", "failed", "rejected"].includes(devshell.status)
+          || (devshell.status === "approved" && !devshell.env_hash))
+          ? h("div", { class: "actions" },
+            button(devshell.status === "failed" || devshell.status === "building" ? "Retry approval" : "Approve revision",
+              () => decideDevshell(run, devshell, true), "btn small orange", state.nixBusy),
+            devshell.status !== "rejected"
+              ? button("Reject", () => decideDevshell(run, devshell, false), "btn small danger", state.nixBusy)
+              : null,
+          )
+          : h("div", { class: "dim", text: "This approved revision is used automatically for new tasks. Any change to the repository Nix files creates a new pending revision." }),
+      )
+      : h("div", { class: "dim", text: "No repository devshell was detected at the run's base commit." }),
+    (nix.warnings || []).length
+      ? h("div", { class: "task-status warn" },
+        h("strong", { text: "Environment warnings" }),
+        ...(nix.warnings || []).map((warning) => h("span", { text: warning })),
+      )
+      : null,
+  ];
+  return h("div", { class: "nix-environment" }, ...nodes);
 }
 
 function bulkEligible(tasks, action) {
@@ -2065,6 +2194,7 @@ function renderRunWorkspaceView() {
         (data.checks || []).length ? "configured" : "changes stay unverified", (data.checks || []).length === 0),
     ),
     section("Run health", runHealthView(health)),
+    section("Environment", runNixView(data.nix, run)),
     section("Dependency graph", taskGraph(
       data.tasks || [],
       data.conflicts || [],

@@ -33,10 +33,17 @@ layer.
   scheduler. **Open run** opens a full run workspace for any state: a live
   dependency graph, run health, a selectable task table with bulk queue, retry,
   retry-review, merge, and cancel actions, an activity timeline, and the plan
-  note. **Health** explains scheduler pauses, agent-slot saturation, budget
-  stops, unmet dependencies, scope waits, and retry backoff. **Report** builds a
-  landing review with task states, reviews, check counts, spend, and a
-  copyable/downloadable Markdown run report; **Duplicate** copies the plan,
+  note. **Environment** shows the active Nix source, lets the operator edit
+  run packages and build a pinned package environment, and shows detected
+  repository devshell revisions with **Approve**, **Reject**, and **Retry**
+  controls. A devshell revision is hashed from the run's base commit; any
+  change to the tracked Nix files creates a new revision that a human must
+  approve before it is captured or used. Unapproved or failed devshells fall
+  back to operator packages and then the baseline. **Health** explains
+  scheduler pauses, agent-slot saturation, budget stops, unmet dependencies,
+  scope waits, and retry backoff. **Report** builds a landing review with task
+  states, reviews, check counts, spend, and a copyable/downloadable Markdown
+  run report; **Duplicate** copies the plan,
   tasks, dependencies, scopes, and plan/spec notes into a new plan-approval run.
   Task details add structured review findings, **Create follow-up task**,
   **Nudge agent**, and **Re-run checks**. Run and task links are deep-linkable

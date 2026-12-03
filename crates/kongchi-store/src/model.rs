@@ -273,6 +273,56 @@ pub struct FileHit {
     pub created_at: String,
 }
 
+/// A built package environment or a captured repository devshell environment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NixEnv {
+    pub hash: String,
+    pub kind: String,
+    pub repo: Option<String>,
+    pub source_sha: Option<String>,
+    pub source_hash: Option<String>,
+    pub packages: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub env_file: String,
+    pub store_path: Option<String>,
+    pub state: String,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewNixEnv {
+    pub hash: String,
+    pub kind: String,
+    pub repo: Option<String>,
+    pub source_sha: Option<String>,
+    pub source_hash: Option<String>,
+    pub packages: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub env_file: String,
+    pub store_path: Option<String>,
+    pub state: String,
+    pub error: Option<String>,
+}
+
+/// One detected repository devshell revision. Approval is keyed by
+/// `source_hash`, so any change to the repository's Nix files creates a new
+/// pending revision.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoDevshell {
+    pub repo: String,
+    pub source_hash: String,
+    pub source_sha: String,
+    pub status: String,
+    pub env_hash: Option<String>,
+    pub error: Option<String>,
+    pub requested_at: String,
+    pub approved_by: Option<String>,
+    pub approved_at: Option<String>,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAgentMessage {
     pub run_id: String,

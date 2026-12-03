@@ -11,13 +11,13 @@ use crate::model::{
     review_verdicts, task_states, telemetry_kinds, AgentContext, AgentContextSection, AgentMessage,
     AgentSession, AgentTranscript, ArchiveCounts, ArchivedRun, ArchivedTask, BrokerLease,
     BrokerRequest, ChangeSet, Evidence, FileHit, Finding, MergeConflict, NewAgentContext,
-    NewAgentMessage, NewAgentTranscript, NewEvidence, NewOperatorMessage, NewReview, NewRun,
-    NewTask, NewUsageEvent, OperatorMessage, RepoEntry, RepoNote, RepoPlaybook,
-    RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review, ReviewChurn, ReviewerSpend,
-    Run, RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults, SearchReview,
-    SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome,
-    TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals, Worktree,
-    REVIEW_ERROR_VERDICT,
+    NewAgentMessage, NewAgentTranscript, NewEvidence, NewNixEnv, NewOperatorMessage, NewReview,
+    NewRun, NewTask, NewUsageEvent, NixEnv, OperatorMessage, RepoDevshell, RepoEntry, RepoNote,
+    RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review, ReviewChurn,
+    ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults,
+    SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit,
+    TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals,
+    Worktree, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -189,6 +189,7 @@ CREATE TABLE IF NOT EXISTS runs (
     risk TEXT NOT NULL,
     budget_usd REAL NOT NULL,
     spent_usd REAL NOT NULL DEFAULT 0,
+    nix_packages_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -368,6 +369,48 @@ CREATE TABLE IF NOT EXISTS agent_transcripts (
 
 CREATE INDEX IF NOT EXISTS agent_transcripts_task_idx
     ON agent_transcripts(task_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS nix_envs (
+    hash TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    repo TEXT,
+    source_sha TEXT,
+    source_hash TEXT,
+    packages_json TEXT NOT NULL DEFAULT '[]',
+    env_json TEXT NOT NULL DEFAULT '{}',
+    env_file TEXT NOT NULL,
+    store_path TEXT,
+    state TEXT NOT NULL,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS nix_envs_repo_idx
+    ON nix_envs(repo, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS task_nix_envs (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    env_hash TEXT NOT NULL REFERENCES nix_envs(hash),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repo_devshells (
+    repo TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    source_sha TEXT NOT NULL,
+    status TEXT NOT NULL,
+    env_hash TEXT,
+    error TEXT,
+    requested_at TEXT NOT NULL,
+    approved_by TEXT,
+    approved_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo, source_hash)
+);
+
+CREATE INDEX IF NOT EXISTS repo_devshells_repo_idx
+    ON repo_devshells(repo, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS agent_messages (
     id TEXT PRIMARY KEY,
@@ -620,6 +663,12 @@ impl Store {
         ensure_column(&conn, "runs", "base_sha", "TEXT")?;
         ensure_column(&conn, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
         ensure_column(&conn, "runs", "plan_approved_at", "TEXT")?;
+        ensure_column(
+            &conn,
+            "runs",
+            "nix_packages_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
         ensure_column(
             &conn,
             "agent_messages",
@@ -2911,6 +2960,278 @@ impl Store {
         events.sort_by(|left, right| right.at.cmp(&left.at));
         events.truncate(limit);
         Ok(events)
+    }
+
+    pub fn run_nix_packages(&self, run_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT nix_packages_json FROM runs WHERE id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(json
+            .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn set_run_nix_packages(&self, run_id: &str, packages: &[String]) -> Result<()> {
+        let conn = self.lock()?;
+        ensure_run_mutable(&conn, run_id)?;
+        let changed = conn.execute(
+            "UPDATE runs SET nix_packages_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![serde_json::to_string(packages)?, now(), run_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("run {run_id}")));
+        }
+        Ok(())
+    }
+
+    /// Insert or replace a built environment row. A later build for the same
+    /// hash replaces its output and state.
+    pub fn upsert_nix_env(&self, input: NewNixEnv) -> Result<NixEnv> {
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO nix_envs
+             (hash, kind, repo, source_sha, source_hash, packages_json, env_json,
+              env_file, store_path, state, error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+             ON CONFLICT(hash) DO UPDATE SET
+                 kind = excluded.kind,
+                 repo = excluded.repo,
+                 source_sha = excluded.source_sha,
+                 source_hash = excluded.source_hash,
+                 packages_json = excluded.packages_json,
+                 env_json = excluded.env_json,
+                 env_file = excluded.env_file,
+                 store_path = excluded.store_path,
+                 state = excluded.state,
+                 error = excluded.error,
+                 updated_at = excluded.updated_at",
+            params![
+                input.hash,
+                input.kind,
+                input.repo,
+                input.source_sha,
+                input.source_hash,
+                serde_json::to_string(&input.packages)?,
+                serde_json::to_string(&input.env)?,
+                input.env_file,
+                input.store_path,
+                input.state,
+                input.error,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.nix_env(&input.hash)?
+            .ok_or_else(|| StoreError::NotFound(input.hash))
+    }
+
+    pub fn nix_env(&self, hash: &str) -> Result<Option<NixEnv>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT hash, kind, repo, source_sha, source_hash, packages_json,
+                    env_json, env_file, store_path, state, error, created_at, updated_at
+             FROM nix_envs WHERE hash = ?1",
+            params![hash],
+            map_nix_env,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn task_nix_env(&self, task_id: &str) -> Result<Option<NixEnv>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT e.hash, e.kind, e.repo, e.source_sha, e.source_hash, e.packages_json,
+                    e.env_json, e.env_file, e.store_path, e.state, e.error,
+                    e.created_at, e.updated_at
+             FROM task_nix_envs t JOIN nix_envs e ON e.hash = t.env_hash
+             WHERE t.task_id = ?1",
+            params![task_id],
+            map_nix_env,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn set_task_nix_env(&self, task_id: &str, env_hash: &str) -> Result<()> {
+        let conn = self.lock()?;
+        let task_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1)",
+            params![task_id],
+            |row| row.get(0),
+        )?;
+        if !task_exists {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        let env_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nix_envs WHERE hash = ?1)",
+            params![env_hash],
+            |row| row.get(0),
+        )?;
+        if !env_exists {
+            return Err(StoreError::NotFound(format!("nix env {env_hash}")));
+        }
+        conn.execute(
+            "INSERT INTO task_nix_envs (task_id, env_hash, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(task_id) DO UPDATE SET env_hash = excluded.env_hash",
+            params![task_id, env_hash, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn repo_devshell(&self, repo: &str, source_hash: &str) -> Result<Option<RepoDevshell>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT repo, source_hash, source_sha, status, env_hash, error,
+                    requested_at, approved_by, approved_at, updated_at
+             FROM repo_devshells WHERE repo = ?1 AND source_hash = ?2",
+            params![repo, source_hash],
+            map_repo_devshell,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_repo_devshells(&self, repo: &str, limit: usize) -> Result<Vec<RepoDevshell>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT repo, source_hash, source_sha, status, env_hash, error,
+                    requested_at, approved_by, approved_at, updated_at
+             FROM repo_devshells WHERE repo = ?1
+             ORDER BY updated_at DESC, source_hash ASC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![repo, limit], map_repo_devshell)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Register a newly detected devshell revision as pending. An existing row
+    /// is never downgraded or overwritten; approval is tied to the exact
+    /// source hash.
+    pub fn ensure_repo_devshell(
+        &self,
+        repo: &str,
+        source_hash: &str,
+        source_sha: &str,
+    ) -> Result<RepoDevshell> {
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO repo_devshells
+             (repo, source_hash, source_sha, status, requested_at, updated_at)
+             VALUES (?1, ?2, ?3, 'pending', ?4, ?4)
+             ON CONFLICT(repo, source_hash) DO NOTHING",
+            params![repo, source_hash, source_sha, now],
+        )?;
+        drop(conn);
+        self.repo_devshell(repo, source_hash)?
+            .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
+    }
+
+    pub fn decide_repo_devshell(
+        &self,
+        repo: &str,
+        source_hash: &str,
+        approved: bool,
+        actor: &str,
+    ) -> Result<RepoDevshell> {
+        let now = now();
+        let conn = self.lock()?;
+        let status = if approved { "approved" } else { "rejected" };
+        let changed = conn.execute(
+            "UPDATE repo_devshells
+             SET status = ?1, approved_by = ?2, approved_at = ?3, error = NULL,
+                 updated_at = ?3
+             WHERE repo = ?4 AND source_hash = ?5",
+            params![status, actor, now, repo, source_hash],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "devshell {source_hash} for {repo}"
+            )));
+        }
+        drop(conn);
+        self.repo_devshell(repo, source_hash)?
+            .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
+    }
+
+    pub fn set_repo_devshell_building(
+        &self,
+        repo: &str,
+        source_hash: &str,
+    ) -> Result<RepoDevshell> {
+        let now = now();
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE repo_devshells
+             SET status = 'building', error = NULL, updated_at = ?1
+             WHERE repo = ?2 AND source_hash = ?3",
+            params![now, repo, source_hash],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "devshell {source_hash} for {repo}"
+            )));
+        }
+        drop(conn);
+        self.repo_devshell(repo, source_hash)?
+            .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
+    }
+
+    pub fn set_repo_devshell_env(
+        &self,
+        repo: &str,
+        source_hash: &str,
+        env_hash: &str,
+    ) -> Result<RepoDevshell> {
+        let now = now();
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE repo_devshells
+             SET status = 'approved', env_hash = ?1, error = NULL, updated_at = ?2
+             WHERE repo = ?3 AND source_hash = ?4",
+            params![env_hash, now, repo, source_hash],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "devshell {source_hash} for {repo}"
+            )));
+        }
+        drop(conn);
+        self.repo_devshell(repo, source_hash)?
+            .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
+    }
+
+    pub fn set_repo_devshell_error(
+        &self,
+        repo: &str,
+        source_hash: &str,
+        error: &str,
+    ) -> Result<RepoDevshell> {
+        let now = now();
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE repo_devshells
+             SET status = 'failed', error = ?1, updated_at = ?2
+             WHERE repo = ?3 AND source_hash = ?4",
+            params![error, now, repo, source_hash],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "devshell {source_hash} for {repo}"
+            )));
+        }
+        drop(conn);
+        self.repo_devshell(repo, source_hash)?
+            .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
     }
 
     /// Every agent session left in `starting` or `running`. Used at daemon
@@ -5580,6 +5901,41 @@ fn map_agent_transcript(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTransc
         messages: serde_json::from_str(&messages_json).unwrap_or(serde_json::Value::Null),
         bytes: row.get::<_, i64>(6)?.max(0) as u64,
         created_at: row.get(7)?,
+    })
+}
+
+fn map_nix_env(row: &rusqlite::Row<'_>) -> rusqlite::Result<NixEnv> {
+    let packages_json: String = row.get(5)?;
+    let env_json: String = row.get(6)?;
+    Ok(NixEnv {
+        hash: row.get(0)?,
+        kind: row.get(1)?,
+        repo: row.get(2)?,
+        source_sha: row.get(3)?,
+        source_hash: row.get(4)?,
+        packages: serde_json::from_str(&packages_json).unwrap_or_default(),
+        env: serde_json::from_str(&env_json).unwrap_or_default(),
+        env_file: row.get(7)?,
+        store_path: row.get(8)?,
+        state: row.get(9)?,
+        error: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+fn map_repo_devshell(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoDevshell> {
+    Ok(RepoDevshell {
+        repo: row.get(0)?,
+        source_hash: row.get(1)?,
+        source_sha: row.get(2)?,
+        status: row.get(3)?,
+        env_hash: row.get(4)?,
+        error: row.get(5)?,
+        requested_at: row.get(6)?,
+        approved_by: row.get(7)?,
+        approved_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
@@ -8418,6 +8774,61 @@ mod tests {
         assert!(activity.iter().any(|event| event.kind == "review"));
         assert!(activity.iter().any(|event| event.kind == "agent"));
         assert!(activity.iter().any(|event| event.kind == "message"));
+    }
+
+    #[test]
+    fn nix_environments_packages_and_devshell_revisions_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("nix", "/repo")).unwrap();
+        let task = create_scoped_task(&store, &run.id, "nix task", &["src/a.js"]);
+        store
+            .set_run_nix_packages(&run.id, &["jq".into(), "hello".into()])
+            .unwrap();
+        assert_eq!(
+            store.run_nix_packages(&run.id).unwrap(),
+            vec!["jq", "hello"]
+        );
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("PATH".into(), "/nix/store/test/bin".into());
+        store
+            .upsert_nix_env(NewNixEnv {
+                hash: "pkg-test".into(),
+                kind: "packages".into(),
+                repo: None,
+                source_sha: None,
+                source_hash: None,
+                packages: vec!["jq".into()],
+                env: env.clone(),
+                env_file: "/tmp/pkg-test.json".into(),
+                store_path: Some("/nix/store/test".into()),
+                state: "ready".into(),
+                error: None,
+            })
+            .unwrap();
+        store.set_task_nix_env(&task.id, "pkg-test").unwrap();
+        let task_env = store.task_nix_env(&task.id).unwrap().unwrap();
+        assert_eq!(task_env.hash, "pkg-test");
+        assert_eq!(task_env.env, env);
+
+        let revision = store
+            .ensure_repo_devshell("/repo", "source-hash", "base-sha")
+            .unwrap();
+        assert_eq!(revision.status, "pending");
+        let approved = store
+            .decide_repo_devshell("/repo", "source-hash", true, "human")
+            .unwrap();
+        assert_eq!(approved.status, "approved");
+        assert_eq!(approved.approved_by.as_deref(), Some("human"));
+        store
+            .set_repo_devshell_env("/repo", "source-hash", "pkg-test")
+            .unwrap();
+        let stored = store
+            .repo_devshell("/repo", "source-hash")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.env_hash.as_deref(), Some("pkg-test"));
+        assert_eq!(store.list_repo_devshells("/repo", 10).unwrap().len(), 1);
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub struct KongchiConfig {
     pub sandbox: SandboxConfig,
     pub broker: BrokerConfig,
     pub limits: LimitsConfig,
+    pub nix: NixConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +263,63 @@ impl Default for BrokerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoDevshellMode {
+    /// Never inspect or use a repository devshell.
+    Off,
+    /// Detect devshells; use only revisions a human has approved, and fall
+    /// back to selected packages otherwise.
+    #[default]
+    Ask,
+    /// Like `ask`, but approved revisions are used without a per-run prompt.
+    /// New revisions still require human approval.
+    Trusted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NixConfig {
+    /// Treat the Nix CLI and a pinned nixpkgs source as required runtime
+    /// dependencies. A missing dependency fails startup and doctor.
+    pub required: bool,
+    /// Nix executable, normally `nix`.
+    pub binary: String,
+    /// Nixpkgs source tree in the Nix store. When unset, `KONGCHI_NIXPKGS`
+    /// or `nix-instantiate --find-file nixpkgs` is used.
+    pub nixpkgs: Option<PathBuf>,
+    /// Nix system string, for example `x86_64-linux`.
+    pub system: String,
+    /// Timeout for package environment builds and devshell capture.
+    pub build_timeout_secs: u64,
+    /// Maximum number of selected package attributes.
+    pub max_packages: usize,
+    pub allow_unfree: bool,
+    pub allow_broken: bool,
+    /// Packages added to every new run before run-specific selections.
+    pub packages: Vec<String>,
+    /// Repository devshell trust policy. Revisions are always hashed; a new
+    /// revision is never used until a human approves it.
+    pub repo_devshell: RepoDevshellMode,
+}
+
+impl Default for NixConfig {
+    fn default() -> Self {
+        Self {
+            required: true,
+            binary: "nix".into(),
+            nixpkgs: None,
+            system: format!("{}-linux", std::env::consts::ARCH),
+            build_timeout_secs: 900,
+            max_packages: 32,
+            allow_unfree: false,
+            allow_broken: false,
+            packages: Vec::new(),
+            repo_devshell: RepoDevshellMode::Ask,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LimitsConfig {
@@ -434,6 +492,8 @@ mod tests {
         assert_eq!(parsed.models.implementer, "deepseek/deepseek-flash");
         assert_eq!(parsed.models.redteam, "deepseek/deepseek-flash");
         assert!(!parsed.sandbox.allow_degraded);
+        assert!(parsed.nix.required);
+        assert_eq!(parsed.nix.repo_devshell, RepoDevshellMode::Ask);
     }
 
     #[test]

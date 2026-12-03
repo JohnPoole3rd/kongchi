@@ -11,6 +11,7 @@
 //! The system view is built from `/nix/store`, so the current launcher requires
 //! a NixOS-style host.
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
@@ -422,6 +423,7 @@ mod linux {
     }
 
     pub fn enter(rootfs: &Path, worktree: &Path, command: &[String]) -> io::Result<i32> {
+        let extra_env = load_extra_env()?;
         mount_private().map_err(|error| with_step("make mounts private", error))?;
         build_root(worktree, rootfs).map_err(|error| with_step("build rootfs", error))?;
         mount_fs(
@@ -449,12 +451,17 @@ mod linux {
         enter_root(rootfs).map_err(|error| with_step("pivot_root", error))?;
         remount_root_readonly().map_err(|error| with_step("remount root read-only", error))?;
         unsafe {
-            child_setup(command, host_dev_fd).map_err(|error| with_step("enter root", error))?;
+            child_setup(command, host_dev_fd, &extra_env)
+                .map_err(|error| with_step("enter root", error))?;
         }
         Ok(0)
     }
 
-    unsafe fn child_setup(command: &[String], host_dev_fd: i32) -> io::Result<()> {
+    unsafe fn child_setup(
+        command: &[String],
+        host_dev_fd: i32,
+        extra_env: &BTreeMap<String, String>,
+    ) -> io::Result<()> {
         sethostname("kongchi").map_err(|error| with_step("sethostname", error))?;
         bring_loopback_up().map_err(|error| with_step("bring loopback up", error))?;
 
@@ -510,7 +517,7 @@ mod linux {
         if libc::chdir(work.as_ptr()) != 0 {
             return Err(with_step("chdir /work", io::Error::last_os_error()));
         }
-        exec(command).map_err(|error| with_step("exec", error))
+        exec(command, extra_env).map_err(|error| with_step("exec", error))
     }
 
     /// The sandbox uses root inside its user namespace for setup only. Drop
@@ -586,7 +593,75 @@ mod linux {
         Ok(())
     }
 
-    fn exec(command: &[String]) -> io::Result<()> {
+    pub(super) fn load_extra_env() -> io::Result<BTreeMap<String, String>> {
+        const MAX_ENV_BYTES: u64 = 256 * 1024;
+        let Ok(path) = std::env::var(crate::SandboxExtras::ENV_FILE) else {
+            return Ok(BTreeMap::new());
+        };
+        if path.trim().is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let metadata = std::fs::metadata(&path)?;
+        if metadata.len() > MAX_ENV_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sandbox environment file exceeds {MAX_ENV_BYTES} bytes"),
+            ));
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid sandbox environment file: {error}"),
+            )
+        })?;
+        let object = value.as_object().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sandbox environment file must be a JSON object",
+            )
+        })?;
+        let mut env = BTreeMap::new();
+        for (key, value) in object {
+            if key.is_empty()
+                || !key.chars().enumerate().all(|(index, ch)| {
+                    ch == '_' || ch.is_ascii_alphanumeric() && (index > 0 || !ch.is_ascii_digit())
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid sandbox environment key {key:?}"),
+                ));
+            }
+            if key == crate::SandboxExtras::ENV_FILE
+                || matches!(
+                    key.as_str(),
+                    "LD_PRELOAD" | "LD_AUDIT" | "GCONV_PATH" | "BASH_ENV"
+                )
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("sandbox environment key {key} is not allowed"),
+                ));
+            }
+            let Some(value) = value.as_str() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("sandbox environment value for {key} must be a string"),
+                ));
+            };
+            if value.contains('\0') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("sandbox environment value for {key} contains NUL"),
+                ));
+            }
+            env.insert(key.clone(), value.to_owned());
+        }
+        Ok(env)
+    }
+
+    fn exec(command: &[String], extra_env: &BTreeMap<String, String>) -> io::Result<()> {
         let program = cstring(command[0].as_bytes())?;
         let args = command
             .iter()
@@ -598,21 +673,31 @@ mod linux {
             .collect::<Vec<*const libc::c_char>>();
         argv.push(std::ptr::null());
 
-        let path = cstring(
-            "PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin",
-        )?;
-        let home = cstring("HOME=/home/agent")?;
-        let tmp = cstring("TMPDIR=/tmp")?;
-        let lang = cstring("LANG=C.UTF-8")?;
-        let term = cstring("TERM=xterm-256color")?;
-        let envp = [
-            path.as_ptr(),
-            home.as_ptr(),
-            tmp.as_ptr(),
-            lang.as_ptr(),
-            term.as_ptr(),
-            std::ptr::null(),
-        ];
+        let mut environment = extra_env.clone();
+        environment.entry("PATH".into()).or_insert_with(|| {
+            "/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin".into()
+        });
+        environment
+            .entry("HOME".into())
+            .or_insert_with(|| "/home/agent".into());
+        environment
+            .entry("TMPDIR".into())
+            .or_insert_with(|| "/tmp".into());
+        environment
+            .entry("LANG".into())
+            .or_insert_with(|| "C.UTF-8".into());
+        environment
+            .entry("TERM".into())
+            .or_insert_with(|| "xterm-256color".into());
+        let env_strings = environment
+            .iter()
+            .map(|(key, value)| cstring(format!("{key}={value}").as_bytes()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut envp = env_strings
+            .iter()
+            .map(|entry| entry.as_ptr())
+            .collect::<Vec<*const libc::c_char>>();
+        envp.push(std::ptr::null());
         unsafe {
             libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr());
         }
@@ -672,6 +757,14 @@ mod linux {
             Path::new("/run/current-system"),
             &rootfs.join("run/current-system"),
         )?;
+        let _ = set_mount_attrs(
+            &rootfs.join("nix/store"),
+            MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+        );
+        let _ = set_mount_attrs(
+            &rootfs.join("run/current-system"),
+            MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+        );
 
         // Do not bind host paths that live on writable mounts. Mirror the
         // small tooling and account files instead: links into /nix/store stay
@@ -1319,5 +1412,62 @@ mod linux {
                 let _ = std::fs::remove_dir_all(base);
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod env_tests {
+    use super::linux::load_extra_env;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn write_env(body: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "kongchi-env-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        path
+    }
+
+    #[test]
+    fn reads_allowlisted_environment_pairs() {
+        let _guard = LOCK.lock().unwrap();
+        let path = write_env(r#"{"PATH":"/nix/store/test/bin","PYTHONPATH":"/nix/store/py"}"#);
+        std::env::set_var(crate::SandboxExtras::ENV_FILE, &path);
+        let env = load_extra_env().unwrap();
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/nix/store/test/bin")
+        );
+        assert_eq!(
+            env.get("PYTHONPATH").map(String::as_str),
+            Some("/nix/store/py")
+        );
+        std::env::remove_var(crate::SandboxExtras::ENV_FILE);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_loader_hooks_and_invalid_keys() {
+        let _guard = LOCK.lock().unwrap();
+        let path = write_env(r#"{"LD_PRELOAD":"/nix/store/evil.so"}"#);
+        std::env::set_var(crate::SandboxExtras::ENV_FILE, &path);
+        assert!(load_extra_env().is_err());
+        std::env::remove_var(crate::SandboxExtras::ENV_FILE);
+        let _ = std::fs::remove_file(path);
+
+        let path = write_env(r#"{"PATH":"/nix/store/test/bin","BAD-KEY":"x"}"#);
+        std::env::set_var(crate::SandboxExtras::ENV_FILE, &path);
+        assert!(load_extra_env().is_err());
+        std::env::remove_var(crate::SandboxExtras::ENV_FILE);
+        let _ = std::fs::remove_file(path);
     }
 }

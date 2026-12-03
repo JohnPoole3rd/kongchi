@@ -76,6 +76,7 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
 
     let mut checks = config_existed;
     checks.extend(git_check());
+    checks.extend(nix_check(&config.nix));
 
     let limits = super::sandbox_limits(&config);
     let sandbox = kongchi_sandbox::probe_with_cgroup_limits(&limits);
@@ -105,6 +106,29 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+fn nix_check(config: &kongchi_core::NixConfig) -> Vec<Check> {
+    match kongchi_nix::check_runtime(config) {
+        Ok(runtime) => vec![Check {
+            name: "nix".into(),
+            status: Status::Ok,
+            detail: format!("{} · nixpkgs {}", runtime.binary, runtime.nixpkgs.display()),
+            hint: None,
+        }],
+        Err(error) => vec![Check {
+            name: "nix".into(),
+            status: if config.required {
+                Status::Fail
+            } else {
+                Status::Warn
+            },
+            detail: format!("{error:#}"),
+            hint: Some(
+                "install Nix and set [nix].nixpkgs or KONGCHI_NIXPKGS to a nixpkgs source".into(),
+            ),
+        }],
+    }
 }
 
 fn git_check() -> Vec<Check> {

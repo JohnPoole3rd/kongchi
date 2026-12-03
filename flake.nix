@@ -29,8 +29,13 @@
           version = "0.1.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = with pkgs; [ pkg-config ];
+          nativeBuildInputs = with pkgs; [ pkg-config makeWrapper ];
           buildInputs = with pkgs; [ sqlite.out ];
+          postInstall = ''
+            wrapProgram $out/bin/kongchi \
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.nix ]} \
+              --set-default KONGCHI_NIXPKGS ${nixpkgs}
+          '';
           meta.mainProgram = "kongchi";
         };
       });

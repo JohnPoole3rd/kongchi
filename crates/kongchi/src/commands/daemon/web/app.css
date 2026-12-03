@@ -1507,3 +1507,18 @@ body.operator-mode .chat-log {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+
+/* Nix environments */
+.nix-environment { display: flex; flex-direction: column; gap: 9px; }
+.nix-source { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.nix-source .label { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; }
+.devshell-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border: 1px solid var(--line);
+  background: #0b0c0d;
+  padding: 8px 9px;
+}
+.devshell-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.devshell-head strong { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }

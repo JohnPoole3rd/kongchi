@@ -1,15 +1,20 @@
 # Full Nix: operator-selected packages inside the sandbox
 
-Status: **Proposed** — plan only, not implemented.
+Status: **Implemented on the `full-nix` branch** — under validation, not merged.
 
 Branch: `full-nix`, stacked on `run-ops`.
 
 ## Summary
 
-Kongchi should let the operator choose a set of Nix packages for a run and
-make those packages available to every shell command in that run's task
-sandboxes. The environment is owned and built by Kongchi, not by a flake,
-devshell, or `.kongchi/repo.toml` entry in the target repository.
+Kongchi lets the operator choose a set of Nix packages for a run and makes
+those packages available to every shell command in that run's task sandboxes.
+The environment is owned and built by Kongchi, not by a flake, devshell, or
+`.kongchi/repo.toml` entry required in the target repository.
+
+A repository devshell is an optional additional source. Kongchi hashes the
+repository's Nix files at the run's base commit, stores each revision, and only
+uses a revision after a human approves it. Any change to those files creates a
+new pending revision; operator-selected packages remain the fallback.
 
 This makes the Nix CLI and a pinned nixpkgs source hard runtime dependencies,
 in addition to the existing `/nix/store` and `/run/current-system` requirements
@@ -24,6 +29,8 @@ never needs network access or a working Nix daemon.
 
 - The operator can select packages such as `nodejs_22`, `go`, `jq`,
   `cargo`, or `playwright-driver` for a run.
+- A repository devshell can be detected, captured, and used only after its
+  exact Nix-file revision is approved by a human.
 - Selected packages are available to implementer, integrator, conflict
   resolver, verification, and MCP `shell_run` commands.
 - Package selection is stored in Kongchi, not required in every repository.
@@ -109,6 +116,37 @@ A later refinement can capture a generated `mkShell` environment to get the
 full Nix setup-hook environment for language ecosystems. This is the main
 reason to keep the environment representation extensible from the start.
 
+### 1a. Trusted repository devshells
+
+When `repo_devshell` is `ask` or `trusted`, Kongchi inspects the run's base
+commit for `flake.nix` and a `devShell` definition. It hashes the tracked Nix
+files at that commit (`*.nix` plus `flake.lock`) and stores a revision in
+`repo_devshells` keyed by `(repo, source_hash)`.
+
+Revision states:
+
+- `pending` — detected, not usable.
+- `building` — a human approved it and capture is running.
+- `approved` — captured environment is ready.
+- `failed` — capture failed; the error is stored.
+- `rejected` — a human declined this revision.
+
+The source hash is the approval boundary. Changing `flake.nix`, `flake.lock`,
+or any tracked `.nix` file creates a new pending revision. Old task snapshots
+keep working; new tasks fall back to operator packages until the new revision
+is approved.
+
+Approval is a human action. The operator can see the status and may create a
+normal task to improve the repository's devShell, but it cannot approve a
+revision itself. Capture uses a clean worktree at the run base commit, not the
+task worktree, and records a `nix develop --profile` GC root. The captured
+environment is allowlisted before it reaches the sandbox; host variables and
+loader hooks such as `LD_PRELOAD` are excluded.
+
+If an approved devshell environment is ready it takes precedence over selected
+packages. Otherwise Kongchi uses selected packages, then the baseline
+environment. This keeps unapproved repository code from running on the host.
+
 ### 2. Pinned nixpkgs source
 
 Add a `[nix]` configuration section:
@@ -175,27 +213,33 @@ Build command, with no shell interpolation:
 
 ```text
 nix build --out-link <data_dir>/nix/envs/<hash> \
-  --extra-experimental-features nix-command \
+  --extra-experimental-features "nix-command flakes" \
+  --impure \
   --expr <generated expression>
 ```
 
 The out-link is a GC root so the environment survives
-`nix-collect-garbage`. On run deletion or retention cleanup, Kongchi removes
-the link; the store path is then collectable.
+`nix-collect-garbage`. Devshell capture similarly records a GC root through
+`nix develop --profile`. `--impure` is internal only: the expression is
+generated from a pinned store path, never from caller-provided Nix source.
 
 ### 4. Persistence
 
 Additive schema:
 
 ```sql
--- One built environment per unique package set.
+-- One built package environment or captured devshell environment.
 CREATE TABLE nix_envs (
     hash TEXT PRIMARY KEY,
-    nixpkgs TEXT NOT NULL,
-    system TEXT NOT NULL,
+    kind TEXT NOT NULL,          -- packages | devshell
+    repo TEXT,
+    source_sha TEXT,
+    source_hash TEXT,
     packages_json TEXT NOT NULL,
+    env_json TEXT NOT NULL,
+    env_file TEXT NOT NULL,
     store_path TEXT,
-    state TEXT NOT NULL,        -- building | ready | failed
+    state TEXT NOT NULL,         -- building | ready | failed
     error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -206,6 +250,21 @@ CREATE TABLE task_nix_envs (
     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
     env_hash TEXT NOT NULL REFERENCES nix_envs(hash),
     created_at TEXT NOT NULL
+);
+
+-- Human-approved repository devshell revisions.
+CREATE TABLE repo_devshells (
+    repo TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    source_sha TEXT NOT NULL,
+    status TEXT NOT NULL,        -- pending | building | approved | failed | rejected
+    env_hash TEXT,
+    error TEXT,
+    requested_at TEXT NOT NULL,
+    approved_by TEXT,
+    approved_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo, source_hash)
 );
 ```
 
@@ -224,59 +283,57 @@ Effective packages are deduplicated, sorted, and validated before building.
 
 ### 5. Sandbox environment plumbing
 
-Add a small `SandboxExtras` (or `SandboxNixEnv`) value next to the existing
+Add a small `SandboxExtras` value next to the existing
 `SandboxSizes`/`CgroupLimits` arguments:
 
 ```rust
 pub struct SandboxExtras {
-    pub nix_env: Option<PathBuf>,
+    pub env_file: Option<PathBuf>,
 }
 ```
 
-Callers pass it as an environment variable to the launcher:
+Callers pass the host-side JSON environment file to the launcher:
 
 ```text
-KONGCHI_SANDBOX_NIX_ENV=/nix/store/...-kongchi-nix-...
+KONGCHI_SANDBOX_ENV_FILE=<data_dir>/nix/envs/<hash>.json
 ```
 
-`kongchi-sandbox run` validates that the path is an absolute store path (or a
-configured test path), then:
+The launcher reads and validates the file before `pivot_root`; the file itself
+is not visible inside the sandbox. It accepts a bounded object of string keys
+and values, rejects names such as `LD_PRELOAD`, `LD_AUDIT`, `GCONV_PATH`, and
+`BASH_ENV`, and does not inherit arbitrary host environment variables.
 
-- prepends `<env>/bin` (and `<env>/sbin` if present) to `PATH`;
-- sets `PKG_CONFIG_PATH=<env>/lib/pkgconfig:<env>/share/pkgconfig`;
-- sets `CPATH=<env>/include`;
-- sets `LIBRARY_PATH=<env>/lib`;
-- sets `NIX_PROFILES=<env>`;
-- optionally sets `XDG_DATA_DIRS` and `MANPATH` from `<env>/share` and
-  `<env>/man`.
+The package environment file sets:
 
-The launcher continues to set `HOME`, `TMPDIR`, `LANG`, and `TERM` itself.
-It must not inherit arbitrary host environment variables.
+- `PATH` with `<env>/bin` and `<env>/sbin` before the baseline path;
+- `PKG_CONFIG_PATH`, `CPATH`, `LIBRARY_PATH`, `NIX_PROFILES`, and share/man
+  paths.
 
-Hardening:
+A captured devshell file carries the allowlisted environment produced by
+`nix develop`, including `PATH`, `PYTHONPATH`, `NODE_PATH`, `PKG_CONFIG_PATH`,
+and related compiler/library paths.
 
-- Canonicalize the env path and require it to live under `/nix/store` in
-  production.
-- Add `NOSUID` and `NODEV` mount attributes to the `/nix/store` bind if they
-  are not already inherited.
-- Do not mount the environment separately; it is already in `/nix/store`.
-- Reject missing, relative, or non-store paths unless a test-only override is
-  explicitly configured.
+The launcher continues to set `HOME`, `TMPDIR`, `LANG`, and `TERM` if the
+environment file does not provide safe defaults. It sets `NOSUID|NODEV` on the
+`/nix/store` and `/run/current-system` binds where the kernel permits it.
 
 ### 6. Dispatch and verification integration
 
 `dispatch_inner`:
 
-1. Resolve effective run packages. Red-team tasks are baseline-only by
-   default; architect tasks have no shell, so their env is informational only.
-2. Ensure the env is `ready`; if not, block user-code tasks with
+1. Prefer an approved, ready repository devshell at the run base SHA. Red-team
+   tasks are baseline-only by default; architect tasks have no shell.
+2. Otherwise use the effective package set (global defaults plus run
+   selections).
+3. Ensure the chosen env is `ready`; if not, block user-code tasks with
    `nix_env_failed` / `nix_env_building`.
-3. Insert `task_nix_envs` for the task (single-flight if two dispatches race).
-4. Pass the env path to the MCP server indirectly through the mapping; the
+4. Insert `task_nix_envs` for the task (single-flight if two dispatches race).
+5. Pass the env file to the MCP server indirectly through the mapping; the
    MCP `shell_run` queries `task_nix_envs` by the calling task.
-5. For agents that run shell commands, include a short context section:
-   `Nix packages: nodejs_22, go, jq`. This lets agents know what is available
-   without guessing. Context X-ray captures it automatically.
+6. For agents that run shell commands, include a short context section:
+   `Nix packages: nodejs_22, go, jq` or the approved devshell revision. This
+   lets agents know what is available without guessing. Context X-ray captures
+   it automatically.
 
 `verify_task`:
 
@@ -323,6 +380,8 @@ GET  /api/v1/runs/{id}/nix          run package set + env state
 PUT  /api/v1/runs/{id}/nix          { "packages": ["nodejs_22", "jq"] }
 GET  /api/v1/runs/{id}/workspace    includes nix package/env state
 GET  /api/v1/runs/{id}/health       includes Nix environment blockers
+GET  /api/v1/devshells?repo=...     detected devshell revisions
+POST /api/v1/devshells              { "repo", "source_hash", "approve": true|false }
 ```
 
 `PUT /runs/{id}/nix` validates and builds before replacing the run's package
@@ -338,20 +397,24 @@ Operator prompt update:
 
 Human console:
 
-- Run workspace gains a **Nix packages** section:
-  - chips for selected packages, add/remove controls;
-  - build status (`none`, `building`, `ready`, `failed`);
-  - error tail;
-  - store path + copy action;
-  - "This applies to new tasks; active tasks keep their snapshot."
-- New run modal can show inherited global defaults.
-- Settings → Advanced gets global default packages and build timeout.
-- Run health reports:
-  - no packages selected;
-  - environment building (`nix_env_building`);
-  - environment failed (`nix_env_failed`);
-  - tasks blocked on the environment (`nix_env_missing`).
-- Preflight checks Nix CLI, configured nixpkgs, and package-env readiness.
+- Run workspace gains an **Environment** section:
+  - an editable package list (one nixpkgs attribute per line);
+  - effective package list and build status (`not_built`, `building`, `ready`,
+    `failed`);
+  - package store path and error tail;
+  - a devshell card with revision hash, base commit, approval state, approver,
+    and **Approve** / **Reject** / **Retry** controls;
+  - a warning that active tasks keep their environment snapshot.
+- Run health shows the active environment source and warnings, and treats a
+  failed package environment as a blocker.
+- Preflight checks the Nix CLI, configured nixpkgs, sandbox, and OpenCode host.
+- New runs inherit `[nix].packages` as a global baseline; run packages are
+  merged on top.
+- Devshell capture is a human approval action. The operator can request or
+  explain the revision but cannot approve it.
+
+The console currently keeps the global Nix defaults in `kongchi.toml`; a
+settings-page editor for them is not necessary for the first version.
 
 CLI:
 
@@ -368,7 +431,17 @@ Rules:
 
 - Only nixpkgs attribute paths are accepted. No arbitrary expressions,
   overlays, flakes, imports, or `--option`/`--impure`/`--no-sandbox` flags from
-  the caller.
+  the caller. Internal `--impure` is used only with the generated pinned
+  expression.
+- A repository devshell is evaluated only from the run's base commit, never
+  from an agent-modified task worktree. Its source hash covers tracked Nix
+  files and `flake.lock`; every new hash requires human approval before
+  capture or use.
+- Devshell capture can execute repository shell hooks on the host. This is why
+  approval is human-only and revision-bound, and why unapproved revisions fall
+  back to packages/base rather than running.
+- Captured devshell environment names and values pass an allowlist before they
+  reach the sandbox; loader hooks are rejected.
 - Pin nixpkgs. Do not use an unpinned channel.
 - Require the Nix build sandbox where the host supports it; report a warning
   or fail if `sandbox = false` and the deployment requires it.
@@ -402,76 +475,87 @@ Rules:
   ready. Existing environments and runs are unaffected.
 - **Operator selects a bad attr**: validation/build fails before the run's
   package set changes; the previous set stays active.
+- **Devshell revision is pending/building/failed**: no unapproved environment
+  is used. Kongchi falls back to selected packages or the baseline and shows a
+  warning; a human can retry approval.
+- **Devshell capture is cancelled**: the row stays `building`, never
+  `approved`; the next task cannot use it until a retry succeeds.
+- **Devshell source files change**: a new `source_hash` creates a new pending
+  revision. Existing task snapshots keep their old environment.
 
 ## Testing
 
-Unit tests:
+Implemented tests:
 
 - selector validation (no expressions, no traversal, bounded length/count);
-- expression generation and escaping;
-- spec hash stability and deduplication;
-- environment PATH construction;
-- build success, failure, timeout, output cap, and log tail;
-- single-flight/cache behavior with a fake `nix` binary;
-- task snapshot persistence and legacy fallback;
-- sandbox env-path validation and PATH ordering;
-- preflight/doctor failure when Nix is missing.
+- spec hash stability, deduplication, and `pkgs.` normalization;
+- devshell source hashing across git revisions;
+- environment-key filtering (`LD_PRELOAD`, `BASH_ENV`, host values);
+- sandbox environment-file parsing, PATH ordering, and invalid-key rejection;
+- task snapshot persistence, run packages, and devshell approval rows;
+- plan/run API baseline and empty-package behavior;
+- fake and unit-level checks for build failure paths.
 
-Integration/live tests:
+Live smoke tests run on the host:
 
-- build a tiny environment (`hello`, `jq`) on the host;
-- run `hello` and `jq` through `kongchi-sandbox` in a worktree;
-- verify a repository check that uses a selected tool;
-- verify a task with no packages still runs on the baseline;
-- verify changing the run package set does not alter an active task snapshot;
-- verify an env build failure blocks dispatch with `nix_env_failed`;
-- verify transcripts/context show the Nix package section;
-- UI soak covers the package editor, build status, and health reason.
+- an operator-selected `hello` + `jq` environment built from pinned nixpkgs;
+- both commands available in a real task sandbox;
+- repository checks `jq --version` and `hello` passed through the task
+  environment;
+- an implementer used `shell_run`, ran both commands, and wrote the output;
+- a repository flake devshell was detected, captured, approved, and used by a
+  task;
+- changing the flake files produced a new pending revision instead of reusing
+  the old approval;
+- the console package editor, devshell approval card, store path, and run
+  health were exercised with Playwright.
 
-The Nix check derivation runs unit tests with a fake Nix binary; real package
-builds are a host smoke test because the Nix build sandbox may not expose a
-usable Nix daemon or network.
+The Nix check derivation runs the unit tests; real package/devshell builds are
+host smoke tests because the Nix build sandbox may not expose a usable Nix
+daemon or network.
 
 ## Implementation phases
 
-### Phase 1 — controller and sandbox foundation
+### Phase 1 — controller and sandbox foundation (implemented)
 
 - Add `[nix]` config and doctor/startup checks.
-- Add `kongchi-nix` service or daemon module: validation, expression
-  generation, build, cache, GC roots.
-- Add `nix_envs` and `task_nix_envs` storage.
-- Add `SandboxExtras`/`KONGCHI_SANDBOX_NIX_ENV` to the launcher.
-- Add dispatch/verification/MCP plumbing and tests.
-- No UI yet; use an internal API/CLI to exercise it.
+- Add `kongchi-nix`: validation, expression generation, package builds,
+  devshell capture, cache, and GC roots.
+- Add `nix_envs`, `task_nix_envs`, and `repo_devshells` storage.
+- Add `SandboxExtras`/`KONGCHI_SANDBOX_ENV_FILE` to the launcher.
+- Add dispatch, verification, MCP plumbing, and tests.
 
-### Phase 2 — operator and console
+### Phase 2 — operator and console (implemented)
 
 - Add run package selection API and operator MCP tools.
-- Add run workspace package editor, build status, health, and preflight.
+- Add run workspace environment panel, package editor, build status, devshell
+  approval controls, health, and preflight.
 - Add prompt context and context-X-ray sections.
-- Add fake-Nix tests and a host smoke script.
+- Add unit, UI soak, and live smoke coverage.
 
 ### Phase 3 — refinements
 
 - Package search tool and suggestions.
 - Per-task package extras and environment overrides.
 - Policy for applying package changes to active tasks.
+- Full `mkShell` language environment capture beyond the initial allowlist.
 - Generic Linux base work in `docs/FUTURE.md`, if we want to remove the
   NixOS-style `/run/current-system` dependency.
 
-## Open decisions
+## Remaining decisions
 
-1. **Selection scope**: recommended run-level packages with task snapshots;
-   task-level extras later. Is per-task selection required immediately?
-2. **nixpkgs pin**: recommended store path supplied by the NixOS module/flake,
-   with a development fallback. Confirm before implementation.
-3. **Hard-dep behavior**: confirm that daemon startup should refuse to run
-   without Nix, rather than only disabling package selection.
-4. **Nix inside the sandbox**: recommended no. Confirm that packages are
-   enough and `nix` itself does not need to be available to agents.
-5. **Unfree/broken packages**: recommended off by default. Confirm whether any
-   target workload needs them.
-6. **Red-team packages**: recommended baseline only. Confirm.
-7. **Environment variables**: recommended `PATH`, `PKG_CONFIG_PATH`, `CPATH`,
-   `LIBRARY_PATH`, `NIX_PROFILES`, plus share paths. Is a full `nix develop`
-   environment (language-specific vars/hooks) required in v1?
+1. **Task-level extras**: run-level packages and task snapshots are
+   implemented. Per-task additions are a later schema-compatible extension.
+2. **Distribution pinning**: the flake wrapper sets `KONGCHI_NIXPKGS`; a future
+   NixOS module should set it to `pkgs.path`. Deployments without the wrapper
+   use `[nix].nixpkgs` or `nix-instantiate --find-file nixpkgs`.
+3. **Unfree/broken packages**: off by default through
+   `[nix].allow_unfree`/`allow_broken`.
+4. **Package search**: the operator must currently know nixpkgs attribute
+   names; a bounded search tool is a phase-3 addition.
+5. **Red-team packages**: baseline only by default; adding an explicit opt-in
+   would need a separate security review.
+6. **Language environments**: a repository devshell captures its full
+   allowlisted environment. The operator-package `buildEnv` path remains
+   CLI/toolchain-oriented; aggregate language attrs or a devshell should be
+   used for ecosystem-specific import paths.

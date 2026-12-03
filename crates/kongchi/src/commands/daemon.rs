@@ -18,6 +18,7 @@ use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
 use kongchi_mcp::{KongchiMcp, McpWorkspaces};
 use kongchi_opencode::{Endpoint, OpencodeClient};
+use kongchi_sandbox::SandboxExtras;
 use kongchi_store::model::{
     task_states, AgentContextSection, NewAgentContext, NewAgentTranscript, NewUsageEvent,
     ReviewerSpend,
@@ -113,6 +114,15 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         tracing::warn!(
             path = %config_path.display(),
             "user configuration not found; using defaults"
+        );
+    }
+    if config.nix.required {
+        let runtime = kongchi_nix::check_runtime(&config.nix)
+            .context("checking the required Nix runtime; install Nix and set [nix].nixpkgs or KONGCHI_NIXPKGS")?;
+        tracing::info!(
+            binary = %runtime.binary,
+            nixpkgs = %runtime.nixpkgs.display(),
+            "Nix runtime ready"
         );
     }
 
@@ -287,6 +297,11 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             get(diagnostics::broker_history).delete(diagnostics::clear_broker_history),
         )
         .route("/api/v1/scheduler", get(get_scheduler).post(set_scheduler))
+        .route("/api/v1/nix", get(get_nix_status))
+        .route(
+            "/api/v1/devshells",
+            get(list_devshells).post(decide_devshell),
+        )
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{id}", get(get_run).delete(delete_run))
         .route(
@@ -297,6 +312,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/runs/{id}/plan/approve", post(approve_plan))
         .route("/api/v1/runs/{id}/workspace", get(get_run_workspace))
         .route("/api/v1/runs/{id}/health", get(get_run_health))
+        .route("/api/v1/runs/{id}/nix", get(get_run_nix).put(set_run_nix))
         .route("/api/v1/runs/{id}/report", get(get_run_report))
         .route("/api/v1/runs/{id}/duplicate", post(duplicate_run))
         .route("/api/v1/runs/{id}/land", post(land_run))
@@ -345,6 +361,8 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         let cgroup_limits = super::sandbox_limits(&state.config);
         let sandbox_sizes = super::sandbox_sizes(&state.config);
         let messaging_store = store.clone();
+        let nix_config = state.config.nix.clone();
+        let nix_paths = state.paths.clone();
         let service = StreamableHttpService::new(
             move || {
                 let server =
@@ -357,7 +375,8 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
                     .with_cgroup_limits(cgroup_limits)
                     .with_sandbox_sizes(sandbox_sizes)
                     .with_messaging(messaging_store.clone())
-                    .with_store(messaging_store.clone()))
+                    .with_store(messaging_store.clone())
+                    .with_nix_env(nix_config.clone(), nix_paths.clone()))
             },
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
@@ -1330,6 +1349,145 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
     }))
 }
 
+async fn nix_summary(state: &AppState, run: &Run) -> Result<Value, ApiError> {
+    let config = &state.config.nix;
+    let run_packages = state.store.run_nix_packages(&run.id)?;
+    let effective_packages = kongchi_nix::effective_packages(config, &run_packages)
+        .map_err(|error| ApiError::internal(format!("{error:#}")))?;
+    let (devshell, devshell_error) =
+        match kongchi_nix::devshell_status(config, &state.store, run).await {
+            Ok(row) => (row, None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+    let mut warnings = Vec::new();
+    if let Some(error) = &devshell_error {
+        warnings.push(format!(
+            "could not inspect the repository devshell: {error}"
+        ));
+    }
+    if let Some(row) = &devshell {
+        match row.status.as_str() {
+            "pending" => warnings.push(
+                "repository devshell revision is awaiting human approval; using the fallback package environment".to_owned(),
+            ),
+            "building" => warnings.push(
+                "repository devshell capture is in progress; using the fallback environment until it finishes".to_owned(),
+            ),
+            "failed" => warnings.push(format!(
+                "repository devshell capture failed; using the fallback package environment: {}",
+                row.error.as_deref().unwrap_or("unknown error")
+            )),
+            _ => {}
+        }
+    }
+    let mut package_env = None;
+    let mut runtime_error = None;
+    let package_hash = if effective_packages.is_empty() {
+        None
+    } else {
+        match kongchi_nix::resolve_nixpkgs(config) {
+            Ok(nixpkgs) => Some(kongchi_nix::package_spec_hash(
+                config,
+                &nixpkgs,
+                &effective_packages,
+            )),
+            Err(error) => {
+                runtime_error = Some(format!("{error:#}"));
+                None
+            }
+        }
+    };
+    if let Some(hash) = &package_hash {
+        match state.store.nix_env(hash)? {
+            Some(env) => {
+                if env.state == "failed" {
+                    warnings.push(format!(
+                        "selected package environment failed: {}",
+                        env.error.as_deref().unwrap_or("unknown error")
+                    ));
+                }
+                package_env = Some(json!({
+                    "hash": env.hash,
+                    "state": env.state,
+                    "store_path": env.store_path,
+                    "error": env.error,
+                }));
+            }
+            None => {
+                package_env = Some(json!({
+                    "hash": hash,
+                    "state": "not_built",
+                    "store_path": null,
+                    "error": null,
+                }));
+            }
+        }
+    }
+    let devshell_ready = devshell.as_ref().is_some_and(|row| {
+        row.status == "approved"
+            && row
+                .env_hash
+                .as_ref()
+                .and_then(|hash| state.store.nix_env(hash).ok().flatten())
+                .is_some_and(|env| {
+                    env.state == "ready" && std::path::Path::new(&env.env_file).is_file()
+                })
+    });
+    if devshell
+        .as_ref()
+        .is_some_and(|row| row.status == "approved")
+        && !devshell_ready
+    {
+        warnings.push(
+            "the approved repository devshell has no ready captured environment; using the fallback"
+                .to_owned(),
+        );
+    }
+    let source = if devshell_ready {
+        "devshell"
+    } else if !effective_packages.is_empty() {
+        "packages"
+    } else {
+        "baseline"
+    };
+    Ok(json!({
+        "source": source,
+        "run_packages": run_packages,
+        "effective_packages": effective_packages,
+        "package_env": package_env,
+        "devshell": devshell,
+        "devshell_error": devshell_error,
+        "devshell_mode": format!("{:?}", config.repo_devshell).to_lowercase(),
+        "warnings": warnings,
+        "runtime_error": runtime_error,
+    }))
+}
+
+async fn add_nix_health(state: &AppState, run: &Run, health: &mut Value) -> Result<(), ApiError> {
+    let summary = nix_summary(state, run).await?;
+    if let Some(reasons) = health.get_mut("reasons").and_then(Value::as_array_mut) {
+        if let Some(warning) = summary
+            .pointer("/package_env/error")
+            .and_then(Value::as_str)
+        {
+            if summary
+                .pointer("/package_env/state")
+                .and_then(Value::as_str)
+                == Some("failed")
+            {
+                reasons.push(json!(format!(
+                    "selected Nix package environment failed: {warning}"
+                )));
+            }
+        }
+        if let Some(error) = summary.get("runtime_error").and_then(Value::as_str) {
+            reasons.push(json!(format!("Nix runtime is not ready: {error}")));
+        }
+    }
+    health["nix"] = summary;
+    Ok(())
+}
+
 async fn get_run_health(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1340,7 +1498,9 @@ async fn get_run_health(
         .get_run(&id)?
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
     ensure_details_repo(&query, &run)?;
-    run_health_value(&state, &run).map(Json)
+    let mut health = run_health_value(&state, &run)?;
+    add_nix_health(&state, &run, &mut health).await?;
+    Ok(Json(health))
 }
 
 async fn get_run_workspace(
@@ -1376,6 +1536,9 @@ async fn get_run_workspace(
                 "body": clip_text(&note.body, 12_000),
             })
         });
+    let mut health = run_health_value(&state, &run)?;
+    add_nix_health(&state, &run, &mut health).await?;
+    let nix = health.get("nix").cloned().unwrap_or(Value::Null);
     Ok(Json(json!({
         "run": run,
         "tasks": task_values,
@@ -1383,7 +1546,8 @@ async fn get_run_workspace(
         "checks": repo_config.checks,
         "plan_note": plan_note,
         "landing": run_landing_value(&state, &run, &tasks),
-        "health": run_health_value(&state, &run)?,
+        "health": health,
+        "nix": nix,
         "activity": state.store.run_activity(&run.id, 120)?,
     })))
 }
@@ -1518,11 +1682,47 @@ async fn get_run_report(
         markdown.push_str(&clip_text(&note.body, 8_000));
         markdown.push('\n');
     }
+    let nix = nix_summary(&state, &run).await?;
+    markdown.push_str("\n## Environment\n");
+    markdown.push_str(&format!(
+        "\n- Source: {}\n",
+        nix.get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("baseline")
+    ));
+    if let Some(packages) = nix.get("effective_packages").and_then(Value::as_array) {
+        if !packages.is_empty() {
+            markdown.push_str(&format!(
+                "- Effective packages: {}\n",
+                packages
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    if let Some(devshell) = nix.get("devshell") {
+        if !devshell.is_null() {
+            markdown.push_str(&format!(
+                "- Devshell revision: {} ({})\n",
+                devshell
+                    .get("source_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                devshell
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+            ));
+        }
+    }
     Ok(Json(json!({
         "run": run,
         "landing": landing,
         "checks": repo_config.checks,
         "tasks": task_values,
+        "nix": nix,
         "plan_note": plan_note.map(|note| json!({
             "path": note.path,
             "revision": note.revision,
@@ -1530,6 +1730,137 @@ async fn get_run_report(
         })),
         "markdown": markdown,
     })))
+}
+
+async fn get_nix_status(State(state): State<AppState>) -> Json<Value> {
+    let config = state.config.nix.clone();
+    let status = tokio::task::spawn_blocking(move || kongchi_nix::check_runtime(&config)).await;
+    match status {
+        Ok(Ok(runtime)) => Json(json!({
+            "ok": true,
+            "binary": runtime.binary,
+            "nixpkgs": runtime.nixpkgs,
+            "system": state.config.nix.system,
+            "repo_devshell": format!("{:?}", state.config.nix.repo_devshell).to_lowercase(),
+        })),
+        Ok(Err(error)) => Json(json!({
+            "ok": false,
+            "error": format!("{error:#}"),
+            "required": state.config.nix.required,
+        })),
+        Err(error) => Json(json!({
+            "ok": false,
+            "error": format!("Nix runtime check task failed: {error}"),
+            "required": state.config.nix.required,
+        })),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DevshellQuery {
+    repo: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_devshells(
+    State(state): State<AppState>,
+    Query(query): Query<DevshellQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = state
+        .store
+        .list_repo_devshells(&query.repo, query.limit.unwrap_or(20))?;
+    Ok(Json(json!({
+        "repo": query.repo,
+        "devshells": rows,
+        "policy": format!("{:?}", state.config.nix.repo_devshell).to_lowercase(),
+    })))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DecideDevshellRequest {
+    repo: String,
+    source_hash: String,
+    approve: bool,
+}
+
+async fn decide_devshell(
+    State(state): State<AppState>,
+    Json(input): Json<DecideDevshellRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if input.approve {
+        let row = kongchi_nix::approve_devshell(
+            &state.config.nix,
+            &state.paths,
+            &state.store,
+            &input.repo,
+            &input.source_hash,
+            "human",
+        )
+        .await
+        .map_err(|error| {
+            ApiError::with_code(
+                StatusCode::CONFLICT,
+                "devshell_build_failed",
+                format!("{error:#}"),
+            )
+        })?;
+        Ok(Json(json!({"devshell": row})))
+    } else {
+        let row =
+            state
+                .store
+                .decide_repo_devshell(&input.repo, &input.source_hash, false, "human")?;
+        Ok(Json(json!({"devshell": row})))
+    }
+}
+
+async fn get_run_nix(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    nix_summary(&state, &run).await.map(Json)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SetNixPackagesRequest {
+    packages: Vec<String>,
+}
+
+async fn set_run_nix(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+    Json(input): Json<SetNixPackagesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    if matches!(run.state.as_str(), "done" | "cancelled" | "deleting") {
+        return Err(ApiError::conflict(format!(
+            "run {} is {}; its environment can no longer be changed",
+            run.id, run.state
+        )));
+    }
+    let packages = kongchi_nix::validate_packages(&state.config.nix, &input.packages)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    if !packages.is_empty() {
+        kongchi_nix::ensure_package_env(&state.config.nix, &state.paths, &state.store, &packages)
+            .await
+            .map_err(|error| {
+                ApiError::with_code(StatusCode::CONFLICT, "nix_env_failed", format!("{error:#}"))
+            })?;
+    }
+    state.store.set_run_nix_packages(&run.id, &packages)?;
+    nix_summary(&state, &run).await.map(Json)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1607,6 +1938,12 @@ async fn duplicate_run(
         budget_usd: source.budget_usd,
         mode,
     })?;
+    let source_packages = state.store.run_nix_packages(&source.id)?;
+    if !source_packages.is_empty() {
+        state
+            .store
+            .set_run_nix_packages(&run.id, &source_packages)?;
+    }
     let source_tasks = state.store.list_tasks(&source.id)?;
     let mut id_map = BTreeMap::new();
     let mut copied = 0usize;
@@ -3491,6 +3828,68 @@ async fn dispatch_task(
     Ok((StatusCode::ACCEPTED, Json(result)))
 }
 
+async fn resolve_task_nix_env(
+    state: &AppState,
+    task: &Task,
+    run: &Run,
+) -> Result<Option<kongchi_store::NixEnv>, ApiError> {
+    if matches!(task.role.as_str(), "redteam" | "red-team" | "architect") {
+        return Ok(None);
+    }
+    if let Some(env) = state.store.task_nix_env(&task.id)? {
+        if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() {
+            return Ok(Some(env));
+        }
+        let detail = format!("task environment {} is no longer ready", env.hash);
+        block_task_with_reason(state, &task.id, "nix_env_failed", &detail);
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "nix_env_failed",
+            detail,
+        ));
+    }
+    match kongchi_nix::resolve_run_env(&state.config.nix, &state.paths, &state.store, run).await {
+        Ok(Some(env)) => {
+            if env.state != "ready" || !std::path::Path::new(&env.env_file).is_file() {
+                let detail = format!("Nix environment {} is not ready", env.hash);
+                block_task_with_reason(state, &task.id, "nix_env_failed", &detail);
+                return Err(ApiError::with_code(
+                    StatusCode::CONFLICT,
+                    "nix_env_failed",
+                    detail,
+                ));
+            }
+            state.store.set_task_nix_env(&task.id, &env.hash)?;
+            Ok(Some(env))
+        }
+        Ok(None) => Ok(None),
+        Err(error) => {
+            let detail = format!("{error:#}");
+            block_task_with_reason(state, &task.id, "nix_env_failed", &detail);
+            Err(ApiError::with_code(
+                StatusCode::CONFLICT,
+                "nix_env_failed",
+                detail,
+            ))
+        }
+    }
+}
+
+fn nix_environment_prompt(env: &kongchi_store::NixEnv) -> String {
+    if env.kind == "devshell" {
+        format!(
+            "The approved repository devshell environment is active. Use its tools directly; do not run `nix develop` or `nix shell` inside the sandbox. Devshell revision: {}. Source commit: {}.",
+            env.source_hash.as_deref().unwrap_or("unknown"),
+            env.source_sha.as_deref().unwrap_or("unknown"),
+        )
+    } else {
+        format!(
+            "Kongchi Nix packages are on PATH: {}. Use them directly; do not install packages or run `nix shell` inside the sandbox.",
+            env.packages.join(", ")
+        )
+    }
+}
+
 async fn dispatch_inner(
     state: &AppState,
     task: Task,
@@ -3520,6 +3919,22 @@ async fn dispatch_inner(
             ),
         ));
     }
+    let workspaces = state
+        .mcp_workspaces
+        .clone()
+        .ok_or_else(|| ApiError::conflict("MCP is not enabled on this daemon"))?;
+    let run = state
+        .store
+        .get_run(&task.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    state.store.require_run_base_sha(&run.id).map_err(|_| {
+        ApiError::with_code(
+            StatusCode::CONFLICT,
+            "unresolved_base",
+            format!("run {} has no resolved base sha; refusing dispatch", run.id),
+        )
+    })?;
+    let nix_environment = resolve_task_nix_env(state, &task, &run).await?;
     let scope_guard = DISPATCH_CLAIM_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3539,21 +3954,6 @@ async fn dispatch_inner(
             current.id, current.budget_usd
         )));
     }
-    let workspaces = state
-        .mcp_workspaces
-        .clone()
-        .ok_or_else(|| ApiError::conflict("MCP is not enabled on this daemon"))?;
-    let run = state
-        .store
-        .get_run(&task.run_id)?
-        .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
-    state.store.require_run_base_sha(&run.id).map_err(|_| {
-        ApiError::with_code(
-            StatusCode::CONFLICT,
-            "unresolved_base",
-            format!("run {} has no resolved base sha; refusing dispatch", run.id),
-        )
-    })?;
     // Claim the task atomically before provisioning. This prevents a cancel
     // or a concurrent dispatch from slipping through.
     let original_state = current.state.clone();
@@ -3723,6 +4123,14 @@ async fn dispatch_inner(
     let mut sections = Vec::new();
     push_context_section(&mut sections, "Role instruction", "role", base_prompt);
     push_context_section(&mut sections, "Worktree snapshot", "workspace", snapshot);
+    if let Some(environment) = &nix_environment {
+        push_context_section(
+            &mut sections,
+            "Nix environment",
+            "nix_env",
+            nix_environment_prompt(environment),
+        );
+    }
     let prepared_context = if matches!(task.role.as_str(), "redteam" | "red-team") {
         None
     } else {
@@ -6020,6 +6428,14 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     let timeout = state.config.sandbox.shell_timeout_secs.clamp(1, 900);
     let nix_timeout = bounded_nix_timeout(state.config.scheduler.nix_timeout_secs);
     let limits = super::sandbox_limits(&state.config);
+    let sandbox_extras = match state.store.task_nix_env(&task.id) {
+        Ok(Some(env)) if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() => {
+            SandboxExtras {
+                env_file: Some(std::path::PathBuf::from(env.env_file)),
+            }
+        }
+        _ => SandboxExtras::default(),
+    };
     let mut blocked = false;
 
     for (index, check) in checks.iter().enumerate() {
@@ -6055,6 +6471,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 .arg(timeout.to_string())
                 .args(limits.args())
                 .envs(super::sandbox_sizes(&state.config).env_pairs())
+                .envs(sandbox_extras.env_pairs())
                 .arg("--")
                 .arg("/bin/sh")
                 .arg("-lc")
@@ -8774,6 +9191,28 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn run_nix_endpoint_reports_baseline_and_clears_packages() {
+        let state = test_state();
+        let mut input = NewRun::new("nix route", "/repo");
+        input.mode = "plan_approval".into();
+        let run = state.store.create_run(input).unwrap();
+        let uri = format!("/api/v1/runs/{}/nix?repo=/repo", run.id);
+        let value = get_json(state.clone(), &uri).await;
+        assert_eq!(value["source"], "baseline");
+        assert!(value["run_packages"].as_array().unwrap().is_empty());
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            &uri,
+            Some(json!({"packages": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["run_packages"].as_array().unwrap().len(), 0);
+        assert!(state.store.run_nix_packages(&run.id).unwrap().is_empty());
     }
 
     #[tokio::test]

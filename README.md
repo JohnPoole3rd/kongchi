@@ -176,7 +176,7 @@ The web console is the intended day-to-day interface. The CLI is for setup and a
 | Tab | What it is for |
 |---|---|
 | **Overview** | Active agents, task digests, recent runs, spend, live pause, and what needs attention |
-| **Runs** | Create runs, plan and edit task graphs, inspect run health, bulk-operate tasks, review landing reports, duplicate runs, land or clean up |
+| **Runs** | Create runs, plan and edit task graphs, provision Nix packages and approve devshell revisions, inspect run health, bulk-operate tasks, review landing reports, duplicate runs, land or clean up |
 | **Search** | Search runs, tasks, notes, reviews, messages, and changed files across repositories; `Ctrl/Cmd+K` opens it |
 | **Git** | Branch/commit graph and line-numbered diffs for commits, runs, and tasks |
 | **Notes** | Shared repo notes and the human-approved playbook |
@@ -327,6 +327,17 @@ reviewer = "deepseek/deepseek-flash"
 architect = "deepseek/deepseek-flash"
 redteam = "deepseek/deepseek-flash"
 operator = "deepseek/deepseek-flash"
+
+[nix]
+# Nix is a hard runtime dependency. The flake wrapper sets KONGCHI_NIXPKGS;
+# otherwise set this to a nixpkgs source tree in the store.
+# nixpkgs = "/nix/store/...-source"
+repo_devshell = "ask"   # off | ask | trusted
+packages = []           # optional global package baseline
+build_timeout_secs = 900
+max_packages = 32
+allow_unfree = false
+allow_broken = false
 ```
 
 A repo config:
@@ -348,6 +359,7 @@ crates/
   kongchi/          daemon, CLI, console, scheduler, verification
   kongchi-store/    SQLite state: runs, tasks, notes, playbook, reviews
   kongchi-mcp/      MCP tools for agents and the operator bridge
+  kongchi-nix/      pinned package environments, devshell capture, approvals
   kongchi-git/      worktrees, branches, merges, landing helpers
   kongchi-sandbox/  rootless sandbox and red-team harness
   kongchi-core/     config, paths, shared types

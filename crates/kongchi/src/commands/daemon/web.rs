@@ -598,6 +598,14 @@ async fn repo_preflight(
             probe.issues.join("; ")
         },
     );
+    match kongchi_nix::check_runtime(&state.config.nix) {
+        Ok(runtime) => push(
+            "Nix",
+            "ok",
+            format!("{} · {}", runtime.binary, runtime.nixpkgs.display()),
+        ),
+        Err(error) => push("Nix", "failed", format!("{error:#}")),
+    }
 
     let ok = checks
         .iter()
@@ -2078,6 +2086,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "scheduler": config.scheduler,
             "models": config.models,
             "sandbox": sandbox,
+            "nix": config.nix,
             "broker": {
                 "always_on": true,
                 "bind": config.broker.bind,

@@ -9,6 +9,7 @@ members = [
     "crates/kongchi-tools",
     "crates/kongchi-git",
     "crates/kongchi-mcp",
+    "crates/kongchi-nix",
 ]
 default-members = ["crates/kongchi"]
 
