@@ -1,4 +1,4 @@
-const TABS = ["overview", "runs", "search", "git", "notes", "inbox", "agents", "diagnostics", "usage", "operator", "settings"];
+const TABS = ["overview", "runs", "git", "notes", "inbox", "agents", "diagnostics", "usage", "operator", "settings", "search"];
 const SETTINGS_TABS = [
   ["general", "General"],
   ["models", "Models"],
@@ -931,7 +931,7 @@ async function openRunDetails(run) {
         tasks.length
           ? h("div", { class: "detail-block" }, ...tasks.map((task) => h("div", { class: "detail-row" },
             h("span", { class: "label", text: task.state }),
-            h("span", { text: `${task.role} · ${task.title}` }),
+            h("span", { class: "truncate", title: `${task.role} · ${task.title}`, text: short(`${task.role} · ${task.title}`, 160) }),
           )))
           : h("div", { class: "dim", text: "No tasks yet." }),
       ),
@@ -961,7 +961,10 @@ async function openTaskDetails(taskId) {
     const nodes = [
       h("div", { class: "detail-block" },
         row("Task", task.id),
-        row("Title", task.title),
+        h("div", { class: "detail-row" },
+          h("span", { class: "label", text: "Title" }),
+          h("div", { class: "task-title-box", title: task.title, text: task.title }),
+        ),
         row("Role", task.role),
         row("State", task.state),
         row("Spend", `${fmtUSD(task.spent_usd)} / ${fmtUSD(task.budget_usd)}`),
@@ -1172,22 +1175,22 @@ function renderSearchResults() {
     groups.push(section(title, h("div", { class: "search-list" }, ...rows)));
   };
   add("Runs", (data.runs || []).map((run) =>
-    searchResultRow(run.goal, `${repoName(run.repo)} · ${run.state} · ${fmtTime(run.updated_at)}`, short(run.id, 28),
+    searchResultRow(short(run.goal, 140), `${repoName(run.repo)} · ${run.state} · ${fmtTime(run.updated_at)}`, short(run.id, 28),
       () => openSearchRun(run))));
   add("Tasks", (data.tasks || []).map((task) =>
-    searchResultRow(task.title, `${repoName(task.repo)} · ${task.state} · ${task.role}`, short(task.run_goal, 120),
+    searchResultRow(short(task.title, 140), `${repoName(task.repo)} · ${task.state} · ${task.role}`, short(task.run_goal, 120),
       () => openTaskLink(task.id))));
   add("Notes", (data.notes || []).map((note) =>
-    searchResultRow(note.title || note.path, `${repoName(note.repo)} · ${note.path}`, note.body,
+    searchResultRow(short(note.title || note.path, 140), `${repoName(note.repo)} · ${note.path}`, note.body,
       () => openSearchNote(note))));
   add("Reviews", (data.reviews || []).map((review) =>
-    searchResultRow(`${review.verdict}: ${review.task_title}`, `${repoName(review.repo)} · ${fmtTime(review.created_at)}`, review.notes,
+    searchResultRow(`${review.verdict}: ${short(review.task_title, 140)}`, `${repoName(review.repo)} · ${fmtTime(review.created_at)}`, review.notes,
       () => openTaskLink(review.task_id))));
   add("Messages", (data.messages || []).map((message) =>
     searchResultRow(`${message.from_operator ? "operator" : message.from_task_id} → ${message.to_task_id}`, `${message.kind} · ${fmtTime(message.created_at)}`, message.body,
       () => openTaskLink(message.to_task_id))));
   add("Files", (data.files || []).map((file) =>
-    searchResultRow(file.path, `${repoName(file.repo)} · ${file.task_title} · ${file.task_state}`, short(file.run_goal, 120),
+    searchResultRow(file.path, `${repoName(file.repo)} · ${short(file.task_title, 80)} · ${file.task_state}`, short(file.run_goal, 120),
       () => openFileHistory(file.repo, file.path))));
   host.replaceChildren(groups.length
     ? h("div", { class: "search-groups" }, ...groups)

@@ -180,6 +180,10 @@ async function main() {
   try {
     await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
     await page.waitForSelector("#main-tabs [data-tab=\"usage\"]", { timeout: 15000 });
+    check((await page.locator("#main-tabs .tab").last().getAttribute("data-tab")) === "search",
+      "Search is not the last tab");
+    check((await page.locator("#main-tabs .tab-icon[data-tab=\"search\"]").count()) === 1,
+      "Search tab is not rendered as an icon");
     await page.locator(".repo-tab", { hasText: "repo-a" }).click();
     await page.locator(".repo-tab.active", { hasText: "repo-a" }).waitFor({ timeout: 15000 });
     await page.locator("#main-tabs [data-tab=\"usage\"]").click();

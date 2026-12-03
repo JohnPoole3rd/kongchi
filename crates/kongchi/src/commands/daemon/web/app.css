@@ -1522,3 +1522,37 @@ body.operator-mode .chat-log {
 }
 .devshell-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .devshell-head strong { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+
+/* search tab icon and long task titles */
+.tab-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 12px;
+}
+.tab-icon-svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.task-title {
+  display: block;
+  max-height: 4.2em;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding-right: 4px;
+  scrollbar-width: thin;
+}
+.task-title-box {
+  max-height: 5.4em;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-right: 4px;
+  line-height: 1.45;
+  scrollbar-width: thin;
+}
