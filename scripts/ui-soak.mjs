@@ -256,6 +256,18 @@ async function main() {
       "run workspace did not render run health");
     check((await page.locator(".section", { hasText: "ACTIVITY" }).innerText()).includes("Run created"),
       "run workspace did not render activity");
+    await page.getByRole("button", { name: "Details", exact: true }).first().click();
+    await page.waitForSelector("#modal[open]", { timeout: 15000 });
+    const titleBox = page.locator("#modal .task-title-box").first();
+    check((await titleBox.count()) === 1,
+      "task details did not render the capped title box");
+    const titleBoxStyle = await titleBox.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return { overflowY: style.overflowY, maxHeight: style.maxHeight };
+    });
+    check(titleBoxStyle.overflowY === "auto" && titleBoxStyle.maxHeight !== "none",
+      "task details title is not capped and scrollable");
+    await page.locator("#modal button", { hasText: "Close" }).click();
     await page.getByRole("button", { name: "Health", exact: true }).click();
     await page.waitForSelector("#modal[open]", { timeout: 15000 });
     await page.waitForTimeout(400);
