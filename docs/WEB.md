@@ -249,6 +249,8 @@ automatically.
 - Web routes and the unauthenticated control API are mounted only when the
   daemon’s bound address is loopback. A non-loopback bind keeps `/health` and
   the bearer-authenticated MCP routes, and returns 404 for the rest of the API.
+  The loopback request guard still applies to MCP, so a remote MCP client needs
+  an authenticated tunnel or reverse proxy that presents a loopback `Host`.
 - The console uses the same unauthenticated loopback API as the rest of the
   daemon. Do not place it behind a plain reverse proxy without authentication.
   The loopback boundary is a single-user trust boundary: any local process that

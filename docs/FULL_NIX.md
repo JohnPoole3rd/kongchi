@@ -122,7 +122,7 @@ When `repo_devshell` is `ask` or `trusted`, Kongchi inspects the run's base
 commit for `flake.nix` and a `devShell` definition. The revision must commit a
 `flake.lock`; otherwise it fails closed instead of allowing `nix develop` to
 resolve inputs from the network after approval. Kongchi hashes the base commit
-ID together with every tracked `.nix` file and `flake.lock`, and stores a
+ID together with the tracked `.nix` files and `flake.lock`, and stores a
 revision in `repo_devshells` keyed by `(repo, source_hash)`. More than 1000 Nix
 files is an error rather than a truncated hash.
 
