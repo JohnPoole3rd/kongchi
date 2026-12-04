@@ -7,6 +7,7 @@
 // (scripts/ui-soak.sh) starts the daemon and passes the URLs.
 
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -74,6 +75,7 @@ async function seedRepo(repo, label) {
     risk: "low",
     budget_usd: 1.0,
   });
+  execFileSync("git", ["-C", repo, "branch", "-f", `kongchi/run/${live.id}`]);
   for (let index = 0; index < 30; index += 1) {
     const title = `${label}-TASK-${String(index).padStart(2, "0")} ${"long-title ".repeat(8)}`;
     const task = await api("POST", `/api/v1/runs/${live.id}/tasks`, {
@@ -253,6 +255,32 @@ async function main() {
       return box.top < text.bottom && box.bottom > text.top && box.left >= text.right - 2;
     });
     check(inboxBadgeInline, "Inbox count is not inline with the Inbox label");
+    for (const width of [1701, 1700, 1600, 1500, 1440, 1421, 1420, 1300, 1200, 1150, 1100, 900, 700]) {
+      await page.setViewportSize({ width, height: 1000 });
+      await page.waitForTimeout(120);
+      const bar = await page.evaluate(() => {
+        const tabs = document.querySelector(".tabs");
+        const right = document.querySelector(".top-right");
+        const lastTab = document.querySelector("#main-tabs .tab:last-child");
+        const tabsRect = tabs.getBoundingClientRect();
+        const rightRect = right.getBoundingClientRect();
+        return {
+          tabsOverflow: tabs.scrollWidth > tabs.clientWidth + 1,
+          tabsScrolls: ["auto", "scroll"].includes(getComputedStyle(tabs).overflowX),
+          right: rightRect.right,
+          rightLeft: rightRect.left,
+          lastTabRight: lastTab.getBoundingClientRect().right,
+          sameRow: tabsRect.top < rightRect.bottom && rightRect.top < tabsRect.bottom,
+          viewport: window.innerWidth,
+        };
+      });
+      check(!bar.tabsOverflow, `top bar tabs overflow at ${width}px`);
+      check(!bar.tabsScrolls, `top bar tabs scroll horizontally at ${width}px`);
+      check(bar.right <= bar.viewport + 1, `top-right status is off-screen at ${width}px`);
+      check(!bar.sameRow || bar.rightLeft >= bar.lastTabRight - 1,
+        `top-right overlaps the tabs at ${width}px`);
+    }
+    await page.setViewportSize({ width: 1440, height: 1000 });
     check((await page.locator("#main-tabs .tab").last().getAttribute("data-tab")) === "search",
       "Search is not the last tab");
     check((await page.locator("#main-tabs .tab-icon[data-tab=\"search\"]").count()) === 1,
@@ -313,6 +341,29 @@ async function main() {
       "Git commit diff did not list changed files");
     await page.getByRole("button", { name: "Changes", exact: true }).click();
     await page.waitForSelector(".git-rail-body", { timeout: 15000 });
+
+    // A long run goal must not make the diff header push the diff off-screen.
+    await page.locator('#main-tabs [data-tab="runs"]').click();
+    const longRunCard = page.locator(".section", { hasText: "REPO-A-LIVE" }).first();
+    await longRunCard.waitFor({ timeout: 15000 });
+    await longRunCard.getByRole("button", { name: "Diff", exact: true }).click();
+    await page.waitForSelector(".git-diff-label", { timeout: 15000 });
+    const diffLayout = await page.evaluate(() => {
+      const head = document.querySelector(".git-diff-head");
+      const scroll = document.querySelector(".git-diff-scroll");
+      const label = document.querySelector(".git-diff-label");
+      return {
+        headHeight: head.getBoundingClientRect().height,
+        scrollBottom: scroll ? scroll.getBoundingClientRect().bottom : null,
+        viewport: window.innerHeight,
+        clamp: label ? getComputedStyle(label).webkitLineClamp : "",
+      };
+    });
+    check(diffLayout.headHeight <= 140,
+      `run diff header is too tall (${Math.round(diffLayout.headHeight)}px)`);
+    check(diffLayout.clamp === "2", "run diff description is not line-clamped");
+    check(diffLayout.scrollBottom === null || diffLayout.scrollBottom <= diffLayout.viewport + 1,
+      "run description pushed the diff below the viewport");
 
     // Run workspace: graph, health, task table, activity, and a report.
     await page.locator('#main-tabs [data-tab="runs"]').click();

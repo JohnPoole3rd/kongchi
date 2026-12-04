@@ -182,7 +182,7 @@ function card(label, value, sub, hot = false) {
 function section(title, body, actions = null, extra = null) {
   return h("section", { class: "section" },
     h("div", { class: "section-head" },
-      h("div", {}, h("h2", { text: title }), extra ? h("div", { class: "section-sub", text: extra }) : null),
+      h("div", {}, h("h2", { text: title, title: String(title) }), extra ? h("div", { class: "section-sub", text: extra }) : null),
       actions || h("span"),
     ),
     h("div", { class: "section-body" }, body),
@@ -2206,7 +2206,7 @@ function renderRunWorkspaceView() {
   const open = (data.tasks || []).filter((entry) => !["merged", "cancelled"].includes(entry.task.state)).length;
   const toolbar = h("div", { class: "view-toolbar" },
     button("← Runs", closeRunWorkspace, "btn small ghost"),
-    h("span", { class: "dim", text: run.goal || "Run" }),
+    h("span", { class: "dim run-workspace-goal", title: run.goal || "Run", text: run.goal || "Run" }),
     button("Refresh", () => {
       state.runWorkspaceData = null;
       loadRunWorkspace();
@@ -2756,7 +2756,11 @@ function gitDiffPanel() {
   }, "btn small ghost");
   const header = h("div", { class: "git-diff-head" },
     h("div", { class: "git-diff-title" },
-      h("strong", { text: selection.label || `${selection.kind} ${short(selection.id, 14)}` }),
+      h("strong", {
+        class: "git-diff-label",
+        title: selection.label || `${selection.kind} ${short(selection.id, 14)}`,
+        text: selection.label || `${selection.kind} ${short(selection.id, 14)}`,
+      }),
       h("span", { class: "git-diff-meta" },
         h("span", { class: "mono", text: `${selection.kind} ${short(selection.id, 14)}` }),
         selection.path ? h("span", { class: "chip", text: selection.path }) : null,
