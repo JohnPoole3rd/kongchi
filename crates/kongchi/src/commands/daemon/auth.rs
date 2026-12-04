@@ -1,0 +1,958 @@
+//! Password-protected console users, sessions, and repository authorization.
+//!
+//! The console remains loopback-only. Authentication is a session cookie; local
+//! CLI clients use the `0600` control token written at daemon startup.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration as StdDuration, Instant};
+
+use argon2::password_hash::{PasswordHash, SaltString};
+use argon2::{Argon2, PasswordHasher, PasswordVerifier};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::header::{self, HeaderValue};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post, put};
+use axum::{Extension, Json, Router};
+use chrono::{SecondsFormat, Utc};
+use kongchi_core::Paths;
+use kongchi_git::Repo;
+use kongchi_store::{ConsoleUser, ConsoleUserUpdate, NewConsoleAudit, NewConsoleUser};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use url::form_urlencoded;
+use uuid::Uuid;
+
+use super::{ApiError, AppState};
+
+pub(super) const SESSION_COOKIE: &str = "kongchi_session";
+const SESSION_TTL_SECONDS: i64 = 12 * 60 * 60;
+const LOGIN_WINDOW: StdDuration = StdDuration::from_secs(10 * 60);
+const LOGIN_LOCK: StdDuration = StdDuration::from_secs(5 * 60);
+const MAX_LOGIN_FAILURES: u32 = 5;
+/// A real Argon2 hash so a missing user takes the same verification path as a
+/// wrong password. This avoids a trivial user-enumeration timing signal.
+static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
+
+#[derive(Debug, Default)]
+struct LoginFailure {
+    failures: u32,
+    first: Option<Instant>,
+    locked_until: Option<Instant>,
+}
+
+pub(super) struct AuthState {
+    pub required: bool,
+    pub control_token: String,
+    failures: Mutex<HashMap<String, LoginFailure>>,
+}
+
+impl AuthState {
+    pub fn new(control_token: String) -> Self {
+        Self {
+            required: true,
+            control_token,
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn disabled() -> Self {
+        Self {
+            required: false,
+            control_token: "test-control-token".into(),
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn login_allowed(&self, name: &str) -> bool {
+        let now = Instant::now();
+        let Ok(mut failures) = self.failures.lock() else {
+            return false;
+        };
+        let Some(entry) = failures.get_mut(&name.to_ascii_lowercase()) else {
+            return true;
+        };
+        if entry.locked_until.is_some_and(|until| until > now) {
+            return false;
+        }
+        if entry
+            .first
+            .is_some_and(|first| now.duration_since(first) > LOGIN_WINDOW)
+        {
+            failures.remove(&name.to_ascii_lowercase());
+        }
+        true
+    }
+
+    fn record_login_failure(&self, name: &str) {
+        let now = Instant::now();
+        let Ok(mut failures) = self.failures.lock() else {
+            return;
+        };
+        let entry = failures
+            .entry(name.to_ascii_lowercase())
+            .or_insert_with(LoginFailure::default);
+        if entry
+            .first
+            .is_none_or(|first| now.duration_since(first) > LOGIN_WINDOW)
+        {
+            entry.failures = 0;
+            entry.first = Some(now);
+            entry.locked_until = None;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= MAX_LOGIN_FAILURES {
+            entry.locked_until = Some(now + LOGIN_LOCK);
+        }
+    }
+
+    fn clear_login_failures(&self, name: &str) {
+        if let Ok(mut failures) = self.failures.lock() {
+            failures.remove(&name.to_ascii_lowercase());
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AuthUser {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub is_admin: bool,
+    repos: Option<Arc<HashSet<String>>>,
+}
+
+impl AuthUser {
+    pub fn local_admin() -> Self {
+        Self {
+            id: "local".into(),
+            name: "local".into(),
+            color: "#8b8b8b".into(),
+            is_admin: true,
+            repos: None,
+        }
+    }
+
+    fn from_user(store: &kongchi_store::Store, user: ConsoleUser) -> anyhow::Result<Self> {
+        let repos = if user.is_admin {
+            None
+        } else {
+            Some(Arc::new(
+                store.console_user_repos(&user.id)?.into_iter().collect(),
+            ))
+        };
+        Ok(Self {
+            id: user.id,
+            name: user.name,
+            color: user.color,
+            is_admin: user.is_admin,
+            repos,
+        })
+    }
+
+    pub fn can_access_repo(&self, repo: &str) -> bool {
+        self.is_admin
+            || self
+                .repos
+                .as_ref()
+                .is_some_and(|repos| repos.contains(repo))
+    }
+
+    pub fn require_repo(&self, repo: &str) -> Result<(), ApiError> {
+        if self.can_access_repo(repo) {
+            Ok(())
+        } else {
+            Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "repo_forbidden",
+                "you do not have access to this repository",
+            ))
+        }
+    }
+}
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/auth/me", get(me))
+        .route("/api/v1/auth/setup", post(setup))
+        .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/ui/users", get(list_users).post(create_user))
+        .route(
+            "/api/v1/ui/users/{id}",
+            patch(update_user).delete(delete_user),
+        )
+        .route("/api/v1/ui/users/{id}/repos", put(set_user_repos))
+        .route("/api/v1/ui/users/audit", get(list_audit))
+}
+
+pub(super) async fn require_console_auth(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if !state.auth.required {
+        request.extensions_mut().insert(AuthUser::local_admin());
+        return next.run(request).await;
+    }
+
+    let path = request.uri().path().to_owned();
+    let public = is_public_path(&path);
+    let authenticated = match authenticate(&state, &request) {
+        Ok(user) => user,
+        Err(error) => {
+            tracing::error!(error = %error, "console authentication lookup failed");
+            return internal_auth_error();
+        }
+    };
+
+    if public {
+        if let Some(user) = authenticated {
+            request.extensions_mut().insert(user);
+        }
+        return next.run(request).await;
+    }
+
+    let Some(user) = authenticated else {
+        return unauthorized();
+    };
+
+    if !user.is_admin && is_admin_only(request.method(), &path) {
+        return forbidden("administrator permission is required");
+    }
+    if !user.is_admin {
+        if let Err(error) = authorize_repo_request(&state, &user, &request) {
+            return error.into_response();
+        }
+    }
+
+    request.extensions_mut().insert(user);
+    next.run(request).await
+}
+
+pub(super) async fn audit_console_action(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let user = request.extensions().get::<AuthUser>().cloned();
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let query = request.uri().query().unwrap_or_default().to_owned();
+    let Some(user) = user else {
+        return next.run(request).await;
+    };
+    if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+        || path.starts_with("/api/v1/auth/")
+    {
+        return next.run(request).await;
+    }
+    let repo = query_value(&query, "repo")
+        .or_else(|| query_value(&query, "path"))
+        .map(|repo| clip(&repo, 500));
+    let action = clip(&format!("{} {}", method.as_str(), path), 300);
+    let target = Some(clip(&path, 300));
+    let detail = (!query.is_empty()).then(|| clip(&query, 300));
+    let response = next.run(request).await;
+    let status = response.status().as_u16() as i64;
+    let _ = state.store.record_console_audit(NewConsoleAudit {
+        user_id: Some(user.id),
+        user_name: user.name,
+        user_color: user.color,
+        action,
+        repo,
+        target,
+        detail,
+        status,
+    });
+    response
+}
+
+fn is_public_path(path: &str) -> bool {
+    path == "/"
+        || path == "/health"
+        || path.starts_with("/assets/")
+        || path.starts_with("/api/v1/auth/")
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
+        || path == "/api/v1/mcp/sessions"
+        || path.starts_with("/api/v1/mcp/sessions/")
+}
+
+fn is_admin_only(method: &Method, path: &str) -> bool {
+    if path == "/api/v1/info"
+        || path.starts_with("/api/v1/diagnostics")
+        || path == "/api/v1/scheduler"
+        || path == "/api/v1/nix"
+        || path.starts_with("/api/v1/devshells")
+        || path == "/api/v1/host-config"
+        || path.starts_with("/api/v1/ui/users")
+        || path.starts_with("/api/v1/ui/settings")
+        || path.starts_with("/api/v1/ui/providers")
+        || path.starts_with("/api/v1/ui/hosts")
+        || path.starts_with("/api/v1/ui/usage")
+        || path.starts_with("/api/v1/ui/archive")
+        || path == "/api/v1/ui/opencode/restart"
+        || path == "/api/v1/ui/restart"
+        || path.starts_with("/api/v1/ui/repos/branches/cleanup")
+        || path.starts_with("/api/v1/ui/repos/playbook/decide")
+        || path.starts_with("/api/v1/ui/repos/playbook/revert")
+    {
+        return true;
+    }
+    if path.starts_with("/api/v1/ui/repos/settings")
+        && !matches!(*method, Method::GET | Method::HEAD)
+    {
+        return true;
+    }
+    if path == "/api/v1/ui/repos" && !matches!(*method, Method::GET | Method::HEAD) {
+        return true;
+    }
+    false
+}
+
+fn authenticate(state: &AppState, request: &Request) -> anyhow::Result<Option<AuthUser>> {
+    if let Some(token) = bearer_token(request) {
+        if constant_time_eq(token.as_bytes(), state.auth.control_token.as_bytes()) {
+            return Ok(Some(AuthUser::local_admin()));
+        }
+    }
+    let Some(token) = session_cookie(request) else {
+        return Ok(None);
+    };
+    let Some(user) = state.store.console_session_user(&token_hash(&token))? else {
+        return Ok(None);
+    };
+    Ok(Some(AuthUser::from_user(&state.store, user)?))
+}
+
+fn authorize_repo_request(
+    state: &AppState,
+    user: &AuthUser,
+    request: &Request,
+) -> Result<(), ApiError> {
+    let path = request.uri().path();
+    if let Some(query) = request.uri().query() {
+        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+            if key == "repo" || key == "path" {
+                let repo = value.trim();
+                if !repo.is_empty() {
+                    user.require_repo(repo)?;
+                }
+            }
+        }
+    }
+
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if segments.first() != Some(&"api") || segments.get(1) != Some(&"v1") {
+        return Ok(());
+    }
+    if segments.get(2) == Some(&"runs") {
+        if let Some(id) = segments.get(3) {
+            if let Some(run) = state.store.get_run(id)? {
+                user.require_repo(&run.repo)?;
+            }
+        }
+    } else if segments.get(2) == Some(&"tasks") {
+        if let Some(id) = segments.get(3) {
+            if let Some(task) = state.store.get_task(id)? {
+                if let Some(run) = state.store.get_run(&task.run_id)? {
+                    user.require_repo(&run.repo)?;
+                }
+            }
+        }
+    } else if segments.get(2) == Some(&"agent-sessions") {
+        if let Some(id) = segments.get(3) {
+            let session = state.store.find_agent_session(id)?.or_else(|| {
+                state
+                    .store
+                    .list_recent_agent_sessions(1000)
+                    .ok()?
+                    .into_iter()
+                    .find(|session| session.id == *id || session.session_id == *id)
+            });
+            if let Some(session) = session {
+                if let Some(task) = state.store.get_task(&session.task_id)? {
+                    if let Some(run) = state.store.get_run(&task.run_id)? {
+                        user.require_repo(&run.repo)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": {
+                "code": "login_required",
+                "message": "sign in to use the Kongchi console",
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn forbidden(message: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": { "code": "forbidden", "message": message }
+        })),
+    )
+        .into_response()
+}
+
+fn internal_auth_error() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": { "code": "auth_error", "message": "console authentication is unavailable" }
+        })),
+    )
+        .into_response()
+}
+
+fn bearer_token(request: &Request) -> Option<&str> {
+    request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+}
+
+fn session_cookie(request: &Request) -> Option<String> {
+    let cookies = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())?;
+    cookies.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        (name == SESSION_COOKIE
+            && value.len() == 64
+            && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.to_owned())
+    })
+}
+
+fn query_value(query: &str, key: &str) -> Option<String> {
+    form_urlencoded::parse(query.as_bytes())
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn token_hash(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hex(&hasher.finalize())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+pub(super) fn random_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn clip(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_owned();
+    }
+    let end = value
+        .char_indices()
+        .nth(max)
+        .map(|(index, _)| index)
+        .unwrap_or(value.len());
+    format!("{}…", &value[..end])
+}
+
+pub(super) fn write_control_token(paths: &Paths, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(&paths.runtime_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ =
+            std::fs::set_permissions(&paths.runtime_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = paths.runtime_dir.join("control.token");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(token.as_bytes())?;
+    file.write_all(b"\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn hash_password(password: &str) -> Result<String, ApiError> {
+    let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
+        .map_err(|error| ApiError::internal(format!("password salt: {error}")))?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|error| ApiError::internal(format!("password hash: {error}")))
+}
+
+fn verify_password(hash: &str, password: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+fn validate_password(password: &str) -> Result<(), ApiError> {
+    let length = password.chars().count();
+    if !(12..=200).contains(&length) || password.contains('\0') {
+        return Err(ApiError::bad_request(
+            "password must be 12 to 200 characters and contain no NUL",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_name(name: &str) -> Result<String, ApiError> {
+    let name = name.trim();
+    if !(2..=40).contains(&name.chars().count()) {
+        return Err(ApiError::bad_request("name must be 2 to 40 characters"));
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.'))
+    {
+        return Err(ApiError::bad_request(
+            "name may contain letters, numbers, spaces, dots, dashes, and underscores",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+fn validate_color(color: &str) -> Result<String, ApiError> {
+    let color = color.trim().to_ascii_lowercase();
+    if color.is_empty() {
+        return Ok("#e8792f".into());
+    }
+    let Some(hex) = color.strip_prefix('#') else {
+        return Err(ApiError::bad_request("color must be a #rrggbb value"));
+    };
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ApiError::bad_request("color must be a #rrggbb value"));
+    }
+    Ok(color)
+}
+
+fn session_expiry() -> String {
+    (Utc::now() + chrono::Duration::seconds(SESSION_TTL_SECONDS))
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn session_cookie_header(token: &str) -> String {
+    format!(
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
+    )
+}
+
+fn clear_cookie_header() -> String {
+    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+}
+
+fn with_cookie<T: IntoResponse>(body: T, cookie: Option<String>) -> Response {
+    let mut response = body.into_response();
+    if let Some(cookie) = cookie {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+fn create_session(state: &AppState, user: &ConsoleUser) -> Result<(String, String), ApiError> {
+    let token = random_token();
+    state
+        .store
+        .create_console_session(&user.id, &token_hash(&token), &session_expiry())?;
+    Ok((token.clone(), session_cookie_header(&token)))
+}
+
+fn user_json(state: &AppState, user: &ConsoleUser) -> Result<Value, ApiError> {
+    let mut value = serde_json::to_value(user)
+        .map_err(|error| ApiError::internal(format!("serializing user: {error}")))?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "repos".into(),
+            json!(state.store.console_user_repos(&user.id)?),
+        );
+    }
+    Ok(value)
+}
+
+#[derive(Debug, Deserialize)]
+struct Credentials {
+    name: String,
+    password: String,
+    #[serde(default)]
+    color: String,
+    #[serde(default)]
+    is_admin: bool,
+    #[serde(default)]
+    setup_code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginInput {
+    name: String,
+    password: String,
+}
+
+async fn me(State(state): State<AppState>, request: Request) -> Response {
+    let user = request.extensions().get::<AuthUser>().cloned();
+    let count = match state.store.console_user_count() {
+        Ok(count) => count,
+        Err(error) => {
+            return ApiError::internal(error.to_string()).into_response();
+        }
+    };
+    let body = if let Some(user) = user {
+        json!({
+            "setup_required": false,
+            "user": {
+                "id": user.id,
+                "name": user.name,
+                "color": user.color,
+                "is_admin": user.is_admin,
+            }
+        })
+    } else {
+        json!({
+            "setup_required": count == 0,
+            "user": Value::Null,
+        })
+    };
+    Json(body).into_response()
+}
+
+async fn setup(State(state): State<AppState>, Json(input): Json<Credentials>) -> Response {
+    let setup_code = input.setup_code.as_deref().unwrap_or_default();
+    if !constant_time_eq(setup_code.as_bytes(), state.auth.control_token.as_bytes()) {
+        return forbidden(
+            "setup code is required; copy it from the daemon runtime control.token file",
+        );
+    }
+    let name = match validate_name(&input.name) {
+        Ok(name) => name,
+        Err(error) => return error.into_response(),
+    };
+    if let Err(error) = validate_password(&input.password) {
+        return error.into_response();
+    }
+    let color = match validate_color(&input.color) {
+        Ok(color) => color,
+        Err(error) => return error.into_response(),
+    };
+    let password_hash = match hash_password(&input.password) {
+        Ok(hash) => hash,
+        Err(error) => return error.into_response(),
+    };
+    let user = match state.store.create_first_console_admin(NewConsoleUser {
+        name: &name,
+        color: &color,
+        password_hash: &password_hash,
+        is_admin: true,
+    }) {
+        Ok(user) => user,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    let (_, cookie) = match create_session(&state, &user) {
+        Ok(session) => session,
+        Err(error) => return error.into_response(),
+    };
+    with_cookie(Json(json!({ "user": user })), Some(cookie))
+}
+
+async fn login(State(state): State<AppState>, Json(input): Json<LoginInput>) -> Response {
+    let count = match state.store.console_user_count() {
+        Ok(count) => count,
+        Err(error) => return ApiError::internal(error.to_string()).into_response(),
+    };
+    if count == 0 {
+        return ApiError::with_code(
+            StatusCode::CONFLICT,
+            "setup_required",
+            "create the first administrator before signing in",
+        )
+        .into_response();
+    }
+    let name = input.name.trim().to_owned();
+    if name.is_empty() || input.password.is_empty() {
+        return ApiError::bad_request("name and password are required").into_response();
+    }
+    if !state.auth.login_allowed(&name) {
+        return ApiError::with_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            "login_locked",
+            "too many failed sign-in attempts; try again later",
+        )
+        .into_response();
+    }
+    let Some(secret) = (match state.store.console_user_by_name(&name) {
+        Ok(user) => user,
+        Err(error) => return ApiError::internal(error.to_string()).into_response(),
+    }) else {
+        let dummy = DUMMY_PASSWORD_HASH
+            .get_or_init(|| hash_password("kongchi-dummy-password").unwrap_or_default());
+        let _ = verify_password(dummy, &input.password);
+        state.auth.record_login_failure(&name);
+        return ApiError::with_code(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "name or password is incorrect",
+        )
+        .into_response();
+    };
+    if secret.user.disabled || !verify_password(&secret.password_hash, &input.password) {
+        state.auth.record_login_failure(&name);
+        return ApiError::with_code(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "name or password is incorrect",
+        )
+        .into_response();
+    }
+    state.auth.clear_login_failures(&name);
+    let (_, cookie) = match create_session(&state, &secret.user) {
+        Ok(session) => session,
+        Err(error) => return error.into_response(),
+    };
+    with_cookie(
+        Json(json!({
+            "user": {
+                "id": secret.user.id,
+                "name": secret.user.name,
+                "color": secret.user.color,
+                "is_admin": secret.user.is_admin,
+            }
+        })),
+        Some(cookie),
+    )
+}
+
+async fn logout(State(state): State<AppState>, request: Request) -> Response {
+    if let Some(token) = session_cookie(&request) {
+        let _ = state.store.delete_console_session(&token_hash(&token));
+    }
+    with_cookie(Json(json!({ "ok": true })), Some(clear_cookie_header()))
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    Extension(_user): Extension<AuthUser>,
+) -> Result<Json<Value>, ApiError> {
+    let mut users = Vec::new();
+    for user in state.store.list_console_users()? {
+        users.push(user_json(&state, &user)?);
+    }
+    let repos = state
+        .store
+        .list_repos()?
+        .into_iter()
+        .map(|repo| repo.path)
+        .collect::<Vec<_>>();
+    Ok(Json(json!({ "users": users, "repos": repos })))
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    Extension(_user): Extension<AuthUser>,
+    Json(input): Json<Credentials>,
+) -> Result<Json<Value>, ApiError> {
+    let name = validate_name(&input.name)?;
+    validate_password(&input.password)?;
+    let color = validate_color(&input.color)?;
+    let password_hash = hash_password(&input.password)?;
+    let user = state.store.create_console_user(NewConsoleUser {
+        name: &name,
+        color: &color,
+        password_hash: &password_hash,
+        is_admin: input.is_admin,
+    })?;
+    Ok(Json(json!({ "user": user })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UserPatch {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    is_admin: Option<bool>,
+    #[serde(default)]
+    disabled: Option<bool>,
+}
+
+async fn update_user(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Extension(_user): Extension<AuthUser>,
+    Json(input): Json<UserPatch>,
+) -> Result<Json<Value>, ApiError> {
+    let name = input.name.map(|name| validate_name(&name)).transpose()?;
+    let color = input
+        .color
+        .map(|color| validate_color(&color))
+        .transpose()?;
+    let password_hash = match input.password {
+        Some(password) => {
+            validate_password(&password)?;
+            Some(hash_password(&password)?)
+        }
+        None => None,
+    };
+    let user = state.store.update_console_user(
+        &id,
+        ConsoleUserUpdate {
+            name,
+            color,
+            is_admin: input.is_admin,
+            disabled: input.disabled,
+            password_hash,
+        },
+    )?;
+    Ok(Json(json!({ "user": user })))
+}
+
+async fn delete_user(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<Response, ApiError> {
+    state.store.delete_console_user(&id)?;
+    let cookie = (user.id == id).then(clear_cookie_header);
+    Ok(with_cookie(
+        Json(json!({ "deleted": true, "id": id })),
+        cookie,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct ReposInput {
+    #[serde(default)]
+    repos: Vec<String>,
+}
+
+async fn set_user_repos(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Extension(_user): Extension<AuthUser>,
+    Json(input): Json<ReposInput>,
+) -> Result<Json<Value>, ApiError> {
+    let mut repos = Vec::new();
+    for repo in input.repos {
+        let repo = repo.trim();
+        if repo.is_empty() {
+            continue;
+        }
+        let canonical = Repo::discover(repo)
+            .map_err(|error| {
+                ApiError::bad_request(format!("repo {repo} is not a git repository: {error}"))
+            })?
+            .root()
+            .to_string_lossy()
+            .into_owned();
+        if !repos.contains(&canonical) {
+            repos.push(canonical);
+        }
+    }
+    state.store.set_console_user_repos(&id, &repos)?;
+    Ok(Json(json!({ "ok": true, "repos": repos })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_audit(
+    State(state): State<AppState>,
+    Extension(_user): Extension<AuthUser>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let entries = state.store.list_console_audit(query.limit.unwrap_or(100))?;
+    Ok(Json(json!({ "entries": entries })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords_hash_and_verify() {
+        let hash = hash_password("correct horse battery staple").unwrap();
+        assert!(verify_password(&hash, "correct horse battery staple"));
+        assert!(!verify_password(&hash, "wrong password"));
+        assert!(!verify_password(
+            "not-a-hash",
+            "correct horse battery staple"
+        ));
+    }
+
+    #[test]
+    fn tokens_are_long_and_hashes_are_stable() {
+        let first = random_token();
+        let second = random_token();
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, second);
+        assert_eq!(token_hash(&first), token_hash(&first));
+        assert_ne!(token_hash(&first), token_hash(&second));
+    }
+
+    #[test]
+    fn names_colors_and_passwords_are_validated() {
+        assert!(validate_name("Alice").is_ok());
+        assert!(validate_name("alice").is_ok());
+        assert!(validate_name("a").is_err());
+        assert!(validate_name("bad/name").is_err());
+        assert!(validate_color("#aabbcc").is_ok());
+        assert!(validate_color("#abc").is_err());
+        assert!(validate_password("short").is_err());
+        assert!(validate_password("long enough password").is_ok());
+    }
+}

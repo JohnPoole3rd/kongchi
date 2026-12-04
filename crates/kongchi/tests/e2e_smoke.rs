@@ -33,6 +33,21 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+static CONTROL_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_control_token(root: &Path) {
+    let token = fs::read_to_string(root.join("run/control.token"))
+        .expect("daemon wrote its control token")
+        .trim()
+        .to_owned();
+    assert!(!token.is_empty(), "daemon control token was empty");
+    *CONTROL_TOKEN.lock().unwrap() = Some(token);
+}
+
+fn control_token() -> Option<String> {
+    CONTROL_TOKEN.lock().unwrap().clone()
+}
+
 // ---------------------------------------------------------------------------
 // Minimal JSON value/parser (the crate has no test-only dependencies).
 // ---------------------------------------------------------------------------
@@ -315,8 +330,11 @@ fn http(base: &str, method: &str, path: &str, body: Option<&str>) -> std::io::Re
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let body = body.unwrap_or("");
+    let authorization = control_token()
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes())?;
@@ -758,6 +776,7 @@ fn start_daemon(root: &Path, repo: &Path) -> Daemon {
     while started.elapsed() < Duration::from_secs(60) {
         if let Ok(response) = http(&daemon.base, "GET", "/health", None) {
             if response.status == 200 {
+                set_control_token(root);
                 return daemon;
             }
         }

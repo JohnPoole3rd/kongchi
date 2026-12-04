@@ -426,7 +426,7 @@ nix build --no-link .#checks.x86_64-linux.kongchi
 
 ## Security
 
-- The console is loopback-only and has no remote authentication layer.
+- The console is loopback-only, password-protected, and supports multiple users with administrator/user roles and per-repository access grants.
 - The broker keeps provider keys out of agent hosts.
 - Agent work runs in a rootless sandbox with namespaces, Landlock, seccomp, and dropped capabilities.
 - The sandbox fails closed if its confinement cannot be installed.

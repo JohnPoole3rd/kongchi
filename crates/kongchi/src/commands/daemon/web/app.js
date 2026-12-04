@@ -5,6 +5,7 @@ const SETTINGS_TABS = [
   ["providers", "Providers"],
   ["clients", "Broker clients"],
   ["repo", "Repository"],
+  ["users", "Users"],
   ["advanced", "Advanced"],
 ];
 
@@ -14,6 +15,11 @@ const normalizeSettingsTab = (id) => (id === "global" ? "general" : id === "host
 const initialSettings = normalizeSettingsTab(initialSettingsRaw);
 const state = {
   tab: initialTab === "tasks" ? "runs" : TABS.includes(initialTab) ? initialTab : "overview",
+  user: null,
+  setupRequired: false,
+  authBusy: false,
+  consoleStarted: false,
+  users: null,
   repo: new URLSearchParams(location.search).get("repo") || "",
   repos: [],
   overview: null,
@@ -116,6 +122,9 @@ async function api(path, options = {}) {
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
   if (!response.ok) {
+    if (response.status === 401 && state.consoleStarted) {
+      showAuth("Your session expired. Sign in again.");
+    }
     const message = data?.error?.message || data?.message || response.statusText;
     const error = new Error(`${response.status}: ${message}`);
     error.status = response.status;
@@ -236,7 +245,12 @@ document.querySelectorAll("#main-tabs .tab").forEach((tab) => {
 });
 
 window.addEventListener("hashchange", () => {
+  if (!state.user) return;
   const [next, sub] = location.hash.replace("#", "").split("/");
+  if (!isAdmin() && ["settings", "diagnostics", "usage"].includes(next)) {
+    location.hash = "overview";
+    return;
+  }
   if (next === "tasks" && sub) {
     state.pendingTaskId = sub;
     state.tab = "runs";
@@ -280,6 +294,12 @@ function unchanged(tab, data) {
 }
 
 async function refresh({ silent = false } = {}) {
+  if (!state.user) return;
+  if (!isAdmin() && ["settings", "diagnostics", "usage"].includes(state.tab)) {
+    state.tab = "overview";
+    if (location.hash !== "#overview") location.hash = "overview";
+    return;
+  }
   if (state.actionBusy) return;
   if (!silent && $("modal").open) return;
   const seq = ++state.refreshSeq;
@@ -428,17 +448,19 @@ function renderRepoTabs() {
         title: repo.path,
         onclick: () => selectRepo(repo.path),
       }),
-      h("button", {
-        class: "repo-remove",
-        type: "button",
-        text: "×",
-        title: `Remove ${repo.name} from the sidebar`,
-        "aria-label": `Remove ${repo.name} from the sidebar`,
-        onclick: (event) => {
-          event.stopPropagation();
-          removeRepoFromSidebar(repo);
-        },
-      }),
+      isAdmin()
+        ? h("button", {
+          class: "repo-remove",
+          type: "button",
+          text: "×",
+          title: `Remove ${repo.name} from the sidebar`,
+          "aria-label": `Remove ${repo.name} from the sidebar`,
+          onclick: (event) => {
+            event.stopPropagation();
+            removeRepoFromSidebar(repo);
+          },
+        })
+        : null,
     ));
   }
 }
@@ -527,7 +549,9 @@ function renderOverview() {
   const children = [
     h("div", { class: "view-toolbar" },
       h("span", { class: "dim", text: state.schedulerPaused ? "Automation is paused" : "One batched poll · no per-run task queries" }),
-      button(state.schedulerPaused ? "Resume automation" : "Pause automation", toggleSchedulerPause, "btn small", state.actionBusy),
+      isAdmin()
+        ? button(state.schedulerPaused ? "Resume automation" : "Pause automation", toggleSchedulerPause, "btn small", state.actionBusy)
+        : null,
       button("Refresh", () => refresh(), "btn small"),
     ),
     h("div", { class: "grid cols-4" },
@@ -827,7 +851,7 @@ async function openNewRun() {
     fieldSelect("run-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
     fieldText("run-budget", "Budget (USD)", "2", "number", "any"),
   ], async () => {
-    const run = await api("/api/v1/runs", {
+    const run = await api(`/api/v1/runs?repo=${encodeURIComponent(state.repo)}`, {
       method: "POST",
       body: JSON.stringify({
         repo: state.repo,
@@ -1097,9 +1121,11 @@ async function renderRuns(seq) {
           class: "dim",
           text: `${orphans.length} of ${branches.total ?? orphans.length} kongchi branches belong to runs that are no longer in Kongchi's database. They are leftovers from an older run or a reset database.`,
         }),
-        h("div", { class: "actions" },
-          button("Clean up orphan branches", cleanupOrphans, "btn small danger"),
-        ),
+        isAdmin()
+          ? h("div", { class: "actions" },
+            button("Clean up orphan branches", cleanupOrphans, "btn small danger"),
+          )
+          : null,
       ),
       null,
       short(orphans.join(", "), 80),
@@ -1993,16 +2019,18 @@ function runNixView(nix, run) {
         devshell.rejected_by
           ? h("div", { class: "dim", text: `Rejected by ${devshell.rejected_by} · ${fmtTime(devshell.rejected_at)}` })
           : null,
-        (["pending", "building", "failed", "rejected"].includes(devshell.status)
-          || (devshell.status === "approved" && !devshell.env_hash))
-          ? h("div", { class: "actions" },
-            button(devshell.status === "failed" || devshell.status === "building" ? "Retry approval" : "Approve revision",
-              () => decideDevshell(run, devshell, true), "btn small orange", state.nixBusy),
-            devshell.status !== "rejected"
-              ? button("Reject", () => decideDevshell(run, devshell, false), "btn small danger", state.nixBusy)
-              : null,
-          )
-          : h("div", { class: "dim", text: "This approved revision is used automatically for new tasks. Any change to the repository Nix files creates a new pending revision." }),
+        isAdmin()
+          ? (["pending", "building", "failed", "rejected"].includes(devshell.status)
+            || (devshell.status === "approved" && !devshell.env_hash))
+            ? h("div", { class: "actions" },
+              button(devshell.status === "failed" || devshell.status === "building" ? "Retry approval" : "Approve revision",
+                () => decideDevshell(run, devshell, true), "btn small orange", state.nixBusy),
+              devshell.status !== "rejected"
+                ? button("Reject", () => decideDevshell(run, devshell, false), "btn small danger", state.nixBusy)
+                : null,
+            )
+            : h("div", { class: "dim", text: "This approved revision is used automatically for new tasks. Any change to the repository Nix files creates a new pending revision." })
+          : h("div", { class: "dim", text: "Repository devshell approval requires an administrator." }),
       )
       : h("div", { class: "dim", text: "No repository devshell was detected at the run's base commit." }),
     (nix.warnings || []).length
@@ -2185,7 +2213,9 @@ function renderRunWorkspaceView() {
     run.state === "plan_review" ? button("Open planner", () => openPlanner(run.id), "btn small") : null,
     run.state === "plan_review" ? button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small") : null,
     landing.ready ? button("Land", () => runAction(run.id, "land"), "btn orange") : null,
-    button(state.schedulerPaused ? "Resume automation" : "Pause automation", toggleSchedulerPause, "btn small ghost"),
+    isAdmin()
+      ? button(state.schedulerPaused ? "Resume automation" : "Pause automation", toggleSchedulerPause, "btn small ghost")
+      : null,
     !["done", "cancelled", "deleting"].includes(run.state)
       ? button("Cancel run", () => runAction(run.id, "cancel"), "btn small danger")
       : null,
@@ -2424,7 +2454,7 @@ function openFindingFollowUp(task, finding) {
     });
     let warning = "";
     try {
-      await api("/api/v1/ui/repos/notes", {
+      await api(`/api/v1/ui/repos/notes?repo=${encodeURIComponent(state.repo)}`, {
         method: "PUT",
         body: JSON.stringify({
           repo: state.repo,
@@ -2990,16 +3020,18 @@ function renderNotesView() {
       h("span", { class: "dim", text: fmtTime(proposal.created_at) }),
     ),
     playbookDiff(proposal.current_body, proposal.body),
-    h("div", { class: "actions" },
-      button("Approve", () => playbookDecision(proposal.id, true), "btn small orange"),
-      button("Reject", () => playbookDecision(proposal.id, false), "btn small danger"),
-    ),
+    isAdmin()
+      ? h("div", { class: "actions" },
+        button("Approve", () => playbookDecision(proposal.id, true), "btn small orange"),
+        button("Reject", () => playbookDecision(proposal.id, false), "btn small danger"),
+      )
+      : h("div", { class: "dim", text: "Administrator approval required." }),
   ));
 
   const versionNodes = versions.slice(0, 8).map((version) => h("div", { class: "proposal-row" },
     h("span", { text: `r${version.revision}` }),
     h("span", { class: "dim", text: `${version.author_kind} · ${fmtTime(version.created_at)}` }),
-    button("Revert", () => revertPlaybook(version.revision), "btn small ghost"),
+    isAdmin() ? button("Revert", () => revertPlaybook(version.revision), "btn small ghost") : null,
   ));
 
   const playbookSection = section("Playbook",
@@ -3099,7 +3131,7 @@ function openNoteEditor(note, isNew) {
     h("textarea", { id: "note-body", rows: "14", text: note?.body || "" }),
   ));
   openModal(isNew ? "New note" : `Edit ${note.path}`, fields, async () => {
-    const data = await api("/api/v1/ui/repos/notes", {
+    const data = await api(`/api/v1/ui/repos/notes?repo=${encodeURIComponent(state.repo)}`, {
       method: "PUT",
       body: JSON.stringify({
         repo: state.repo,
@@ -3120,7 +3152,7 @@ function openMoveNote(note) {
   openModal(`Move ${note.path}`, [
     fieldText("note-new-path", "New path", note.path),
   ], async () => {
-    const data = await api("/api/v1/ui/repos/notes/move", {
+    const data = await api(`/api/v1/ui/repos/notes/move?repo=${encodeURIComponent(state.repo)}`, {
       method: "POST",
       body: JSON.stringify({
         repo: state.repo,
@@ -3137,7 +3169,7 @@ function openMoveNote(note) {
 
 async function notePin(note) {
   try {
-    await api("/api/v1/ui/repos/notes/pin", {
+    await api(`/api/v1/ui/repos/notes/pin?repo=${encodeURIComponent(state.repo)}`, {
       method: "POST",
       body: JSON.stringify({
         repo: state.repo,
@@ -3173,7 +3205,7 @@ function openPlaybookEditor() {
       h("textarea", { id: "playbook-body", rows: "18", text: playbook.body || "" }),
     ),
   ], async () => {
-    await api("/api/v1/ui/repos/playbook", {
+    await api(`/api/v1/ui/repos/playbook?repo=${encodeURIComponent(state.repo)}`, {
       method: "PUT",
       body: JSON.stringify({
         repo: state.repo,
@@ -3195,7 +3227,7 @@ function promoteNote(note) {
       h("textarea", { id: "playbook-body", rows: "18", text: body }),
     ),
   ], async () => {
-    await api("/api/v1/ui/repos/playbook", {
+    await api(`/api/v1/ui/repos/playbook?repo=${encodeURIComponent(state.repo)}`, {
       method: "PUT",
       body: JSON.stringify({
         repo: state.repo,
@@ -3376,8 +3408,12 @@ function playbookProposalCard(proposal) {
     h("div", { class: "task-body" },
       playbookDiff(proposal.current_body, proposal.body),
       h("div", { class: "actions" },
-        button("Approve", () => playbookDecision(proposal.id, true), "btn orange", state.actionBusy),
-        button("Reject", () => playbookDecision(proposal.id, false), "btn small danger", state.actionBusy),
+        isAdmin()
+          ? button("Approve", () => playbookDecision(proposal.id, true), "btn orange", state.actionBusy)
+          : null,
+        isAdmin()
+          ? button("Reject", () => playbookDecision(proposal.id, false), "btn small danger", state.actionBusy)
+          : null,
         button("Open Notes", () => { location.hash = "notes"; }, "btn small ghost"),
       ),
     ),
@@ -5308,11 +5344,17 @@ async function renderSettings(seq) {
   const repoSettings = state.repo
     ? await api(`/api/v1/ui/repos/settings?path=${encodeURIComponent(state.repo)}`)
     : null;
+  const usersData = state.settingsTab === "users" && isAdmin()
+    ? await api("/api/v1/ui/users")
+    : null;
+  const auditData = state.settingsTab === "users" && isAdmin()
+    ? await api("/api/v1/ui/users/audit?limit=100")
+    : null;
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "settings")) return;
-  if (unchanged(`settings:${state.settingsTab}`, [settingsData, providerData, hostData, repoSettings])) return;
+  if (unchanged(`settings:${state.settingsTab}`, [settingsData, providerData, hostData, repoSettings, usersData, auditData])) return;
 
   const nav = h("div", { class: "settings-nav", role: "tablist" },
-    ...SETTINGS_TABS.map(([id, label]) => h("button", {
+    ...SETTINGS_TABS.filter(([id]) => id !== "users" || isAdmin()).map(([id, label]) => h("button", {
       class: `settings-tab${state.settingsTab === id ? " active" : ""}`,
       type: "button",
       role: "tab",
@@ -5337,6 +5379,8 @@ async function renderSettings(seq) {
     panel = clientsPanel(hostData, settings);
   } else if (state.settingsTab === "repo") {
     panel = repoSettingsPanel(repoSettings);
+  } else if (state.settingsTab === "users") {
+    panel = usersPanel(usersData, auditData);
   } else if (state.settingsTab === "advanced") {
     panel = advancedPanel(settings, settingsData);
   } else {
@@ -5344,6 +5388,137 @@ async function renderSettings(seq) {
   }
 
   view.replaceChildren(h("div", { class: "view" }, nav, panel));
+}
+
+function usersPanel(data, audit) {
+  const users = data?.users || [];
+  const repos = data?.repos || [];
+  const userRows = users.map((user) => [
+    h("span", {},
+      h("span", { class: "user-row-color", style: `background:${user.color}` }),
+      user.name,
+    ),
+    user.is_admin
+      ? h("span", { class: "user-admin-tag", text: "admin" })
+      : h("span", { class: "dim", text: "user" }),
+    user.disabled ? "disabled" : "active",
+    user.is_admin
+      ? h("span", { class: "dim", text: "all repositories" })
+      : (user.repos || []).length
+        ? h("div", { class: "user-repo-list" },
+          ...(user.repos || []).map((repo) => h("span", {
+            class: "user-repo-chip",
+            title: repo,
+            text: repoName(repo),
+          })))
+        : h("span", { class: "dim", text: "no repository access" }),
+    h("div", { class: "actions" },
+      button("Edit", () => openUserEditor(user, repos), "btn small ghost"),
+      user.is_admin ? null : button("Access", () => openUserAccess(user, repos), "btn small ghost"),
+      button("Delete", () => deleteUser(user), "btn small danger"),
+    ),
+  ]);
+  const entries = audit?.entries || [];
+  const auditRows = entries.map((entry) => [
+    h("span", {},
+      h("span", { class: "user-row-color", style: `background:${entry.user_color}` }),
+      entry.user_name,
+    ),
+    fmtTime(entry.created_at),
+    entry.action,
+    entry.repo ? h("span", { class: "mono", title: entry.repo, text: repoName(entry.repo) }) : "—",
+    String(entry.status),
+  ]);
+  return h("div", { class: "settings-panel" },
+    h("div", { class: "settings-groups" },
+      h("section", { class: "settings-group span-2" },
+        h("div", { class: "settings-group-head" },
+          h("h3", { text: "Console users" }),
+          button("Add user", () => openUserEditor(null, repos), "btn small orange"),
+        ),
+        h("div", { class: "settings-group-body" },
+          table(["Name", "Role", "Status", "Repositories", "Actions"], userRows, "No console users."),
+        ),
+      ),
+      h("section", { class: "settings-group span-2" },
+        h("div", { class: "settings-group-head" }, h("h3", { text: "Recent actions" })),
+        h("div", { class: "settings-group-body" },
+          table(["User", "When", "Action", "Repository", "Status"], auditRows, "No recorded actions yet."),
+        ),
+      ),
+    ),
+  );
+}
+
+function openUserEditor(user, repos) {
+  const editing = Boolean(user);
+  const fields = [
+    fieldText("user-name", "Name", user?.name || "", "text", undefined, 40),
+    fieldText("user-password", editing ? "New password (leave blank to keep)" : "Password", "", "password", undefined, 200),
+    fieldText("user-color", "Color", user?.color || "#e8792f", "color"),
+    fieldText("user-admin", "Administrator", Boolean(user?.is_admin), "checkbox"),
+  ];
+  if (editing) fields.push(fieldText("user-disabled", "Disabled", Boolean(user?.disabled), "checkbox"));
+  openModal(editing ? `Edit ${user.name}` : "Add console user", fields, async () => {
+    const body = {
+      name: val("user-name").trim(),
+      color: val("user-color"),
+      is_admin: checked("user-admin"),
+    };
+    const password = val("user-password");
+    if (password) body.password = password;
+    if (editing) {
+      body.disabled = checked("user-disabled");
+      await api(`/api/v1/ui/users/${encodeURIComponent(user.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      });
+    } else {
+      if (!password) throw new Error("A password is required for a new user.");
+      await api("/api/v1/ui/users", { method: "POST", body: JSON.stringify(body) });
+    }
+    toast(editing ? "User updated" : "User created");
+    state.renderedTab = "";
+    await refresh({ silent: true });
+  });
+}
+
+function openUserAccess(user, repos) {
+  const items = repos.map((repo, index) => [`user-access-${index}`, repo]);
+  const fields = items.length
+    ? [h("div", { class: "user-access-grid" },
+      ...items.map(([id, repo]) => h("label", { class: "check" },
+        h("input", {
+          id,
+          type: "checkbox",
+          checked: (user.repos || []).includes(repo),
+        }),
+        h("span", { class: "mono", text: repo }),
+      )),
+    )]
+    : [h("div", { class: "empty", text: "No repositories have been added yet." })];
+  openModal(`Repository access · ${user.name}`, fields, async () => {
+    const selected = items.filter(([id]) => checked(id)).map(([, repo]) => repo);
+    await api(`/api/v1/ui/users/${encodeURIComponent(user.id)}/repos`, {
+      method: "PUT",
+      body: JSON.stringify({ repos: selected }),
+    });
+    toast("Repository access updated");
+    state.renderedTab = "";
+    await refresh({ silent: true });
+  });
+}
+
+async function deleteUser(user) {
+  if (!confirm(`Delete console user ${user.name}?`)) return;
+  try {
+    await api(`/api/v1/ui/users/${encodeURIComponent(user.id)}`, { method: "DELETE" });
+    toast("User deleted");
+    state.renderedTab = "";
+    await refresh({ silent: true });
+  } catch (error) {
+    toast(error.message, true);
+  }
 }
 
 function generalPanel(settings) {
@@ -6024,6 +6199,7 @@ async function renderOperator(seq) {
       h("div", {},
         h("strong", { text: "OPERATOR" }),
         h("small", { id: "chat-scope", text: state.repo ? `Repository: ${repoName(state.repo)}` : "Select a repository" }),
+        state.user ? h("small", { class: "dim", text: `· speaking as ${state.user.name}` }) : null,
       ),
       h("div", { class: "actions" },
         state.repo ? h("span", { class: "dim", text: "Scoped to this repository" }) : null,
@@ -6204,7 +6380,7 @@ function renderOperatorActivity(data) {
 }
 
 async function refreshOperatorActivity() {
-  if (!state.repo || state.tab !== "operator" || state.operatorActivityBusy) return;
+  if (!state.user || !state.repo || state.tab !== "operator" || state.operatorActivityBusy) return;
   const repo = state.repo;
   state.operatorActivityBusy = true;
   try {
@@ -6402,7 +6578,7 @@ async function sendChat(event) {
   const requested = state.repo;
   const images = state.chatImages.slice();
   input.value = "";
-  appendChat("user", message, images);
+  appendChat("user", `[${state.user?.name || "operator"}] ${message}`, images);
   state.chatImages = [];
   renderChatPreviews();
   state.chatBusy = true;
@@ -6416,7 +6592,7 @@ async function sendChat(event) {
   $("chat-log").scrollTop = $("chat-log").scrollHeight;
   refreshOperatorActivity();
   try {
-    const data = await api("/api/v1/ui/chat", {
+    const data = await api(`/api/v1/ui/chat?repo=${encodeURIComponent(requested)}`, {
       method: "POST",
       body: JSON.stringify({ message, repo: requested, images }),
     });
@@ -6441,37 +6617,166 @@ async function sendChat(event) {
   }
 }
 
+/* -------------------------------------------------------------------- auth */
+
+function isAdmin() {
+  return Boolean(state.user?.is_admin);
+}
+
+function showAuth(message = "", setup = false) {
+  state.setupRequired = Boolean(setup);
+  state.user = null;
+  $("auth-screen").classList.remove("hidden");
+  $("auth-title").textContent = setup ? "Create administrator" : "Sign in";
+  $("auth-hint").textContent = setup
+    ? "This Kongchi console has no users yet. Create the first administrator."
+    : "Sign in with your Kongchi console account.";
+  $("auth-color-row").classList.toggle("hidden", !setup);
+  $("auth-code-row").classList.toggle("hidden", !setup);
+  $("auth-submit").textContent = setup ? "Create administrator" : "Sign in";
+  $("auth-password").autocomplete = setup ? "new-password" : "current-password";
+  $("auth-color").value = "#e8792f";
+  $("auth-setup-code").value = "";
+  $("auth-name").value = "";
+  $("auth-password").value = "";
+  $("auth-error").classList.toggle("hidden", !message);
+  $("auth-error").textContent = message;
+  setTimeout(() => $("auth-name")?.focus(), 0);
+}
+
+function hideAuth() {
+  $("auth-screen").classList.add("hidden");
+}
+
+function applyUserUi() {
+  if (!state.user) return;
+  const badge = $("user-badge");
+  badge.replaceChildren(
+    h("span", { class: "user-dot", style: `background:${state.user.color}` }),
+    document.createTextNode(state.user.name),
+    state.user.is_admin ? h("span", { class: "user-admin-tag", text: "admin" }) : null,
+  );
+  badge.classList.remove("hidden");
+  $("sign-out").classList.remove("hidden");
+  document.querySelectorAll("#main-tabs .tab").forEach((tab) => {
+    if (["diagnostics", "usage", "settings"].includes(tab.dataset.tab)) {
+      tab.classList.toggle("hidden", !isAdmin());
+    }
+  });
+  $("add-repo").classList.toggle("hidden", !isAdmin());
+  if (!isAdmin() && ["diagnostics", "usage", "settings"].includes(state.tab)) {
+    state.tab = "overview";
+    if (location.hash !== "#overview") location.hash = "overview";
+  }
+  if (!isAdmin() && state.settingsTab === "users") state.settingsTab = "general";
+}
+
+async function submitAuth(event) {
+  event.preventDefault();
+  if (state.authBusy) return;
+  const name = $("auth-name").value.trim();
+  const password = $("auth-password").value;
+  if (!name || !password) {
+    $("auth-error").textContent = "Name and password are required.";
+    $("auth-error").classList.remove("hidden");
+    return;
+  }
+  state.authBusy = true;
+  $("auth-submit").disabled = true;
+  $("auth-error").classList.add("hidden");
+  try {
+    const setup = state.setupRequired;
+    const data = await api(setup ? "/api/v1/auth/setup" : "/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        password,
+        color: setup ? $("auth-color").value : undefined,
+        setup_code: setup ? $("auth-setup-code").value.trim() : undefined,
+      }),
+    });
+    state.user = data.user;
+    hideAuth();
+    startConsole();
+  } catch (error) {
+    $("auth-error").textContent = error.message;
+    $("auth-error").classList.remove("hidden");
+  } finally {
+    state.authBusy = false;
+    $("auth-submit").disabled = false;
+  }
+}
+
+async function signOut() {
+  try {
+    await api("/api/v1/auth/logout", { method: "POST" });
+  } catch {
+    // The local session is gone either way.
+  }
+  state.user = null;
+  location.reload();
+}
+
+async function bootAuth() {
+  try {
+    const data = await api("/api/v1/auth/me");
+    state.setupRequired = Boolean(data.setup_required);
+    if (data.user) {
+      state.user = data.user;
+      hideAuth();
+      startConsole();
+    } else {
+      showAuth("", state.setupRequired);
+    }
+  } catch (error) {
+    showAuth(`Cannot reach the Kongchi daemon: ${error.message}`);
+  }
+}
+
 /* -------------------------------------------------------------------- boot */
 
-document.querySelectorAll("#main-tabs .tab").forEach((item) => {
-  const active = item.dataset.tab === state.tab;
-  item.classList.toggle("active", active);
-  item.setAttribute("aria-selected", String(active));
-});
-document.addEventListener("keydown", (event) => {
-  if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k") return;
-  event.preventDefault();
-  if (state.tab === "search") $("search-input")?.focus();
-  else location.hash = "search";
-});
-view.replaceChildren(section("Loading", h("div", { class: "empty", text: "Reading local state…" })));
-refresh();
-// One 5 s cadence for data views. Settings and diagnostics are static forms,
-// and the operator has its own lightweight activity poll (below), so neither
-// is re-rendered under the user's cursor. Hidden tabs and open modals pause.
-const POLL_INTERVAL_MS = 5000;
-setInterval(() => {
-  if (document.hidden || state.actionBusy || state.chatBusy) return;
-  if (state.tab === "settings" || state.tab === "diagnostics" || state.tab === "operator") return;
-  if ($("modal").open) return;
+function startConsole() {
+  if (!state.user) return;
+  applyUserUi();
+  if (!state.consoleStarted) {
+    state.consoleStarted = true;
+    document.querySelectorAll("#main-tabs .tab").forEach((item) => {
+      const active = item.dataset.tab === state.tab;
+      item.classList.toggle("active", active);
+      item.setAttribute("aria-selected", String(active));
+    });
+    document.addEventListener("keydown", (event) => {
+      if (!state.user) return;
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k") return;
+      event.preventDefault();
+      if (state.tab === "search") $("search-input")?.focus();
+      else location.hash = "search";
+    });
+    // One 5 s cadence for data views. Settings and diagnostics are static
+    // forms, and the operator has its own lightweight activity poll, so
+    // neither is re-rendered under the user's cursor. Hidden tabs and open
+    // modals pause.
+    const POLL_INTERVAL_MS = 5000;
+    setInterval(() => {
+      if (!state.user || document.hidden || state.actionBusy || state.chatBusy) return;
+      if (state.tab === "settings" || state.tab === "diagnostics" || state.tab === "operator") return;
+      if ($("modal").open) return;
+      refresh();
+    }, POLL_INTERVAL_MS);
+    setInterval(() => {
+      if (!state.user || document.hidden || state.tab !== "operator" || !state.repo) return;
+      refreshOperatorActivity();
+    }, POLL_INTERVAL_MS);
+    document.addEventListener("visibilitychange", () => {
+      if (!state.user || document.hidden) return;
+      refresh();
+      if (state.tab === "operator") refreshOperatorActivity();
+    });
+  }
+  view.replaceChildren(section("Loading", h("div", { class: "empty", text: "Reading local state…" })));
   refresh();
-}, POLL_INTERVAL_MS);
-setInterval(() => {
-  if (document.hidden || state.tab !== "operator" || !state.repo) return;
-  refreshOperatorActivity();
-}, POLL_INTERVAL_MS);
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) return;
-  refresh();
-  if (state.tab === "operator") refreshOperatorActivity();
-});
+}
+
+$("auth-form").addEventListener("submit", submitAuth);
+$("sign-out").addEventListener("click", signOut);
+bootAuth();

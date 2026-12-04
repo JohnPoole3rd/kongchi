@@ -13,6 +13,35 @@ deliberate: the UI can read state, write configuration, and drive the operator
 agent, so it should not be exposed on a network without an authentication
 layer.
 
+## Users and authentication
+
+The console requires a password sign-in. On first start, the daemon writes a
+`0600` control token to `<runtime_dir>/control.token`; the setup screen asks for
+that code before it creates the first administrator. The same token is used by
+local CLI commands, so it is an administrator credential: keep it private.
+
+There are two permission levels:
+
+- **Administrator** — manage console users, grant or revoke repository access,
+  change global settings, view diagnostics/usage/archive, add or remove
+  repositories, edit repository settings, and approve repository devshells.
+- **User** — use the normal console workflow only inside repositories an
+  administrator has granted. Users cannot see other repositories in the
+  overview, run lists, search, tasks, inbox, agents, notes, git, or files, and
+  direct run/task/session API requests are checked against the same grant.
+
+Users have a name, a display color, and an optional administrator tag. Passwords
+are stored as Argon2id hashes. Sessions are random 256-bit tokens stored hashed
+in SQLite and sent as an `HttpOnly`, `SameSite=Strict` cookie with a 12-hour
+lifetime. The console invalidates sessions when a user is disabled, deleted, or
+has their password reset. The local CLI authenticates with the `0600` control
+token instead of a browser session.
+
+Administrator actions are written to a bounded audit table. Operator messages
+are prefixed with `[name]` before they reach the operator, and the
+**Settings → Users → Recent actions** list shows the user, action, repository,
+status, and time for console mutations.
+
 ## Tabs
 
 - **Overview** — counts for active agents, inbox, tasks, and spend; an active
@@ -246,18 +275,24 @@ automatically.
 
 ## Security notes
 
-- Web routes and the unauthenticated control API are mounted only when the
-  daemon’s bound address is loopback. A non-loopback bind keeps `/health` and
-  the bearer-authenticated MCP routes, and returns 404 for the rest of the API.
-  The loopback request guard still applies to MCP, so a remote MCP client needs
-  an authenticated tunnel or reverse proxy that presents a loopback `Host`.
-- The console uses the same unauthenticated loopback API as the rest of the
-  daemon. Do not place it behind a plain reverse proxy without authentication.
-  The loopback boundary is a single-user trust boundary: any local process that
-  can reach the port can call the API. In particular, approving a repository
-  devshell runs repository shell hooks as the daemon user. Use a dedicated
-  unprivileged daemon account on a multi-user host, or add authentication in
-  front of the daemon.
+- Web routes and the control API are mounted only when the daemon’s bound
+  address is loopback. A non-loopback bind keeps `/health` and the
+  bearer-authenticated MCP routes, and returns 404 for the rest of the API.
+  Console requests still require a session (or the local control token), and
+  administrator-only routes check the user record. The loopback request guard
+  still applies to MCP, so a remote MCP client needs an authenticated tunnel or
+  reverse proxy that presents a loopback `Host`.
+- The console is password-protected, but it is still loopback-only. Do not
+  place it behind a plain reverse proxy without TLS and an additional access
+  layer. The session cookie is not marked `Secure` for plain loopback HTTP; if
+  it is proxied over HTTPS, terminate TLS in front of the daemon and keep the
+  daemon itself on loopback.
+- The control token in `<runtime_dir>/control.token` is a local administrator
+  credential. It is mode `0600`; do not copy it into the browser, logs, or a
+  shared account. The first-run setup screen requires it.
+- Approving a repository devshell runs repository shell hooks as the daemon
+  user. Only administrators can approve devshells, and the run's base commit is
+  still hashed and revision-bound.
 - The loopback request guard applies to the whole daemon API, not only the
   console routes: a loopback `Host` (or `localhost`), a matching loopback
   `Origin` when one is sent, `Sec-Fetch-Site: same-origin`/`none`, and

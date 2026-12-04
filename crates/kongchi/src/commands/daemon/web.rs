@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::extract::{Extension, Path as AxumPath, Query, Request, State};
 use axum::http::header::{self, HeaderName};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
 
+use super::auth::AuthUser;
 use super::{host_settings, last_assistant_text, parse_model, ApiError, AppState};
 
 mod git;
@@ -89,6 +90,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/ui/chat/activity", get(chat_activity))
         .route("/api/v1/ui/opencode/restart", post(restart_opencode))
         .route("/api/v1/ui/restart", post(restart_daemon))
+        .merge(super::auth::routes())
         .merge(git::routes())
 }
 
@@ -102,7 +104,24 @@ pub(super) async fn guard_console(request: Request, next: Next) -> Response {
         )
             .into_response();
     }
-    next.run(request).await
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; \
+             script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
+             form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    response
 }
 
 fn check_console_request(request: &Request) -> Result<(), String> {
@@ -316,6 +335,34 @@ fn filtered_runs(state: &AppState, repo: Option<&str>) -> Result<Vec<Run>, ApiEr
         .collect())
 }
 
+fn user_runs(user: &AuthUser, runs: Vec<Run>) -> Vec<Run> {
+    runs.into_iter()
+        .filter(|run| user.can_access_repo(&run.repo))
+        .collect()
+}
+
+fn user_repo_values(user: &AuthUser, values: Vec<Value>) -> Vec<Value> {
+    values
+        .into_iter()
+        .filter(|value| {
+            value["path"]
+                .as_str()
+                .is_some_and(|repo| user.can_access_repo(repo))
+        })
+        .collect()
+}
+
+fn user_task_items(user: &AuthUser, items: Vec<Value>) -> Vec<Value> {
+    items
+        .into_iter()
+        .filter(|item| {
+            item["repo"]
+                .as_str()
+                .is_some_and(|repo| user.can_access_repo(repo))
+        })
+        .collect()
+}
+
 fn task_state_counts(tasks: &[Task]) -> BTreeMap<String, usize> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for task in tasks {
@@ -365,10 +412,11 @@ fn normalize_since(raw: Option<&str>) -> Result<Option<String>, ApiError> {
 
 async fn runs(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<RepoQuery>,
 ) -> Result<Json<Value>, ApiError> {
     seed_repos(&state)?;
-    let all_runs = state.store.list_runs()?;
+    let all_runs = user_runs(&user, state.store.list_runs()?);
     let known: HashSet<String> = all_runs.iter().map(|run| run.id.clone()).collect();
     let runs: Vec<_> = all_runs
         .into_iter()
@@ -460,6 +508,7 @@ async fn runs(
 
 async fn search(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let text = query.q.trim();
@@ -473,9 +522,34 @@ async fn search(
         Some(path) => Some(validate_repo(path)?.to_string_lossy().into_owned()),
         None => None,
     };
-    let results = state
+    let mut results = state
         .store
         .search(repo.as_deref(), text, query.limit.unwrap_or(10))?;
+    if !user.is_admin {
+        let allowed_runs: HashSet<String> = state
+            .store
+            .list_runs_including_archived()?
+            .into_iter()
+            .filter(|run| user.can_access_repo(&run.repo))
+            .map(|run| run.id)
+            .collect();
+        results.runs.retain(|run| user.can_access_repo(&run.repo));
+        results
+            .tasks
+            .retain(|task| user.can_access_repo(&task.repo));
+        results
+            .notes
+            .retain(|note| user.can_access_repo(&note.repo));
+        results
+            .reviews
+            .retain(|review| user.can_access_repo(&review.repo));
+        results
+            .files
+            .retain(|file| user.can_access_repo(&file.repo));
+        results
+            .messages
+            .retain(|message| allowed_runs.contains(&message.run_id));
+    }
     Ok(Json(json!(results)))
 }
 
@@ -631,14 +705,15 @@ async fn cleanup_orphan_branches(
 
 async fn overview(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<RepoQuery>,
 ) -> Result<Json<Value>, ApiError> {
     seed_repos(&state)?;
-    let all_runs = state.store.list_runs()?;
+    let all_runs = user_runs(&user, state.store.list_runs()?);
     // One task scan feeds repo stats, run digests, and active agents; the
     // overview never calls list_tasks per run.
     let all_grouped = tasks_by_run(&state, &all_runs)?;
-    let repos = repo_stats(&state, &all_runs, &all_grouped)?;
+    let repos = user_repo_values(&user, repo_stats(&state, &all_runs, &all_grouped)?);
     let runs: Vec<_> = all_runs
         .iter()
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
@@ -678,17 +753,24 @@ async fn overview(
             }
         }
     }
-    let pending_proposals = match query.repo.as_deref() {
+    let mut pending_proposals = match query.repo.as_deref() {
         Some(repo) => state
             .store
             .list_repo_playbook_proposals(repo, Some("pending"), 20)?,
         None => state.store.list_pending_playbook_proposals(20)?,
     };
+    if !user.is_admin {
+        pending_proposals.retain(|proposal| user.can_access_repo(&proposal.repo));
+    }
     let inbox = tasks.iter().filter(|task| needs_human(&task.state)).count()
         + runs.iter().filter(|run| run.state == "plan_review").count()
         + pending_proposals.len();
     let spend: f64 = tasks.iter().map(|task| task.spent_usd).sum();
-    let broker: Vec<_> = state.store.list_broker_requests(200)?;
+    let broker: Vec<_> = if user.is_admin {
+        state.store.list_broker_requests(200)?
+    } else {
+        Vec::new()
+    };
     let mut landable: HashMap<&str, (bool, usize)> = HashMap::new();
     for task in &tasks {
         let entry = landable.entry(task.run_id.as_str()).or_insert((true, 0));
@@ -778,13 +860,15 @@ struct AddRepoArgs {
     path: String,
 }
 
-async fn list_repos(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+async fn list_repos(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<Json<Value>, ApiError> {
     seed_repos(&state)?;
-    let runs = state.store.list_runs()?;
+    let runs = user_runs(&user, state.store.list_runs()?);
     let grouped = tasks_by_run(&state, &runs)?;
-    Ok(Json(
-        json!({ "repos": repo_stats(&state, &runs, &grouped)? }),
-    ))
+    let repos = user_repo_values(&user, repo_stats(&state, &runs, &grouped)?);
+    Ok(Json(json!({ "repos": repos })))
 }
 
 async fn add_repo(
@@ -941,9 +1025,11 @@ async fn list_notes(
 
 async fn put_note(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Json(input): Json<NoteInput>,
 ) -> Result<Json<Value>, ApiError> {
     let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
+    user.require_repo(&repo)?;
     let tags = input.tags.unwrap_or_default();
     let note = state.store.write_repo_note(RepoNoteWrite {
         repo: &repo,
@@ -962,8 +1048,10 @@ async fn put_note(
 
 async fn delete_note(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<NoteDeleteQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    user.require_repo(&query.repo)?;
     let deleted = state
         .store
         .delete_repo_note(&query.repo, &query.path, query.revision)?;
@@ -972,9 +1060,11 @@ async fn delete_note(
 
 async fn move_note(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Json(input): Json<NoteMoveInput>,
 ) -> Result<Json<Value>, ApiError> {
     let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
+    user.require_repo(&repo)?;
     let note = state.store.move_repo_note(RepoNoteMove {
         repo: &repo,
         from: &input.from,
@@ -989,9 +1079,11 @@ async fn move_note(
 
 async fn pin_note(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Json(input): Json<NotePinInput>,
 ) -> Result<Json<Value>, ApiError> {
     let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
+    user.require_repo(&repo)?;
     let note = state.store.set_repo_note_pinned(
         &repo,
         &input.path,
@@ -1052,9 +1144,11 @@ async fn get_playbook(
 
 async fn put_playbook(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Json(input): Json<PlaybookInput>,
 ) -> Result<Json<Value>, ApiError> {
     let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
+    user.require_repo(&repo)?;
     let playbook = state.store.write_repo_playbook(
         &repo,
         &input.body,
@@ -1251,6 +1345,7 @@ struct TaskQuery {
 
 async fn list_tasks(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<TaskQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let items = task_items(
@@ -1259,11 +1354,13 @@ async fn list_tasks(
         query.state.as_deref(),
         query.limit.unwrap_or(200),
     )?;
+    let items = user_task_items(&user, items);
     Ok(Json(json!({ "count": items.len(), "tasks": items })))
 }
 
 async fn inbox(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<TaskQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let items = task_items(
@@ -1271,26 +1368,29 @@ async fn inbox(
         query.repo.as_deref(),
         None,
         query.limit.unwrap_or(200),
-    )?
-    .into_iter()
-    .filter(|item| item["task"]["state"].as_str().is_some_and(needs_human))
-    .collect::<Vec<_>>();
-    let runs = state
-        .store
-        .list_runs()?
+    )?;
+    let items = user_task_items(&user, items)
+        .into_iter()
+        .filter(|item| item["task"]["state"].as_str().is_some_and(needs_human))
+        .collect::<Vec<_>>();
+    let runs = user_runs(&user, state.store.list_runs()?)
         .into_iter()
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
         .filter(|run| run.state == "plan_review")
         .collect::<Vec<_>>();
-    let proposals = match query.repo.as_deref() {
+    let mut proposals = match query.repo.as_deref() {
         Some(repo) => state
             .store
             .list_repo_playbook_proposals(repo, Some("pending"), 20)?,
         None => state.store.list_pending_playbook_proposals(20)?,
+    };
+    if !user.is_admin {
+        proposals.retain(|proposal| user.can_access_repo(&proposal.repo));
     }
-    .into_iter()
-    .map(|proposal| proposal_with_current(&state.store, proposal))
-    .collect::<Vec<_>>();
+    let proposals = proposals
+        .into_iter()
+        .map(|proposal| proposal_with_current(&state.store, proposal))
+        .collect::<Vec<_>>();
     Ok(Json(json!({
         "count": items.len() + runs.len() + proposals.len(),
         "tasks": items,
@@ -1653,15 +1753,21 @@ async fn session_state(client: &OpencodeClient, session_id: &str) -> String {
 
 async fn agents(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<AgentQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let runs: HashMap<String, kongchi_store::Run> = state
-        .store
-        .list_runs()?
-        .into_iter()
-        .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
-        .map(|run| (run.id.clone(), run))
-        .collect();
+    let runs: HashMap<String, kongchi_store::Run> = user_runs(
+        &user,
+        state
+            .store
+            .list_runs()?
+            .into_iter()
+            .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
+            .collect(),
+    )
+    .into_iter()
+    .map(|run| (run.id.clone(), run))
+    .collect();
     let mut tasks: HashMap<String, Task> = state
         .store
         .list_all_tasks(1000)?
@@ -2829,6 +2935,7 @@ async fn reset_chat(
 
 async fn chat(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Json(request): Json<ChatRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let message = request.message.trim();
@@ -2852,8 +2959,10 @@ async fn chat(
     }
     let repo = validate_repo(raw_repo)?;
     let repo_key = repo.to_string_lossy().to_string();
+    user.require_repo(&repo_key)?;
+    let attributed = format!("[{}] {}", user.name, message);
     let (session_id, reply, messages) =
-        run_operator_turn(&state, &repo, message, &request.images).await?;
+        run_operator_turn(&state, &repo, &attributed, &request.images).await?;
     Ok(Json(json!({
         "repo": repo_key,
         "session_id": session_id,

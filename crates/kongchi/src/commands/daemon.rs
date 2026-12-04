@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::extract::{Extension, Path as AxumPath, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -42,6 +42,7 @@ use uuid::Uuid;
 use crate::cli::DaemonArgs;
 use crate::commands::managed_host::ManagedHost;
 
+mod auth;
 mod diagnostics;
 mod web;
 
@@ -93,6 +94,7 @@ struct AppState {
     bind: String,
     mcp_workspaces: Option<McpWorkspaces>,
     mcp_token: Option<String>,
+    auth: Arc<auth::AuthState>,
     verifying: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     injected_notes: Arc<std::sync::Mutex<std::collections::HashMap<String, InjectedNoteState>>>,
     chat_lock: Arc<tokio::sync::Mutex<()>>,
@@ -127,6 +129,9 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     }
 
     paths.ensure().context("creating Kongchi directories")?;
+    let control_token = auth::random_token();
+    auth::write_control_token(&paths, &control_token)
+        .context("writing the local console control token")?;
     let database = paths.database_file();
     let store = Arc::new(
         Store::open(&database)
@@ -185,6 +190,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         bind: local.to_string(),
         mcp_workspaces: mcp.as_ref().map(|mcp| mcp.workspaces.clone()),
         mcp_token: mcp.as_ref().map(|mcp| mcp.token.clone()),
+        auth: Arc::new(auth::AuthState::new(control_token)),
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         chat_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -411,6 +417,20 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             bind = %state.bind,
             "operator console disabled: bind the daemon to loopback to enable the web UI"
         );
+    }
+    // Auth is inside the loopback/request guard so unauthenticated probes do
+    // not get past the console boundary. The audit layer sits inside auth so
+    // it can attribute the request to the authenticated console user.
+    router = router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::audit_console_action,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_console_auth,
+        ));
+    if !web_allowed {
         // The unauthenticated control API must not be reachable through a
         // non-loopback listener. MCP keeps its bearer-authenticated routes.
         router = router.layer(middleware::from_fn(restrict_non_loopback_control));
@@ -476,8 +496,18 @@ async fn info(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn list_runs(State(state): State<AppState>) -> Result<Json<Vec<Run>>, ApiError> {
-    state.store.list_runs().map(Json).map_err(ApiError::from)
+async fn list_runs(
+    State(state): State<AppState>,
+    Extension(user): Extension<auth::AuthUser>,
+) -> Result<Json<Vec<Run>>, ApiError> {
+    Ok(Json(
+        state
+            .store
+            .list_runs()?
+            .into_iter()
+            .filter(|run| user.can_access_repo(&run.repo))
+            .collect(),
+    ))
 }
 
 const MAX_RUN_GOAL_CHARS: usize = 600;
@@ -485,6 +515,7 @@ const MAX_TASK_TITLE_CHARS: usize = 200;
 
 async fn create_run(
     State(state): State<AppState>,
+    Extension(user): Extension<auth::AuthUser>,
     payload: Result<Json<NewRun>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Run>), ApiError> {
     let Json(mut input) =
@@ -557,6 +588,7 @@ async fn create_run(
     input.base_sha = Some(base_sha);
     input.base_branch = branch;
     input.repo = repo.root().to_string_lossy().into_owned();
+    user.require_repo(&input.repo)?;
 
     let run = state.store.create_run(input)?;
     Ok((StatusCode::CREATED, Json(run)))
@@ -2437,6 +2469,7 @@ fn agent_session_payload(
 
 async fn list_agent_sessions(
     State(state): State<AppState>,
+    Extension(user): Extension<auth::AuthUser>,
     Query(query): Query<DetailsQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let mut sessions = Vec::new();
@@ -2448,6 +2481,9 @@ async fn list_agent_sessions(
             .repo
             .as_deref()
             .is_none_or(|repo| item["repo"].as_str() == Some(repo))
+            && item["repo"]
+                .as_str()
+                .is_some_and(|repo| user.can_access_repo(repo))
         {
             sessions.push(item);
         }
@@ -8155,6 +8191,7 @@ mod tests {
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
             mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -9604,6 +9641,7 @@ mod tests {
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
             mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -9686,6 +9724,7 @@ mod tests {
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
             mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -9901,6 +9940,7 @@ mod tests {
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
             mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -11859,6 +11899,7 @@ mod tests {
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
             mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -11968,6 +12009,7 @@ mod tests {
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
             mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -12137,6 +12179,202 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(value["counts"]["runs"], 0);
         assert!(value["repos"].is_array());
+    }
+
+    async fn auth_request(
+        state: &AppState,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        cookie: Option<&str>,
+    ) -> Response {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:8787");
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        let body = body
+            .map(|value| Body::from(serde_json::to_vec(&value).unwrap()))
+            .unwrap_or_else(Body::empty);
+        app(state.clone(), None)
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn response_cookie(response: &Response) -> String {
+        response
+            .headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .expect("response set-cookie")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn console_requires_login_and_scopes_regular_users_to_granted_repos() {
+        let mut state = test_state();
+        state.auth = Arc::new(auth::AuthState::new("control-token".into()));
+        let repo = test_git_repo("console-auth");
+        let repo = repo.to_string_lossy().into_owned();
+        state
+            .store
+            .create_run(NewRun::new("admin run", &repo))
+            .unwrap();
+        let app = app(state.clone(), None);
+
+        let me = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/me")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(me.status(), StatusCode::OK);
+        assert_eq!(body_json(me).await["setup_required"], true);
+
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let denied_setup = auth_request(
+            &state,
+            Method::POST,
+            "/api/v1/auth/setup",
+            Some(json!({
+                "name": "Owner",
+                "password": "correct horse battery staple",
+                "color": "#e8792f"
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(denied_setup.status(), StatusCode::FORBIDDEN);
+
+        let setup = auth_request(
+            &state,
+            Method::POST,
+            "/api/v1/auth/setup",
+            Some(json!({
+                "name": "Owner",
+                "password": "correct horse battery staple",
+                "color": "#e8792f",
+                "setup_code": "control-token"
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(setup.status(), StatusCode::OK);
+        let admin_cookie = response_cookie(&setup);
+        let admin = body_json(setup).await["user"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let created = auth_request(
+            &state,
+            Method::POST,
+            "/api/v1/ui/users",
+            Some(json!({
+                "name": "Alice",
+                "password": "another long password",
+                "color": "#abcdef"
+            })),
+            Some(&admin_cookie),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let alice = body_json(created).await["user"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(admin, alice);
+
+        let login = auth_request(
+            &state,
+            Method::POST,
+            "/api/v1/auth/login",
+            Some(json!({ "name": "alice", "password": "another long password" })),
+            None,
+        )
+        .await;
+        assert_eq!(login.status(), StatusCode::OK);
+        let alice_cookie = response_cookie(&login);
+
+        let runs = auth_request(
+            &state,
+            Method::GET,
+            "/api/v1/runs",
+            None,
+            Some(&alice_cookie),
+        )
+        .await;
+        assert_eq!(runs.status(), StatusCode::OK);
+        assert_eq!(body_json(runs).await.as_array().unwrap().len(), 0);
+
+        let denied_admin = auth_request(
+            &state,
+            Method::GET,
+            "/api/v1/ui/users",
+            None,
+            Some(&alice_cookie),
+        )
+        .await;
+        assert_eq!(denied_admin.status(), StatusCode::FORBIDDEN);
+
+        let grant = auth_request(
+            &state,
+            Method::PUT,
+            &format!("/api/v1/ui/users/{alice}/repos"),
+            Some(json!({ "repos": [repo.clone()] })),
+            Some(&admin_cookie),
+        )
+        .await;
+        assert_eq!(grant.status(), StatusCode::OK);
+
+        let runs = auth_request(
+            &state,
+            Method::GET,
+            "/api/v1/runs",
+            None,
+            Some(&alice_cookie),
+        )
+        .await;
+        assert_eq!(runs.status(), StatusCode::OK);
+        assert_eq!(body_json(runs).await.as_array().unwrap().len(), 1);
+
+        let audit = auth_request(
+            &state,
+            Method::GET,
+            "/api/v1/ui/users/audit?limit=10",
+            None,
+            Some(&admin_cookie),
+        )
+        .await;
+        assert_eq!(audit.status(), StatusCode::OK);
+        assert!(!body_json(audit).await["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -13295,6 +13533,7 @@ mod tests {
             bind: "127.0.0.1:0".into(),
             mcp_workspaces: None,
             mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),

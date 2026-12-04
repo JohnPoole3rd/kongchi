@@ -309,6 +309,68 @@ pub struct NewNixEnv {
 /// One detected repository devshell revision. Approval is keyed by
 /// `source_hash`, so any change to the repository's Nix files creates a new
 /// pending revision.
+/// A console login. Password hashes are deliberately not part of this model;
+/// only the auth path fetches them separately.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsoleUser {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub is_admin: bool,
+    pub disabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConsoleUserSecret {
+    pub user: ConsoleUser,
+    pub password_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewConsoleUser<'a> {
+    pub name: &'a str,
+    pub color: &'a str,
+    pub password_hash: &'a str,
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConsoleUserUpdate {
+    pub name: Option<String>,
+    pub color: Option<String>,
+    pub is_admin: Option<bool>,
+    pub disabled: Option<bool>,
+    pub password_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsoleAudit {
+    pub id: String,
+    pub user_id: Option<String>,
+    pub user_name: String,
+    pub user_color: String,
+    pub action: String,
+    pub repo: Option<String>,
+    pub target: Option<String>,
+    pub detail: Option<String>,
+    pub status: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewConsoleAudit {
+    pub user_id: Option<String>,
+    pub user_name: String,
+    pub user_color: String,
+    pub action: String,
+    pub repo: Option<String>,
+    pub target: Option<String>,
+    pub detail: Option<String>,
+    pub status: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoDevshell {
     pub repo: String,

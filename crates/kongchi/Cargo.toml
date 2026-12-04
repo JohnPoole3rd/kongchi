@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 aes-gcm.workspace = true
+argon2.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 axum-server.workspace = true

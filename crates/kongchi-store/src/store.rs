@@ -10,14 +10,15 @@ use crate::error::{Result, StoreError};
 use crate::model::{
     review_verdicts, task_states, telemetry_kinds, AgentContext, AgentContextSection, AgentMessage,
     AgentSession, AgentTranscript, ArchiveCounts, ArchivedRun, ArchivedTask, BrokerLease,
-    BrokerRequest, ChangeSet, Evidence, FileHit, Finding, MergeConflict, NewAgentContext,
-    NewAgentMessage, NewAgentTranscript, NewEvidence, NewNixEnv, NewOperatorMessage, NewReview,
-    NewRun, NewTask, NewUsageEvent, NixEnv, OperatorMessage, RepoDevshell, RepoEntry, RepoNote,
-    RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review, ReviewChurn,
-    ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults,
-    SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit,
-    TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals,
-    Worktree, REVIEW_ERROR_VERDICT,
+    BrokerRequest, ChangeSet, ConsoleAudit, ConsoleUser, ConsoleUserSecret, ConsoleUserUpdate,
+    Evidence, FileHit, Finding, MergeConflict, NewAgentContext, NewAgentMessage,
+    NewAgentTranscript, NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv,
+    NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent, NixEnv, OperatorMessage,
+    RepoDevshell, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion,
+    RetainedScope, Review, ReviewChurn, ReviewerSpend, Run, RunActivity, ScopeConflict,
+    SearchMessage, SearchNote, SearchResults, SearchReview, SearchRun, SearchTask, Task,
+    TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome, TaskFailureState, UsageEvent,
+    UsageReport, UsageRunSummary, UsageTotals, Worktree, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -446,6 +447,54 @@ CREATE TABLE IF NOT EXISTS operator_messages (
 
 CREATE INDEX IF NOT EXISTS operator_messages_repo_idx
     ON operator_messages(repo, read_at, created_at);
+
+CREATE TABLE IF NOT EXISTS console_users (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    color TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS console_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES console_users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    last_seen TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS console_sessions_user_idx
+    ON console_sessions(user_id, expires_at);
+
+CREATE TABLE IF NOT EXISTS console_repo_grants (
+    user_id TEXT NOT NULL REFERENCES console_users(id) ON DELETE CASCADE,
+    repo TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, repo)
+);
+
+CREATE INDEX IF NOT EXISTS console_repo_grants_repo_idx
+    ON console_repo_grants(repo, user_id);
+
+CREATE TABLE IF NOT EXISTS console_audit (
+    id TEXT PRIMARY KEY,
+    user_id TEXT,
+    user_name TEXT NOT NULL,
+    user_color TEXT NOT NULL,
+    action TEXT NOT NULL,
+    repo TEXT,
+    target TEXT,
+    detail TEXT,
+    status INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS console_audit_created_idx
+    ON console_audit(created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS merge_conflicts (
     id TEXT PRIMARY KEY,
@@ -3258,6 +3307,352 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
     }
 
+    pub fn console_user_count(&self) -> Result<usize> {
+        let conn = self.lock()?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM console_users", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn console_user(&self, id: &str) -> Result<Option<ConsoleUser>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, name, color, is_admin, disabled, created_at, updated_at
+             FROM console_users WHERE id = ?1",
+            params![id],
+            map_console_user,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn console_user_by_name(&self, name: &str) -> Result<Option<ConsoleUserSecret>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, name, color, is_admin, disabled, created_at, updated_at, password_hash
+             FROM console_users WHERE name = ?1 COLLATE NOCASE",
+            params![name],
+            |row| {
+                Ok(ConsoleUserSecret {
+                    user: map_console_user(row)?,
+                    password_hash: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_console_users(&self) -> Result<Vec<ConsoleUser>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, name, color, is_admin, disabled, created_at, updated_at
+             FROM console_users ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = statement.query_map([], map_console_user)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn create_console_user(&self, input: NewConsoleUser<'_>) -> Result<ConsoleUser> {
+        let id = format!("usr_{}", Uuid::new_v4().simple());
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO console_users
+             (id, name, password_hash, color, is_admin, disabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+            params![
+                id,
+                input.name,
+                input.password_hash,
+                input.color,
+                input.is_admin as i64,
+                now
+            ],
+        )
+        .map_err(map_console_user_write_error)?;
+        drop(conn);
+        self.console_user(&id)?
+            .ok_or_else(|| StoreError::NotFound(format!("console user {id}")))
+    }
+
+    /// First-run setup is a single atomic insert. A second concurrent setup
+    /// attempt loses and gets a conflict instead of creating a second admin.
+    pub fn create_first_console_admin(&self, input: NewConsoleUser<'_>) -> Result<ConsoleUser> {
+        let id = format!("usr_{}", Uuid::new_v4().simple());
+        let now = now();
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "INSERT INTO console_users
+                 (id, name, password_hash, color, is_admin, disabled, created_at, updated_at)
+                 SELECT ?1, ?2, ?3, ?4, 1, 0, ?5, ?5
+                 WHERE NOT EXISTS (SELECT 1 FROM console_users)",
+                params![id, input.name, input.password_hash, input.color, now],
+            )
+            .map_err(map_console_user_write_error)?;
+        drop(conn);
+        if changed == 0 {
+            return Err(StoreError::Conflict(
+                "the console already has users; sign in instead".into(),
+            ));
+        }
+        self.console_user(&id)?
+            .ok_or_else(|| StoreError::NotFound(format!("console user {id}")))
+    }
+
+    pub fn update_console_user(&self, id: &str, input: ConsoleUserUpdate) -> Result<ConsoleUser> {
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT name, color, is_admin, disabled FROM console_users WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, i64>(3)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((old_name, old_color, old_admin, old_disabled)) = current else {
+            return Err(StoreError::NotFound(format!("console user {id}")));
+        };
+        let name = input.name.unwrap_or(old_name);
+        let color = input.color.unwrap_or(old_color);
+        let is_admin = input.is_admin.unwrap_or(old_admin);
+        let disabled = input.disabled.unwrap_or(old_disabled);
+        let password_changed = input.password_hash.is_some();
+        if old_admin && !old_disabled && (!is_admin || disabled) {
+            let others: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM console_users
+                 WHERE id <> ?1 AND is_admin = 1 AND disabled = 0",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if others == 0 {
+                return Err(StoreError::Conflict(
+                    "cannot remove the last enabled administrator".into(),
+                ));
+            }
+        }
+        let now = now();
+        tx.execute(
+            "UPDATE console_users
+             SET name = ?1, color = ?2, is_admin = ?3, disabled = ?4,
+                 password_hash = COALESCE(?5, password_hash), updated_at = ?6
+             WHERE id = ?7",
+            params![
+                name,
+                color,
+                is_admin as i64,
+                disabled as i64,
+                input.password_hash,
+                now,
+                id
+            ],
+        )
+        .map_err(map_console_user_write_error)?;
+        if password_changed || disabled {
+            tx.execute(
+                "DELETE FROM console_sessions WHERE user_id = ?1",
+                params![id],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        self.console_user(id)?
+            .ok_or_else(|| StoreError::NotFound(format!("console user {id}")))
+    }
+
+    pub fn delete_console_user(&self, id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT is_admin, disabled FROM console_users WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?;
+        let Some((is_admin, disabled)) = current else {
+            return Err(StoreError::NotFound(format!("console user {id}")));
+        };
+        if is_admin && !disabled {
+            let others: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM console_users
+                 WHERE id <> ?1 AND is_admin = 1 AND disabled = 0",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if others == 0 {
+                return Err(StoreError::Conflict(
+                    "cannot delete the last enabled administrator".into(),
+                ));
+            }
+        }
+        tx.execute("DELETE FROM console_users WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn console_user_repos(&self, user_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare("SELECT repo FROM console_repo_grants WHERE user_id = ?1 ORDER BY repo ASC")?;
+        let rows = statement.query_map(params![user_id], |row| row.get(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn set_console_user_repos(&self, user_id: &str, repos: &[String]) -> Result<()> {
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM console_users WHERE id = ?1)",
+            params![user_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError::NotFound(format!("console user {user_id}")));
+        }
+        tx.execute(
+            "DELETE FROM console_repo_grants WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        let now = now();
+        for repo in repos {
+            tx.execute(
+                "INSERT OR IGNORE INTO console_repo_grants (user_id, repo, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![user_id, repo, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn create_console_session(
+        &self,
+        user_id: &str,
+        token_hash: &str,
+        expires_at: &str,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        let now = now();
+        conn.execute(
+            "DELETE FROM console_sessions WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT INTO console_sessions (token_hash, user_id, created_at, expires_at, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?3)",
+            params![token_hash, user_id, now, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn console_session_user(&self, token_hash: &str) -> Result<Option<ConsoleUser>> {
+        let conn = self.lock()?;
+        let now = now();
+        let user = conn
+            .query_row(
+                "SELECT u.id, u.name, u.color, u.is_admin, u.disabled, u.created_at, u.updated_at
+                 FROM console_sessions s
+                 JOIN console_users u ON u.id = s.user_id
+                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled = 0",
+                params![token_hash, now],
+                map_console_user,
+            )
+            .optional()?;
+        if user.is_some() {
+            conn.execute(
+                "UPDATE console_sessions SET last_seen = ?1 WHERE token_hash = ?2",
+                params![now, token_hash],
+            )?;
+        }
+        Ok(user)
+    }
+
+    pub fn delete_console_session(&self, token_hash: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM console_sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_console_user_sessions(&self, user_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM console_sessions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_console_audit(&self, input: NewConsoleAudit) -> Result<()> {
+        let id = format!("aud_{}", Uuid::new_v4().simple());
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO console_audit
+             (id, user_id, user_name, user_color, action, repo, target, detail, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                input.user_id,
+                input.user_name,
+                input.user_color,
+                input.action,
+                input.repo,
+                input.target,
+                input.detail,
+                input.status,
+                now()
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM console_audit
+             WHERE id NOT IN (
+                 SELECT id FROM console_audit
+                 ORDER BY created_at DESC, id DESC LIMIT 10000
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_console_audit(&self, limit: usize) -> Result<Vec<ConsoleAudit>> {
+        let limit = limit.clamp(1, 500) as i64;
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, user_id, user_name, user_color, action, repo, target, detail, status,
+                    created_at
+             FROM console_audit ORDER BY created_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit], |row| {
+            Ok(ConsoleAudit {
+                id: row.get(0)?,
+                user_id: row.get(1)?,
+                user_name: row.get(2)?,
+                user_color: row.get(3)?,
+                action: row.get(4)?,
+                repo: row.get(5)?,
+                target: row.get(6)?,
+                detail: row.get(7)?,
+                status: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Every agent session left in `starting` or `running`. Used at daemon
     /// startup to reconcile work that was interrupted by a restart.
     pub fn list_active_agents(&self) -> Result<Vec<AgentSession>> {
@@ -5946,6 +6341,29 @@ fn map_nix_env(row: &rusqlite::Row<'_>) -> rusqlite::Result<NixEnv> {
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
     })
+}
+
+fn map_console_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConsoleUser> {
+    Ok(ConsoleUser {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        color: row.get(2)?,
+        is_admin: row.get::<_, i64>(3)? != 0,
+        disabled: row.get::<_, i64>(4)? != 0,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+fn map_console_user_write_error(error: rusqlite::Error) -> StoreError {
+    match &error {
+        rusqlite::Error::SqliteFailure(_, Some(message))
+            if message.to_ascii_lowercase().contains("unique") =>
+        {
+            StoreError::Conflict("that user name is already in use".into())
+        }
+        _ => StoreError::from(error),
+    }
 }
 
 fn map_repo_devshell(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoDevshell> {
@@ -8852,6 +9270,104 @@ mod tests {
         assert_eq!(approved.approved_by.as_deref(), Some("human"));
         assert_eq!(approved.env_hash.as_deref(), Some("pkg-test"));
         assert_eq!(store.list_repo_devshells("/repo", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn console_users_sessions_grants_and_audit_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let admin = store
+            .create_first_console_admin(NewConsoleUser {
+                name: "Owner",
+                color: "#112233",
+                password_hash: "hash-admin",
+                is_admin: true,
+            })
+            .unwrap();
+        assert!(admin.is_admin);
+        assert_eq!(store.console_user_count().unwrap(), 1);
+        assert!(matches!(
+            store.create_first_console_admin(NewConsoleUser {
+                name: "Second",
+                color: "#445566",
+                password_hash: "hash-second",
+                is_admin: true,
+            }),
+            Err(StoreError::Conflict(_))
+        ));
+        let secret = store.console_user_by_name("owner").unwrap().unwrap();
+        assert_eq!(secret.user.id, admin.id);
+        assert_eq!(secret.password_hash, "hash-admin");
+
+        let user = store
+            .create_console_user(NewConsoleUser {
+                name: "Alice",
+                color: "#abcdef",
+                password_hash: "hash-alice",
+                is_admin: false,
+            })
+            .unwrap();
+        store
+            .set_console_user_repos(&user.id, &["/repo/a".into(), "/repo/b".into()])
+            .unwrap();
+        assert_eq!(
+            store.console_user_repos(&user.id).unwrap(),
+            vec!["/repo/a".to_owned(), "/repo/b".to_owned()]
+        );
+
+        store
+            .create_console_session(&user.id, "token-hash", "2999-01-01T00:00:00.000Z")
+            .unwrap();
+        assert_eq!(
+            store
+                .console_session_user("token-hash")
+                .unwrap()
+                .unwrap()
+                .id,
+            user.id
+        );
+        store
+            .create_console_session(&admin.id, "expired-hash", "2000-01-01T00:00:00.000Z")
+            .unwrap();
+        assert!(store
+            .console_session_user("expired-hash")
+            .unwrap()
+            .is_none());
+
+        assert!(matches!(
+            store.update_console_user(
+                &admin.id,
+                ConsoleUserUpdate {
+                    disabled: Some(true),
+                    ..ConsoleUserUpdate::default()
+                }
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.delete_console_user(&admin.id),
+            Err(StoreError::Conflict(_))
+        ));
+
+        store
+            .record_console_audit(NewConsoleAudit {
+                user_id: Some(user.id.clone()),
+                user_name: user.name.clone(),
+                user_color: user.color.clone(),
+                action: "POST /api/v1/runs".into(),
+                repo: Some("/repo/a".into()),
+                target: Some("/api/v1/runs".into()),
+                detail: None,
+                status: 201,
+            })
+            .unwrap();
+        let audit = store.list_console_audit(10).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].user_name, "Alice");
+        assert_eq!(audit[0].status, 201);
+
+        store.delete_console_user(&user.id).unwrap();
+        assert!(store.console_user(&user.id).unwrap().is_none());
+        assert!(store.console_session_user("token-hash").unwrap().is_none());
     }
 
     #[test]

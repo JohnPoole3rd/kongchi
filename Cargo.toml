@@ -23,6 +23,7 @@ repository = "https://example.invalid/kongchi"
 
 [workspace.dependencies]
 aes-gcm = "0.10"
+argon2 = "0.5"
 anyhow = "1"
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls"] }

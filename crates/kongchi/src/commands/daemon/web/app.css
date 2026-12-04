@@ -1556,3 +1556,62 @@ body.operator-mode .chat-log {
   line-height: 1.45;
   scrollbar-width: thin;
 }
+
+/* console authentication and users */
+.auth-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(circle at 50% 15%, rgba(232, 121, 47, 0.12), transparent 36%),
+    var(--bg);
+}
+.auth-card {
+  width: min(380px, 100%);
+  display: grid;
+  gap: 14px;
+  padding: 26px;
+  border: 1px solid var(--line-hot);
+  background: var(--panel);
+  box-shadow: 0 22px 80px rgba(0, 0, 0, 0.55);
+}
+.auth-brand { display: flex; align-items: center; gap: 10px; }
+.auth-brand .logo { width: 30px; height: 30px; }
+.auth-brand strong { display: block; letter-spacing: 0.16em; font-size: 13px; }
+.auth-brand small { display: block; color: var(--dim); letter-spacing: 0.14em; font-size: 9px; }
+.auth-card h1 { margin: 6px 0 0; font-size: 20px; font-weight: 600; }
+.auth-field { display: grid; gap: 6px; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; }
+.auth-field input {
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  background: #0b0c0d;
+  color: var(--text);
+  font: inherit;
+  text-transform: none;
+  letter-spacing: normal;
+}
+.auth-field input:focus { outline: 1px solid var(--orange-dim); border-color: var(--orange-dim); }
+.auth-submit { margin-top: 4px; padding: 9px 12px; }
+.auth-error { color: #ff8b8b; font-size: 12px; margin: 0; }
+.user-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  padding: 4px 8px;
+  color: var(--text);
+  font-size: 11px;
+}
+.user-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.user-row-color { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+.user-admin-tag { color: var(--orange-soft); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; }
+.user-repo-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.user-repo-chip { border: 1px solid var(--line); padding: 1px 5px; font-size: 10px; color: var(--muted); }
+.user-access-grid { display: grid; gap: 7px; max-height: 280px; overflow: auto; }
+.user-access-grid label { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); }
+.user-access-grid .mono { overflow-wrap: anywhere; }

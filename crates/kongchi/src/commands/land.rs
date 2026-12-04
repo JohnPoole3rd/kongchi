@@ -20,8 +20,11 @@ pub async fn run(args: LandArgs) -> anyhow::Result<ExitCode> {
         args.run
     );
 
-    let response = reqwest::Client::new()
-        .post(&url)
+    let mut request = reqwest::Client::new().post(&url);
+    if let Some(token) = crate::commands::local_control_token() {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = request
         .send()
         .await
         .with_context(|| format!("POST {url}"))?;

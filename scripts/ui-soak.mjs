@@ -6,6 +6,7 @@
 // loading/error states, tab churn, and a 5s polling window. The wrapper
 // (scripts/ui-soak.sh) starts the daemon and passes the URLs.
 
+import fs from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -19,6 +20,16 @@ if (!base || !repoA || !repoB) {
 if (!process.env.PLAYWRIGHT_CORE || !process.env.CHROMIUM_BIN) {
   throw new Error("PLAYWRIGHT_CORE and CHROMIUM_BIN must be set (run scripts/ui-soak.sh)");
 }
+
+const runtimeDir = process.env.KONGCHI_RUNTIME_DIR;
+if (!runtimeDir) throw new Error("KONGCHI_RUNTIME_DIR must be set");
+const controlToken = fs.readFileSync(`${runtimeDir}/control.token`, "utf8").trim();
+if (!controlToken) throw new Error("daemon control token was empty");
+const admin = {
+  name: "Soak Admin",
+  password: "soak-password-123",
+  color: "#e8792f",
+};
 
 const failures = [];
 const consoleErrors = [];
@@ -34,7 +45,10 @@ function check(condition, message) {
 async function api(method, path, body) {
   const response = await fetch(`${base}${path}`, {
     method,
-    headers: method === "GET" ? {} : { "content-type": "application/json" },
+    headers: {
+      authorization: `Bearer ${controlToken}`,
+      ...(method === "GET" ? {} : { "content-type": "application/json" }),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await response.text();
@@ -146,9 +160,46 @@ async function seedRepo(repo, label) {
   }
 }
 
+async function consoleCookie() {
+  const meResponse = await fetch(`${base}/api/v1/auth/me`);
+  const me = await meResponse.json();
+  if (me.setup_required) {
+    const response = await fetch(`${base}/api/v1/auth/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...admin, setup_code: controlToken }),
+    });
+    if (!response.ok) {
+      throw new Error(`auth setup -> ${response.status}: ${await response.text()}`);
+    }
+    const setCookie = response.headers.get("set-cookie");
+    if (!setCookie) throw new Error("auth setup did not return a session cookie");
+    return setCookie.split(";")[0];
+  }
+  const response = await fetch(`${base}/api/v1/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: admin.name, password: admin.password }),
+  });
+  if (!response.ok) {
+    throw new Error(`auth login -> ${response.status}: ${await response.text()}`);
+  }
+  const setCookie = response.headers.get("set-cookie");
+  if (!setCookie) throw new Error("auth login did not return a session cookie");
+  return setCookie.split(";")[0];
+}
+
 async function main() {
   await seedRepo(repoA, "REPO-A");
   await seedRepo(repoB, "REPO-B");
+  const sessionCookie = await consoleCookie();
+  const regular = {
+    name: "Soak User",
+    password: "soak-user-password",
+    color: "#3b82f6",
+  };
+  const createdUser = await api("POST", "/api/v1/ui/users", regular);
+  await api("PUT", `/api/v1/ui/users/${createdUser.user.id}/repos`, { repos: [repoA] });
 
   const browser = await chromium.launch({
     executablePath: process.env.CHROMIUM_BIN,
@@ -156,6 +207,14 @@ async function main() {
     args: ["--no-sandbox", "--disable-dev-shm-usage"],
   });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const [cookieName, cookieValue] = sessionCookie.split("=");
+  await context.addCookies([{
+    name: cookieName,
+    value: cookieValue,
+    url: base,
+    httpOnly: true,
+    sameSite: "Strict",
+  }]);
   const page = await context.newPage();
   page.on("dialog", (dialog) => dialog.accept());
   page.on("pageerror", (error) => pageErrors.push(String(error)));
@@ -199,6 +258,7 @@ async function main() {
     await page.locator(".repo-tab", { hasText: "repo-b" }).click();
     await page.locator(".repo-tab.active", { hasText: "repo-b" }).waitFor({ timeout: 15000 });
     await page.getByText("Cost by repository").waitFor({ timeout: 15000 });
+    await page.getByText("REPO-A-ARCHIVED-ONLY-MARKER").waitFor({ state: "detached", timeout: 15000 });
     check(!(await page.locator("#view").innerText()).includes("REPO-A-ARCHIVED-ONLY-MARKER"),
       "repo A archive rows survived a repo switch");
     await page.getByRole("button", { name: "Load archive" }).click();
@@ -259,6 +319,7 @@ async function main() {
     await page.getByRole("button", { name: "Details", exact: true }).first().click();
     await page.waitForSelector("#modal[open]", { timeout: 15000 });
     const titleBox = page.locator("#modal .task-title-box").first();
+    await titleBox.waitFor({ timeout: 15000 });
     check((await titleBox.count()) === 1,
       "task details did not render the capped title box");
     const titleBoxStyle = await titleBox.evaluate((element) => {
@@ -377,13 +438,18 @@ async function main() {
     // Live pause and repository preflight.
     await page.locator('#main-tabs [data-tab="overview"]').click();
     await page.waitForTimeout(500);
+    const waitForScheduler = async (paused) => {
+      for (let index = 0; index < 40; index += 1) {
+        if ((await api("GET", "/api/v1/scheduler")).paused === paused) return true;
+        await page.waitForTimeout(100);
+      }
+      return false;
+    };
     await page.getByRole("button", { name: "Pause automation", exact: true }).click();
-    await page.waitForTimeout(500);
-    check((await api("GET", "/api/v1/scheduler")).paused === true,
+    check(await waitForScheduler(true),
       "pause automation did not reach the scheduler API");
     await page.getByRole("button", { name: "Resume automation", exact: true }).click();
-    await page.waitForTimeout(500);
-    check((await api("GET", "/api/v1/scheduler")).paused === false,
+    check(await waitForScheduler(false),
       "resume automation did not reach the scheduler API");
     await page.locator('#main-tabs [data-tab="runs"]').click();
     await page.getByRole("button", { name: "Preflight", exact: true }).click();
@@ -419,6 +485,15 @@ async function main() {
       await page.getByRole("button", { name: "← Runs" }).click();
     }
 
+    // Admin user management is reachable and shows the seeded administrator.
+    await page.locator('#main-tabs [data-tab="settings"]').click();
+    await page.locator(".settings-tab", { hasText: "Users" }).click();
+    await page.getByText("Console users").waitFor({ timeout: 15000 });
+    check((await page.locator("#view").innerText()).includes("Soak Admin"),
+      "user management did not show the seeded administrator");
+    check((await page.getByRole("button", { name: "Add user", exact: true }).count()) === 1,
+      "user management did not render the add-user action");
+
     // Rapid tab churn: Usage must not leave another tab's DOM in place.
     for (const tab of ["git", "notes", "agents", "diagnostics", "usage", "overview", "usage"]) {
       await page.locator(`#main-tabs [data-tab="${tab}"]`).click();
@@ -442,6 +517,29 @@ async function main() {
     const archive = await api("GET", "/api/v1/ui/archive?repo=" + encodeURIComponent(repoA));
     check((archive.runs || []).some((entry) => entry.run?.goal === "REPO-A-ARCHIVED-ONLY-MARKER"),
       "archive API did not report the archived repo A run");
+
+    // A regular user must not see administrator tabs or repositories they
+    // were not granted, even though the admin account can see both.
+    const regularContext = await browser.newContext({
+      viewport: { width: 1440, height: 1000 },
+    });
+    const regularPage = await regularContext.newPage();
+    await regularPage.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+    await regularPage.locator("#auth-screen:not(.hidden)").waitFor({ timeout: 15000 });
+    await regularPage.locator("#auth-name").fill(regular.name);
+    await regularPage.locator("#auth-password").fill(regular.password);
+    await regularPage.locator("#auth-submit").click();
+    await regularPage.locator("#user-badge", { hasText: "Soak User" }).waitFor({ timeout: 15000 });
+    check(!(await regularPage.locator('#main-tabs [data-tab="settings"]').isVisible()),
+      "regular user can see the Settings tab");
+    check(!(await regularPage.locator('#main-tabs [data-tab="diagnostics"]').isVisible()),
+      "regular user can see the Diagnostics tab");
+    check(!(await regularPage.locator('#main-tabs [data-tab="usage"]').isVisible()),
+      "regular user can see the Usage tab");
+    await regularPage.locator(".repo-tab", { hasText: "repo-a" }).waitFor({ timeout: 15000 });
+    check((await regularPage.locator(".repo-tab", { hasText: "repo-b" }).count()) === 0,
+      "regular user can see an ungranted repository");
+    await regularContext.close();
 
     await page.screenshot({
       path: process.env.UI_SOAK_SCREENSHOT || "/tmp/opencode/kongchi-ui-soak.png",

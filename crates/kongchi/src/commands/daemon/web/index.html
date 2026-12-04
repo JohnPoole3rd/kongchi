@@ -38,6 +38,8 @@
         <span class="pill" id="host-status">OpenCode: —</span>
         <span class="pill" id="broker-status">Broker: —</span>
         <span class="pill" id="mcp-status">MCP: —</span>
+        <span class="user-pill hidden" id="user-badge"></span>
+        <button class="btn ghost hidden" id="sign-out" type="button">Sign out</button>
       </div>
     </header>
 
@@ -54,6 +56,38 @@
       <main class="layout">
         <section class="view" id="view"></section>
       </main>
+    </div>
+
+    <div class="auth-screen hidden" id="auth-screen">
+      <form class="auth-card" id="auth-form">
+        <div class="auth-brand">
+          <img class="logo" src="/assets/logo.svg" alt="" />
+          <div>
+            <strong>KONGCHI</strong>
+            <small>ORCHESTRATION CONSOLE</small>
+          </div>
+        </div>
+        <h1 id="auth-title">Sign in</h1>
+        <p class="hint" id="auth-hint"></p>
+        <label class="auth-field">
+          <span>Name</span>
+          <input id="auth-name" autocomplete="username" required />
+        </label>
+        <label class="auth-field">
+          <span>Password</span>
+          <input id="auth-password" type="password" autocomplete="current-password" required />
+        </label>
+        <label class="auth-field hidden" id="auth-color-row">
+          <span>Color</span>
+          <input id="auth-color" type="color" value="#e8792f" />
+        </label>
+        <label class="auth-field hidden" id="auth-code-row">
+          <span>Setup code (from the daemon runtime control.token)</span>
+          <input id="auth-setup-code" autocomplete="off" />
+        </label>
+        <button class="btn orange auth-submit" id="auth-submit" type="submit">Sign in</button>
+        <p class="auth-error hidden" id="auth-error" role="alert"></p>
+      </form>
     </div>
 
     <dialog class="modal" id="modal">

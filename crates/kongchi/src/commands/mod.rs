@@ -15,8 +15,19 @@ pub mod run;
 pub mod status;
 pub mod task;
 
-use kongchi_core::KongchiConfig;
+use kongchi_core::{KongchiConfig, Paths};
 use kongchi_sandbox::CgroupLimits;
+
+/// Local CLI clients authenticate with the daemon's 0600 control token. A
+/// remote deployment can provide the same value via KONGCHI_CONTROL_TOKEN.
+pub(crate) fn local_control_token() -> Option<String> {
+    let token = std::env::var("KONGCHI_CONTROL_TOKEN").ok().or_else(|| {
+        let paths = Paths::discover();
+        std::fs::read_to_string(paths.runtime_dir.join("control.token")).ok()
+    })?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
 
 /// Translate the sandbox configuration into launcher limits. Shared by the
 /// daemon, MCP shell tool, and doctor so they cannot drift.

@@ -94,5 +94,5 @@ curl -fsS "$base/health" >/dev/null
 
 echo "ui soak daemon: $base"
 echo "ui soak root: $root"
-UI_SOAK_SCREENSHOT="${UI_SOAK_SCREENSHOT:-$root/console.png}" \
+KONGCHI_RUNTIME_DIR="$root/run" UI_SOAK_SCREENSHOT="${UI_SOAK_SCREENSHOT:-$root/console.png}" \
     node scripts/ui-soak.mjs "$base" "$root/repo-a" "$root/repo-b"

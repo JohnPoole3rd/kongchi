@@ -6,10 +6,12 @@ pub mod store;
 
 pub use error::{Result, StoreError};
 pub use model::{
-    AgentMessage, AgentSession, AgentTranscript, BrokerLease, BrokerRequest, ChangeSet, Evidence,
-    FileHit, Finding, MergeConflict, NewAgentMessage, NewAgentTranscript, NewEvidence, NewNixEnv,
-    NewOperatorMessage, NewReview, NewRun, NewTask, NixEnv, OperatorMessage, RepoDevshell,
-    RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, Review, Run,
-    RunActivity, ScopeConflict, SearchResults, Task, TaskEdit, TaskEditOutcome, Worktree,
+    AgentMessage, AgentSession, AgentTranscript, BrokerLease, BrokerRequest, ChangeSet,
+    ConsoleAudit, ConsoleUser, ConsoleUserSecret, ConsoleUserUpdate, Evidence, FileHit, Finding,
+    MergeConflict, NewAgentMessage, NewAgentTranscript, NewConsoleAudit, NewConsoleUser,
+    NewEvidence, NewNixEnv, NewOperatorMessage, NewReview, NewRun, NewTask, NixEnv,
+    OperatorMessage, RepoDevshell, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
+    RepoPlaybookVersion, Review, Run, RunActivity, ScopeConflict, SearchResults, Task, TaskEdit,
+    TaskEditOutcome, Worktree,
 };
 pub use store::{RepoNoteMove, RepoNoteWrite, Store};

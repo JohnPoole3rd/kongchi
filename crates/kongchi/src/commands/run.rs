@@ -155,6 +155,9 @@ async fn request(
     body: Option<&Value>,
 ) -> anyhow::Result<Value> {
     let mut builder = reqwest::Client::new().request(method, url);
+    if let Some(token) = crate::commands::local_control_token() {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
     if let Some(body) = body {
         builder = builder.json(body);
     }
