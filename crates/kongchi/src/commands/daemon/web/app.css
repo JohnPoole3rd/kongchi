@@ -60,8 +60,21 @@ small { font-size: 11px; }
 .brand-text { display: flex; flex-direction: column; line-height: 1.05; }
 .brand-text strong { letter-spacing: 0.22em; color: var(--orange); font-size: 15px; }
 .brand-text small { color: var(--dim); letter-spacing: 0.12em; font-size: 9px; }
-.tabs { display: flex; align-items: stretch; gap: 0; flex: 1; }
+.tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
 .tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  white-space: nowrap;
   background: transparent;
   border: 0;
   border-left: 1px solid var(--line);
@@ -90,6 +103,7 @@ small { font-size: 11px; }
 .top-right {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 10px;
   margin-left: 18px;
   padding-left: 18px;
@@ -1610,6 +1624,8 @@ body.operator-mode .chat-log {
 .user-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .user-row-color { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 6px; }
 .user-admin-tag { color: var(--orange-soft); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; }
+.account-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.account-row .user-row-color { margin-right: 0; }
 .user-repo-list { display: flex; flex-wrap: wrap; gap: 4px; }
 .user-repo-chip { border: 1px solid var(--line); padding: 1px 5px; font-size: 10px; color: var(--muted); }
 .user-access-grid { display: grid; gap: 7px; max-height: 280px; overflow: auto; }

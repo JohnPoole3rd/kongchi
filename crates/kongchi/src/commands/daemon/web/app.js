@@ -247,7 +247,7 @@ document.querySelectorAll("#main-tabs .tab").forEach((tab) => {
 window.addEventListener("hashchange", () => {
   if (!state.user) return;
   const [next, sub] = location.hash.replace("#", "").split("/");
-  if (!isAdmin() && ["settings", "diagnostics", "usage"].includes(next)) {
+  if (!isAdmin() && ["diagnostics", "usage"].includes(next)) {
     location.hash = "overview";
     return;
   }
@@ -272,7 +272,11 @@ window.addEventListener("hashchange", () => {
     return;
   }
   const normalized = normalizeSettingsTab(sub);
-  if (normalized && SETTINGS_TABS.some(([id]) => id === normalized)) state.settingsTab = normalized;
+  if (next === "settings" && !isAdmin()) {
+    state.settingsTab = "users";
+  } else if (normalized && SETTINGS_TABS.some(([id]) => id === normalized)) {
+    state.settingsTab = normalized;
+  }
   document.querySelectorAll("#main-tabs .tab").forEach((item) => {
     const active = item.dataset.tab === state.tab;
     item.classList.toggle("active", active);
@@ -295,7 +299,7 @@ function unchanged(tab, data) {
 
 async function refresh({ silent = false } = {}) {
   if (!state.user) return;
-  if (!isAdmin() && ["settings", "diagnostics", "usage"].includes(state.tab)) {
+  if (!isAdmin() && ["diagnostics", "usage"].includes(state.tab)) {
     state.tab = "overview";
     if (location.hash !== "#overview") location.hash = "overview";
     return;
@@ -5334,6 +5338,20 @@ async function openTaskEditor(taskId) {
 /* --------------------------------------------------------------- settings */
 
 async function renderSettings(seq) {
+  if (!isAdmin()) {
+    if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "settings")) return;
+    const nav = h("div", { class: "settings-nav", role: "tablist" },
+      h("button", {
+        class: "settings-tab active",
+        type: "button",
+        role: "tab",
+        "aria-selected": "true",
+        text: "Users",
+      }),
+    );
+    view.replaceChildren(h("div", { class: "view" }, nav, usersPanel(null, null)));
+    return;
+  }
   const [settingsData, providerData, hostData] = await Promise.all([
     api("/api/v1/ui/settings"),
     api("/api/v1/ui/providers"),
@@ -5391,8 +5409,29 @@ async function renderSettings(seq) {
 }
 
 function usersPanel(data, audit) {
-  const users = data?.users || [];
-  const repos = data?.repos || [];
+  const account = state.user || {};
+  const accountSection = h("section", { class: "settings-group span-2" },
+    h("div", { class: "settings-group-head" },
+      h("h3", { text: "Your account" }),
+      button("Sign out", signOut, "btn small danger"),
+    ),
+    h("div", { class: "settings-group-body" },
+      h("div", { class: "account-row" },
+        h("span", { class: "user-row-color", style: `background:${account.color || "#e8792f"}` }),
+        h("span", { text: account.name || "Signed in" }),
+        account.is_admin
+          ? h("span", { class: "user-admin-tag", text: "admin" })
+          : h("span", { class: "dim", text: "user" }),
+      ),
+    ),
+  );
+  if (!data) {
+    return h("div", { class: "settings-panel" },
+      h("div", { class: "settings-groups" }, accountSection),
+    );
+  }
+  const users = data.users || [];
+  const repos = data.repos || [];
   const userRows = users.map((user) => [
     h("span", {},
       h("span", { class: "user-row-color", style: `background:${user.color}` }),
@@ -5431,6 +5470,7 @@ function usersPanel(data, audit) {
   ]);
   return h("div", { class: "settings-panel" },
     h("div", { class: "settings-groups" },
+      accountSection,
       h("section", { class: "settings-group span-2" },
         h("div", { class: "settings-group-head" },
           h("h3", { text: "Console users" }),
@@ -6627,7 +6667,6 @@ function showAuth(message = "", setup = false) {
   state.setupRequired = Boolean(setup);
   state.user = null;
   $("user-badge").classList.add("hidden");
-  $("sign-out").classList.add("hidden");
   if ($("modal").open) $("modal").close();
   $("auth-screen").classList.remove("hidden");
   $("auth-title").textContent = setup ? "Create administrator" : "Sign in";
@@ -6660,18 +6699,19 @@ function applyUserUi() {
     state.user.is_admin ? h("span", { class: "user-admin-tag", text: "admin" }) : null,
   );
   badge.classList.remove("hidden");
-  $("sign-out").classList.remove("hidden");
   document.querySelectorAll("#main-tabs .tab").forEach((tab) => {
-    if (["diagnostics", "usage", "settings"].includes(tab.dataset.tab)) {
+    if (["diagnostics", "usage"].includes(tab.dataset.tab)) {
       tab.classList.toggle("hidden", !isAdmin());
     }
   });
   $("add-repo").classList.toggle("hidden", !isAdmin());
-  if (!isAdmin() && ["diagnostics", "usage", "settings"].includes(state.tab)) {
-    state.tab = "overview";
-    if (location.hash !== "#overview") location.hash = "overview";
+  if (!isAdmin()) {
+    state.settingsTab = "users";
+    if (["diagnostics", "usage"].includes(state.tab)) {
+      state.tab = "overview";
+      if (location.hash !== "#overview") location.hash = "overview";
+    }
   }
-  if (!isAdmin() && state.settingsTab === "users") state.settingsTab = "general";
 }
 
 async function submitAuth(event) {
@@ -6781,5 +6821,4 @@ function startConsole() {
 }
 
 $("auth-form").addEventListener("submit", submitAuth);
-$("sign-out").addEventListener("click", signOut);
 bootAuth();

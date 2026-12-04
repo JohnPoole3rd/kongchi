@@ -239,6 +239,20 @@ async function main() {
   try {
     await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
     await page.waitForSelector("#main-tabs [data-tab=\"usage\"]", { timeout: 15000 });
+    check((await page.locator("header #sign-out").count()) === 0,
+      "Sign out is still in the header");
+    const inboxBadgeInline = await page.locator('#main-tabs [data-tab="inbox"]').evaluate((tab) => {
+      const badge = tab.querySelector(".badge");
+      const label = [...tab.childNodes].find((node) =>
+        node.nodeType === Node.TEXT_NODE && node.textContent.trim());
+      if (!badge || !label) return false;
+      const range = document.createRange();
+      range.selectNodeContents(label);
+      const text = range.getBoundingClientRect();
+      const box = badge.getBoundingClientRect();
+      return box.top < text.bottom && box.bottom > text.top && box.left >= text.right - 2;
+    });
+    check(inboxBadgeInline, "Inbox count is not inline with the Inbox label");
     check((await page.locator("#main-tabs .tab").last().getAttribute("data-tab")) === "search",
       "Search is not the last tab");
     check((await page.locator("#main-tabs .tab-icon[data-tab=\"search\"]").count()) === 1,
@@ -493,6 +507,8 @@ async function main() {
       "user management did not show the seeded administrator");
     check((await page.getByRole("button", { name: "Add user", exact: true }).count()) === 1,
       "user management did not render the add-user action");
+    check(await page.locator("#view").getByRole("button", { name: "Sign out", exact: true }).isVisible(),
+      "Sign out is not available in Settings > Users");
 
     // Rapid tab churn: Usage must not leave another tab's DOM in place.
     for (const tab of ["git", "notes", "agents", "diagnostics", "usage", "overview", "usage"]) {
@@ -530,8 +546,8 @@ async function main() {
     await regularPage.locator("#auth-password").fill(regular.password);
     await regularPage.locator("#auth-submit").click();
     await regularPage.locator("#user-badge", { hasText: "Soak User" }).waitFor({ timeout: 15000 });
-    check(!(await regularPage.locator('#main-tabs [data-tab="settings"]').isVisible()),
-      "regular user can see the Settings tab");
+    check(await regularPage.locator('#main-tabs [data-tab="settings"]').isVisible(),
+      "regular user cannot reach Settings to sign out");
     check(!(await regularPage.locator('#main-tabs [data-tab="diagnostics"]').isVisible()),
       "regular user can see the Diagnostics tab");
     check(!(await regularPage.locator('#main-tabs [data-tab="usage"]').isVisible()),
@@ -539,6 +555,14 @@ async function main() {
     await regularPage.locator(".repo-tab", { hasText: "repo-a" }).waitFor({ timeout: 15000 });
     check((await regularPage.locator(".repo-tab", { hasText: "repo-b" }).count()) === 0,
       "regular user can see an ungranted repository");
+    await regularPage.locator('#main-tabs [data-tab="settings"]').click();
+    await regularPage.locator(".settings-tab", { hasText: "Users" }).waitFor({ timeout: 15000 });
+    check((await regularPage.locator(".settings-tab").count()) === 1,
+      "regular user can see administrator settings tabs");
+    check(await regularPage.getByRole("button", { name: "Sign out", exact: true }).isVisible(),
+      "regular user cannot sign out from Settings > Users");
+    await regularPage.getByRole("button", { name: "Sign out", exact: true }).click();
+    await regularPage.locator("#auth-screen:not(.hidden)").waitFor({ timeout: 15000 });
     await regularContext.close();
 
     await page.screenshot({
