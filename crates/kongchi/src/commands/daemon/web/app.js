@@ -6626,6 +6626,9 @@ function isAdmin() {
 function showAuth(message = "", setup = false) {
   state.setupRequired = Boolean(setup);
   state.user = null;
+  $("user-badge").classList.add("hidden");
+  $("sign-out").classList.add("hidden");
+  if ($("modal").open) $("modal").close();
   $("auth-screen").classList.remove("hidden");
   $("auth-title").textContent = setup ? "Create administrator" : "Sign in";
   $("auth-hint").textContent = setup

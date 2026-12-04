@@ -44,6 +44,9 @@ status, and time for console mutations.
 
 ## Tabs
 
+Diagnostics, Usage, and Settings are administrator-only. Regular users see the
+other tabs, scoped to the repositories an administrator has granted.
+
 - **Overview** — counts for active agents, inbox, tasks, and spend; an active
   agent table; up to eight recent runs with status, spend, and land/plan
   actions; and up to twelve recent tasks. Plan approvals are available here.
@@ -146,8 +149,11 @@ status, and time for console mutations.
   is woken when an agent messages it or a task becomes `blocked`. Blocked-task
   notifications are sent once per block, so the operator can retry, cancel, or
   adjust the task without polling.
-- **Settings** — sub-tabs for **General**, **Models**, **Providers**,
-  **Broker clients**, **Repository**, and **Advanced**. General covers the
+- **Settings** — administrator only. Sub-tabs for **General**, **Models**,
+  **Providers**, **Broker clients**, **Repository**, **Users**, and
+  **Advanced**. Users creates accounts, sets names/colors/passwords and the
+  administrator tag, grants repository access, and shows recent attributed
+  actions. General covers the
   managed OpenCode restart, automation toggles, a live **Pause/Resume**
   dispatch gate, desktop-notification permission, parallel agent sessions, and
   a **Restart Kongchi** action. Restart is refused while agents or an operator

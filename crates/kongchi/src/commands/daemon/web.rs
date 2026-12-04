@@ -104,7 +104,14 @@ pub(super) async fn guard_console(request: Request, next: Next) -> Response {
         )
             .into_response();
     }
+    let api_request = request.uri().path().starts_with("/api/");
     let mut response = next.run(request).await;
+    if api_request {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
     response.headers_mut().insert(
         header::X_FRAME_OPTIONS,
         axum::http::HeaderValue::from_static("DENY"),
