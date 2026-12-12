@@ -765,6 +765,9 @@ function renderRunCard(item) {
     h("div", { class: "run-meta" },
       h("span", { class: `chip ${status.key}`, text: status.label }),
       showDeadline ? h("span", { class: "chip deadline", text: deadlineLabel }) : null,
+      item.pending_devshell
+        ? h("span", { class: "chip env", title: "This run's repository has a devshell revision awaiting approval — see the inbox.", text: "env approval" })
+        : null,
       h("span", { class: "mono dim", text: run.id }),
       button("Open run", () => openRunWorkspace(run.id), "btn small"),
       button("Health", () => openRunHealth(run), "btn small ghost"),
@@ -3474,15 +3477,17 @@ async function renderInbox(seq) {
   const items = data.tasks || [];
   const decisions = data.runs || [];
   const proposals = data.playbook_proposals || [];
+  const devshells = data.devshells || [];
   const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "approved", "awaiting_human_merge", "review_error"].includes(item.task.state));
   const groups = new Map();
   const groupFor = (repo) => {
     const key = repo || "unknown repo";
-    if (!groups.has(key)) groups.set(key, { tasks: [], proposals: [] });
+    if (!groups.has(key)) groups.set(key, { tasks: [], proposals: [], devshells: [] });
     return groups.get(key);
   };
   for (const item of items) groupFor(item.repo).tasks.push(item);
   for (const proposal of proposals) groupFor(proposal.repo).proposals.push(proposal);
+  for (const devshell of devshells) groupFor(devshell.repo).devshells.push(devshell);
   const priority = {
     draft: 0,
     changes_requested: 1,
@@ -3504,10 +3509,11 @@ async function renderInbox(seq) {
       group.proposals.sort((a, b) =>
         String(b.created_at || "").localeCompare(String(a.created_at || "")),
       ),
+      group.devshells,
     ]);
   const body = h("div", { class: "view" },
     h("div", { class: "grid cols-4" },
-      card("Needs action", waiting.length + decisions.length + proposals.length, "human decision required", waiting.length + decisions.length + proposals.length > 0),
+      card("Needs action", waiting.length + decisions.length + proposals.length + devshells.length, "human decision required", waiting.length + decisions.length + proposals.length + devshells.length > 0),
       card("Changes requested", items.filter((item) => item.task.state === "changes_requested").length, "retry to continue"),
       card("Blocked", items.filter((item) => item.task.state === "blocked").length, "fix, retry, or cancel"),
       card("In review pipeline", items.filter((item) => ["submitted", "reviewing"].includes(item.task.state)).length, "automatic"),
@@ -3527,9 +3533,12 @@ async function renderInbox(seq) {
         ]),
       ), null, "Plan-approval runs waiting to start")
       : null,
-    items.length || proposals.length
-      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, tasks, repoProposals]) => {
+    items.length || proposals.length || devshells.length
+      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, tasks, repoProposals, repoDevshells]) => {
         const parts = [];
+        if (repoDevshells.length) {
+          parts.push(`${repoDevshells.length} env approval${repoDevshells.length === 1 ? "" : "s"}`);
+        }
         if (repoProposals.length) {
           parts.push(`${repoProposals.length} playbook change${repoProposals.length === 1 ? "" : "s"}`);
         }
@@ -3542,6 +3551,7 @@ async function renderInbox(seq) {
             h("span", { class: "dim", text: parts.join(" · ") }),
           ),
           h("div", { class: "repo-group-body" },
+            ...repoDevshells.map(devshellApprovalCard),
             ...repoProposals.map(playbookProposalCard),
             ...tasks.map(taskCard),
           ),
@@ -3549,10 +3559,79 @@ async function renderInbox(seq) {
       }))
       : (decisions.length ? null : section("Needs human", h("div", { class: "empty" },
         h("p", { text: "Nothing needs a decision right now." }),
-        h("p", { class: "dim", text: "Plan approvals, playbook changes, blocked tasks, requested changes, and approved tasks waiting to merge will appear here." }),
+        h("p", { class: "dim", text: "Plan approvals, playbook changes, environment approvals, blocked tasks, requested changes, and approved tasks waiting to merge will appear here." }),
       ))),
   );
   view.replaceChildren(body);
+}
+
+function devshellApprovalCard(devshell) {
+  const failed = devshell.status === "failed";
+  return h("article", { class: "task-card" },
+    h("div", { class: "task-head" },
+      h("div", { class: "task-main" },
+        h("div", { class: "task-title", text: "Environment approval" }),
+        h("div", { class: "task-meta" },
+          h("span", { class: "chip env", text: failed ? "capture failed" : "pending approval" }),
+          h("span", { class: "mono dim", title: devshell.source_hash, text: short(devshell.source_hash, 18) }),
+          h("span", { class: "dim", text: `base ${short(devshell.source_sha, 12)}` }),
+        ),
+      ),
+      h("div", { class: "task-when dim", text: fmtTime(devshell.requested_at) }),
+    ),
+    h("div", { class: "task-body" },
+      h("div", { class: `task-status ${failed ? "bad" : "warn"}` },
+        h("strong", { text: failed ? "Devshell capture failed" : "Repository devshell awaiting approval" }),
+        h("span", {
+          text: failed
+            ? "The environment capture errored. Retry the approval to rebuild it, or reject to keep the fallback package environment."
+            : "New or changed Nix files were detected at the run's base commit. Approve to capture and use this environment, or reject to keep the fallback package environment.",
+        }),
+      ),
+      devshell.error
+        ? h("div", { class: "task-status bad", text: devshell.error })
+        : null,
+      h("div", { class: "actions" },
+        isAdmin()
+          ? button(failed ? "Retry approval" : "Approve revision", () => decideDevshellApproval(devshell, true), "btn small orange", state.actionBusy)
+          : null,
+        isAdmin()
+          ? button("Reject", () => decideDevshellApproval(devshell, false), "btn small danger", state.actionBusy)
+          : null,
+        isAdmin() ? null : h("span", { class: "dim", text: "Repository devshell approval requires an administrator." }),
+      ),
+    ),
+  );
+}
+
+async function decideDevshellApproval(devshell, approve) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  if (approve && !confirm(
+    `Approve repository devshell revision ${short(devshell.source_hash, 16)}?\n\n`
+    + `Kongchi will evaluate the repository flake from base commit ${short(devshell.source_sha, 16)} on the host and capture its environment. This can run repository-provided shell hooks.`,
+  )) return;
+  state.actionBusy = true;
+  let ok = false;
+  try {
+    await api("/api/v1/devshells", {
+      method: "POST",
+      body: JSON.stringify({
+        repo: devshell.repo,
+        source_hash: devshell.source_hash,
+        approve,
+      }),
+    });
+    toast(approve ? "Devshell approved and captured" : "Devshell revision rejected");
+    ok = true;
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  if (ok) await refresh({ silent: true });
 }
 
 function nextStep(stateName) {
@@ -3661,6 +3740,9 @@ function taskCard(item) {
         h("div", { class: "task-title", title: task.title }, task.title),
         h("div", { class: "task-meta" },
           chip(task.state),
+          item.pending_devshell
+            ? h("span", { class: "chip env", title: "This task's repository has a devshell revision awaiting approval — see the inbox.", text: "env approval" })
+            : null,
           h("span", { text: task.role }),
           h("span", { text: fmtUSD(task.spent_usd) }),
           changeset ? h("span", { class: "dim", text: `verify ${item.verification || "pending"}` }) : null,

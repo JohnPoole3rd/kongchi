@@ -448,6 +448,12 @@ async fn runs(
             repo_branches = json!({ "total": all.len(), "orphans": orphans });
         }
     }
+    let pending_devshell_repos: HashSet<String> = state
+        .store
+        .list_pending_devshells(None, 100)?
+        .into_iter()
+        .map(|devshell| devshell.repo)
+        .collect();
     let mut values = Vec::new();
     for run in runs {
         // Batched once outside the loop; see `tasks_by_run`.
@@ -491,6 +497,8 @@ async fn runs(
             || run.state == "deleting"
             || integrator.is_some_and(|task| task.state != "cancelled");
         let mut value = json!(run);
+        value["pending_devshell"] =
+            json!(pending_devshell_repos.contains(run.repo.as_str()));
         value["landing"] = json!({
             "target_branch": run.base_branch,
             "run_branch": format!("kongchi/run/{}", run.id),
@@ -771,9 +779,14 @@ async fn overview(
     if !user.is_admin {
         pending_proposals.retain(|proposal| user.can_access_repo(&proposal.repo));
     }
+    let mut pending_devshells = state.store.list_pending_devshells(query.repo.as_deref(), 20)?;
+    if !user.is_admin {
+        pending_devshells.retain(|devshell| user.can_access_repo(&devshell.repo));
+    }
     let inbox = tasks.iter().filter(|task| needs_human(&task.state)).count()
         + runs.iter().filter(|run| run.state == "plan_review").count()
-        + pending_proposals.len();
+        + pending_proposals.len()
+        + pending_devshells.len();
     let spend: f64 = tasks.iter().map(|task| task.spent_usd).sum();
     let broker: Vec<_> = if user.is_admin {
         state.store.list_broker_requests(200)?
@@ -1400,11 +1413,16 @@ async fn inbox(
         .into_iter()
         .map(|proposal| proposal_with_current(&state.store, proposal))
         .collect::<Vec<_>>();
+    let mut devshells = state.store.list_pending_devshells(query.repo.as_deref(), 20)?;
+    if !user.is_admin {
+        devshells.retain(|devshell| user.can_access_repo(&devshell.repo));
+    }
     Ok(Json(json!({
-        "count": items.len() + runs.len() + proposals.len(),
+        "count": items.len() + runs.len() + proposals.len() + devshells.len(),
         "tasks": items,
         "runs": runs,
         "playbook_proposals": proposals,
+        "devshells": devshells,
     })))
 }
 
@@ -1431,6 +1449,12 @@ fn task_items(
     let runs = state.store.list_runs()?;
     let run_by_id: HashMap<&str, &kongchi_store::Run> =
         runs.iter().map(|run| (run.id.as_str(), run)).collect();
+    let pending_devshell_repos: HashSet<String> = state
+        .store
+        .list_pending_devshells(None, 100)?
+        .into_iter()
+        .map(|devshell| devshell.repo)
+        .collect();
     let mut tasks: Vec<Task> = state
         .store
         .list_all_tasks(limit.saturating_mul(2).min(500))?;
@@ -1476,6 +1500,8 @@ fn task_items(
             "task": task,
             "files": state.store.task_files(&task.id)?,
             "repo": run.map(|run| run.repo.clone()),
+            "pending_devshell": run
+                .is_some_and(|run| pending_devshell_repos.contains(run.repo.as_str())),
             "run_goal": run.map(|run| run.goal.clone()),
             "changeset": changeset,
             "latest_review": latest_review,

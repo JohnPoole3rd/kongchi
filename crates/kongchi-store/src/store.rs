@@ -3175,6 +3175,42 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// List devshell revisions that still need a human decision: freshly
+    /// detected `pending` revisions and `failed` captures that may need a
+    /// retry. Optionally scoped to a single repository; the oldest waiting
+    /// revision comes first.
+    pub fn list_pending_devshells(
+        &self,
+        repo: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RepoDevshell>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let conn = self.lock()?;
+        let mut statement = if repo.is_some() {
+            conn.prepare(
+                "SELECT repo, source_hash, source_sha, status, env_hash, error,
+                        requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
+                 FROM repo_devshells
+                 WHERE status IN ('pending', 'failed') AND repo = ?1
+                 ORDER BY requested_at ASC LIMIT ?2",
+            )?
+        } else {
+            conn.prepare(
+                "SELECT repo, source_hash, source_sha, status, env_hash, error,
+                        requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
+                 FROM repo_devshells
+                 WHERE status IN ('pending', 'failed')
+                 ORDER BY requested_at ASC LIMIT ?1",
+            )?
+        };
+        let rows = match repo {
+            Some(repo) => statement.query_map(params![repo, limit], map_repo_devshell)?,
+            None => statement.query_map(params![limit], map_repo_devshell)?,
+        };
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Register a newly detected devshell revision as pending. An existing row
     /// is never downgraded or overwritten; approval is tied to the exact
     /// source hash.
