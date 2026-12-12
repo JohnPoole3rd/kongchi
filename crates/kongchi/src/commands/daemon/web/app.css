@@ -810,16 +810,7 @@ tr:hover td { background: #111315; }
   flex-direction: column;
   min-height: calc(100vh - 150px);
 }
-.operator-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--line);
-  background: var(--panel);
-}
-.operator-head .scope-line small { display: inline; color: var(--dim); }
+.operator-new-chat { font-size: 13px; line-height: 1; padding: 3px 9px; }
 .operator-status {
   display: flex;
   align-items: center;

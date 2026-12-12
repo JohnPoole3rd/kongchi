@@ -6253,23 +6253,11 @@ function openInfoModal(title, nodes) {
 async function renderOperator(seq) {
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "operator")) return;
   const page = h("div", { class: "operator-page" },
-    h("div", { class: "operator-head" },
-      h("div", {},
-        h("strong", { text: "OPERATOR" }),
-        h("div", { class: "scope-line" },
-          h("small", { id: "chat-scope", text: state.repo ? `Repository: ${repoName(state.repo)}` : "Select a repository" }),
-          state.user ? h("small", { class: "dim", text: ` · speaking as ${state.user.name}` }) : null,
-        ),
-      ),
-      h("div", { class: "actions" },
-        state.repo ? h("span", { class: "dim", text: "Scoped to this repository" }) : null,
-        button("New chat", resetOperatorChat, "btn small ghost", state.chatBusy || !state.repo),
-      ),
-    ),
     h("div", { class: "operator-status", id: "operator-status" },
       h("span", { class: "dot" }),
       h("span", { id: "operator-status-text", text: "Idle" }),
       h("div", { class: "operator-actions", id: "operator-actions" }),
+      button("+", resetOperatorChat, "btn small ghost operator-new-chat", state.chatBusy || !state.repo, "New chat"),
     ),
     h("div", { class: "chat-log", id: "chat-log" }),
     h("form", { class: "chat-form", id: "chat-form", onsubmit: sendChat },
@@ -6455,10 +6443,8 @@ async function refreshOperatorActivity() {
 }
 
 async function loadChat() {
-  const scope = $("chat-scope");
   const input = $("chat-input");
   const send = $("chat-send");
-  scope.textContent = state.repo ? `Repository: ${repoName(state.repo)}` : "Select a repository";
   if (!state.repo) {
     input.disabled = true;
     send.disabled = true;
