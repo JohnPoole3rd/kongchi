@@ -8513,6 +8513,7 @@ mod tests {
                 Request::builder()
                     .method(method)
                     .header("host", "127.0.0.1:8787")
+                    .header("origin", "http://127.0.0.1:8787")
                     .header("content-type", "application/json")
                     .uri(uri)
                     .body(payload)
@@ -12231,6 +12232,7 @@ mod tests {
                 Request::builder()
                     .method("DELETE")
                     .header("host", "127.0.0.1:8787")
+                    .header("origin", "http://127.0.0.1:8787")
                     .header("content-type", "application/json")
                     .uri("/api/v1/ui/repos?path=%2Frepo")
                     .body(Body::empty())
@@ -12575,7 +12577,8 @@ mod tests {
         let mut builder = Request::builder()
             .method(method)
             .uri(uri)
-            .header("host", "127.0.0.1:8787");
+            .header("host", "127.0.0.1:8787")
+            .header("origin", "http://127.0.0.1:8787");
         if body.is_some() {
             builder = builder.header("content-type", "application/json");
         }
@@ -12830,6 +12833,7 @@ mod tests {
         let state = test_state();
         let create = Request::builder()
             .header("host", "127.0.0.1:8787")
+            .header("origin", "http://127.0.0.1:8787")
             .method("POST")
             .uri("/api/v1/runs")
             .header("content-type", "application/json")
@@ -12885,6 +12889,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .header("host", "127.0.0.1:8787")
+                    .header("origin", "http://127.0.0.1:8787")
                     .method("POST")
                     .uri("/api/v1/runs")
                     .header("content-type", "application/json")
@@ -12906,6 +12911,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .header("host", "127.0.0.1:8787")
+                    .header("origin", "http://127.0.0.1:8787")
                     .method("POST")
                     .uri(format!("/api/v1/runs/{run_id}/tasks"))
                     .header("content-type", "application/json")
@@ -12938,6 +12944,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .header("host", "127.0.0.1:8787")
+                    .header("origin", "http://127.0.0.1:8787")
                     .method("PATCH")
                     .uri(format!("/api/v1/tasks/{task_id}"))
                     .header("content-type", "application/json")
@@ -12958,6 +12965,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .header("host", "127.0.0.1:8787")
+                    .header("origin", "http://127.0.0.1:8787")
                     .method("POST")
                     .uri("/api/v1/runs")
                     .header("content-type", "application/json")

@@ -140,11 +140,17 @@ fn check_console_request(request: &Request) -> Result<(), String> {
     let (host_name, host_port) = parse_loopback_authority(host)
         .ok_or_else(|| "console requests must target a loopback host".to_owned())?;
 
+    // Track whether a positive CSRF signal was present: browsers always send
+    // Origin (or Sec-Fetch-Site) on fetch/XHR mutations, so requiring one of
+    // them blocks request forgery from clients that send neither (red-team L2).
+    let mut saw_csrf_signal = false;
+
     if let Some(origin) = request
         .headers()
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
     {
+        saw_csrf_signal = true;
         let url = Url::parse(origin).map_err(|_| "invalid Origin header".to_owned())?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err("console Origin scheme must be http or https".into());
@@ -176,6 +182,7 @@ fn check_console_request(request: &Request) -> Result<(), String> {
         .get(SEC_FETCH_SITE)
         .and_then(|value| value.to_str().ok())
     {
+        saw_csrf_signal = true;
         if !matches!(site, "same-origin" | "none") {
             return Err("cross-site console requests are not allowed".into());
         }
@@ -185,6 +192,11 @@ fn check_console_request(request: &Request) -> Result<(), String> {
         *request.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     ) {
+        if !saw_csrf_signal {
+            return Err(
+                "console mutations require an Origin or Sec-Fetch-Site header".to_owned(),
+            );
+        }
         let content_type = request
             .headers()
             .get(header::CONTENT_TYPE)
@@ -3337,6 +3349,31 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         assert!(check_console_request(&request).is_err());
+    }
+
+    #[test]
+    fn console_mutations_require_a_positive_csrf_signal() {
+        // A mutation with no Origin and no Sec-Fetch-Site is rejected even
+        // though it sends JSON (red-team L2).
+        let request = build_request(Method::POST, "127.0.0.1:8787")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_err());
+
+        // Sec-Fetch-Site alone is a sufficient positive signal.
+        let request = build_request(Method::PATCH, "127.0.0.1:8787")
+            .header(SEC_FETCH_SITE, "same-origin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_ok());
+
+        // Safe methods stay lenient: no CSRF signal required for GET.
+        let request = build_request(Method::GET, "127.0.0.1:8787")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_ok());
     }
 
     #[test]

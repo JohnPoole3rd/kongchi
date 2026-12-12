@@ -33,6 +33,10 @@ const SESSION_TTL_SECONDS: i64 = 12 * 60 * 60;
 const LOGIN_WINDOW: StdDuration = StdDuration::from_secs(10 * 60);
 const LOGIN_LOCK: StdDuration = StdDuration::from_secs(5 * 60);
 const MAX_LOGIN_FAILURES: u32 = 5;
+/// Global failure budget across all usernames (red-team L1). The per-name
+/// counter resets when an attacker rotates usernames; this budget caps the
+/// aggregate so credential stuffing cannot run indefinitely.
+const MAX_GLOBAL_LOGIN_FAILURES: u32 = 25;
 /// A real Argon2 hash so a missing user takes the same verification path as a
 /// wrong password. This avoids a trivial user-enumeration timing signal.
 static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
@@ -48,6 +52,7 @@ pub(super) struct AuthState {
     pub required: bool,
     pub control_token: String,
     failures: Mutex<HashMap<String, LoginFailure>>,
+    global_failures: Mutex<LoginFailure>,
 }
 
 impl AuthState {
@@ -56,6 +61,7 @@ impl AuthState {
             required: true,
             control_token,
             failures: Mutex::new(HashMap::new()),
+            global_failures: Mutex::new(LoginFailure::default()),
         }
     }
 
@@ -65,11 +71,19 @@ impl AuthState {
             required: false,
             control_token: "test-control-token".into(),
             failures: Mutex::new(HashMap::new()),
+            global_failures: Mutex::new(LoginFailure::default()),
         }
     }
 
     fn login_allowed(&self, name: &str) -> bool {
         let now = Instant::now();
+        // Global budget (red-team L1): too many failures across any usernames
+        // locks out every name until the lock window passes.
+        if let Ok(global) = self.global_failures.lock() {
+            if global.locked_until.is_some_and(|until| until > now) {
+                return false;
+            }
+        }
         let Ok(mut failures) = self.failures.lock() else {
             return false;
         };
@@ -90,6 +104,21 @@ impl AuthState {
 
     fn record_login_failure(&self, name: &str) {
         let now = Instant::now();
+        // Global budget across all names (red-team L1).
+        if let Ok(mut global) = self.global_failures.lock() {
+            if global
+                .first
+                .is_none_or(|first| now.duration_since(first) > LOGIN_WINDOW)
+            {
+                global.failures = 0;
+                global.first = Some(now);
+                global.locked_until = None;
+            }
+            global.failures = global.failures.saturating_add(1);
+            if global.failures >= MAX_GLOBAL_LOGIN_FAILURES {
+                global.locked_until = Some(now + LOGIN_LOCK);
+            }
+        }
         let Ok(mut failures) = self.failures.lock() else {
             return;
         };
@@ -520,11 +549,11 @@ pub(super) fn write_control_token(paths: &Paths, token: &str) -> std::io::Result
 
 fn hash_password(password: &str) -> Result<String, ApiError> {
     let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
-        .map_err(|error| ApiError::internal(format!("password salt: {error}")))?;
+        .map_err(|error| internal_error("password_salt", error))?;
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
-        .map_err(|error| ApiError::internal(format!("password hash: {error}")))
+        .map_err(|error| internal_error("password_hash", error))
 }
 
 fn verify_password(hash: &str, password: &str) -> bool {
@@ -583,12 +612,20 @@ fn session_expiry() -> String {
 
 fn session_cookie_header(token: &str) -> String {
     format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age={SESSION_TTL_SECONDS}"
     )
 }
 
 fn clear_cookie_header() -> String {
-    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0")
+}
+
+/// Map an internal error to a generic client-facing message while recording the
+/// detail server-side (red-team L3: keep implementation/store details out of
+/// the HTTP response).
+fn internal_error(context: &str, error: impl std::fmt::Display) -> ApiError {
+    tracing::warn!(context, error = %error, "console request failed");
+    ApiError::internal("internal error; see the daemon log for details")
 }
 
 fn with_cookie<T: IntoResponse>(body: T, cookie: Option<String>) -> Response {
@@ -610,8 +647,8 @@ fn create_session(state: &AppState, user: &ConsoleUser) -> Result<(String, Strin
 }
 
 fn user_json(state: &AppState, user: &ConsoleUser) -> Result<Value, ApiError> {
-    let mut value = serde_json::to_value(user)
-        .map_err(|error| ApiError::internal(format!("serializing user: {error}")))?;
+    let mut value =
+        serde_json::to_value(user).map_err(|error| internal_error("serialize_user", error))?;
     if let Some(object) = value.as_object_mut() {
         object.insert(
             "repos".into(),
@@ -644,7 +681,7 @@ async fn me(State(state): State<AppState>, request: Request) -> Response {
     let count = match state.store.console_user_count() {
         Ok(count) => count,
         Err(error) => {
-            return ApiError::internal(error.to_string()).into_response();
+            return internal_error("console_user_count", error).into_response();
         }
     };
     let body = if let Some(user) = user {
@@ -666,9 +703,24 @@ async fn me(State(state): State<AppState>, request: Request) -> Response {
     Json(body).into_response()
 }
 
+/// Key for setup-attempt throttling that cannot collide with a validated
+/// console username (red-team L5).
+const SETUP_ATTEMPT_KEY: &str = "setup:first-admin";
+
 async fn setup(State(state): State<AppState>, Json(input): Json<Credentials>) -> Response {
+    // Throttle setup attempts so the control-token setup code cannot be
+    // brute-forced (red-team L5).
+    if !state.auth.login_allowed(SETUP_ATTEMPT_KEY) {
+        return ApiError::with_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            "setup_locked",
+            "too many failed setup attempts; try again later",
+        )
+        .into_response();
+    }
     let setup_code = input.setup_code.as_deref().unwrap_or_default();
     if !constant_time_eq(setup_code.as_bytes(), state.auth.control_token.as_bytes()) {
+        state.auth.record_login_failure(SETUP_ATTEMPT_KEY);
         return forbidden(
             "setup code is required; copy it from the daemon runtime control.token file",
         );
@@ -697,6 +749,7 @@ async fn setup(State(state): State<AppState>, Json(input): Json<Credentials>) ->
         Ok(user) => user,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    state.auth.clear_login_failures(SETUP_ATTEMPT_KEY);
     let (_, cookie) = match create_session(&state, &user) {
         Ok(session) => session,
         Err(error) => return error.into_response(),
@@ -707,7 +760,7 @@ async fn setup(State(state): State<AppState>, Json(input): Json<Credentials>) ->
 async fn login(State(state): State<AppState>, Json(input): Json<LoginInput>) -> Response {
     let count = match state.store.console_user_count() {
         Ok(count) => count,
-        Err(error) => return ApiError::internal(error.to_string()).into_response(),
+        Err(error) => return internal_error("console_user_count", error).into_response(),
     };
     if count == 0 {
         return ApiError::with_code(
@@ -731,7 +784,7 @@ async fn login(State(state): State<AppState>, Json(input): Json<LoginInput>) -> 
     }
     let Some(secret) = (match state.store.console_user_by_name(&name) {
         Ok(user) => user,
-        Err(error) => return ApiError::internal(error.to_string()).into_response(),
+        Err(error) => return internal_error("console_user_by_name", error).into_response(),
     }) else {
         let dummy = DUMMY_PASSWORD_HASH
             .get_or_init(|| hash_password("kongchi-dummy-password").unwrap_or_default());
