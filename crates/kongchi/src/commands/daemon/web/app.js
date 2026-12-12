@@ -6596,6 +6596,18 @@ function openLoadingModal(title) {
   return openInfoModal(title, [h("div", { class: "empty", text: "Loading…" })]);
 }
 
+/* Clicking the backdrop — the area outside the dialog box — closes the modal,
+   matching the Escape key and the Close button. The press must also start on
+   the backdrop so a text-selection drag that begins inside the content and
+   ends outside does not dismiss the window. */
+let modalBackdropPress = false;
+$("modal").addEventListener("mousedown", (event) => {
+  modalBackdropPress = event.target === $("modal");
+});
+$("modal").addEventListener("click", (event) => {
+  if (event.target === $("modal") && modalBackdropPress) $("modal").close();
+});
+
 function openInfoModal(title, nodes, actions = null) {
   const generation = ++modalGeneration;
   const form = $("modal-form");
