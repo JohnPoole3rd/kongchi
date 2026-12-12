@@ -2782,6 +2782,17 @@ function gitChangesView() {
   );
 }
 
+function diffRowNode(row) {
+  if (row.kind === "hunk") return h("div", { class: "diff-hunk", text: row.text });
+  const sign = row.kind === "add" ? "+" : row.kind === "del" ? "-" : " ";
+  return h("div", { class: `diff-row diff-${row.kind}` },
+    h("span", { class: "diff-no", text: row.oldNo ?? "" }),
+    h("span", { class: "diff-no", text: row.newNo ?? "" }),
+    h("span", { class: "diff-sign", text: sign }),
+    h("span", { class: "diff-text", text: row.text === "" ? " " : row.text }),
+  );
+}
+
 function gitUnifiedDiff(text) {
   const source = String(text || "").replace(/\r\n/g, "\n");
   if (!source.trim()) {
@@ -2817,16 +2828,7 @@ function gitUnifiedDiff(text) {
       rows.push({ kind: "hunk", text: line });
     }
   }
-  return h("div", { class: "playbook-diff" }, ...rows.map((row) => {
-    if (row.kind === "hunk") return h("div", { class: "diff-hunk", text: row.text });
-    const sign = row.kind === "add" ? "+" : row.kind === "del" ? "-" : " ";
-    return h("div", { class: `diff-row diff-${row.kind}` },
-      h("span", { class: "diff-no", text: row.oldNo ?? "" }),
-      h("span", { class: "diff-no", text: row.newNo ?? "" }),
-      h("span", { class: "diff-sign", text: sign }),
-      h("span", { class: "diff-text", text: row.text === "" ? " " : row.text }),
-    );
-  }));
+  return h("div", { class: "playbook-diff" }, ...rows.map(diffRowNode));
 }
 
 function gitDiffPanel() {
@@ -3478,18 +3480,7 @@ function playbookDiff(before, after) {
       h("div", { class: "diff-hunk", text: "No text changes" }),
     );
   }
-  return h("div", { class: "playbook-diff" }, ...rows.map((row) => {
-    if (row.kind === "hunk") {
-      return h("div", { class: "diff-hunk", text: row.text });
-    }
-    const sign = row.kind === "add" ? "+" : row.kind === "del" ? "-" : " ";
-    return h("div", { class: `diff-row diff-${row.kind}` },
-      h("span", { class: "diff-no", text: row.oldNo ?? "" }),
-      h("span", { class: "diff-no", text: row.newNo ?? "" }),
-      h("span", { class: "diff-sign", text: sign }),
-      h("span", { class: "diff-text", text: row.text === "" ? " " : row.text }),
-    );
-  }));
+  return h("div", { class: "playbook-diff" }, ...rows.map(diffRowNode));
 }
 
 function playbookProposalCard(proposal) {
@@ -3673,6 +3664,22 @@ async function markUserMessageRead(message) {
   if (ok) await refresh({ silent: true });
 }
 
+/* One diff block per changed Nix file, compared against the last approved
+   devshell revision — the same presentation the playbook proposals use. */
+function devshellDiff(diffFiles) {
+  const rows = [];
+  for (const file of diffFiles || []) {
+    rows.push(h("div", { class: "diff-hunk", text: file.path }));
+    for (const row of diffPlaybook(file.before ?? "", file.after ?? "")) {
+      rows.push(diffRowNode(row));
+    }
+  }
+  if (!rows.length) {
+    rows.push(h("div", { class: "diff-hunk", text: "No file changes since the approved revision" }));
+  }
+  return h("div", { class: "playbook-diff" }, ...rows);
+}
+
 function devshellApprovalCard(devshell) {
   const failed = devshell.status === "failed";
   return h("article", { class: "task-card" },
@@ -3699,6 +3706,7 @@ function devshellApprovalCard(devshell) {
       devshell.error
         ? h("div", { class: "task-status bad", text: devshell.error })
         : null,
+      devshellDiff(devshell.diff_files),
       h("div", { class: "actions" },
         isAdmin()
           ? button(failed ? "Retry approval" : "Approve revision", () => decideDevshellApproval(devshell, true), "btn small orange", state.actionBusy)

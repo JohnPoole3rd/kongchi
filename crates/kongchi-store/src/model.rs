@@ -384,6 +384,9 @@ pub struct RepoDevshell {
     pub repo: String,
     pub source_hash: String,
     pub source_sha: String,
+    /// JSON object mapping each devshell file path to its content at the
+    /// base commit, snapshotted when the revision was detected.
+    pub files: Option<String>,
     pub status: String,
     pub env_hash: Option<String>,
     pub error: Option<String>,

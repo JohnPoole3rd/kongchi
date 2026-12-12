@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -468,6 +468,7 @@ CREATE TABLE IF NOT EXISTS repo_devshells (
     repo TEXT NOT NULL,
     source_hash TEXT NOT NULL,
     source_sha TEXT NOT NULL,
+    files_json TEXT,
     status TEXT NOT NULL,
     env_hash TEXT,
     error TEXT,
@@ -800,6 +801,7 @@ impl Store {
         ensure_column(&conn, "runs", "ends_at", "TEXT")?;
         ensure_column(&conn, "repo_devshells", "rejected_by", "TEXT")?;
         ensure_column(&conn, "repo_devshells", "rejected_at", "TEXT")?;
+        ensure_column(&conn, "repo_devshells", "files_json", "TEXT")?;
         ensure_column(
             &conn,
             "runs",
@@ -3244,10 +3246,32 @@ impl Store {
     pub fn repo_devshell(&self, repo: &str, source_hash: &str) -> Result<Option<RepoDevshell>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT repo, source_hash, source_sha, status, env_hash, error,
+            "SELECT repo, source_hash, source_sha, files_json, status, env_hash, error,
                     requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
              FROM repo_devshells WHERE repo = ?1 AND source_hash = ?2",
             params![repo, source_hash],
+            map_repo_devshell,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// The most recent approved revision of a repository other than the one
+    /// named by `exclude_hash`. It is the baseline a pending change request is
+    /// diffed against.
+    pub fn last_approved_devshell(
+        &self,
+        repo: &str,
+        exclude_hash: &str,
+    ) -> Result<Option<RepoDevshell>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT repo, source_hash, source_sha, files_json, status, env_hash, error,
+                    requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
+             FROM repo_devshells
+             WHERE repo = ?1 AND status = 'approved' AND source_hash != ?2
+             ORDER BY requested_at DESC, source_hash ASC LIMIT 1",
+            params![repo, exclude_hash],
             map_repo_devshell,
         )
         .optional()
@@ -3258,7 +3282,7 @@ impl Store {
         let limit = limit.clamp(1, 100) as i64;
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT repo, source_hash, source_sha, status, env_hash, error,
+            "SELECT repo, source_hash, source_sha, files_json, status, env_hash, error,
                     requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
              FROM repo_devshells WHERE repo = ?1
              ORDER BY updated_at DESC, source_hash ASC LIMIT ?2",
@@ -3281,7 +3305,7 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = if repo.is_some() {
             conn.prepare(
-                "SELECT repo, source_hash, source_sha, status, env_hash, error,
+                "SELECT repo, source_hash, source_sha, files_json, status, env_hash, error,
                         requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
                  FROM repo_devshells
                  WHERE status IN ('pending', 'failed') AND repo = ?1
@@ -3289,7 +3313,7 @@ impl Store {
             )?
         } else {
             conn.prepare(
-                "SELECT repo, source_hash, source_sha, status, env_hash, error,
+                "SELECT repo, source_hash, source_sha, files_json, status, env_hash, error,
                         requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
                  FROM repo_devshells
                  WHERE status IN ('pending', 'failed')
@@ -3304,23 +3328,26 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    /// Register a newly detected devshell revision as pending. An existing row
-    /// is never downgraded or overwritten; approval is tied to the exact
-    /// source hash.
+    /// Register a newly detected devshell revision as pending, snapshotting
+    /// its Nix file contents so approval requests can show a diff against the
+    /// last approved revision. An existing row is never downgraded or
+    /// overwritten; approval is tied to the exact source hash.
     pub fn ensure_repo_devshell(
         &self,
         repo: &str,
         source_hash: &str,
         source_sha: &str,
+        files: &BTreeMap<String, String>,
     ) -> Result<RepoDevshell> {
         let now = now();
+        let files_json = serde_json::to_string(files)?;
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO repo_devshells
-             (repo, source_hash, source_sha, status, requested_at, updated_at)
-             VALUES (?1, ?2, ?3, 'pending', ?4, ?4)
+             (repo, source_hash, source_sha, files_json, status, requested_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?5)
              ON CONFLICT(repo, source_hash) DO NOTHING",
-            params![repo, source_hash, source_sha, now],
+            params![repo, source_hash, source_sha, files_json, now],
         )?;
         drop(conn);
         self.repo_devshell(repo, source_hash)?
@@ -6742,15 +6769,16 @@ fn map_repo_devshell(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoDevshell> 
         repo: row.get(0)?,
         source_hash: row.get(1)?,
         source_sha: row.get(2)?,
-        status: row.get(3)?,
-        env_hash: row.get(4)?,
-        error: row.get(5)?,
-        requested_at: row.get(6)?,
-        approved_by: row.get(7)?,
-        approved_at: row.get(8)?,
-        rejected_by: row.get(9)?,
-        rejected_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        files: row.get(3)?,
+        status: row.get(4)?,
+        env_hash: row.get(5)?,
+        error: row.get(6)?,
+        requested_at: row.get(7)?,
+        approved_by: row.get(8)?,
+        approved_at: row.get(9)?,
+        rejected_by: row.get(10)?,
+        rejected_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -9813,10 +9841,20 @@ mod tests {
         assert_eq!(task_env.hash, "pkg-test");
         assert_eq!(task_env.env, env);
 
+        let files: BTreeMap<String, String> = [
+            ("flake.nix".to_owned(), "{ devShell = ...; }\n".to_owned()),
+            ("flake.lock".to_owned(), "{}\n".to_owned()),
+        ]
+        .into_iter()
+        .collect();
         let revision = store
-            .ensure_repo_devshell("/repo", "source-hash", "base-sha")
+            .ensure_repo_devshell("/repo", "source-hash", "base-sha", &files)
             .unwrap();
         assert_eq!(revision.status, "pending");
+        assert_eq!(
+            revision.files.as_deref(),
+            Some(serde_json::to_string(&files).unwrap().as_str())
+        );
         let building = store
             .set_repo_devshell_building("/repo", "source-hash")
             .unwrap();
@@ -9828,6 +9866,28 @@ mod tests {
         assert_eq!(approved.approved_by.as_deref(), Some("human"));
         assert_eq!(approved.env_hash.as_deref(), Some("pkg-test"));
         assert_eq!(store.list_repo_devshells("/repo", 10).unwrap().len(), 1);
+
+        // A second revision diffs against the most recent approved one, never
+        // against another pending or rejected revision.
+        let next_files: BTreeMap<String, String> = [(
+            "flake.nix".to_owned(),
+            "{ devShell = [ pkgs.nodejs ]; }\n".to_owned(),
+        )]
+        .into_iter()
+        .collect();
+        let next = store
+            .ensure_repo_devshell("/repo", "source-hash-2", "later-sha", &next_files)
+            .unwrap();
+        assert_eq!(next.status, "pending");
+        let baseline = store
+            .last_approved_devshell("/repo", &next.source_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(baseline.source_hash, "source-hash");
+        assert!(store
+            .last_approved_devshell("/repo", "source-hash")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -9932,7 +9992,7 @@ mod tests {
     fn devshell_rejection_during_capture_is_authoritative() {
         let store = Store::open_in_memory().unwrap();
         store
-            .ensure_repo_devshell("/repo", "source-hash", "base-sha")
+            .ensure_repo_devshell("/repo", "source-hash", "base-sha", &BTreeMap::new())
             .unwrap();
         store
             .set_repo_devshell_building("/repo", "source-hash")

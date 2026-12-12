@@ -963,18 +963,18 @@ fn looks_like_secret(text: &str) -> bool {
     // Well-known token prefixes (red-team F4: widened beyond the original
     // OpenAI/GitHub/Slack/AWS/JWT set). Each entry is (prefix, min length).
     const PREFIXES: &[(&str, usize)] = &[
-        ("sk-", 10),    // OpenAI-style secret keys (sk-, sk-proj-, sk-ant-)
-        ("sk_", 12),    // Stripe secret keys (sk_live_, sk_test_)
-        ("ghp_", 12),   // GitHub classic PATs
-        ("gho_", 12),   // GitHub OAuth tokens
-        ("ghu_", 12),   // GitHub user-to-server tokens
-        ("ghs_", 12),   // GitHub server-to-server tokens
-        ("ghr_", 12),   // GitHub refresh tokens
+        ("sk-", 10),  // OpenAI-style secret keys (sk-, sk-proj-, sk-ant-)
+        ("sk_", 12),  // Stripe secret keys (sk_live_, sk_test_)
+        ("ghp_", 12), // GitHub classic PATs
+        ("gho_", 12), // GitHub OAuth tokens
+        ("ghu_", 12), // GitHub user-to-server tokens
+        ("ghs_", 12), // GitHub server-to-server tokens
+        ("ghr_", 12), // GitHub refresh tokens
         ("github_pat_", 12),
-        ("xoxb-", 12), // Slack bot tokens
-        ("xoxp-", 12), // Slack user tokens
-        ("xoxa-", 12), // Slack legacy tokens
-        ("xapp-", 12), // Slack app-level tokens
+        ("xoxb-", 12),  // Slack bot tokens
+        ("xoxp-", 12),  // Slack user tokens
+        ("xoxa-", 12),  // Slack legacy tokens
+        ("xapp-", 12),  // Slack app-level tokens
         ("AKIA", 20),   // AWS access key IDs
         ("AIza", 20),   // Google API keys
         ("ya29.", 20),  // Google OAuth access tokens
@@ -1348,10 +1348,7 @@ mod tests {
     fn redaction_hides_secret_under_generic_key() {
         let value = json!({ "data": { "value": "sk-live-1234567890" } });
         let redacted = redact_host_config(&value);
-        assert_eq!(
-            redacted["data"]["value"].as_str(),
-            Some("[redacted]")
-        );
+        assert_eq!(redacted["data"]["value"].as_str(), Some("[redacted]"));
     }
 
     #[test]

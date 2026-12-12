@@ -37,6 +37,9 @@ pub struct NixRuntime {
 pub struct DevshellSource {
     pub source_hash: String,
     pub source_sha: String,
+    /// Devshell file path to content at the base commit, snapshotted so the
+    /// console can diff a change request against the last approved revision.
+    pub files: BTreeMap<String, String>,
 }
 
 /// Validate the hard runtime dependency. `required = false` is only useful for
@@ -387,6 +390,7 @@ pub async fn ensure_devshell_revision(
         repo,
         &source.source_hash,
         &source.source_sha,
+        &source.files,
     )?))
 }
 
@@ -613,6 +617,7 @@ pub async fn detect_devshell(repo: &str, base_sha: &str) -> anyhow::Result<Optio
     hasher.update(base_sha.as_bytes());
     hasher.update(b"\0");
     let mut total = 0usize;
+    let mut files = BTreeMap::new();
     for path in &paths {
         let Some(bytes) = git_show(repo, base_sha, path)? else {
             bail!("repository devshell file {path} disappeared while hashing");
@@ -625,10 +630,12 @@ pub async fn detect_devshell(repo: &str, base_sha: &str) -> anyhow::Result<Optio
         hasher.update(path.as_bytes());
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
+        files.insert(path.clone(), String::from_utf8_lossy(&bytes).into_owned());
     }
     Ok(Some(DevshellSource {
         source_hash: hex(&hasher.finalize()),
         source_sha: base_sha.to_owned(),
+        files,
     }))
 }
 
@@ -1117,6 +1124,16 @@ mod tests {
             .unwrap();
         assert_ne!(first.source_hash, second.source_hash);
         assert_eq!(second.source_sha, sha);
+        // The revision snapshots its file contents so change requests can be
+        // diffed against the last approved revision.
+        assert_eq!(
+            second.files.get("flake.nix").map(String::as_str),
+            Some("{ outputs = { self }: { devShells.x86_64-linux.default = { }; }; }\n"),
+        );
+        assert_eq!(
+            second.files.get("flake.lock").map(String::as_str),
+            Some("{}\n")
+        );
 
         std::fs::write(dir.join("README.md"), "documentation only\n").unwrap();
         git(&["add", "README.md"]);

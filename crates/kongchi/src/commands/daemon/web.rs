@@ -16,7 +16,7 @@ use kongchi_core::{KongchiConfig, Paths, RepoConfig};
 use kongchi_git::Repo;
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::{
-    RepoNote, RepoNoteMove, RepoNoteWrite, RepoPlaybookProposal, Run, Store, Task,
+    RepoDevshell, RepoNote, RepoNoteMove, RepoNoteWrite, RepoPlaybookProposal, Run, Store, Task,
 };
 use kongchi_tools::Workspace;
 use serde::Deserialize;
@@ -1165,6 +1165,53 @@ fn proposal_with_current(store: &Store, proposal: RepoPlaybookProposal) -> Value
     })
 }
 
+fn devshell_files(devshell: &RepoDevshell) -> BTreeMap<String, String> {
+    devshell
+        .files
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default()
+}
+
+/// A pending devshell revision plus a per-file diff against the most recent
+/// approved revision of the same repository, so the console can show the
+/// change request the same way it shows playbook proposals.
+fn devshell_with_diff(store: &Store, devshell: RepoDevshell) -> Value {
+    let files = devshell_files(&devshell);
+    let previous = store
+        .last_approved_devshell(&devshell.repo, &devshell.source_hash)
+        .ok()
+        .flatten()
+        .map(|row| devshell_files(&row))
+        .unwrap_or_default();
+    let mut paths = files
+        .keys()
+        .chain(previous.keys())
+        .cloned()
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.dedup();
+    let diff_files = paths
+        .iter()
+        .filter_map(|path| {
+            let before = previous.get(path).cloned().unwrap_or_default();
+            let after = files.get(path).cloned().unwrap_or_default();
+            (before != after).then(|| {
+                json!({
+                    "path": path,
+                    "before": before,
+                    "after": after,
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut value = serde_json::to_value(&devshell).unwrap_or_else(|_| json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert("diff_files".to_owned(), Value::Array(diff_files));
+    }
+    value
+}
+
 async fn get_playbook(
     State(state): State<AppState>,
     Query(query): Query<NotesQuery>,
@@ -1440,6 +1487,10 @@ async fn inbox(
     if !user.is_admin {
         devshells.retain(|devshell| user.can_access_repo(&devshell.repo));
     }
+    let devshells = devshells
+        .into_iter()
+        .map(|devshell| devshell_with_diff(&state.store, devshell))
+        .collect::<Vec<_>>();
     let user_messages = state
         .store
         .list_user_messages(query.repo.as_deref(), false, 50)?
