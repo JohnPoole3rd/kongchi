@@ -629,10 +629,9 @@ function toggleStatusPopover() {
   );
   const popover = openRailPopover($("status-toggle"), "Service status");
   popover.replaceChildren(
-    railPopoverHead(
-      h("span", { class: `status-glow ${hostOk && brokerOk && mcpOk ? "ok" : "warn"}` }),
-      "Service status", "live health of the runtime",
-    ),
+    /* No glow in the header: the rail button right beside the card already
+       carries it, and two at once read as a duplicate. */
+    railPopoverHead(null, "Service status", "live health of the runtime"),
     ...(overview
       ? [
         row("OpenCode", hostState, hostOk, opencode.last_error || "Kongchi starts and supervises the OpenCode process"),
@@ -3296,9 +3295,12 @@ function renderNotesView() {
   );
 
   view.replaceChildren(playbookSection, notesSection);
+  /* Fit the tree before restoring its scroll: an uncapped tree sizes to its
+     content, so a scrollTop set before the cap would have no scroll range
+     and would stick at the top. */
+  fitNoteTree();
   const tree = view.querySelector(".note-tree");
   if (tree) tree.scrollTop = treeScroll;
-  fitNoteTree();
 }
 
 /* The note tree tracks the open note's height: a short note shrinks the box
