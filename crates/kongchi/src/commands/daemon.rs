@@ -5497,6 +5497,59 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
             }
         }
 
+        // A blocked task is a dead end unless something revisits it: an
+        // unattended run (a persistent run with ends_at, or a run whose
+        // operator is away) would otherwise stall forever on a no-change
+        // finish and never reach integration. Requeue retryable blocked
+        // tasks with a bounded number of automatic retries, then hand them
+        // to a human. This keeps the run moving toward its deadline instead
+        // of waiting on an operator.
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        for task in state.store.list_tasks_by_state(&run.id, "blocked")? {
+            if !state.store.dependencies_met(&task.id)? {
+                let dependencies = state.store.task_dependency_ids(&task.id)?;
+                let _ = state.store.set_task_dispatch_reason(
+                    &task.id,
+                    "blocked",
+                    &format!("dependency_unmet: waiting on {}", dependencies.join(", ")),
+                );
+                continue;
+            }
+            if !state.store.task_dispatch_due(&task.id, &now)? {
+                continue;
+            }
+            let attempts = state.store.count_implementer_attempts(&task.id)?;
+            if attempts >= 2 {
+                // Same ceiling as the review-retry path: the first attempt
+                // plus one automatic retry before a human takes over.
+                tracing::warn!(
+                    task = %task.id,
+                    attempts,
+                    "blocked task retries exhausted; handing task to a human"
+                );
+                let _ = state
+                    .store
+                    .update_task_state(&task.id, task_states::AWAITING_HUMAN_MERGE);
+                let _ = state.store.set_task_dispatch_reason(
+                    &task.id,
+                    task_states::AWAITING_HUMAN_MERGE,
+                    "blocked_retries_exhausted",
+                );
+                continue;
+            }
+            let _ = state.store.update_task_state(&task.id, "ready");
+            let _ = state.store.set_task_dispatch_reason(
+                &task.id,
+                "blocked_retry",
+                "automatic retry of a blocked task",
+            );
+            tracing::info!(
+                task = %task.id,
+                attempts,
+                "requeued blocked task for automatic retry"
+            );
+        }
+
         if let Some((server, password)) = &host {
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let tasks = state.store.ready_tasks(&run.id)?;
@@ -14906,6 +14959,75 @@ mod tests {
                 .reason
                 .as_deref(),
             Some("review_retries_exhausted")
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_requeues_blocked_tasks_for_an_automatic_retry() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 10);
+        let task = prepare_changes_requested(&state, "blocked retry me");
+        // Simulate an implementer that finished without a submittable change:
+        // one implementer session (finished, as the finish handler cleans up),
+        // a no_changes dispatch reason, and the task parked in `blocked`.
+        state
+            .store
+            .create_agent_session(
+                &task.id,
+                "kongchi-implementer",
+                "ses_blocked_1",
+                Some(&host),
+            )
+            .unwrap();
+        state
+            .store
+            .finish_agent_session("ses_blocked_1", "completed")
+            .unwrap();
+        state
+            .store
+            .set_task_dispatch_reason(
+                &task.id,
+                "no_changes",
+                "implementer finished without a submittable change",
+            )
+            .unwrap();
+        state.store.update_task_state(&task.id, "blocked").unwrap();
+
+        // The first tick requeues the blocked task and dispatches it again.
+        scheduler_tick(&state).await.expect("retry tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "running");
+        assert_eq!(*mock.sessions.lock().unwrap(), 1);
+
+        // A second no-change finish (same dispatched session) exhausts the
+        // automatic retries: the task goes to a human instead of cycling
+        // forever.
+        state
+            .store
+            .set_task_dispatch_reason(
+                &task.id,
+                "no_changes",
+                "implementer finished without a submittable change",
+            )
+            .unwrap();
+        state.store.update_task_state(&task.id, "blocked").unwrap();
+
+        scheduler_tick(&state).await.expect("exhaustion tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "awaiting_human_merge");
+        assert_eq!(*mock.sessions.lock().unwrap(), 1);
+        assert_eq!(
+            state
+                .store
+                .task_dispatch_state(&task.id)
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("blocked_retries_exhausted")
         );
     }
 
