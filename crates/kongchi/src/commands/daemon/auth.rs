@@ -1,7 +1,8 @@
 //! Password-protected console users, sessions, and repository authorization.
 //!
-//! The console remains loopback-only. Authentication is a session cookie; local
-//! CLI clients use the `0600` control token written at daemon startup.
+//! The console serves on any bind address and is guarded here. Authentication
+//! is a session cookie; local CLI clients use the `0600` control token written
+//! at daemon startup.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};

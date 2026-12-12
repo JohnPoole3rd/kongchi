@@ -412,23 +412,11 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         router = router.merge(mcp_router).merge(session_router);
     }
 
-    let web_allowed = state
-        .bind
-        .parse::<std::net::SocketAddr>()
-        .map(|address| address.ip().is_loopback())
-        .unwrap_or(false);
-    if web_allowed {
-        router = router.merge(web::routes());
-    } else {
-        tracing::warn!(
-            bind = %state.bind,
-            "operator console disabled: bind the daemon to loopback to enable the web UI"
-        );
-    }
-    // Auth is inside the loopback/request guard so unauthenticated probes do
-    // not get past the console boundary. The audit layer sits inside auth so
-    // it can attribute the request to the authenticated console user.
+    // The console serves on any bind address; the auth layer below protects
+    // it. The audit layer sits inside auth so it can attribute the request
+    // to the authenticated console user.
     router = router
+        .merge(web::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::audit_console_action,
@@ -437,31 +425,12 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             state.clone(),
             auth::require_console_auth,
         ));
-    if !web_allowed {
-        // The unauthenticated control API must not be reachable through a
-        // non-loopback listener. MCP keeps its bearer-authenticated routes.
-        router = router.layer(middleware::from_fn(restrict_non_loopback_control));
-    }
-    // The console guard is a loopback boundary for the whole control plane,
-    // not only the /ui routes. MCP also passes through it.
+    // The console guard is the request-level boundary for the whole control
+    // plane, not only the /ui routes. MCP also passes through it.
     router
         .layer(middleware::from_fn(web::guard_console))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
-}
-
-async fn restrict_non_loopback_control(request: Request, next: Next) -> Response {
-    let path = request.uri().path();
-    if path == "/health"
-        || path == "/mcp"
-        || path.starts_with("/mcp/")
-        || path == "/api/v1/mcp/sessions"
-        || path.starts_with("/api/v1/mcp/sessions/")
-    {
-        next.run(request).await
-    } else {
-        StatusCode::NOT_FOUND.into_response()
-    }
 }
 
 async fn require_bearer(State(token): State<String>, request: Request, next: Next) -> Response {
@@ -12963,45 +12932,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_console_is_disabled_on_a_non_loopback_bind() {
+    async fn web_console_serves_on_a_non_loopback_bind() {
         let mut state = test_state();
         state.bind = "0.0.0.0:8787".into();
         let response = app(state, None)
             .oneshot(
                 Request::builder()
                     .uri("/")
-                    .header("host", "127.0.0.1:8787")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn control_api_is_hidden_on_a_non_loopback_bind() {
-        let mut state = test_state();
-        state.bind = "0.0.0.0:8787".into();
-        let response = app(state, None)
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/runs")
-                    .header("host", "127.0.0.1:8787")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-        let mut state = test_state();
-        state.bind = "0.0.0.0:8787".into();
-        let response = app(state, None)
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .header("host", "127.0.0.1:8787")
+                    .header("host", "192.168.1.10:8787")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -13011,12 +12949,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_api_rejects_a_hostile_host() {
+    async fn control_api_serves_on_a_non_loopback_bind() {
+        let mut state = test_state();
+        state.bind = "0.0.0.0:8787".into();
+        let response = app(state, None)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs")
+                    .header("host", "192.168.1.10:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut state = test_state();
+        state.bind = "0.0.0.0:8787".into();
+        let response = app(state, None)
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("host", "192.168.1.10:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn control_api_rejects_an_invalid_host() {
         let response = app(test_state(), None)
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/runs")
-                    .header("host", "evil.example:8787")
+                    .header("host", "invalid host")
                     .body(Body::empty())
                     .unwrap(),
             )

@@ -1,7 +1,7 @@
-//! Loopback-only operator console: static assets and JSON endpoints.
+//! Operator console: static assets and JSON endpoints. The console serves on
+//! any bind address; console authentication guards it (see auth.rs).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -141,8 +141,8 @@ fn check_console_request(request: &Request) -> Result<(), String> {
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| "missing Host header".to_owned())?;
-    let (host_name, host_port) = parse_loopback_authority(host)
-        .ok_or_else(|| "console requests must target a loopback host".to_owned())?;
+    let (host_name, host_port) = parse_authority(host)
+        .ok_or_else(|| "console requests must carry a valid Host header".to_owned())?;
 
     // Track whether a positive CSRF signal was present: browsers always send
     // Origin (or Sec-Fetch-Site) on fetch/XHR mutations, so requiring one of
@@ -162,9 +162,6 @@ fn check_console_request(request: &Request) -> Result<(), String> {
         let origin_name = url
             .host_str()
             .ok_or_else(|| "Origin has no host".to_owned())?;
-        if !is_loopback_host_name(origin_name) {
-            return Err("console Origin must be loopback".into());
-        }
         let origin_port = url.port();
         let port_ok = match host_port {
             Some(port) => origin_port == Some(port),
@@ -215,20 +212,9 @@ fn check_console_request(request: &Request) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_loopback_authority(value: &str) -> Option<(String, Option<u16>)> {
+fn parse_authority(value: &str) -> Option<(String, Option<u16>)> {
     let authority: axum::http::uri::Authority = value.parse().ok()?;
-    let host = authority.host();
-    if !is_loopback_host_name(host) {
-        return None;
-    }
-    Some((normalize_host(host), authority.port_u16()))
-}
-
-fn is_loopback_host_name(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.parse::<IpAddr>()
-        .map(|address| address.is_loopback())
-        .unwrap_or_else(|_| host.eq_ignore_ascii_case("localhost"))
+    Some((normalize_host(authority.host()), authority.port_u16()))
 }
 
 fn normalize_host(host: &str) -> String {
@@ -3446,11 +3432,33 @@ mod tests {
     }
 
     #[test]
-    fn console_rejects_non_loopback_hosts() {
-        let request = build_request(Method::GET, "evil.example:8787")
+    fn console_accepts_non_loopback_hosts() {
+        // Any valid authority is acceptable; the Host/Origin match below is
+        // what blocks forged cross-origin requests.
+        let request = build_request(Method::GET, "192.168.1.10:8787")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_ok());
+
+        let request = build_request(Method::GET, "console.example.com")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_ok());
+
+        let request = build_request(Method::GET, "invalid host")
             .body(Body::empty())
             .expect("request");
         assert!(check_console_request(&request).is_err());
+    }
+
+    #[test]
+    fn console_allows_a_matching_non_loopback_origin() {
+        let request = build_request(Method::POST, "192.168.1.10:8787")
+            .header(header::ORIGIN, "http://192.168.1.10:8787")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_ok());
     }
 
     #[test]
