@@ -3298,7 +3298,24 @@ function renderNotesView() {
   view.replaceChildren(playbookSection, notesSection);
   const tree = view.querySelector(".note-tree");
   if (tree) tree.scrollTop = treeScroll;
+  fitNoteTree();
 }
+
+/* The note tree tracks the open note's height: a short note shrinks the box
+   (the list scrolls inside it) and a long note caps it at the natural height
+   of the full list, so the box never outgrows the list it holds. The tree
+   sizes to its content (align-self: start), so lifting the cap gives the
+   natural list height to measure against the note pane. */
+function fitNoteTree() {
+  const tree = view.querySelector(".note-tree");
+  const detail = view.querySelector(".note-detail");
+  if (!tree || !detail) return;
+  tree.style.maxHeight = "none";
+  const listHeight = tree.offsetHeight;
+  tree.style.maxHeight = `${Math.min(detail.offsetHeight, listHeight)}px`;
+}
+
+window.addEventListener("resize", fitNoteTree);
 
 async function renderNotes(seq) {
   if (!state.repo) {

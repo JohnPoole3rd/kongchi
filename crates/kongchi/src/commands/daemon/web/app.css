@@ -370,17 +370,19 @@ html.scroll-bottom-fade .layout { --fade-bottom: 24px; }
 .run-blocker-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* notes */
+/* Both boxes size to their content: the note pane takes the note's natural
+   height and the tree tracks it (capped by fitNoteTree), so a short note
+   shrinks the tree and a long one caps it at the full list height. */
 .notes-layout {
   display: grid;
   grid-template-columns: 300px minmax(0, 1fr);
   gap: 14px;
-  align-items: stretch;
+  align-items: start;
 }
 .note-tree {
   border: 1px solid var(--line);
   background: var(--panel-2);
   padding: 8px;
-  max-height: 60vh;
   overflow: auto;
   display: flex;
   flex-direction: column;
@@ -446,7 +448,6 @@ html.scroll-bottom-fade .layout { --fade-bottom: 24px; }
 .proposal-row .btn { margin-left: auto; }
 @media (max-width: 1000px) {
   .notes-layout { grid-template-columns: 1fr; }
-  .note-tree { max-height: 40vh; }
 }
 
 /* tables */
