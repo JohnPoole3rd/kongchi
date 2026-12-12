@@ -168,12 +168,14 @@ small { font-size: 11px; }
   line-height: 1.2;
 }
 
-/* About popover anchored beside the brand mark in the rail */
-.about-popover {
+/* Rail popover card: a compact card anchored beside the rail, next to the
+   button that opened it (brand, service status, account). JS positions the
+   top so the card centres against its trigger; the header carries an icon,
+   rows are label/value pairs, and an optional action footer closes the card. */
+.rail-popover {
   position: fixed;
   z-index: 70;
   left: 72px;
-  top: 8px;
   width: min(340px, calc(100vw - 80px));
   border: 1px solid var(--orange-dim);
   background: var(--panel);
@@ -183,16 +185,25 @@ small { font-size: 11px; }
   gap: 10px;
   line-height: 1.45;
 }
-.about-head { display: flex; align-items: center; gap: 10px; }
-.about-head .logo { width: 30px; height: 30px; flex: 0 0 auto; }
-.about-head strong { font-size: 14px; letter-spacing: 0.08em; }
-.about-row { display: flex; justify-content: space-between; gap: 12px; font-size: 11px; }
-.about-row > span:last-child {
+.rail-popover-head { display: flex; align-items: center; gap: 10px; }
+.rail-popover-head .logo { width: 30px; height: 30px; flex: 0 0 auto; }
+.rail-popover-head .status-glow { margin: 0 7px; flex: 0 0 auto; }
+.rail-popover-head .user-dot { width: 14px; height: 14px; margin: 0 8px; flex: 0 0 auto; }
+.rail-popover-head strong { font-size: 14px; letter-spacing: 0.08em; }
+.rail-popover-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+}
+.rail-popover-row > :last-child {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.rail-popover-actions { display: flex; gap: 8px; }
 .pill {
   border: 1px solid var(--line);
   color: var(--muted);
@@ -293,7 +304,7 @@ html.scroll-bottom-fade .layout { --fade-bottom: 24px; }
   .shell { grid-template-columns: 52px minmax(0, 1fr); }
   .rail-logo, .rail-repo, .rail-bottom > button, .tab { width: 40px; height: 40px; }
   .tab-icon-svg { width: 20px; height: 20px; }
-  .about-popover { left: 60px; }
+  .rail-popover { left: 60px; }
 }
 
 /* cards */

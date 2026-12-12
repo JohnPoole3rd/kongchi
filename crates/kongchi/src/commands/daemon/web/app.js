@@ -297,8 +297,8 @@ window.addEventListener("hashchange", () => {
 
 $("logo-about").addEventListener("click", toggleAboutPopover);
 $("repo-switch").addEventListener("click", openRepoSwitcher);
-$("status-toggle").addEventListener("click", openStatusModal);
-$("user-badge").addEventListener("click", openAccountModal);
+$("status-toggle").addEventListener("click", toggleStatusPopover);
+$("user-badge").addEventListener("click", toggleAccountPopover);
 
 /* Edge fades track scroll position so only the sides that actually have
    content scrolling out of view fade. Scroll events do not bubble, but the
@@ -323,65 +323,100 @@ document.addEventListener("scroll", (event) => {
 window.addEventListener("resize", updateScrollFades);
 new MutationObserver(updateScrollFades).observe($("view"), { childList: true, subtree: true });
 
-/* The brand mark answers "what is running?": a small popover with the build
-   identity, complementary to the status glow which shows live health. */
-let aboutPopover = null;
+/* Rail popover cards: compact cards anchored beside the rail, next to the
+   button that opened them. The brand, service status, and account triggers
+   share one card style: header (icon + title + subtitle), label/value rows,
+   and an optional action footer. Only one card is open at a time. */
+let railPopover = null;
+let railPopoverTrigger = null;
 
-function closeAboutPopover() {
-  if (!aboutPopover) return;
-  aboutPopover.remove();
-  aboutPopover = null;
-  document.removeEventListener("click", closeAboutOutside, true);
-  document.removeEventListener("keydown", closeAboutOnKey, true);
+function closeRailPopover() {
+  if (!railPopover) return;
+  railPopover.remove();
+  railPopover = null;
+  railPopoverTrigger = null;
+  document.removeEventListener("click", closeRailPopoverOutside, true);
+  document.removeEventListener("keydown", closeRailPopoverOnKey, true);
 }
 
-function closeAboutOutside(event) {
-  if (!aboutPopover) return;
-  if (!aboutPopover.contains(event.target) && !event.target.closest?.("#logo-about")) {
-    closeAboutPopover();
+function closeRailPopoverOutside(event) {
+  if (!railPopover) return;
+  if (!railPopover.contains(event.target) && !railPopoverTrigger?.contains?.(event.target)) {
+    closeRailPopover();
   }
 }
 
-function closeAboutOnKey(event) {
-  if (event.key === "Escape") closeAboutPopover();
+function closeRailPopoverOnKey(event) {
+  if (event.key === "Escape") closeRailPopover();
 }
 
-async function toggleAboutPopover() {
-  if (aboutPopover) {
-    closeAboutPopover();
-    return;
-  }
-  const head = h("div", { class: "about-head" },
-    h("img", { class: "logo", src: "/assets/logo.svg", alt: "" }),
+function openRailPopover(trigger, ariaLabel) {
+  closeRailPopover();
+  railPopover = h("div", { class: "rail-popover", role: "dialog", "aria-label": ariaLabel });
+  railPopoverTrigger = trigger;
+  document.body.append(railPopover);
+  document.addEventListener("click", closeRailPopoverOutside, true);
+  document.addEventListener("keydown", closeRailPopoverOnKey, true);
+  return railPopover;
+}
+
+/* Centre the card beside its trigger, clamped so it stays inside the viewport. */
+function placeRailPopover() {
+  if (!railPopover || !railPopoverTrigger) return;
+  const rect = railPopoverTrigger.getBoundingClientRect();
+  const { height } = railPopover.getBoundingClientRect();
+  const centred = rect.top + rect.height / 2 - height / 2;
+  railPopover.style.top = `${Math.max(8, Math.min(centred, window.innerHeight - height - 8))}px`;
+}
+
+window.addEventListener("resize", placeRailPopover);
+
+function railPopoverHead(icon, title, subtitle) {
+  return h("div", { class: "rail-popover-head" }, icon,
     h("div", {},
-      h("strong", { text: "KONGCHI" }),
-      h("div", { class: "dim", text: "orchestration console" }),
+      h("strong", { text: title }),
+      subtitle ? h("div", { class: "dim", text: subtitle }) : null,
     ),
   );
-  const row = (label, value) => h("div", { class: "about-row" },
+}
+
+function railPopoverRow(label, value) {
+  return h("div", { class: "rail-popover-row" },
     h("span", { class: "dim", text: label }),
-    h("span", { text: value }),
+    value,
   );
-  aboutPopover = h("div", { class: "about-popover", role: "dialog", "aria-label": "About this console" },
-    head,
-    row("Build", "loading…"),
+}
+
+/* The brand mark answers "what is running?": build identity, complementary to
+   the status glow which shows live health. */
+async function toggleAboutPopover() {
+  if (railPopoverTrigger?.id === "logo-about") {
+    closeRailPopover();
+    return;
+  }
+  const popover = openRailPopover($("logo-about"), "About this console");
+  const head = railPopoverHead(
+    h("img", { class: "logo", src: "/assets/logo.svg", alt: "" }),
+    "KONGCHI", "orchestration console",
   );
-  document.body.append(aboutPopover);
-  document.addEventListener("click", closeAboutOutside, true);
-  document.addEventListener("keydown", closeAboutOnKey, true);
+  const row = (label, value) => railPopoverRow(label, h("span", { text: value }));
+  popover.replaceChildren(head, row("Build", "loading…"));
+  placeRailPopover();
   try {
     const info = await api(`/api/v1/diagnostics/info${repoQuery()}`);
-    if (!aboutPopover) return;
-    aboutPopover.replaceChildren(
+    if (railPopoverTrigger?.id !== "logo-about") return;
+    popover.replaceChildren(
       head,
       row("Version", `v${info.version} · ${info.build?.profile || "?"}`),
       row("Uptime", fmtUptime(info.uptime_secs)),
       row("Daemon", `pid ${info.pid} · ${short(info.bind || "—", 40)}`),
       row("Repository", `${short(info.repo || "—", 30)}${info.base_branch ? ` · ${info.base_branch}` : ""}`),
     );
+    placeRailPopover();
   } catch (error) {
-    if (aboutPopover) {
-      aboutPopover.replaceChildren(head, row("Build", short(error.message, 60)));
+    if (railPopoverTrigger?.id === "logo-about") {
+      popover.replaceChildren(head, row("Build", short(error.message, 60)));
+      placeRailPopover();
     }
   }
 }
@@ -568,48 +603,67 @@ function openRepoSwitcher() {
     : null);
 }
 
-function openStatusModal() {
-  const overview = state.overview;
-  if (!overview) {
-    openInfoModal("Service status", [
-      h("div", { class: "empty", text: "Status unavailable — the console has not loaded overview data yet." }),
-    ]);
+/* The green glow answers "is everything healthy?": the same three services
+   as the rail glow, in the shared popover card, with detail on hover. */
+function toggleStatusPopover() {
+  if (railPopoverTrigger?.id === "status-toggle") {
+    closeRailPopover();
     return;
   }
-  const opencode = overview.opencode || {};
-  const broker = overview.broker || {};
-  const mcp = overview.mcp || {};
-  const hostOk = !opencode.stale && Boolean(overview.host);
-  const hostState = opencode.stale
-    ? "restart needed"
-    : hostOk
-      ? (opencode.managed ? "ready" : short(overview.host, 26))
-      : "not ready";
-  const rows = [
-    ["OpenCode", hostState, hostOk, opencode.last_error || "Kongchi starts and supervises the OpenCode process"],
-    ["Broker", broker.running ? "ready" : "off", broker.running, broker.running ? "The broker is accepting provider requests." : "The broker is not running."],
-    ["MCP", mcp.enabled ? "ready" : "off", mcp.enabled, mcp.enabled ? "The MCP tool server is enabled." : "The MCP tool server is disabled."],
-  ];
-  openInfoModal("Service status", rows.map(([name, value, ok, detail]) =>
-    h("div", { class: "status-row" },
-      h("span", { class: "settings-action-name", text: name }),
-      h("span", { class: `pill ${ok ? "ok" : "warn"}`, text: value }),
-      h("span", { class: "dim", text: detail }),
+  const overview = state.overview;
+  const opencode = overview?.opencode || {};
+  const broker = overview?.broker || {};
+  const mcp = overview?.mcp || {};
+  const hostOk = !opencode.stale && Boolean(overview?.host);
+  const brokerOk = Boolean(broker.running);
+  const mcpOk = Boolean(mcp.enabled);
+  const hostState = !overview
+    ? "unknown"
+    : opencode.stale
+      ? "restart needed"
+      : hostOk
+        ? (opencode.managed ? "ready" : short(overview.host, 26))
+        : "not ready";
+  const row = (name, value, ok, detail) => h("div", { class: "rail-popover-row", title: detail },
+    h("span", { class: "dim", text: name }),
+    h("span", { class: `pill ${ok ? "ok" : "warn"}`, text: value }),
+  );
+  const popover = openRailPopover($("status-toggle"), "Service status");
+  popover.replaceChildren(
+    railPopoverHead(
+      h("span", { class: `status-glow ${hostOk && brokerOk && mcpOk ? "ok" : "warn"}` }),
+      "Service status", "live health of the runtime",
     ),
-  ));
+    ...(overview
+      ? [
+        row("OpenCode", hostState, hostOk, opencode.last_error || "Kongchi starts and supervises the OpenCode process"),
+        row("Broker", brokerOk ? "ready" : "off", brokerOk, brokerOk ? "The broker is accepting provider requests." : "The broker is not running."),
+        row("MCP", mcpOk ? "ready" : "off", mcpOk, mcpOk ? "The MCP tool server is enabled." : "The MCP tool server is disabled."),
+      ]
+      : [railPopoverRow("Status", h("span", { class: "dim", text: "overview data has not loaded yet" }))]),
+  );
+  placeRailPopover();
 }
 
-function openAccountModal() {
+/* The account card carries the signed-in identity and the way out of it. */
+function toggleAccountPopover() {
+  if (railPopoverTrigger?.id === "user-badge") {
+    closeRailPopover();
+    return;
+  }
   const account = state.user || {};
-  openInfoModal("Account", [
-    h("div", { class: "account-row" },
-      h("span", { class: "user-row-color", style: `background:${account.color || "#e8792f"}` }),
-      h("span", { text: account.name || "Signed in" }),
-      account.is_admin
-        ? h("span", { class: "user-admin-tag", text: "admin" })
-        : h("span", { class: "dim", text: "user" }),
+  const popover = openRailPopover($("user-badge"), "Account");
+  popover.replaceChildren(
+    railPopoverHead(
+      h("span", { class: "user-dot", style: `background:${account.color || "#e8792f"}` }),
+      account.name || "Signed in", "console account",
     ),
-  ], [button("Sign out", signOut, "btn small danger")]);
+    railPopoverRow("Role", h("span", { text: account.is_admin ? "Administrator" : "User" })),
+    h("div", { class: "rail-popover-actions" },
+      button("Sign out", signOut, "btn small danger"),
+    ),
+  );
+  placeRailPopover();
 }
 
 async function removeRepoFromSidebar(repo) {
