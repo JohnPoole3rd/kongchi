@@ -486,17 +486,12 @@ function openRepoSwitcher() {
         : null,
     ));
   }
-  openInfoModal("Switch repository", [
-    list,
-    isAdmin()
-      ? h("div", { class: "form-actions" },
-        button("+ Add repository", () => {
-          $("modal").close();
-          openAddRepo();
-        }, "btn small ghost"),
-      )
-      : null,
-  ]);
+  openInfoModal("Switch repository", [list], isAdmin()
+    ? [button("+ Add repository", () => {
+      $("modal").close();
+      openAddRepo();
+    }, "btn small ghost")]
+    : null);
 }
 
 function openStatusModal() {
@@ -540,10 +535,7 @@ function openAccountModal() {
         ? h("span", { class: "user-admin-tag", text: "admin" })
         : h("span", { class: "dim", text: "user" }),
     ),
-    h("div", { class: "form-actions" },
-      button("Sign out", signOut, "btn small danger"),
-    ),
-  ]);
+  ], [button("Sign out", signOut, "btn small danger")]);
 }
 
 async function removeRepoFromSidebar(repo) {
@@ -892,33 +884,6 @@ function preflightView(data) {
   );
 }
 
-async function openPreflight(path = state.repo) {
-  if (!path) {
-    toast("Select a repository first", true);
-    return;
-  }
-  const generation = openLoadingModal("Repository preflight");
-  try {
-    const data = await api(`/api/v1/ui/repos/preflight?repo=${encodeURIComponent(path)}`);
-    if (generation !== modalGeneration || !$("modal").open) return;
-    $("modal").close();
-    openInfoModal("Repository preflight", [
-      diagRows([
-        ["Repository", path],
-        ["Config", data.config_path || "—"],
-        ["Base branch", data.config?.base_branch || "—"],
-        ["Checks", (data.config?.checks || []).length],
-      ]),
-      preflightView(data),
-    ]);
-  } catch (error) {
-    if (generation === modalGeneration) {
-      $("modal").close();
-      toast(error.message, true);
-    }
-  }
-}
-
 async function openNewRun() {
   if (!state.repo) {
     toast("Select a repository first", true);
@@ -1255,7 +1220,6 @@ async function renderRuns(seq) {
   }
   view.replaceChildren(
     h("div", { class: "view-toolbar" },
-      button("Preflight", () => openPreflight(), "btn small ghost", state.actionBusy || !state.repo),
       button("New run", openNewRun, "btn orange", state.actionBusy || !state.repo),
     ),
     ...children,
@@ -3131,6 +3095,9 @@ function renderNoteDetail(note) {
 }
 
 function renderNotesView() {
+  // The view is rebuilt on every note click; keep the note tree scrolled
+  // where the reader left it instead of snapping back to the top.
+  const treeScroll = view.querySelector(".note-tree")?.scrollTop ?? 0;
   const notesData = state.notesData || { notes: [] };
   const playbookData = state.playbookData || {};
   const notes = notesData.notes || [];
@@ -3212,6 +3179,8 @@ function renderNotesView() {
   );
 
   view.replaceChildren(playbookSection, notesSection);
+  const tree = view.querySelector(".note-tree");
+  if (tree) tree.scrollTop = treeScroll;
 }
 
 async function renderNotes(seq) {
@@ -6510,13 +6479,16 @@ function openLoadingModal(title) {
   return openInfoModal(title, [h("div", { class: "empty", text: "Loading…" })]);
 }
 
-function openInfoModal(title, nodes) {
+function openInfoModal(title, nodes, actions = null) {
   const generation = ++modalGeneration;
   const form = $("modal-form");
   form.replaceChildren(
     h("h2", { text: title }),
     h("div", { class: "form-grid one" }, ...nodes),
-    h("div", { class: "form-actions" },
+    /* Extra actions sit on the same footer line as Close: action left,
+       Close right, instead of stacking on separate lines. */
+    h("div", { class: `form-actions${actions?.length ? " split" : ""}` },
+      ...(actions || []),
       h("button", { class: "btn ghost", type: "button", text: "Close", onclick: () => $("modal").close() }),
     ),
   );

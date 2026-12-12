@@ -904,6 +904,8 @@ tr:hover td { background: #111315; }
 .modal form { padding: 16px; }
 .modal h2 { margin-bottom: 12px; }
 .modal .form-actions { justify-content: flex-end; }
+/* Footer with extra actions: action on the left, Close on the right. */
+.modal .form-actions.split { justify-content: space-between; }
 
 /* toast */
 .toast {
@@ -1164,28 +1166,41 @@ body.operator-mode .shell {
   flex: 1;
   min-height: 0;
   height: auto;
+  /* An explicit row keeps the height definite so the column below fills the
+     viewport without relying on percentage resolution against auto rows. */
+  grid-template-rows: minmax(0, 1fr);
 }
 body.operator-mode .rail {
   height: 100%;
   max-height: 100%;
 }
 body.operator-mode .layout {
-  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   padding-top: 18px;
   padding-bottom: 18px;
   overflow: hidden;
 }
 body.operator-mode .view {
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   gap: 0;
 }
 body.operator-mode .operator-page {
-  height: 100%;
+  flex: 1;
   min-height: 0;
 }
 body.operator-mode .chat-log {
   min-height: 0;
   overscroll-behavior: contain;
+}
+/* A tall composer (resized textarea, many attachments) must scroll inside its
+   own box instead of pushing the chat out of the viewport. */
+body.operator-mode .chat-form {
+  flex: 0 0 auto;
+  max-height: 55%;
+  overflow-y: auto;
 }
 
 @media (max-width: 1100px) {
