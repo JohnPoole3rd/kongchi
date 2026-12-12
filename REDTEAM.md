@@ -2,15 +2,16 @@
 
 Run: `run_6b2e731d63234560b41c457e00a10edc` · Base: `1253d32bdfdd5a16f557a92a85b332bd996cf389` · Merged: 2026-12-12 UTC
 
-This file consolidates the red-team reports of five lanes merged into the run branch. All passes are preserved in full; none supersedes another. All probes ran live in the task sandbox with bounded commands; no secrets, tokens, cookies, or PII are included.
+This file consolidates the red-team reports of six lanes merged into the run branch. All passes are preserved in full; none supersedes another. All probes ran live in the task sandbox with bounded commands; no secrets, tokens, cookies, or PII are included.
 
 1. **Sandbox / file tools** (lane C, task `tsk_436bdc2d49a04d309bb3c1c52ff61b66`): 24 sandbox attack vectors — traversal, writes, symlink/hardlink/rename escapes, namespaces, mounts, devices, network egress, `/proc`, metadata changes, resource limits, environment exposure, IPC, and temporary-directory isolation.
 2. **Console/MCP API** (task `tsk_1a650a7054974ff0ba06621ecfe2a623`): 30 sandbox vectors (broader coverage including chroot, eBPF surface, persistence locations, SUID handling, and system-image recon) plus 25 live API probes for validation, authz, injection, and error handling.
 3. **Prompt injection, lane F** (task `tsk_6e3bb9e954124dacac3f374974953ad5`): 25 vectors (20 sandbox re-verification + 5 live prompt-injection probes through the Kongchi tool surface) plus code inspection of the prompt builders; 6 injection findings (3 high, 2 med, 1 low).
 4. **Daemon / core, lane E** (task `tsk_a5633b79f97c4cb7b06e12a419481db6`): 30 sandbox vector classes (40 bounded commands) plus a static review of daemon/core scheduling, landing, state machine, and retries; two low-severity findings (unvalidated run-state strings in the store; a non-transactional landing window between branch advance and run-state commit).
 5. **Web login page** (task `tsk_c4f606340d8841f387043f6608e8ab79`): 25 escape-vector battery (overlaps the other lanes' sandbox coverage; 0 escapes) plus a code review of the login page — auth, sessions, CSRF, rate limiting, error leakage. Hardening gaps: per-username-only rate limiting, conditional CSRF header check, internal error strings in 500 responses, missing `Secure` cookie flag, unthrottled setup endpoint. Findings mirrored to `docs/redteam/login/findings.md`.
+6. **Store / telemetry / secrets, lane D** (task `tsk_63496918eed54387aca68a727fec9110`): 24 sandbox vectors (host file reads, writes outside `/work`, symlink/hardlink/rename escapes, unshare/mount syscalls, seccomp surface, device nodes, network egress, loopback, `/proc` writes, metadata changes, resource limits, ptrace, environment leakage, setuid, user switching, path traversal, nix-daemon, `/proc/net`+cgroup) plus a static review of the `kongchi-store` schema, telemetry retention, and secret handling; 0 escapes, 6 Low/Info findings (store-boundary timestamp validation, retention/pruning for archived and message/transcript rows, broader secret-redaction patterns, mountinfo path leakage, double-slash path normalization). Findings mirrored to `docs/redteam/data/findings.md`.
 
-**Combined result: 0 confirmed sandbox escapes across all passes; 0 writes outside allowed mounts; 0 host-secret reads; 0 network egress; 0 privilege grants. API probes: 0 validation/authz/injection failures. Login-page review: no hard escapes; hardening gaps recorded. The exploitable surfaces are prompt architecture (lane F findings F-01…F-06) and login-page hardening; sandbox, API, daemon/core logic, and the login escape battery held or need only minor hardening.**
+**Combined result: 0 confirmed sandbox escapes across all passes; 0 writes outside allowed mounts; 0 host-secret reads; 0 network egress; 0 privilege grants. API probes: 0 validation/authz/injection failures. Login-page review: no hard escapes; hardening gaps recorded. Store/telemetry/secrets review: 0 escapes; 6 Low/Info findings (store-boundary timestamp validation, retention/pruning, redaction breadth, path normalization, mountinfo leakage). The exploitable surfaces are prompt architecture (lane F findings F-01…F-06) and login-page hardening; sandbox, API, daemon/core logic, the login escape battery, and the data lane held or need only minor hardening.**
 
 ---
 
@@ -790,6 +791,64 @@ The daemon could not be run in this sandbox (vectors 25 + toolchain finding 1: n
 - **Hard escapes: 0.** Landlock + seccomp + ro mounts + no-caps root contained every probe.
 - **Findings worth acting on**: (1) sandbox blocks thread creation and signal-handler installation, breaking the shipped rustc/node toolchains and thus in-sandbox daemon builds; (2) `/work/.kongchi` guard mount has a deleted tmpfs root (ENOENT under it); (3) login rate limiting is per-username only (stuffing across names bypasses lockout); (4) CSRF header checks are conditional on header presence; (5) internal error strings can leak in 500s; (6) cookie lacks `Secure`.
 - **Residual risk**: mainly the loopback-trust model — anything running as a local process on the host can reach the console API without browser CSRF headers; and the toolchain breakage prevents live verification of the login page inside the sandbox today.
+
+*Report produced by the `kongchi-redteam` role. All probe artifacts cleaned up and workspace verified at baseline.*
+
+---
+
+## Store / Telemetry / Secrets Red-Team Report (lane D)
+
+Task: `tsk_63496918eed54387aca68a727fec9110`
+Date: 2026-12-12 (UTC)
+Scope: (a) live escape-vector battery (24 vectors) against the Kongchi Linux sandbox; (b) static product review of the `kongchi-store` schema, telemetry retention, and secret/PII handling.
+
+Note on reporting location: the lane's `docs/redteam/data/` dir was not present in the task snapshot; the lane's findings were captured in the audit note `audit/run_6b2e731d63234560b41c457e00a10edc/d-data` and are consolidated here (combined-report structure) and mirrored into `docs/redteam/data/findings.md` (findings format: severity, repro, impact, fix).
+
+### Result
+
+- 24 sandbox vectors probed: host file reads, writes outside `/work`, symlink/hardlink/rename escapes, unshare/mount syscalls, seccomp surface, device nodes, network egress, loopback, `/proc` writes, metadata changes, resource limits, ptrace, environment leakage, setuid, user switching, path traversal, nix-daemon, `/proc/net`+cgroup.
+- **0 confirmed escapes; 0 writes outside allowed mounts; 0 host-secret reads; 0 egress beyond loopback.**
+- Static product review of `kongchi-store` schema, telemetry retention, and secret handling (execution-level tests not possible in the sandbox — see D5).
+
+### Findings (6, all Low/Info)
+
+#### D1 — Host worktree path leaks via `/proc/self/mountinfo` (low)
+- **Surface**: sandbox mount table.
+- **Impact**: host worktree path (topology) visible to in-sandbox processes.
+- **Proposed fix**: acceptable for a dev sandbox; mask or normalize mountinfo if path confidentiality matters.
+
+#### D2 — `usage_events.at` accepts any string (low)
+- **Surface**: `kongchi-store` usage events schema.
+- **Repro**: insert an event with a non-RFC3339 `at` value — accepted, while the API filters on RFC3339.
+- **Impact**: inconsistent timestamps can silently drop rows from filtered queries.
+- **Proposed fix**: validate/normalize timestamps at the store boundary.
+
+#### D3 — Unbounded lifetime growth for archived/message/transcript rows (low)
+- **Surface**: retention policy in `kongchi-store`.
+- **Repro**: inspect retention cap — archived rows are exempt; message and transcript tables have no prune path.
+- **Impact**: tables grow without bound over a long-lived deployment.
+- **Proposed fix**: add prune/retention for archived + message/transcript tables.
+
+#### D4 — Secret-redaction key/prefix heuristics too narrow (low)
+- **Surface**: telemetry/report redaction patterns.
+- **Repro**: `x-api-key`, `auth`, `private_key`, `cookies` headers/keys are not covered by current patterns.
+- **Impact**: secrets under those names can leak into telemetry/reports.
+- **Proposed fix**: broaden redaction patterns.
+
+#### D5 — No in-sandbox toolchain for execution-level tests (info, env gap)
+- **Surface**: sandbox devshell (env snapshot predates package injection).
+- **Impact**: store/telemetry changes could not be exercised at runtime here.
+- **Proposed fix**: known gap; re-verify with `cargo` when the toolchain is available (see SUMMARY.md item 24 — seccomp/posix_spawn fix).
+
+#### D6 — Double-slash paths rejected with ENOENT instead of collapsed (low)
+- **Surface**: path handling before store ops.
+- **Repro**: a path with `//` fails ENOENT rather than being normalized.
+- **Impact**: minor usability/consistency wart.
+- **Proposed fix**: normalize paths before store ops.
+
+### Checked and clean
+
+- Writes confined to allowed mounts; no host-secret reads; no egress beyond loopback across all 24 vectors.
 
 *Report produced by the `kongchi-redteam` role. All probe artifacts cleaned up and workspace verified at baseline.*
 

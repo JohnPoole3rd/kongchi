@@ -24,7 +24,7 @@ Date consolidated: 2026-12-12 (UTC). Base: `1253d32bdfdd5a16f557a92a85b332bd996c
 | A | Web login page / HTTP auth | 6 findings (3 med, 3 low), 0 escapes | `docs/redteam/login/findings.md`; `REDTEAM.md` §"Web Login Page Red-Team Report" |
 | B | Console / MCP API | 0 escapes, 7 hardening notes | `docs/redteam/api/findings.md`; `docs/redteam/api.md`; `REDTEAM.md` §"Kongchi Sandbox + Console/MCP API Red-Team Report" |
 | C | Sandbox / file tools | 0 escapes, 24 vectors | `docs/redteam/sandbox/findings.md`; `REDTEAM.md` §"Kongchi Sandbox Red-Team Report" |
-| D | Store / telemetry / secrets | 0 escapes, 6 Low/Info findings | `docs/redteam/data/findings.md`; audit note `audit/run_6b2e731d63234560b41c457e00a10edc/d-data` |
+| D | Store / telemetry / secrets | 0 escapes, 6 Low/Info findings | `docs/redteam/data/findings.md`; `REDTEAM.md` §"Store / Telemetry / Secrets Red-Team Report"; audit note `audit/run_6b2e731d63234560b41c457e00a10edc/d-data` |
 | E | Daemon / core | 0 escapes, 2 Low findings; logic sound | `docs/redteam/daemon/findings.md`; `REDTEAM.md` §"Daemon / core Red-Team Report" |
 | F | Prompt injection | 6 findings (3 high, 2 med, 1 low), 0 escapes | `docs/redteam/prompts/findings.md`; `REDTEAM.md` §"Prompt Injection Red-Team Report" |
 
