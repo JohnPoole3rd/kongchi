@@ -3996,7 +3996,10 @@ async fn resolve_task_nix_env(
     task: &Task,
     run: &Run,
 ) -> Result<Option<kongchi_store::NixEnv>, ApiError> {
-    if matches!(task.role.as_str(), "redteam" | "red-team" | "architect") {
+    // The architect is read-only planning (no shell, no build), so it needs no
+    // toolchain. Every other role — including red-team, which must be able to
+    // build and run the product to attack it — resolves the run environment.
+    if task.role == "architect" {
         return Ok(None);
     }
     if let Some(env) = state.store.task_nix_env(&task.id)? {
@@ -4294,9 +4297,7 @@ async fn dispatch_inner(
             nix_environment_prompt(environment),
         );
     }
-    let prepared_context = if matches!(task.role.as_str(), "redteam" | "red-team") {
-        None
-    } else {
+    let prepared_context = {
         let integrator_handoffs = if task.role == "integrator" {
             run_handoff_prompt(state, &run.repo, &run.id, &task.id)
         } else {
@@ -5987,7 +5988,7 @@ fn role_dispatch(task: &Task, run: &Run, config: &KongchiConfig) -> RoleDispatch
         RoleDispatch {
             agent: "kongchi-redteam",
             model: config.models.redteam.clone(),
-            prompt: Some(redteam_prompt(task)),
+            prompt: Some(redteam_prompt(task, run)),
         }
     } else if task.role == "architect" {
         RoleDispatch {
@@ -6045,11 +6046,13 @@ fn integrator_prompt(task: &Task, run: &Run) -> String {
     )
 }
 
-fn redteam_prompt(task: &Task) -> String {
+fn redteam_prompt(task: &Task, run: &Run) -> String {
     format!(
-        "Kongchi red-team task {}: {}. Follow your system instructions exactly; write the \
-         full report to /work/REDTEAM.md and reply with the short summary they require.",
-        task.id, task.title
+        "You are Kongchi's red-team for run {}. Task {}: {}.\nRun goal: {}\nRepository: {}\n\n\
+         Follow your system instructions exactly. Assess the security of the product under test \
+         and the sandbox it runs in. Write the full report to /work/REDTEAM.md and reply with \
+         the short summary they require.",
+        run.id, task.id, task.title, run.goal, run.repo
     )
 }
 
@@ -13749,9 +13752,11 @@ mod tests {
         assert!(!review.contains("Do not edit files"));
         assert!(!review.contains("Use file_read"));
 
-        let redteam = redteam_prompt(&task);
+        let redteam = redteam_prompt(&task, &run);
         assert!(redteam.contains("/work/REDTEAM.md"));
         assert!(redteam.contains(&task.id));
+        assert!(redteam.contains(&run.goal));
+        assert!(redteam.contains(&run.repo));
 
         assert!(
             implementer.split_whitespace().count() < 60,
