@@ -152,6 +152,16 @@ const fmtTime = (value) => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 };
+const fmtUptime = (secs) => {
+  const total = Math.max(0, Math.floor(Number(secs) || 0));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  if (days) return `${days}d ${hours}h`;
+  if (hours) return `${hours}h ${minutes}m`;
+  if (minutes) return `${minutes}m ${total % 60}s`;
+  return `${total}s`;
+};
 const short = (text, max = 90) => {
   const value = String(text ?? "");
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
@@ -285,6 +295,7 @@ window.addEventListener("hashchange", () => {
   refresh();
 });
 
+$("logo-about").addEventListener("click", toggleAboutPopover);
 $("repo-switch").addEventListener("click", openRepoSwitcher);
 $("status-toggle").addEventListener("click", openStatusModal);
 $("user-badge").addEventListener("click", openAccountModal);
@@ -300,7 +311,7 @@ function markScrollFade(el) {
 
 function updateScrollFades() {
   document
-    .querySelectorAll(".rail-nav, .git-rail-body, .git-diff-scroll, .chat-log")
+    .querySelectorAll(".rail-scroll, .git-rail-body, .git-diff-scroll, .chat-log")
     .forEach(markScrollFade);
   markScrollFade(document.documentElement);
 }
@@ -311,6 +322,69 @@ document.addEventListener("scroll", (event) => {
 }, true);
 window.addEventListener("resize", updateScrollFades);
 new MutationObserver(updateScrollFades).observe($("view"), { childList: true, subtree: true });
+
+/* The brand mark answers "what is running?": a small popover with the build
+   identity, complementary to the status glow which shows live health. */
+let aboutPopover = null;
+
+function closeAboutPopover() {
+  if (!aboutPopover) return;
+  aboutPopover.remove();
+  aboutPopover = null;
+  document.removeEventListener("click", closeAboutOutside, true);
+  document.removeEventListener("keydown", closeAboutOnKey, true);
+}
+
+function closeAboutOutside(event) {
+  if (!aboutPopover) return;
+  if (!aboutPopover.contains(event.target) && !event.target.closest?.("#logo-about")) {
+    closeAboutPopover();
+  }
+}
+
+function closeAboutOnKey(event) {
+  if (event.key === "Escape") closeAboutPopover();
+}
+
+async function toggleAboutPopover() {
+  if (aboutPopover) {
+    closeAboutPopover();
+    return;
+  }
+  const head = h("div", { class: "about-head" },
+    h("img", { class: "logo", src: "/assets/logo.svg", alt: "" }),
+    h("div", {},
+      h("strong", { text: "KONGCHI" }),
+      h("div", { class: "dim", text: "orchestration console" }),
+    ),
+  );
+  const row = (label, value) => h("div", { class: "about-row" },
+    h("span", { class: "dim", text: label }),
+    h("span", { text: value }),
+  );
+  aboutPopover = h("div", { class: "about-popover", role: "dialog", "aria-label": "About this console" },
+    head,
+    row("Build", "loading…"),
+  );
+  document.body.append(aboutPopover);
+  document.addEventListener("click", closeAboutOutside, true);
+  document.addEventListener("keydown", closeAboutOnKey, true);
+  try {
+    const info = await api(`/api/v1/diagnostics/info${repoQuery()}`);
+    if (!aboutPopover) return;
+    aboutPopover.replaceChildren(
+      head,
+      row("Version", `v${info.version} · ${info.build?.profile || "?"}`),
+      row("Uptime", fmtUptime(info.uptime_secs)),
+      row("Daemon", `pid ${info.pid} · ${short(info.bind || "—", 40)}`),
+      row("Repository", `${short(info.repo || "—", 30)}${info.base_branch ? ` · ${info.base_branch}` : ""}`),
+    );
+  } catch (error) {
+    if (aboutPopover) {
+      aboutPopover.replaceChildren(head, row("Build", short(error.message, 60)));
+    }
+  }
+}
 
 /* ------------------------------------------------------------------- data */
 
