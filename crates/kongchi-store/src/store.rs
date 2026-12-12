@@ -152,6 +152,43 @@ fn default_note_title(path: &str) -> String {
         .replace(['-', '_'], " ")
 }
 
+/// Extract the note links from a note body.
+///
+/// Links use the wiki form `[[note/path]]` or `[[note/path|label]]`, closed
+/// on the same line. Targets are normalized with the same rules as note
+/// paths, so `[[My Note]]` links to `my-note`. Targets that do not normalize
+/// are skipped: links are advisory, and a malformed link must not fail the
+/// note write. Results are deduplicated with order preserved.
+pub fn extract_note_links(body: &str) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        let line = after.split('\n').next().unwrap_or("");
+        match line.find("]]") {
+            Some(end) => {
+                let token = &line[..end];
+                let target = token.split('|').next().unwrap_or("").trim();
+                if !target.is_empty() {
+                    if let Ok(normalized) = normalize_note_path(target) {
+                        if !links.contains(&normalized) {
+                            links.push(normalized);
+                        }
+                    }
+                }
+                // Continue scanning after the closing "]]" on this line.
+                rest = &after[end + 2..];
+            }
+            None => {
+                // A stray "[[" without a closing "]]" on its line is plain
+                // text; keep scanning from after it.
+                rest = after;
+            }
+        }
+    }
+    links
+}
+
 /// True when `value` contains a control character other than the common
 /// whitespace (space, tab, carriage return, newline) that user-supplied titles
 /// and goals allow. Used to keep instruction-shaped control noise out of the
@@ -8185,6 +8222,24 @@ mod tests {
         assert!(normalize_note_path("build/../test").is_err());
         assert!(normalize_note_path("_playbook").is_err());
         assert!(normalize_note_path("a/b/c/d/e").is_err());
+    }
+
+    #[test]
+    fn note_links_are_extracted_and_normalized() {
+        let body = "See [[build/test-commands]] and [[My Other Note|the other note]].\n\
+                    Duplicates are kept once: [[build/test-commands]] again, plus [[ops/night]].\n\
+                    A bad [[/abs/path/]] target is skipped, and plain [[ single brackets are not links.\n\
+                    Inline [[build/commands]] inside a sentence works too.";
+        assert_eq!(
+            extract_note_links(body),
+            vec![
+                "build/test-commands",
+                "my-other-note",
+                "ops/night",
+                "build/commands",
+            ]
+        );
+        assert!(extract_note_links("no links here").is_empty());
     }
 
     #[test]

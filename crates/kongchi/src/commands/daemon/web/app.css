@@ -366,6 +366,18 @@ small { font-size: 11px; }
 .note-detail-head h3 { color: var(--orange-soft); font-size: 14px; }
 .note-meta { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin: 10px 0 12px; color: var(--muted); font-size: 11px; }
 .note-body { margin-top: 0; }
+.note-link {
+  display: inline;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--orange-soft);
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--orange-dim);
+  text-underline-offset: 2px;
+}
+.note-link:hover { color: var(--orange); text-decoration-color: var(--orange); }
 .note-detail .actions { margin-top: 12px; }
 .note-divider { border-top: 1px solid var(--line); margin: 10px 0 8px; }
 .proposal { border: 1px solid var(--line); background: var(--panel); padding: 8px; margin-top: 6px; }

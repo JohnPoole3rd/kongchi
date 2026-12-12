@@ -6596,17 +6596,82 @@ async function loadChat() {
 }
 
 function renderInline(parent, text) {
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[\[[^\]]+\]\])/g;
   let last = 0;
   let match;
   while ((match = pattern.exec(text)) !== null) {
     if (match.index > last) parent.append(text.slice(last, match.index));
     const token = match[0];
     if (token.startsWith("**")) parent.append(h("strong", { text: token.slice(2, -2) }));
+    else if (token.startsWith("[[")) parent.append(noteLinkNode(token.slice(2, -2)));
     else parent.append(h("code", { text: token.slice(1, -1) }));
     last = match.index + token.length;
   }
   if (last < text.length) parent.append(text.slice(last));
+}
+
+// Wiki-style note links: [[note/path]] or [[note/path|label]]. The target is
+// normalized the same way note paths are (lowercase, whitespace and invalid
+// characters become dashes) so "My Note" links to my-note.
+function normalizeNoteLinkPath(raw) {
+  const segments = String(raw ?? "")
+    .trim()
+    .split("/")
+    .map((part) =>
+      part
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, "-")
+        .replace(/-+/g, "-")
+        .replace(/^-|-$/g, ""));
+  if (!segments.length || segments.some((segment) => !segment || segment === "." || segment === "..")) {
+    return null;
+  }
+  return segments.join("/");
+}
+
+function noteLinkNode(token) {
+  const bar = token.indexOf("|");
+  const target = bar === -1 ? token : token.slice(0, bar);
+  const label = bar === -1 ? "" : token.slice(bar + 1);
+  const path = normalizeNoteLinkPath(target);
+  return h("button", {
+    class: "note-link",
+    type: "button",
+    title: path ? `Open note ${path}` : "Note link",
+    onclick: () => openNoteAtPath(path),
+    text: label.trim() || target.trim(),
+  });
+}
+
+// Open a note by path from anywhere in the console. If the note is not in
+// the loaded set, fetch by prefix and select the closest match.
+async function openNoteAtPath(path) {
+  if (!path) {
+    toast("Note link has no usable path", true);
+    return;
+  }
+  const select = (note) => {
+    state.pendingNotePath = note.path;
+    state.noteSelection = note.path;
+    if (state.tab !== "notes") location.hash = "notes";
+    else renderNotesView();
+  };
+  const loaded = (state.notesData?.notes || []).find((note) => note.path === path);
+  if (loaded) {
+    select(loaded);
+    return;
+  }
+  try {
+    const data = await api(`/api/v1/ui/repos/notes${repoQuery()}${repoQuery() ? "&" : "?"}prefix=${encodeURIComponent(path)}`);
+    const match = (data.notes || []).find((note) => note.path === path) || (data.notes || [])[0];
+    if (!match) {
+      toast(`Note ${path} not found`, true);
+      return;
+    }
+    select(match);
+  } catch (error) {
+    toast(`Could not open note ${path}: ${error.message}`, true);
+  }
 }
 
 function tableCells(line) {

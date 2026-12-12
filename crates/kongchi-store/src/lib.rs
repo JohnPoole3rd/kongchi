@@ -14,4 +14,4 @@ pub use model::{
     RepoPlaybookVersion, Review, Run, RunActivity, ScopeConflict, SearchResults, Task, TaskEdit,
     TaskEditOutcome, Worktree,
 };
-pub use store::{RepoNoteMove, RepoNoteWrite, Store};
+pub use store::{extract_note_links, normalize_note_path, RepoNoteMove, RepoNoteWrite, Store};
