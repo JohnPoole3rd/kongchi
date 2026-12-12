@@ -134,6 +134,16 @@ fn default_note_title(path: &str) -> String {
         .replace(['-', '_'], " ")
 }
 
+/// True when `value` contains a control character other than the common
+/// whitespace (space, tab, carriage return, newline) that user-supplied titles
+/// and goals allow. Used to keep instruction-shaped control noise out of the
+/// strings that get interpolated into agent prompts.
+fn has_unwanted_control_chars(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t' | '\r' | ' '))
+}
+
 fn normalize_tags(tags: &[String]) -> Result<Vec<String>> {
     let mut values = Vec::new();
     for tag in tags {
@@ -768,6 +778,11 @@ impl Store {
                     .into(),
             ));
         }
+        if has_unwanted_control_chars(&input.goal) {
+            return Err(StoreError::Conflict(
+                "run goal must not contain control characters".into(),
+            ));
+        }
         let id = format!("run_{}", Uuid::new_v4().simple());
         let now = now();
         let state = if matches!(input.mode.as_str(), "auto" | "persistent") {
@@ -1355,6 +1370,11 @@ impl Store {
             return Err(StoreError::Conflict(format!(
                 "task title must be {MAX_TASK_TITLE_CHARS} characters or fewer; put the spec in a task note"
             )));
+        }
+        if has_unwanted_control_chars(&input.title) {
+            return Err(StoreError::Conflict(
+                "task title must not contain control characters".into(),
+            ));
         }
         let Some(run) = self.get_run(&input.run_id)? else {
             return Err(StoreError::NotFound(format!("run {}", input.run_id)));

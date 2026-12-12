@@ -1430,7 +1430,19 @@ impl KongchiMcp {
                 pinned: args.pinned,
             })
             .map_err(store_failure)?;
-        ok_json(&json!({ "note": note, "reference_only": true }))
+        // Advisory (red-team F-01): note bodies are stored verbatim but rendered
+        // as escaped reference data, so platform-style tags or directive-shaped
+        // openings cannot hijack a prompt. Surface that when a body looks like it
+        // is trying to speak as platform structure.
+        let hint = ["</run_plan>", "<run_plan", "<task_spec", "</task_spec", "<task_handoff", "SYSTEM:"]
+            .iter()
+            .any(|marker| args.body.contains(marker))
+            .then(|| {
+                "note body contains platform-style tags or directive openings; it is stored as-is \
+                 and injected into agent prompts as escaped reference data, not as instructions"
+                    .to_string()
+            });
+        ok_json_with_hint(&json!({ "note": note, "reference_only": true }), hint)
     }
 
     #[tool(
