@@ -68,6 +68,10 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/api/v1/ui/tasks", get(list_tasks))
         .route("/api/v1/ui/inbox", get(inbox))
+        .route(
+            "/api/v1/ui/user-messages/{id}/read",
+            post(read_user_message),
+        )
         .route("/api/v1/ui/agents", get(agents))
         .route("/api/v1/ui/usage", get(usage))
         .route("/api/v1/ui/archive", get(archive).post(restore_archive))
@@ -193,9 +197,7 @@ fn check_console_request(request: &Request) -> Result<(), String> {
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     ) {
         if !saw_csrf_signal {
-            return Err(
-                "console mutations require an Origin or Sec-Fetch-Site header".to_owned(),
-            );
+            return Err("console mutations require an Origin or Sec-Fetch-Site header".to_owned());
         }
         let content_type = request
             .headers()
@@ -509,8 +511,7 @@ async fn runs(
             || run.state == "deleting"
             || integrator.is_some_and(|task| task.state != "cancelled");
         let mut value = json!(run);
-        value["pending_devshell"] =
-            json!(pending_devshell_repos.contains(run.repo.as_str()));
+        value["pending_devshell"] = json!(pending_devshell_repos.contains(run.repo.as_str()));
         value["landing"] = json!({
             "target_branch": run.base_branch,
             "run_branch": format!("kongchi/run/{}", run.id),
@@ -684,10 +685,9 @@ async fn repo_preflight(
         );
     }
 
-    let probe =
-        kongchi_sandbox::probe_with_cgroup_limits(&crate::commands::sandbox_limits(
-            &state.config.load(),
-        ));
+    let probe = kongchi_sandbox::probe_with_cgroup_limits(&crate::commands::sandbox_limits(
+        &state.config.load(),
+    ));
     push(
         "sandbox",
         if probe.required_ok { "ok" } else { "failed" },
@@ -791,14 +791,23 @@ async fn overview(
     if !user.is_admin {
         pending_proposals.retain(|proposal| user.can_access_repo(&proposal.repo));
     }
-    let mut pending_devshells = state.store.list_pending_devshells(query.repo.as_deref(), 20)?;
+    let mut pending_devshells = state
+        .store
+        .list_pending_devshells(query.repo.as_deref(), 20)?;
     if !user.is_admin {
         pending_devshells.retain(|devshell| user.can_access_repo(&devshell.repo));
     }
+    let unread_user_messages = state
+        .store
+        .list_user_messages(None, true, 200)?
+        .into_iter()
+        .filter(|message| user.is_admin || user.can_access_repo(&message.repo))
+        .count();
     let inbox = tasks.iter().filter(|task| needs_human(&task.state)).count()
         + runs.iter().filter(|run| run.state == "plan_review").count()
         + pending_proposals.len()
-        + pending_devshells.len();
+        + pending_devshells.len()
+        + unread_user_messages;
     let spend: f64 = tasks.iter().map(|task| task.spent_usd).sum();
     let broker: Vec<_> = if user.is_admin {
         state.store.list_broker_requests(200)?
@@ -1425,17 +1434,50 @@ async fn inbox(
         .into_iter()
         .map(|proposal| proposal_with_current(&state.store, proposal))
         .collect::<Vec<_>>();
-    let mut devshells = state.store.list_pending_devshells(query.repo.as_deref(), 20)?;
+    let mut devshells = state
+        .store
+        .list_pending_devshells(query.repo.as_deref(), 20)?;
     if !user.is_admin {
         devshells.retain(|devshell| user.can_access_repo(&devshell.repo));
     }
+    let user_messages = state
+        .store
+        .list_user_messages(query.repo.as_deref(), false, 50)?
+        .into_iter()
+        .filter(|message| user.is_admin || user.can_access_repo(&message.repo))
+        .collect::<Vec<_>>();
+    let unread_user_messages = user_messages
+        .iter()
+        .filter(|message| message.read_at.is_none())
+        .count();
     Ok(Json(json!({
-        "count": items.len() + runs.len() + proposals.len() + devshells.len(),
+        "count": items.len() + runs.len() + proposals.len() + devshells.len()
+            + unread_user_messages,
         "tasks": items,
         "runs": runs,
         "playbook_proposals": proposals,
         "devshells": devshells,
+        "user_messages": user_messages,
     })))
+}
+
+async fn read_user_message(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(message) = state.store.get_user_message(&id)? else {
+        return Err(ApiError::not_found("user message not found"));
+    };
+    if !user.is_admin && !user.can_access_repo(&message.repo) {
+        return Err(ApiError::not_found("user message not found"));
+    }
+    if !state.store.mark_user_message_read(&id)? {
+        return Err(ApiError::not_found(
+            "user message not found or already read",
+        ));
+    }
+    Ok(Json(json!({ "read": id })))
 }
 
 fn needs_human(state: &str) -> bool {
@@ -2240,6 +2282,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "models": config.models,
             "sandbox": sandbox,
             "nix": config.nix,
+            "notify": config.notify,
             "broker": {
                 "always_on": true,
                 "bind": config.broker.bind,
@@ -2270,6 +2313,17 @@ struct SettingsUpdate {
     broker: Option<BrokerSettings>,
     #[serde(default)]
     opencode: Option<OpenCodeSettings>,
+    #[serde(default)]
+    notify: Option<NotifySettings>,
+}
+
+#[derive(Deserialize, Default)]
+struct NotifySettings {
+    /// An empty value clears the field; clearing the topic disables pushes.
+    ntfy_topic: Option<String>,
+    ntfy_server: Option<String>,
+    ntfy_token: Option<String>,
+    ntfy_reminder_secs: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2436,6 +2490,35 @@ async fn put_settings(
         }
         if let Some(value) = broker.provider_rate_limits {
             config.broker.provider_rate_limits = value;
+        }
+    }
+    if let Some(notify) = update.notify {
+        if let Some(topic) = notify.ntfy_topic {
+            let topic = topic.trim();
+            config.notify.ntfy_topic = if topic.is_empty() {
+                None
+            } else {
+                Some(topic.to_owned())
+            };
+        }
+        if let Some(server) = notify.ntfy_server {
+            let server = server.trim();
+            config.notify.ntfy_server = if server.is_empty() {
+                None
+            } else {
+                Some(server.to_owned())
+            };
+        }
+        if let Some(token) = notify.ntfy_token {
+            let token = token.trim();
+            config.notify.ntfy_token = if token.is_empty() {
+                None
+            } else {
+                Some(token.to_owned())
+            };
+        }
+        if let Some(reminder) = notify.ntfy_reminder_secs {
+            config.notify.ntfy_reminder_secs = reminder;
         }
     }
     if !config.broker.bind.starts_with("unix:") {

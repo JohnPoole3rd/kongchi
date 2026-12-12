@@ -3478,16 +3478,19 @@ async function renderInbox(seq) {
   const decisions = data.runs || [];
   const proposals = data.playbook_proposals || [];
   const devshells = data.devshells || [];
+  const messages = data.user_messages || [];
+  const unreadMessages = messages.filter((message) => !message.read_at);
   const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "approved", "awaiting_human_merge", "review_error"].includes(item.task.state));
   const groups = new Map();
   const groupFor = (repo) => {
     const key = repo || "unknown repo";
-    if (!groups.has(key)) groups.set(key, { tasks: [], proposals: [], devshells: [] });
+    if (!groups.has(key)) groups.set(key, { tasks: [], proposals: [], devshells: [], messages: [] });
     return groups.get(key);
   };
   for (const item of items) groupFor(item.repo).tasks.push(item);
   for (const proposal of proposals) groupFor(proposal.repo).proposals.push(proposal);
   for (const devshell of devshells) groupFor(devshell.repo).devshells.push(devshell);
+  for (const message of messages) groupFor(message.repo).messages.push(message);
   const priority = {
     draft: 0,
     changes_requested: 1,
@@ -3510,10 +3513,13 @@ async function renderInbox(seq) {
         String(b.created_at || "").localeCompare(String(a.created_at || "")),
       ),
       group.devshells,
+      group.messages.sort((a, b) =>
+        String(b.created_at || "").localeCompare(String(a.created_at || "")),
+      ),
     ]);
   const body = h("div", { class: "view" },
     h("div", { class: "grid cols-4" },
-      card("Needs action", waiting.length + decisions.length + proposals.length + devshells.length, "human decision required", waiting.length + decisions.length + proposals.length + devshells.length > 0),
+      card("Needs action", waiting.length + decisions.length + proposals.length + devshells.length + unreadMessages.length, "human decision required", waiting.length + decisions.length + proposals.length + devshells.length + unreadMessages.length > 0),
       card("Changes requested", items.filter((item) => item.task.state === "changes_requested").length, "retry to continue"),
       card("Blocked", items.filter((item) => item.task.state === "blocked").length, "fix, retry, or cancel"),
       card("In review pipeline", items.filter((item) => ["submitted", "reviewing"].includes(item.task.state)).length, "automatic"),
@@ -3533,9 +3539,12 @@ async function renderInbox(seq) {
         ]),
       ), null, "Plan-approval runs waiting to start")
       : null,
-    items.length || proposals.length || devshells.length
-      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, tasks, repoProposals, repoDevshells]) => {
+    items.length || proposals.length || devshells.length || messages.length
+      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, tasks, repoProposals, repoDevshells, repoMessages]) => {
         const parts = [];
+        if (repoMessages.length) {
+          parts.push(`${repoMessages.length} message${repoMessages.length === 1 ? "" : "s"}`);
+        }
         if (repoDevshells.length) {
           parts.push(`${repoDevshells.length} env approval${repoDevshells.length === 1 ? "" : "s"}`);
         }
@@ -3551,6 +3560,7 @@ async function renderInbox(seq) {
             h("span", { class: "dim", text: parts.join(" · ") }),
           ),
           h("div", { class: "repo-group-body" },
+            ...repoMessages.map(userMessageCard),
             ...repoDevshells.map(devshellApprovalCard),
             ...repoProposals.map(playbookProposalCard),
             ...tasks.map(taskCard),
@@ -3563,6 +3573,53 @@ async function renderInbox(seq) {
       ))),
   );
   view.replaceChildren(body);
+}
+
+function userMessageCard(message) {
+  const unread = !message.read_at;
+  return h("article", { class: "task-card" },
+    h("div", { class: "task-head" },
+      h("div", { class: "task-main" },
+        h("div", { class: "task-title", text: message.title }),
+        h("div", { class: "task-meta" },
+          h("span", { class: `chip${unread ? " env" : ""}`, text: unread ? "unread" : "read" }),
+          ...(message.run_id
+            ? [h("span", { class: "mono dim", title: message.run_id, text: `run ${short(message.run_id, 18)}` })]
+            : []),
+          ...(message.task_id
+            ? [h("span", { class: "mono dim", title: message.task_id, text: short(message.task_id, 18) })]
+            : []),
+        ),
+      ),
+      h("div", { class: "task-when dim", text: fmtTime(message.created_at) }),
+    ),
+    h("div", { class: "task-body" },
+      h("p", { text: message.body }),
+      unread
+        ? h("div", { class: "actions" },
+          button("Mark read", () => markUserMessageRead(message), "btn small", state.actionBusy),
+        )
+        : null,
+    ),
+  );
+}
+
+async function markUserMessageRead(message) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  state.actionBusy = true;
+  let ok = false;
+  try {
+    await api(`/api/v1/ui/user-messages/${encodeURIComponent(message.id)}/read`, { method: "POST" });
+    ok = true;
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  if (ok) await refresh({ silent: true });
 }
 
 function devshellApprovalCard(devshell) {
@@ -5689,6 +5746,7 @@ async function deleteUser(user) {
 function generalPanel(settings) {
   const scheduler = settings.scheduler || {};
   const opencode = settings.opencode || {};
+  const notify = settings.notify || {};
   return section("General",
     h("div", {},
       h("div", { class: "settings-stack" },
@@ -5728,10 +5786,20 @@ function generalPanel(settings) {
           fieldText("scheduler-redteam", "Require red-team before landing", scheduler.require_redteam_for_landing, "checkbox"),
           fieldText("scheduler-integration", "Require final integration before landing", scheduler.require_integration_for_landing, "checkbox"),
         ]),
+        settingsSection("Notifications", [
+          h("p", {
+            class: "hint",
+            text: "Push things that need you to ntfy.sh. The topic works like a password: pick an unguessable one and subscribe to it in the ntfy app. Clear the topic to disable pushes.",
+          }),
+          fieldText("notify-ntfy-topic", "ntfy topic", notify.ntfy_topic),
+          fieldText("notify-ntfy-server", "ntfy server", notify.ntfy_server || "https://ntfy.sh"),
+          fieldText("notify-ntfy-token", "ntfy token (optional)", notify.ntfy_token),
+          fieldText("notify-reminder-secs", "Re-push unresolved items every (seconds, 0 = once)", notify.ntfy_reminder_secs ?? 3600, "number"),
+        ]),
       ),
       h("div", { class: "form-actions" },
         button("Save general settings", saveGeneralSettings, "btn orange"),
-        h("span", { class: "hint", text: "Scheduler changes apply immediately." }),
+        h("span", { class: "hint", text: "Scheduler and notification changes apply immediately." }),
       ),
     ),
   );
@@ -6050,7 +6118,10 @@ async function persistSettings(payload, message) {
 }
 
 async function saveGeneralSettings() {
-  if (!requireNumbers([["scheduler-max", "Parallel agents"]])) return;
+  if (!requireNumbers([
+    ["scheduler-max", "Parallel agents"],
+    ["notify-reminder-secs", "Notification reminder interval"],
+  ])) return;
   await persistSettings({
     scheduler: {
       enabled: checked("scheduler-enabled"),
@@ -6060,7 +6131,13 @@ async function saveGeneralSettings() {
       require_redteam_for_landing: checked("scheduler-redteam"),
       require_integration_for_landing: checked("scheduler-integration"),
     },
-  }, "General settings saved. Scheduler changes apply immediately.");
+    notify: {
+      ntfy_topic: val("notify-ntfy-topic"),
+      ntfy_server: val("notify-ntfy-server"),
+      ntfy_token: val("notify-ntfy-token"),
+      ntfy_reminder_secs: num("notify-reminder-secs"),
+    },
+  }, "General settings saved. Changes apply immediately.");
 }
 
 async function saveModelSettings() {

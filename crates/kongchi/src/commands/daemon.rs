@@ -45,6 +45,7 @@ use crate::commands::managed_host::ManagedHost;
 
 mod auth;
 mod diagnostics;
+mod notify;
 mod web;
 
 static RESTARTING: AtomicBool = AtomicBool::new(false);
@@ -243,6 +244,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     recover_sessions(state.clone()).await;
     spawn_scheduler(state.clone());
     spawn_operator_waker(state.clone());
+    spawn_attention_watcher(state.clone());
 
     // Stop the host before asking the HTTP server to drain: the host keeps an
     // MCP connection open, and graceful shutdown would otherwise wait forever.
@@ -619,9 +621,9 @@ fn normalize_ends_at(value: Option<&str>, required: bool) -> Result<Option<Strin
                     .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             ))
         }
-        None if required => {
-            Err(ApiError::bad_request("persistent runs require an ends_at timestamp"))
-        }
+        None if required => Err(ApiError::bad_request(
+            "persistent runs require an ends_at timestamp",
+        )),
         None => Ok(None),
     }
 }
@@ -1978,11 +1980,16 @@ async fn set_run_nix(
     let packages = kongchi_nix::validate_packages(&state.config.load().nix, &input.packages)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     if !packages.is_empty() {
-        kongchi_nix::ensure_package_env(&state.config.load().nix, &state.paths, &state.store, &packages)
-            .await
-            .map_err(|error| {
-                ApiError::with_code(StatusCode::CONFLICT, "nix_env_failed", format!("{error:#}"))
-            })?;
+        kongchi_nix::ensure_package_env(
+            &state.config.load().nix,
+            &state.paths,
+            &state.store,
+            &packages,
+        )
+        .await
+        .map_err(|error| {
+            ApiError::with_code(StatusCode::CONFLICT, "nix_env_failed", format!("{error:#}"))
+        })?;
     }
     state.store.set_run_nix_packages(&run.id, &packages)?;
     nix_summary(&state, &run).await.map(Json)
@@ -3482,7 +3489,12 @@ fn integration_due(tasks: &[Task]) -> bool {
 }
 
 fn integration_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
-    if !state.config.load().scheduler.require_integration_for_landing {
+    if !state
+        .config
+        .load()
+        .scheduler
+        .require_integration_for_landing
+    {
         return Ok(());
     }
     let tasks = state.store.list_tasks(&run.id)?;
@@ -3516,7 +3528,12 @@ fn integration_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
 }
 
 fn ensure_integration_task(state: &AppState, run: &Run) -> Result<(), ApiError> {
-    if !state.config.load().scheduler.require_integration_for_landing {
+    if !state
+        .config
+        .load()
+        .scheduler
+        .require_integration_for_landing
+    {
         return Ok(());
     }
     let tasks = state.store.list_tasks(&run.id)?;
@@ -4022,7 +4039,9 @@ async fn resolve_task_nix_env(
             detail,
         ));
     }
-    match kongchi_nix::resolve_run_env(&state.config.load().nix, &state.paths, &state.store, run).await {
+    match kongchi_nix::resolve_run_env(&state.config.load().nix, &state.paths, &state.store, run)
+        .await
+    {
         Ok(Some(env)) => {
             if env.state != "ready" || !std::path::Path::new(&env.env_file).is_file() {
                 let detail = format!("Nix environment {} is not ready", env.hash);
@@ -4605,7 +4624,12 @@ impl ImplementerMonitor {
             &self.run,
             WaitSpec {
                 timeout: Duration::from_secs(
-                    self.state.config.load().scheduler.implementer_timeout_secs.max(60),
+                    self.state
+                        .config
+                        .load()
+                        .scheduler
+                        .implementer_timeout_secs
+                        .max(60),
                 ),
                 initial_cost: self.initial_cost,
                 worktree: Some(std::path::Path::new(&self.worktree.path)),
@@ -5058,6 +5082,117 @@ fn spawn_operator_waker(state: AppState) {
             }
         }
     });
+}
+
+/// How often the daemon looks for things that need the user.
+const ATTENTION_SWEEP_SECS: u64 = 30;
+/// Task states that may need a human judgment call.
+const ATTENTION_TASK_STATES: [&str; 3] = ["blocked", "awaiting_human_merge", "review_error"];
+
+fn spawn_attention_watcher(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(ATTENTION_SWEEP_SECS)).await;
+            if let Err(error) = sweep_attention(&state) {
+                tracing::warn!(error = %error.message, "attention sweep failed");
+            }
+        }
+    });
+}
+
+/// Push notifications for everything that currently needs the user: tasks
+/// blocked on a decision, tasks awaiting a merge, plan approvals, playbook
+/// and environment approvals, and direct operator-to-user messages. The
+/// notify module dedupes by item key, so an unresolved item only re-pushes
+/// when its reminder window expires.
+fn sweep_attention(state: &AppState) -> Result<(), ApiError> {
+    let config = state.config.load();
+    if notify::ntfy_topic(&config).is_none() {
+        return Ok(());
+    }
+    for run in state.store.active_runs()? {
+        for task_state in ATTENTION_TASK_STATES {
+            for task in state.store.list_tasks_by_state(&run.id, task_state)? {
+                let (guidance, tags): (&str, &[&str]) = match task_state {
+                    "blocked" => (
+                        "Inspect the task, then retry, cancel, or adjust the plan.",
+                        &["warning", "inbox"],
+                    ),
+                    "awaiting_human_merge" => ("Review the task and merge or land it.", &["inbox"]),
+                    _ => (
+                        "The review failed; retry the review or inspect the task.",
+                        &["warning", "inbox"],
+                    ),
+                };
+                notify::push_attention(
+                    &config,
+                    &format!("task:{}:{task_state}", task.id),
+                    &format!("Task needs you: {}", task.title),
+                    &format!(
+                        "{guidance}\n\nRepository: {}\nRun: {}\nTask: {}",
+                        run.repo, run.id, task.id
+                    ),
+                    4,
+                    &tags,
+                );
+            }
+        }
+    }
+    for run in state.store.list_runs()? {
+        if run.state == "plan_review" {
+            notify::push_attention(
+                &config,
+                &format!("run:{}:plan_review", run.id),
+                &format!("Plan approval: {}", head_text(&run.goal, 80)),
+                &format!(
+                    "A run plan is waiting for approval.\n\nRepository: {}\nRun: {}\nGoal: {}",
+                    run.repo, run.id, run.goal
+                ),
+                3,
+                &["inbox"],
+            );
+        }
+    }
+    for proposal in state.store.list_pending_playbook_proposals(50)? {
+        notify::push_attention(
+            &config,
+            &format!("proposal:{}", proposal.id),
+            "Playbook change proposed",
+            &format!(
+                "A playbook change is waiting for approval.\n\nRepository: {}",
+                proposal.repo
+            ),
+            3,
+            &["page_facing_up"],
+        );
+    }
+    for devshell in state.store.list_pending_devshells(None, 50)? {
+        notify::push_attention(
+            &config,
+            &format!("devshell:{}:{}", devshell.repo, devshell.source_hash),
+            "Environment approval",
+            &format!(
+                "A repository devshell revision is waiting for approval.\n\nRepository: {}",
+                devshell.repo
+            ),
+            3,
+            &["package"],
+        );
+    }
+    for message in state.store.list_unnotified_user_messages(50)? {
+        notify::push_attention(
+            &config,
+            &format!("user_message:{}", message.id),
+            &message.title,
+            &format!("{}\n\nRepository: {}", message.body, message.repo),
+            4,
+            &["envelope_with_arrow"],
+        );
+        // Marked at push time: the message stays readable in the console
+        // inbox even if the push itself fails.
+        state.store.mark_user_message_notified(&message.id)?;
+    }
+    Ok(())
 }
 
 fn spawn_scheduler(state: AppState) {
@@ -7705,7 +7840,11 @@ fn unread_message_prompt(state: &AppState, task_id: &str) -> String {
         if body_truncated {
             truncated = true;
         }
-        let from_operator = if message.from_operator { "true" } else { "false" };
+        let from_operator = if message.from_operator {
+            "true"
+        } else {
+            "false"
+        };
         text.push_str(&format!(
             "<agent_message id=\"{id}\" from_task=\"{from_task}\" kind=\"{kind}\" from_operator=\"{from_operator}\">\n{body}\n</agent_message>\n",
             id = escape_markup(&message.id),
@@ -10044,7 +10183,8 @@ mod tests {
             })
             .unwrap();
         let task_wt = dir.join("task-wt");
-        repo.create_worktree("task-branch", &task_wt, &base).unwrap();
+        repo.create_worktree("task-branch", &task_wt, &base)
+            .unwrap();
         std::fs::write(task_wt.join("conflict.txt"), "task\n").unwrap();
         let task_head = repo
             .commit_all(&task_wt, "task change", "Kongchi-Task: test")
@@ -10104,10 +10244,7 @@ mod tests {
         let resolver_task = store.get_task(&second_resolver).unwrap().unwrap();
         assert_eq!(resolver_task.role, "conflict");
         assert_eq!(resolver_task.state, "ready");
-        assert!(store
-            .get_worktree(&second_resolver)
-            .unwrap()
-            .is_some());
+        assert!(store.get_worktree(&second_resolver).unwrap().is_some());
         // The lane task is untouched while the new resolver works.
         assert_eq!(
             store.get_task(&conflict.task_id).unwrap().unwrap().state,
@@ -13136,7 +13273,10 @@ mod tests {
                 budget_usd: 0.25,
             })
             .unwrap();
-        state.store.update_task_state(&unstarted.id, "ready").unwrap();
+        state
+            .store
+            .update_task_state(&unstarted.id, "ready")
+            .unwrap();
         let in_flight = state
             .store
             .create_task(NewTask {
@@ -13148,7 +13288,10 @@ mod tests {
                 budget_usd: 0.25,
             })
             .unwrap();
-        state.store.update_task_state(&in_flight.id, "running").unwrap();
+        state
+            .store
+            .update_task_state(&in_flight.id, "running")
+            .unwrap();
 
         let (status, value) = request_json(
             state.clone(),
@@ -13167,7 +13310,13 @@ mod tests {
             state.store.get_task(&in_flight.id).unwrap().unwrap().state,
             "running"
         );
-        assert!(state.store.get_run(&run.id).unwrap().unwrap().ends_at.is_some());
+        assert!(state
+            .store
+            .get_run(&run.id)
+            .unwrap()
+            .unwrap()
+            .ends_at
+            .is_some());
 
         // Idempotent: wrapping up again succeeds.
         let (status, _) = request_json(
@@ -13204,10 +13353,16 @@ mod tests {
         assert!(run_is_wrapping_up(&run), "a passed deadline wraps up");
 
         run.ends_at = Some(future);
-        assert!(!run_is_wrapping_up(&run), "a future deadline has not wrapped up");
+        assert!(
+            !run_is_wrapping_up(&run),
+            "a future deadline has not wrapped up"
+        );
 
         run.ends_at = Some("not-a-timestamp".into());
-        assert!(!run_is_wrapping_up(&run), "an unparseable deadline is ignored");
+        assert!(
+            !run_is_wrapping_up(&run),
+            "an unparseable deadline is ignored"
+        );
     }
 
     #[tokio::test]

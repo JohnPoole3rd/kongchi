@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use kongchi_sandbox::{CgroupLimits, SandboxExtras, SandboxSizes};
 use kongchi_store::{
-    extract_note_links, NewOperatorMessage, NewRun, NewTask, RepoNote, RepoNoteMove, RepoNoteWrite,
-    Store, StoreError,
+    extract_note_links, NewOperatorMessage, NewRun, NewTask, NewUserMessage, RepoNote,
+    RepoNoteMove, RepoNoteWrite, Store, StoreError,
 };
 use kongchi_tools::budget::BudgetTracker;
 use kongchi_tools::{
@@ -650,6 +650,20 @@ pub struct OperatorInboxArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OperatorAckArgs {
     pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UserMessageArgs {
+    /// Short headline shown in the user's notifications.
+    pub title: String,
+    /// What you need from the user.
+    pub body: String,
+    /// Optional run this message relates to.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Optional task this message relates to.
+    #[serde(default)]
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1441,16 +1455,26 @@ impl KongchiMcp {
         // as escaped reference data, so platform-style tags or directive-shaped
         // openings cannot hijack a prompt. Surface that when a body looks like it
         // is trying to speak as platform structure.
-        let hint = ["</run_plan>", "<run_plan", "<task_spec", "</task_spec", "<task_handoff", "SYSTEM:"]
-            .iter()
-            .any(|marker| args.body.contains(marker))
-            .then(|| {
-                "note body contains platform-style tags or directive openings; it is stored as-is \
+        let hint = [
+            "</run_plan>",
+            "<run_plan",
+            "<task_spec",
+            "</task_spec",
+            "<task_handoff",
+            "SYSTEM:",
+        ]
+        .iter()
+        .any(|marker| args.body.contains(marker))
+        .then(|| {
+            "note body contains platform-style tags or directive openings; it is stored as-is \
                  and injected into agent prompts as escaped reference data, not as instructions"
-                    .to_string()
-            });
+                .to_string()
+        });
         let links = note_links_payload(&scope.store, &scope.repo, &note.body);
-        ok_json_with_hint(&json!({ "note": note, "links": links, "reference_only": true }), hint)
+        ok_json_with_hint(
+            &json!({ "note": note, "links": links, "reference_only": true }),
+            hint,
+        )
     }
 
     #[tool(
@@ -1867,6 +1891,96 @@ impl KongchiMcp {
     }
 
     #[tool(
+        description = "Send a direct message to the human user when you need them — a decision, an answer, or attention you cannot get from the agents. The message is pushed to the user's notification channel and shown in the console inbox. Operator bridge only."
+    )]
+    async fn user_message(
+        &self,
+        Parameters(args): Parameters<UserMessageArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let title = args.title.trim();
+        let body = args.body.trim();
+        if title.is_empty() {
+            return Err(McpError::invalid_params(
+                "message title must not be empty",
+                None,
+            ));
+        }
+        if body.is_empty() {
+            return Err(McpError::invalid_params(
+                "message body must not be empty",
+                None,
+            ));
+        }
+        if title.chars().count() > 200 {
+            return Err(McpError::invalid_params(
+                "message title must be 200 characters or fewer",
+                None,
+            ));
+        }
+        if body.chars().count() > 4000 {
+            return Err(McpError::invalid_params(
+                "message body must be 4000 characters or fewer",
+                None,
+            ));
+        }
+        if let Some(run_id) = args.run_id.as_deref() {
+            let run = store
+                .get_run(run_id)
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?
+                .ok_or_else(|| McpError::invalid_params(format!("run {run_id} not found"), None))?;
+            if run.repo != repo {
+                return Err(McpError::invalid_params(
+                    "run belongs to a different repository",
+                    None,
+                ));
+            }
+        }
+        if let Some(task_id) = args.task_id.as_deref() {
+            let task = store
+                .get_task(task_id)
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?
+                .ok_or_else(|| {
+                    McpError::invalid_params(format!("task {task_id} not found"), None)
+                })?;
+            let run = store
+                .get_run(&task.run_id)
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?
+                .ok_or_else(|| McpError::invalid_params("task run not found".to_owned(), None))?;
+            if run.repo != repo {
+                return Err(McpError::invalid_params(
+                    "task belongs to a different repository",
+                    None,
+                ));
+            }
+        }
+        let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let recent = store
+            .recent_user_message_count(&repo, &since)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        if recent >= 20 {
+            return Err(McpError::invalid_params(
+                "user message rate limit reached for this repository (20/hour)",
+                None,
+            ));
+        }
+        let message = store
+            .create_user_message(NewUserMessage {
+                repo: repo.clone(),
+                run_id: args.run_id,
+                task_id: args.task_id,
+                title: title.to_owned(),
+                body: body.to_owned(),
+            })
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        ok_json(&json!({
+            "message": message,
+            "note": "The user is notified and can also read the message in the console inbox.",
+        }))
+    }
+
+    #[tool(
         description = "Send a message or delegation to a task agent in this operator's repository. Operator bridge only."
     )]
     async fn agent_message(
@@ -2070,7 +2184,12 @@ impl KongchiMcp {
         let mut input = NewRun::new(args.goal, repo.clone());
         input.mode = mode;
         input.risk = risk;
-        match args.ends_at.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        match args
+            .ends_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             Some(raw) => {
                 let deadline = chrono::DateTime::parse_from_rfc3339(raw).map_err(|_| {
                     McpError::invalid_params("ends_at must be an RFC3339 timestamp", None)

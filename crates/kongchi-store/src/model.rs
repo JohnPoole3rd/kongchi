@@ -475,6 +475,30 @@ pub struct NewOperatorMessage {
     pub data: Option<serde_json::Value>,
 }
 
+/// A direct message from the repository operator to the human user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserMessage {
+    pub id: String,
+    pub repo: String,
+    pub run_id: Option<String>,
+    pub task_id: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub created_at: String,
+    pub read_at: Option<String>,
+    /// Set once the daemon has pushed the message to the user's notifier.
+    pub notified_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewUserMessage {
+    pub repo: String,
+    pub run_id: Option<String>,
+    pub task_id: Option<String>,
+    pub title: String,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evidence {
     pub id: String,

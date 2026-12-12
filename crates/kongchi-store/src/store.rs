@@ -13,12 +13,13 @@ use crate::model::{
     BrokerRequest, ChangeSet, ConsoleAudit, ConsoleUser, ConsoleUserSecret, ConsoleUserUpdate,
     Evidence, FileHit, Finding, MergeConflict, NewAgentContext, NewAgentMessage,
     NewAgentTranscript, NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv,
-    NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent, NixEnv, OperatorMessage,
-    RepoDevshell, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion,
-    RetainedScope, Review, ReviewChurn, ReviewerSpend, Run, RunActivity, ScopeConflict,
-    SearchMessage, SearchNote, SearchResults, SearchReview, SearchRun, SearchTask, Task,
-    TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome, TaskFailureState, UsageEvent,
-    UsageReport, UsageRunSummary, UsageTotals, Worktree, REVIEW_ERROR_VERDICT,
+    NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent, NewUserMessage, NixEnv,
+    OperatorMessage, RepoDevshell, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
+    RepoPlaybookVersion, RetainedScope, Review, ReviewChurn, ReviewerSpend, Run, RunActivity,
+    ScopeConflict, SearchMessage, SearchNote, SearchResults, SearchReview, SearchRun, SearchTask,
+    Task, TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome, TaskFailureState,
+    UsageEvent, UsageReport, UsageRunSummary, UsageTotals, UserMessage, Worktree,
+    REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -51,6 +52,7 @@ pub const USAGE_EVENT_RETENTION: i64 = 2_000;
 /// database cannot grow without bound.
 const AGENT_MESSAGE_RETENTION: i64 = 5_000;
 const OPERATOR_MESSAGE_RETENTION: i64 = 5_000;
+const USER_MESSAGE_RETENTION: i64 = 5_000;
 const EVIDENCE_RETENTION: i64 = 2_000;
 const AGENT_TRANSCRIPT_RETENTION: i64 = 2_000;
 /// Valid run states (red-team E1). `update_run_state` rejects anything
@@ -513,6 +515,21 @@ CREATE TABLE IF NOT EXISTS operator_messages (
 
 CREATE INDEX IF NOT EXISTS operator_messages_repo_idx
     ON operator_messages(repo, read_at, created_at);
+
+CREATE TABLE IF NOT EXISTS user_messages (
+    id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    run_id TEXT,
+    task_id TEXT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    read_at TEXT,
+    notified_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS user_messages_repo_idx
+    ON user_messages(repo, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS console_users (
     id TEXT PRIMARY KEY,
@@ -4161,6 +4178,123 @@ impl Store {
         .map_err(StoreError::from)
     }
 
+    pub fn create_user_message(&self, input: NewUserMessage) -> Result<UserMessage> {
+        let id = format!("umsg_{}", Uuid::new_v4().simple());
+        let now = now();
+        {
+            let conn = self.lock()?;
+            conn.execute(
+                "INSERT INTO user_messages
+                 (id, repo, run_id, task_id, title, body, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    id,
+                    input.repo,
+                    input.run_id,
+                    input.task_id,
+                    input.title,
+                    input.body,
+                    now,
+                ],
+            )?;
+            self.prune_retention(&conn, "user_messages", USER_MESSAGE_RETENTION)?;
+        }
+        self.get_user_message(&id)?
+            .ok_or_else(|| StoreError::NotFound(format!("user message {id}")))
+    }
+
+    pub fn get_user_message(&self, id: &str) -> Result<Option<UserMessage>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, repo, run_id, task_id, title, body,
+                    created_at, read_at, notified_at
+             FROM user_messages WHERE id = ?1",
+            params![id],
+            map_user_message,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_user_messages(
+        &self,
+        repo: Option<&str>,
+        unread_only: bool,
+        limit: usize,
+    ) -> Result<Vec<UserMessage>> {
+        let limit = limit.clamp(1, 200) as i64;
+        let conn = self.lock()?;
+        let columns = "SELECT id, repo, run_id, task_id, title, body,
+                       created_at, read_at, notified_at
+                FROM user_messages";
+        let mut statement = match (repo, unread_only) {
+            (Some(_), true) => conn.prepare(&format!(
+                "{columns} WHERE repo = ?1 AND read_at IS NULL
+                 ORDER BY created_at DESC, id DESC LIMIT ?2"
+            ))?,
+            (Some(_), false) => conn.prepare(&format!(
+                "{columns} WHERE repo = ?1
+                 ORDER BY created_at DESC, id DESC LIMIT ?2"
+            ))?,
+            (None, true) => conn.prepare(&format!(
+                "{columns} WHERE read_at IS NULL
+                 ORDER BY created_at DESC, id DESC LIMIT ?1"
+            ))?,
+            (None, false) => conn.prepare(&format!(
+                "{columns} ORDER BY created_at DESC, id DESC LIMIT ?1"
+            ))?,
+        };
+        let rows = match repo {
+            Some(repo) => statement.query_map(params![repo, limit], map_user_message)?,
+            None => statement.query_map(params![limit], map_user_message)?,
+        };
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_unnotified_user_messages(&self, limit: usize) -> Result<Vec<UserMessage>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, repo, run_id, task_id, title, body,
+                    created_at, read_at, notified_at
+             FROM user_messages
+             WHERE notified_at IS NULL
+             ORDER BY created_at ASC, id ASC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit], map_user_message)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn mark_user_message_read(&self, id: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE user_messages SET read_at = ?1 WHERE id = ?2 AND read_at IS NULL",
+            params![now(), id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn mark_user_message_notified(&self, id: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE user_messages SET notified_at = ?1 WHERE id = ?2 AND notified_at IS NULL",
+            params![now(), id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn recent_user_message_count(&self, repo: &str, since: &str) -> Result<i64> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM user_messages WHERE repo = ?1 AND created_at >= ?2",
+            params![repo, since],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+    }
+
     pub fn create_operator_agent_message(
         &self,
         to_task_id: &str,
@@ -6692,6 +6826,20 @@ fn map_operator_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperatorMes
     })
 }
 
+fn map_user_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserMessage> {
+    Ok(UserMessage {
+        id: row.get(0)?,
+        repo: row.get(1)?,
+        run_id: row.get(2)?,
+        task_id: row.get(3)?,
+        title: row.get(4)?,
+        body: row.get(5)?,
+        created_at: row.get(6)?,
+        read_at: row.get(7)?,
+        notified_at: row.get(8)?,
+    })
+}
+
 fn map_evidence(row: &rusqlite::Row<'_>) -> rusqlite::Result<Evidence> {
     let attestation_json: String = row.get(11)?;
     Ok(Evidence {
@@ -7866,10 +8014,7 @@ mod tests {
             store.get_task(&integrator.id).unwrap().unwrap().state,
             "ready"
         );
-        assert_eq!(
-            store.get_task(&redteam.id).unwrap().unwrap().state,
-            "ready"
-        );
+        assert_eq!(store.get_task(&redteam.id).unwrap().unwrap().state, "ready");
         assert_eq!(
             store.get_task(&resolver.id).unwrap().unwrap().state,
             "ready"
@@ -7993,6 +8138,56 @@ mod tests {
         assert!(store
             .create_operator_agent_message(&task.id, "/other", "note", "wrong repo")
             .is_err());
+    }
+
+    #[test]
+    fn user_messages_round_trip_through_the_store() {
+        let store = Store::open_in_memory().unwrap();
+        let message = store
+            .create_user_message(NewUserMessage {
+                repo: "/repo".into(),
+                run_id: None,
+                task_id: None,
+                title: "Need a decision".into(),
+                body: "Which database should we use?".into(),
+            })
+            .unwrap();
+        assert!(message.id.starts_with("umsg_"));
+        assert!(message.read_at.is_none());
+        assert!(message.notified_at.is_none());
+        assert_eq!(
+            store
+                .list_user_messages(Some("/repo"), true, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_user_messages(Some("/other"), false, 10)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(store.list_unnotified_user_messages(10).unwrap().len(), 1);
+        assert!(store.mark_user_message_notified(&message.id).unwrap());
+        assert!(!store.mark_user_message_notified(&message.id).unwrap());
+        assert!(store.list_unnotified_user_messages(10).unwrap().is_empty());
+        assert!(store.mark_user_message_read(&message.id).unwrap());
+        assert!(!store.mark_user_message_read(&message.id).unwrap());
+        let unread = store.list_user_messages(Some("/repo"), true, 10).unwrap();
+        assert!(unread.is_empty());
+        let all = store.list_user_messages(None, false, 10).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].title, "Need a decision");
+        let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        assert_eq!(store.recent_user_message_count("/repo", &since).unwrap(), 1);
+        assert_eq!(
+            store
+                .recent_user_message_count("/repo", "2999-01-01T00:00:00Z")
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

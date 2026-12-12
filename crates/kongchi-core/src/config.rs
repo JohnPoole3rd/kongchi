@@ -17,6 +17,7 @@ pub struct KongchiConfig {
     pub broker: BrokerConfig,
     pub limits: LimitsConfig,
     pub nix: NixConfig,
+    pub notify: NotifyConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,6 +335,34 @@ impl Default for LimitsConfig {
             max_agents: 40,
             max_sessions_per_host: 20,
             run_budget_usd: 2.0,
+        }
+    }
+}
+
+/// Push notifications for things that need the user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotifyConfig {
+    /// ntfy topic. When set, the daemon pushes user-attention notifications;
+    /// the topic is effectively a password, so keep it unguessable.
+    pub ntfy_topic: Option<String>,
+    /// ntfy server base URL. Defaults to `https://ntfy.sh`.
+    pub ntfy_server: Option<String>,
+    /// Optional bearer token for the ntfy server (access tokens or
+    /// `user:password` basic auth are both accepted by ntfy).
+    pub ntfy_token: Option<String>,
+    /// Re-push a still-unresolved item at most every this many seconds.
+    /// `0` pushes each item exactly once.
+    pub ntfy_reminder_secs: u64,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            ntfy_topic: None,
+            ntfy_server: None,
+            ntfy_token: None,
+            ntfy_reminder_secs: 3600,
         }
     }
 }
