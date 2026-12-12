@@ -6187,6 +6187,12 @@ impl Store {
         Ok(())
     }
 
+    pub fn clear_all_operator_sessions(&self) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM operator_sessions", params![])?;
+        Ok(())
+    }
+
     /// Return the repository an operator session is bound to.
     pub fn operator_repo_for_session(&self, session_id: &str) -> Result<Option<String>> {
         let conn = self.lock()?;

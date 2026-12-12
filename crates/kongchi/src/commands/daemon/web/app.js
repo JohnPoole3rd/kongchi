@@ -5610,7 +5610,7 @@ function generalPanel(settings) {
       ),
       h("div", { class: "form-actions" },
         button("Save general settings", saveGeneralSettings, "btn orange"),
-        h("span", { class: "hint", text: "Scheduler changes apply on the next daemon restart." }),
+        h("span", { class: "hint", text: "Scheduler changes apply immediately." }),
       ),
     ),
   );
@@ -5629,7 +5629,7 @@ function modelsPanel(settings) {
       ),
       h("div", { class: "form-actions" },
         button("Save models", saveModelSettings, "btn orange"),
-        h("span", { class: "hint", text: "Use provider/model IDs; the provider must exist under Settings → Providers. Changes apply on the next daemon restart." }),
+        h("span", { class: "hint", text: "Use provider/model IDs; the provider must exist under Settings → Providers. Changes apply immediately to new runs and chat turns." }),
       ),
     ),
   );
@@ -5663,7 +5663,7 @@ function advancedPanel(settings, settingsData) {
       ),
       h("div", { class: "form-actions" },
         button("Save advanced settings", saveAdvancedSettings, "btn orange"),
-        h("span", { class: "hint", text: "Advanced changes are written to kongchi.toml and need a daemon restart." }),
+        h("span", { class: "hint", text: "Advanced changes are written to kongchi.toml and apply immediately." }),
       ),
     ),
     null,
@@ -5939,7 +5939,7 @@ async function saveGeneralSettings() {
       require_redteam_for_landing: checked("scheduler-redteam"),
       require_integration_for_landing: checked("scheduler-integration"),
     },
-  }, "General settings saved. Parallel agent limit applies immediately; other scheduler changes apply on restart.");
+  }, "General settings saved. Scheduler changes apply immediately.");
 }
 
 async function saveModelSettings() {
@@ -5951,7 +5951,7 @@ async function saveModelSettings() {
       redteam: val("model-redteam"),
       operator: val("model-operator"),
     },
-  }, "Models saved. Restart the daemon to apply.");
+  }, "Models saved. New runs and chat turns use the updated models immediately.");
 }
 
 async function saveAdvancedSettings() {
@@ -5967,7 +5967,7 @@ async function saveAdvancedSettings() {
       shell_timeout_secs: num("sandbox-timeout"),
       cgroup_enabled: checked("sandbox-cgroup"),
     },
-  }, "Advanced settings saved. Restart the daemon to apply.");
+  }, "Advanced settings saved. Changes apply immediately.");
 }
 
 async function saveBrokerNetworking() {
@@ -6038,6 +6038,11 @@ function openProvider(provider = null) {
   const fields = [
     fieldText("provider-name", "Provider id (deepseek, openai, …)", provider?.id || ""),
     fieldText("provider-upstream", "Upstream URL", provider?.upstream || ""),
+    h("div", {
+      class: "field-warning hidden",
+      id: "provider-upstream-warning",
+      text: "http is unencrypted — traffic travels in the clear; https is recommended.",
+    }),
     h("div", { class: "field" },
       h("label", { text: "Auth style" }),
       h("select", { id: "provider-auth" },
@@ -6080,12 +6085,21 @@ function openProvider(provider = null) {
       $("provider-oauth-fields").classList.toggle("hidden", !["oauth", "openai-oauth"].includes(auth));
     };
     $("provider-auth").addEventListener("change", update);
+    const upstreamInput = $("provider-upstream");
+    const warnUnencrypted = () => {
+      $("provider-upstream-warning").classList.toggle(
+        "hidden",
+        !upstreamInput.value.trim().toLowerCase().startsWith("http://"),
+      );
+    };
+    upstreamInput.addEventListener("input", warnUnencrypted);
     if (provider) {
       const nameInput = $("provider-name");
       nameInput.disabled = true;
       nameInput.title = "Provider ids cannot be renamed; delete and re-create instead.";
     }
     update();
+    warnUnencrypted();
   });
 }
 
@@ -6242,8 +6256,10 @@ async function renderOperator(seq) {
     h("div", { class: "operator-head" },
       h("div", {},
         h("strong", { text: "OPERATOR" }),
-        h("small", { id: "chat-scope", text: state.repo ? `Repository: ${repoName(state.repo)}` : "Select a repository" }),
-        state.user ? h("small", { class: "dim", text: `· speaking as ${state.user.name}` }) : null,
+        h("div", { class: "scope-line" },
+          h("small", { id: "chat-scope", text: state.repo ? `Repository: ${repoName(state.repo)}` : "Select a repository" }),
+          state.user ? h("small", { class: "dim", text: ` · speaking as ${state.user.name}` }) : null,
+        ),
       ),
       h("div", { class: "actions" },
         state.repo ? h("span", { class: "dim", text: "Scoped to this repository" }) : null,

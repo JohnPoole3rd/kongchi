@@ -1181,21 +1181,8 @@ fn validate_remote_url(name: &str, field: &str, url: &url::Url) -> anyhow::Resul
         bail!("provider {name} {field} needs a host");
     }
     match url.scheme() {
-        "https" => Ok(()),
-        "http" if is_loopback_host(url) => Ok(()),
-        "http" => {
-            bail!("provider {name} {field} must use https unless it targets a loopback address")
-        }
+        "https" | "http" => Ok(()),
         other => bail!("provider {name} {field} has unsupported scheme {other}"),
-    }
-}
-
-fn is_loopback_host(url: &url::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        None => false,
     }
 }
 
@@ -3970,10 +3957,10 @@ mod redteam {
             validate_remote_url("p", "upstream", &url::Url::parse(raw).expect("url")).is_ok()
         };
         assert!(check("https://api.example.com"));
+        assert!(check("http://api.example.com"));
         assert!(check("http://127.0.0.1:8080"));
         assert!(check("http://[::1]:8080"));
         assert!(check("http://localhost:8080"));
-        assert!(!check("http://api.example.com"));
         assert!(!check("file:///etc/passwd"));
         assert!(!check("ftp://api.example.com"));
         assert!(!check("https://user:pass@api.example.com"));

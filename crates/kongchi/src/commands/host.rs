@@ -78,6 +78,10 @@ pub(crate) fn apply_providers(
             continue;
         };
         let mut entry = json!({
+            // The broker proxies every provider in OpenAI chat-completions
+            // format, so the openai-compatible runtime is the right package
+            // even for providers not in the models.dev catalog.
+            "npm": "@ai-sdk/openai-compatible",
             "options": {
                 "baseURL": base_url,
                 "apiKey": token,

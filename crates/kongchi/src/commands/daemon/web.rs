@@ -665,7 +665,9 @@ async fn repo_preflight(
     }
 
     let probe =
-        kongchi_sandbox::probe_with_cgroup_limits(&crate::commands::sandbox_limits(&state.config));
+        kongchi_sandbox::probe_with_cgroup_limits(&crate::commands::sandbox_limits(
+            &state.config.load(),
+        ));
     push(
         "sandbox",
         if probe.required_ok { "ok" } else { "failed" },
@@ -679,7 +681,7 @@ async fn repo_preflight(
             probe.issues.join("; ")
         },
     );
-    match kongchi_nix::check_runtime(&state.config.nix) {
+    match kongchi_nix::check_runtime(&state.config.load().nix) {
         Ok(runtime) => push(
             "Nix",
             "ok",
@@ -816,13 +818,13 @@ async fn overview(
         .collect();
     Ok(Json(json!({
         "scheduler": {
-            "enabled": state.config.scheduler.enabled,
+            "enabled": state.config.load().scheduler.enabled,
             "paused": state.scheduler_paused.load(std::sync::atomic::Ordering::Relaxed),
             "max_concurrent": state.max_concurrent.load(std::sync::atomic::Ordering::Relaxed),
-            "auto_review": state.config.scheduler.auto_review,
-            "auto_merge": state.config.scheduler.auto_merge,
-            "require_redteam_for_landing": state.config.scheduler.require_redteam_for_landing,
-            "require_integration_for_landing": state.config.scheduler.require_integration_for_landing,
+            "auto_review": state.config.load().scheduler.auto_review,
+            "auto_merge": state.config.load().scheduler.auto_merge,
+            "require_redteam_for_landing": state.config.load().scheduler.require_redteam_for_landing,
+            "require_integration_for_landing": state.config.load().scheduler.require_integration_for_landing,
         },
         "host": super::host_settings(&state).map(|(server, _)| server),
         "opencode": opencode_status(&state),
@@ -2173,10 +2175,10 @@ async fn restore_archive(
 
 async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let config_path = state.paths.config_file();
-    // Show the saved configuration, not the runtime snapshot. Most settings
-    // take effect on restart; the page should still reflect what was saved.
+    // Show the saved configuration. The console persists changes to disk and
+    // applies them to the running daemon immediately.
     let (config, _) = KongchiConfig::load_or_default(&config_path)
-        .unwrap_or_else(|_| ((*state.config).clone(), true));
+        .unwrap_or_else(|_| (state.config.load_full().as_ref().clone(), true));
     let config = &config;
     let probe = kongchi_sandbox::probe_with_cgroup_limits(&crate::commands::sandbox_limits(config));
     let mut sandbox = serde_json::to_value(&config.sandbox).unwrap_or(Value::Null);
@@ -2289,9 +2291,14 @@ async fn put_settings(
     Json(update): Json<SettingsUpdate>,
 ) -> Result<Json<Value>, ApiError> {
     let config_path = state.paths.config_file();
+    // Broker networking values are snapshotted when the broker starts, so
+    // changing them still needs a daemon restart; everything else applies
+    // to the running daemon immediately.
+    let broker_updated = update.broker.is_some();
     let mut config = KongchiConfig::load_or_default(&config_path)
         .map_err(|error| ApiError::internal(error.to_string()))?
         .0;
+    let previous_operator = config.models.operator.clone();
     if let Some(scheduler) = update.scheduler {
         if let Some(value) = scheduler.enabled {
             config.scheduler.enabled = value;
@@ -2418,9 +2425,16 @@ async fn put_settings(
     config
         .write(&config_path)
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    let operator_changed = config.models.operator != previous_operator;
+    state.config.store(std::sync::Arc::new(config));
+    if operator_changed {
+        // Persisted operator sessions keep the model they were created with,
+        // so drop them to start the next chat on the new model.
+        state.store.clear_all_operator_sessions()?;
+    }
     Ok(Json(json!({
         "saved": true,
-        "restart_required": true,
+        "restart_required": broker_updated,
         "config_path": config_path,
     })))
 }
@@ -2485,8 +2499,8 @@ fn opencode_status(state: &AppState) -> Value {
     let host = managed_host(state);
     json!({
         "managed": host.is_some(),
-        "external": state.config.opencode.external,
-        "url": host.as_ref().map(|host| host.url()).or_else(|| state.config.opencode.server.clone()),
+        "external": state.config.load().opencode.external,
+        "url": host.as_ref().map(|host| host.url()).or_else(|| state.config.load().opencode.server.clone()),
         "stale": host.as_ref().is_some_and(|host| host.is_stale()),
         "last_error": host.as_ref().and_then(|host| host.last_error()),
     })
@@ -2662,22 +2676,7 @@ fn validate_provider_url(raw: &str) -> Result<(), ApiError> {
         return Err(ApiError::bad_request("upstream needs a host"));
     }
     match url.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            let loopback = match url.host() {
-                Some(url::Host::Ipv4(address)) => address.is_loopback(),
-                Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-                None => false,
-            };
-            if loopback {
-                Ok(())
-            } else {
-                Err(ApiError::bad_request(
-                    "upstream must use https unless it targets loopback",
-                ))
-            }
-        }
+        "https" | "http" => Ok(()),
         other => Err(ApiError::bad_request(format!(
             "unsupported upstream scheme {other}"
         ))),
@@ -3028,7 +3027,7 @@ pub(super) async fn run_operator_turn(
         let body = json!({
             "title": format!("Kongchi operator — {repo_name} — {}", chrono::Utc::now().to_rfc3339()),
             "agent": "kongchi-operator",
-            "model": parse_model(&state.config.models.operator)?,
+            "model": parse_model(&state.config.load().models.operator)?,
             "location": { "directory": operator_dir.to_string_lossy() },
         });
         let created = client
@@ -3110,7 +3109,8 @@ pub(super) async fn run_operator_turn(
 }
 
 fn operator_provider_warning(state: &AppState) -> Option<String> {
-    let model = &state.config.models.operator;
+    let live = state.config.load();
+    let model = &live.models.operator;
     let provider = model.split_once('/').map(|(provider, _)| provider)?;
     let broker = state.broker.as_ref()?;
     let providers = broker.public_providers().ok()?;

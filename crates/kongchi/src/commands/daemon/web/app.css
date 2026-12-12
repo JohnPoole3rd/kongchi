@@ -455,6 +455,7 @@ tr:hover td { background: #111315; }
   border-color: var(--orange);
 }
 .field textarea { min-height: 82px; resize: vertical; }
+.field-warning { color: var(--red); font-size: 10px; }
 .check { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 .check input { width: auto; }
 .form-actions { display: flex; gap: 8px; margin-top: 12px; }
@@ -818,7 +819,7 @@ tr:hover td { background: #111315; }
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
-.operator-head small { display: block; color: var(--dim); }
+.operator-head .scope-line small { display: inline; color: var(--dim); }
 .operator-status {
   display: flex;
   align-items: center;

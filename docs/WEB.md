@@ -157,7 +157,8 @@ other tabs, scoped to the repositories an administrator has granted.
   managed OpenCode restart, automation toggles, a live **Pause/Resume**
   dispatch gate, desktop-notification permission, parallel agent sessions, and
   a **Restart Kongchi** action. Restart is refused while agents or an operator
-  turn are active. Models sets role models; providers/API keys/OAuth and
+  turn are active. Models sets role models and applies immediately to new
+  runs, dispatches, and chat turns; providers/API keys/OAuth and
   broker clients are managed live; Repository edits that repo’s
   `.kongchi/repo.toml` and offers **Preflight**, which checks the git root,
   config, base branch, configured checks, OpenCode host, and sandbox probe.
@@ -261,7 +262,8 @@ The **Providers** settings tab writes the broker providers file
 (`broker-providers.json` by default, encrypted when `encryption_key_file` is
 set). Secret fields are never returned to the browser; blank secret inputs keep
 the existing value. The provider form supports `bearer`, `x-api-key`, generic
-`oauth`, and `openai-oauth`.
+`oauth`, and `openai-oauth`. Upstream and OAuth URLs may use `http` or `https`
+on any host.
 
 Saving, editing, or deleting a provider is validated, persisted atomically, and
 applied to the running broker immediately. No daemon restart is needed.

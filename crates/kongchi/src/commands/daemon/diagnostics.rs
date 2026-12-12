@@ -95,9 +95,9 @@ pub(super) async fn doctor(
     checks.push(disk_check(&state.paths));
     checks.push(git_check().await);
 
-    let limits = crate::commands::sandbox_limits(&state.config);
+    let limits = crate::commands::sandbox_limits(&state.config.load());
     let probe = kongchi_sandbox::probe_with_cgroup_limits(&limits);
-    checks.extend(sandbox_checks(&probe, &state.config.sandbox));
+    checks.extend(sandbox_checks(&probe, &state.config.load().sandbox));
     checks.push(opencode_check(&state).await);
 
     let ok = !checks.iter().any(|check| check["status"] == "fail");
@@ -147,13 +147,13 @@ pub(super) async fn info(
         },
         "counts": counts,
         "scheduler": {
-            "enabled": state.config.scheduler.enabled,
+            "enabled": state.config.load().scheduler.enabled,
             "max_concurrent": state.max_concurrent.load(Ordering::Relaxed),
         },
         "opencode": {
-            "external": state.config.opencode.external,
+            "external": state.config.load().opencode.external,
             "managed_host_running": managed_host.is_some(),
-            "min_version": state.config.opencode.min_version,
+            "min_version": state.config.load().opencode.min_version,
         },
         "broker": {
             "enabled": state.broker.is_some(),
@@ -169,7 +169,7 @@ pub(super) async fn config(
 ) -> Result<Json<Value>, ApiError> {
     let repo = resolve_repo_scope(&state, query.repo.as_deref())?;
     let config_path = state.paths.config_file();
-    let mut effective = serde_json::to_value(state.config.as_ref()).unwrap_or(Value::Null);
+    let mut effective = serde_json::to_value(state.config.load().as_ref()).unwrap_or(Value::Null);
     redact_value(&mut effective);
     Ok(Json(json!({
         "redacted": true,
@@ -187,20 +187,20 @@ pub(super) async fn sandbox(
     Query(query): Query<RepoQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let repo = resolve_repo_scope(&state, query.repo.as_deref())?;
-    let limits = crate::commands::sandbox_limits(&state.config);
-    let sizes = crate::commands::sandbox_sizes(&state.config);
+    let limits = crate::commands::sandbox_limits(&state.config.load());
+    let sizes = crate::commands::sandbox_sizes(&state.config.load());
     let probe = kongchi_sandbox::probe_with_cgroup_limits(&limits);
-    let checks = sandbox_checks(&probe, &state.config.sandbox);
+    let checks = sandbox_checks(&probe, &state.config.load().sandbox);
     Ok(Json(json!({
         "repo": repo,
         "probe": probe,
         "limits": limits,
         "sizes": sizes,
-        "binary": state.config.sandbox.binary,
-        "allow_degraded": state.config.sandbox.allow_degraded,
-        "require_landlock": state.config.sandbox.require_landlock,
-        "require_user_namespaces": state.config.sandbox.require_user_namespaces,
-        "require_cgroup_v2": state.config.sandbox.require_cgroup_v2,
+        "binary": state.config.load().sandbox.binary,
+        "allow_degraded": state.config.load().sandbox.allow_degraded,
+        "require_landlock": state.config.load().sandbox.require_landlock,
+        "require_user_namespaces": state.config.load().sandbox.require_user_namespaces,
+        "require_cgroup_v2": state.config.load().sandbox.require_cgroup_v2,
         "checks": checks,
     })))
 }
@@ -467,6 +467,7 @@ fn provider_check(state: &AppState) -> Value {
         .unwrap_or(0);
     let file_present = state
         .config
+        .load()
         .broker
         .providers_file
         .as_ref()

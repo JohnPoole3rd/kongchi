@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use arc_swap::ArcSwap;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path as AxumPath, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
@@ -88,7 +89,10 @@ fn task_operation_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 #[derive(Clone)]
 struct AppState {
-    config: Arc<KongchiConfig>,
+    /// Live configuration. The console can update models, scheduler, and
+    /// limits without a restart; reads go through `load()` for a stable
+    /// snapshot.
+    config: Arc<ArcSwap<KongchiConfig>>,
     paths: Paths,
     store: Arc<Store>,
     bind: String,
@@ -184,7 +188,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     let managed_host = Arc::new(std::sync::RwLock::new(None));
     let max_concurrent = config.scheduler.max_concurrent.max(1);
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(ArcSwap::from_pointee(config)),
         paths: paths.clone(),
         store,
         bind: local.to_string(),
@@ -204,7 +208,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         address = %local,
         database = %database.display(),
         mcp = mcp_enabled,
-        scheduler = state.config.scheduler.enabled,
+        scheduler = state.config.load().scheduler.enabled,
         "kongchi daemon listening"
     );
 
@@ -219,10 +223,10 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
             .await
     });
 
-    if !state.config.opencode.external {
+    if !state.config.load().opencode.external {
         if let (Some(broker), Some(mcp)) = (state.broker.as_ref(), state.mcp_token.clone()) {
             let url = format!("http://{local}/mcp");
-            match ManagedHost::start(broker, &state.paths, &state.config, url, mcp).await {
+            match ManagedHost::start(broker, &state.paths, &state.config.load(), url, mcp).await {
                 Ok(host) => {
                     tracing::info!(url = %host.url(), dir = %host.dir.display(), "managed OpenCode host ready");
                     if let Ok(mut slot) = managed_host.write() {
@@ -363,11 +367,11 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
     if let Some(mcp) = mcp {
         let workspaces = mcp.workspaces.clone();
         let default_workspace = mcp.default_workspace.clone();
-        let sandbox = state.config.sandbox.clone();
-        let cgroup_limits = super::sandbox_limits(&state.config);
-        let sandbox_sizes = super::sandbox_sizes(&state.config);
+        let sandbox = state.config.load().sandbox.clone();
+        let cgroup_limits = super::sandbox_limits(&state.config.load());
+        let sandbox_sizes = super::sandbox_sizes(&state.config.load());
         let messaging_store = store.clone();
-        let nix_config = state.config.nix.clone();
+        let nix_config = state.config.load().nix.clone();
         let nix_paths = state.paths.clone();
         let service = StreamableHttpService::new(
             move || {
@@ -486,11 +490,11 @@ async fn info(State(state): State<AppState>) -> Json<Value> {
         "config_dir": state.paths.config_dir,
         "data_dir": state.paths.data_dir,
         "database": state.paths.database_file(),
-        "opencode_min_version": state.config.opencode.min_version,
+        "opencode_min_version": state.config.load().opencode.min_version,
         "limits": {
-            "max_agents": state.config.limits.max_agents,
-            "max_sessions_per_host": state.config.limits.max_sessions_per_host,
-            "run_budget_usd": state.config.limits.run_budget_usd,
+            "max_agents": state.config.load().limits.max_agents,
+            "max_sessions_per_host": state.config.load().limits.max_sessions_per_host,
+            "run_budget_usd": state.config.load().limits.run_budget_usd,
         },
         "milestone": "run-store",
     }))
@@ -616,7 +620,7 @@ struct SchedulerPauseRequest {
 
 fn scheduler_value(state: &AppState) -> Value {
     json!({
-        "enabled": state.config.scheduler.enabled,
+        "enabled": state.config.load().scheduler.enabled,
         "paused": state.scheduler_paused.load(Ordering::Relaxed),
         "max_concurrent": state.max_concurrent.load(Ordering::Relaxed),
     })
@@ -1003,7 +1007,7 @@ async fn land_run(
         .store
         .get_run(&id)?
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
-    if state.config.scheduler.require_redteam_for_landing {
+    if state.config.load().scheduler.require_redteam_for_landing {
         redteam_gate(&state, &run)?;
     }
     integration_gate(&state, &run)?;
@@ -1245,13 +1249,13 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
         reviewer.budget_usd > 0.0 && reviewer.spent_usd >= reviewer.budget_usd;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut global_reasons = Vec::new();
-    if !state.config.scheduler.enabled {
+    if !state.config.load().scheduler.enabled {
         global_reasons.push("scheduler is disabled in configuration".to_owned());
     }
     if paused {
         global_reasons.push("automation is paused from the console".to_owned());
     }
-    if state.config.scheduler.enabled
+    if state.config.load().scheduler.enabled
         && !paused
         && ready_count > 0
         && active_agents.len() >= max_concurrent as usize
@@ -1313,7 +1317,7 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
                 "awaiting_human_merge" => {
                     Some("review complete; a human merge is required".to_owned())
                 }
-                "approved" => Some(if state.config.scheduler.auto_merge {
+                "approved" => Some(if state.config.load().scheduler.auto_merge {
                     "approved; automatic merge is pending".to_owned()
                 } else {
                     "approved; merge it to continue".to_owned()
@@ -1346,7 +1350,7 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
                             "retry backoff until {}",
                             next_attempt_at.as_deref().unwrap_or("later")
                         ))
-                    } else if !state.config.scheduler.enabled {
+                    } else if !state.config.load().scheduler.enabled {
                         Some("ready; scheduler is disabled in configuration".to_owned())
                     } else if paused {
                         Some("ready; automation is paused from the console".to_owned())
@@ -1379,7 +1383,7 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
     Ok(json!({
         "run": run,
         "scheduler": {
-            "enabled": state.config.scheduler.enabled,
+            "enabled": state.config.load().scheduler.enabled,
             "paused": paused,
             "max_concurrent": max_concurrent,
             "active_agents": active_agents.len(),
@@ -1399,7 +1403,8 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
 }
 
 async fn nix_summary(state: &AppState, run: &Run) -> Result<Value, ApiError> {
-    let config = &state.config.nix;
+    let live = state.config.load();
+    let config = &live.nix;
     let run_packages = state.store.run_nix_packages(&run.id)?;
     let effective_packages = kongchi_nix::effective_packages(config, &run_packages)
         .map_err(|error| ApiError::internal(format!("{error:#}")))?;
@@ -1782,25 +1787,25 @@ async fn get_run_report(
 }
 
 async fn get_nix_status(State(state): State<AppState>) -> Json<Value> {
-    let config = state.config.nix.clone();
+    let config = state.config.load().nix.clone();
     let status = tokio::task::spawn_blocking(move || kongchi_nix::check_runtime(&config)).await;
     match status {
         Ok(Ok(runtime)) => Json(json!({
             "ok": true,
             "binary": runtime.binary,
             "nixpkgs": runtime.nixpkgs,
-            "system": state.config.nix.system,
-            "repo_devshell": format!("{:?}", state.config.nix.repo_devshell).to_lowercase(),
+            "system": state.config.load().nix.system,
+            "repo_devshell": format!("{:?}", state.config.load().nix.repo_devshell).to_lowercase(),
         })),
         Ok(Err(error)) => Json(json!({
             "ok": false,
             "error": format!("{error:#}"),
-            "required": state.config.nix.required,
+            "required": state.config.load().nix.required,
         })),
         Err(error) => Json(json!({
             "ok": false,
             "error": format!("Nix runtime check task failed: {error}"),
-            "required": state.config.nix.required,
+            "required": state.config.load().nix.required,
         })),
     }
 }
@@ -1822,7 +1827,7 @@ async fn list_devshells(
     Ok(Json(json!({
         "repo": query.repo,
         "devshells": rows,
-        "policy": format!("{:?}", state.config.nix.repo_devshell).to_lowercase(),
+        "policy": format!("{:?}", state.config.load().nix.repo_devshell).to_lowercase(),
     })))
 }
 
@@ -1839,7 +1844,7 @@ async fn decide_devshell(
 ) -> Result<Json<Value>, ApiError> {
     if input.approve {
         let row = kongchi_nix::approve_devshell(
-            &state.config.nix,
+            &state.config.load().nix,
             &state.paths,
             &state.store,
             &input.repo,
@@ -1899,10 +1904,10 @@ async fn set_run_nix(
             run.id, run.state
         )));
     }
-    let packages = kongchi_nix::validate_packages(&state.config.nix, &input.packages)
+    let packages = kongchi_nix::validate_packages(&state.config.load().nix, &input.packages)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     if !packages.is_empty() {
-        kongchi_nix::ensure_package_env(&state.config.nix, &state.paths, &state.store, &packages)
+        kongchi_nix::ensure_package_env(&state.config.load().nix, &state.paths, &state.store, &packages)
             .await
             .map_err(|error| {
                 ApiError::with_code(StatusCode::CONFLICT, "nix_env_failed", format!("{error:#}"))
@@ -3400,7 +3405,7 @@ fn integration_due(tasks: &[Task]) -> bool {
 }
 
 fn integration_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
-    if !state.config.scheduler.require_integration_for_landing {
+    if !state.config.load().scheduler.require_integration_for_landing {
         return Ok(());
     }
     let tasks = state.store.list_tasks(&run.id)?;
@@ -3434,7 +3439,7 @@ fn integration_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
 }
 
 fn ensure_integration_task(state: &AppState, run: &Run) -> Result<(), ApiError> {
-    if !state.config.scheduler.require_integration_for_landing {
+    if !state.config.load().scheduler.require_integration_for_landing {
         return Ok(());
     }
     let tasks = state.store.list_tasks(&run.id)?;
@@ -3901,7 +3906,7 @@ async fn resolve_task_nix_env(
             detail,
         ));
     }
-    match kongchi_nix::resolve_run_env(&state.config.nix, &state.paths, &state.store, run).await {
+    match kongchi_nix::resolve_run_env(&state.config.load().nix, &state.paths, &state.store, run).await {
         Ok(Some(env)) => {
             if env.state != "ready" || !std::path::Path::new(&env.env_file).is_file() {
                 let detail = format!("Nix environment {} is not ready", env.hash);
@@ -4379,7 +4384,7 @@ async fn wait_with_budget(
     let mut last_cost = initial_cost;
     let mut next_size_check = Duration::ZERO;
     let size_check_interval =
-        Duration::from_secs(state.config.scheduler.worktree_check_secs.max(1));
+        Duration::from_secs(state.config.load().scheduler.worktree_check_secs.max(1));
     let mut errors = 0u32;
     loop {
         if started.elapsed() >= timeout {
@@ -4486,11 +4491,11 @@ impl ImplementerMonitor {
             &self.run,
             WaitSpec {
                 timeout: Duration::from_secs(
-                    self.state.config.scheduler.implementer_timeout_secs.max(60),
+                    self.state.config.load().scheduler.implementer_timeout_secs.max(60),
                 ),
                 initial_cost: self.initial_cost,
                 worktree: Some(std::path::Path::new(&self.worktree.path)),
-                max_worktree_bytes: self.state.config.scheduler.max_worktree_bytes,
+                max_worktree_bytes: self.state.config.load().scheduler.max_worktree_bytes,
                 active_state: "running",
                 reviewer: false,
             },
@@ -4599,7 +4604,7 @@ impl ImplementerMonitor {
     }
 
     fn over_worktree_limit(&self) -> bool {
-        let limit = self.state.config.scheduler.max_worktree_bytes;
+        let limit = self.state.config.load().scheduler.max_worktree_bytes;
         limit > 0 && directory_size(std::path::Path::new(&self.worktree.path)) > limit
     }
 
@@ -4942,22 +4947,20 @@ fn spawn_operator_waker(state: AppState) {
 }
 
 fn spawn_scheduler(state: AppState) {
-    if !state.config.scheduler.enabled {
-        return;
-    }
-    if host_settings(&state).is_none() {
+    if state.config.load().scheduler.enabled && host_settings(&state).is_none() {
         tracing::warn!(
             "scheduler is enabled but no OpenCode host is configured; verification still runs, but dispatch and review are paused"
         );
     }
     tokio::spawn(async move {
-        let interval = Duration::from_secs(state.config.scheduler.interval_secs.max(1));
-        let mut ticker = tokio::time::interval(interval);
         loop {
-            ticker.tick().await;
-            if let Err(error) = scheduler_tick(&state).await {
-                tracing::warn!(error = %error.message, "scheduler tick failed");
+            if state.config.load().scheduler.enabled {
+                if let Err(error) = scheduler_tick(&state).await {
+                    tracing::warn!(error = %error.message, "scheduler tick failed");
+                }
             }
+            let interval = state.config.load().scheduler.interval_secs.max(1);
+            tokio::time::sleep(Duration::from_secs(interval)).await;
         }
     });
 }
@@ -5235,7 +5238,7 @@ fn dispatchable_tasks(
                         telemetry_now(),
                         &task.run_id,
                         &task.id,
-                        state.config.scheduler.interval_secs.max(1) * 1000,
+                        state.config.load().scheduler.interval_secs.max(1) * 1000,
                     ),
                 );
             }
@@ -5302,7 +5305,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
             let batch = dispatchable_tasks(state, tasks, slots, &now)?;
             let mut dispatching = tokio::task::JoinSet::new();
             for task in batch {
-                let dispatch = role_dispatch(&task, &run, &state.config);
+                let dispatch = role_dispatch(&task, &run, &state.config.load());
                 let options = DispatchOptions {
                     server: server.clone(),
                     password: password.clone(),
@@ -5383,7 +5386,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     continue;
                 }
                 let feedback = review_feedback(state, &task);
-                let dispatch = role_dispatch(&task, &run, &state.config);
+                let dispatch = role_dispatch(&task, &run, &state.config.load());
                 let prompt = if task.role == "integrator" {
                     let feedback = feedback.as_deref().unwrap_or("(none)");
                     format!(
@@ -5424,7 +5427,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
 
         run_verification(state, &run, &mut slots).await?;
 
-        if !state.config.scheduler.auto_merge {
+        if !state.config.load().scheduler.auto_merge {
             // Auto-merge is disabled: approval is an event that hands the task
             // to a human exactly once. Do not retry this every tick.
             for task in state.store.list_tasks_by_state(&run.id, "approved")? {
@@ -5564,7 +5567,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
             }
         }
 
-        if state.config.scheduler.auto_review {
+        if state.config.load().scheduler.auto_review {
             if let Some((server, password)) = &host {
                 let reviewer_limit = max_concurrent_reviewers();
                 let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -6477,10 +6480,10 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         checks = detected;
     }
 
-    let launcher = sandbox_launcher(&state.config);
-    let timeout = state.config.sandbox.shell_timeout_secs.clamp(1, 900);
-    let nix_timeout = bounded_nix_timeout(state.config.scheduler.nix_timeout_secs);
-    let limits = super::sandbox_limits(&state.config);
+    let launcher = sandbox_launcher(&state.config.load());
+    let timeout = state.config.load().sandbox.shell_timeout_secs.clamp(1, 900);
+    let nix_timeout = bounded_nix_timeout(state.config.load().scheduler.nix_timeout_secs);
+    let limits = super::sandbox_limits(&state.config.load());
     let sandbox_extras = match state.store.task_nix_env(&task.id) {
         Ok(Some(env)) if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() => {
             SandboxExtras {
@@ -6523,7 +6526,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 .arg("--timeout")
                 .arg(timeout.to_string())
                 .args(limits.args())
-                .envs(super::sandbox_sizes(&state.config).env_pairs())
+                .envs(super::sandbox_sizes(&state.config.load()).env_pairs())
                 .envs(sandbox_extras.env_pairs())
                 .arg("--")
                 .arg("/bin/sh")
@@ -7471,7 +7474,7 @@ async fn dispatch_review(
     let body = json!({
         "title": format!("review {} — {}", task.id, task.title),
         "agent": "kongchi-reviewer",
-        "model": parse_model(&state.config.models.reviewer)?,
+        "model": parse_model(&state.config.load().models.reviewer)?,
         "location": { "directory": empty_dir.to_string_lossy() },
         "metadata": {
             "kongchi": {
@@ -7511,8 +7514,8 @@ async fn dispatch_review(
         state,
         task,
         &changeset.id,
-        state.config.sandbox.shell_timeout_secs.clamp(1, 900),
-        bounded_nix_timeout(state.config.scheduler.nix_timeout_secs),
+        state.config.load().sandbox.shell_timeout_secs.clamp(1, 900),
+        bounded_nix_timeout(state.config.load().scheduler.nix_timeout_secs),
     );
     let prepared_context = prepare_run_context_prompt(
         state,
@@ -7994,7 +7997,7 @@ fn host_settings(state: &AppState) -> Option<(String, Option<String>)> {
     if let Some(host) = state.managed_host.read().ok().and_then(|slot| slot.clone()) {
         return Some((host.url(), Some(host.password.clone())));
     }
-    let config = &state.config;
+    let config = state.config.load();
     let server = config.opencode.server.clone()?;
     let password = std::env::var("KONGCHI_OPENCODE_PASSWORD")
         .ok()
@@ -8180,7 +8183,7 @@ mod tests {
 
     fn test_state() -> AppState {
         AppState {
-            config: Arc::new(KongchiConfig::default()),
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
             paths: Paths {
                 config_dir: "/tmp/config".into(),
                 data_dir: "/tmp/data".into(),
@@ -9280,7 +9283,7 @@ mod tests {
             .store
             .create_run(NewRun::new("diagnostics history", "/repo-a"))
             .unwrap();
-        state.config = Arc::new(config);
+        state.config = Arc::new(ArcSwap::from_pointee(config));
 
         let doctor = get_json(state.clone(), "/api/v1/diagnostics/doctor").await;
         assert!(doctor["ok"].is_boolean());
@@ -9635,7 +9638,7 @@ mod tests {
             .unwrap();
 
         let state = AppState {
-            config: Arc::new(KongchiConfig::default()),
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
             paths,
             store: store.clone(),
             bind: "127.0.0.1:0".into(),
@@ -9713,7 +9716,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("kongchi-reconcile-{}", Uuid::new_v4()));
         let state = AppState {
-            config: Arc::new(KongchiConfig::default()),
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
             paths: Paths {
                 config_dir: dir.join("config"),
                 data_dir: dir.join("data"),
@@ -9929,7 +9932,7 @@ mod tests {
         repo.commit_all(&dir, "base", "").unwrap();
 
         let state = AppState {
-            config: Arc::new(KongchiConfig::default()),
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
             paths: Paths {
                 config_dir: dir.join("config"),
                 data_dir: dir.join("data"),
@@ -11888,7 +11891,7 @@ mod tests {
         let base = repo.head_sha().unwrap();
 
         let state = AppState {
-            config: Arc::new(KongchiConfig::default()),
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
             paths: Paths {
                 config_dir: dir.join("config"),
                 data_dir: dir.join("data"),
@@ -11998,7 +12001,7 @@ mod tests {
         repo.commit_all(&dir, "base", "").unwrap();
 
         let state = AppState {
-            config: Arc::new(KongchiConfig::default()),
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
             paths: Paths {
                 config_dir: dir.join("config"),
                 data_dir: dir.join("data"),
@@ -13522,7 +13525,7 @@ mod tests {
         let mut config = KongchiConfig::default();
         config.opencode.server = Some(host.to_owned());
         AppState {
-            config: Arc::new(config),
+            config: Arc::new(ArcSwap::from_pointee(config)),
             paths: Paths {
                 config_dir: dir.join("config"),
                 data_dir: dir.join("data"),
@@ -13689,9 +13692,9 @@ mod tests {
     async fn monitor_blocks_a_worktree_over_the_size_limit() {
         let (_mock, host) = start_mock_host(None).await;
         let mut state = test_state_with_host(&host);
-        let mut config = (*state.config).clone();
+        let mut config = state.config.load_full().as_ref().clone();
         config.scheduler.max_worktree_bytes = 10;
-        state.config = Arc::new(config);
+        state.config = Arc::new(ArcSwap::from_pointee(config));
         let (run, task) = setup_recovery_task(&state, "assigned");
         let dir = std::env::temp_dir().join(format!("kongchi-wt-limit-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("worktree dir");
@@ -13729,14 +13732,14 @@ mod tests {
 
     fn state_for_load(host: &str, max_concurrent: u32) -> AppState {
         let state = test_state_with_host(host);
-        let mut config = (*state.config).clone();
+        let mut config = state.config.load_full().as_ref().clone();
         config.scheduler.enabled = true;
         config.scheduler.max_concurrent = max_concurrent;
         AppState {
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(
                 config.scheduler.max_concurrent.max(1),
             )),
-            config: Arc::new(config),
+            config: Arc::new(ArcSwap::from_pointee(config)),
             mcp_workspaces: Some(McpWorkspaces::new()),
             ..state
         }
@@ -13952,10 +13955,10 @@ mod tests {
     #[tokio::test]
     async fn auto_merge_disabled_hands_approved_tasks_to_a_human_once() {
         let mut state = test_state();
-        let mut config = (*state.config).clone();
+        let mut config = state.config.load_full().as_ref().clone();
         config.scheduler.enabled = true;
         config.scheduler.auto_merge = false;
-        state.config = Arc::new(config);
+        state.config = Arc::new(ArcSwap::from_pointee(config));
         let run = state
             .store
             .create_run(NewRun::new("human merge", "/repo"))
