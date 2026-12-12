@@ -922,21 +922,37 @@ fn is_authorization_reference(text: &str) -> bool {
 }
 
 fn is_sensitive_key(key: &str) -> bool {
-    matches!(
-        key,
-        "apikey"
-            | "api_key"
-            | "authorization"
-            | "password"
-            | "passwd"
-            | "secret"
-            | "client_secret"
-            | "token"
-            | "access_token"
-            | "refresh_token"
-            | "broker_token"
-            | "mcp_token"
-    )
+    // Normalize case and separators so "apiKey", "api-key", "API_KEY", and
+    // "api key" all match (red-team F4). Substring matching catches variants
+    // such as client_secret, secret_access_key, and refresh_token that an
+    // exact-match list misses; over-redaction is the safer failure mode for
+    // display output.
+    let normalized = key
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| match ch {
+            '-' | '.' | ' ' | '/' => '_',
+            other => other,
+        })
+        .collect::<String>();
+    const NEEDLES: &[&str] = &[
+        "apikey",
+        "api_key",
+        "authorization",
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "credential",
+        "private_key",
+        "encryption_key",
+        "signing_key",
+    ];
+    // Substring needles above, plus a bare "auth" key matched exactly so
+    // compound names like "oauth" stay non-sensitive.
+    normalized == "auth" || NEEDLES.iter().any(|needle| normalized.contains(needle))
 }
 
 fn looks_like_secret(text: &str) -> bool {
@@ -944,23 +960,40 @@ fn looks_like_secret(text: &str) -> bool {
     if text.is_empty() || is_placeholder(text) || text.starts_with("${") {
         return false;
     }
-    if text.len() >= 10 && text.starts_with("sk-") {
-        return true;
-    }
-    if text.len() >= 12
-        && (text.starts_with("ghp_")
-            || text.starts_with("gho_")
-            || text.starts_with("github_pat_")
-            || text.starts_with("xoxb-")
-            || text.starts_with("xoxp-")
-            || text.starts_with("xoxa-"))
+    // Well-known token prefixes (red-team F4: widened beyond the original
+    // OpenAI/GitHub/Slack/AWS/JWT set). Each entry is (prefix, min length).
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-", 10),    // OpenAI-style secret keys (sk-, sk-proj-, sk-ant-)
+        ("sk_", 12),    // Stripe secret keys (sk_live_, sk_test_)
+        ("ghp_", 12),   // GitHub classic PATs
+        ("gho_", 12),   // GitHub OAuth tokens
+        ("ghu_", 12),   // GitHub user-to-server tokens
+        ("ghs_", 12),   // GitHub server-to-server tokens
+        ("ghr_", 12),   // GitHub refresh tokens
+        ("github_pat_", 12),
+        ("xoxb-", 12), // Slack bot tokens
+        ("xoxp-", 12), // Slack user tokens
+        ("xoxa-", 12), // Slack legacy tokens
+        ("xapp-", 12), // Slack app-level tokens
+        ("AKIA", 20),   // AWS access key IDs
+        ("AIza", 20),   // Google API keys
+        ("ya29.", 20),  // Google OAuth access tokens
+        ("glpat-", 20), // GitLab personal access tokens
+        ("npm_", 20),   // npm tokens
+        ("hf_", 12),    // HuggingFace tokens
+        ("dop_", 12),   // DigitalOcean tokens
+    ];
+    if PREFIXES
+        .iter()
+        .any(|(prefix, min_len)| text.len() >= *min_len && text.starts_with(prefix))
     {
         return true;
     }
-    if text.starts_with("AKIA") && text.len() >= 20 {
+    if text.starts_with("eyJ") && text.len() > 40 && text.matches('.').count() == 2 {
         return true;
     }
-    if text.starts_with("eyJ") && text.len() > 40 && text.matches('.').count() == 2 {
+    // PEM private key blocks.
+    if text.starts_with("-----BEGIN") && text.contains("PRIVATE KEY") {
         return true;
     }
     if text.len() > 19 {
@@ -1313,10 +1346,10 @@ mod tests {
 
     #[test]
     fn redaction_hides_secret_under_generic_key() {
-        let value = json!({ "credentials": { "value": "sk-live-1234567890" } });
+        let value = json!({ "data": { "value": "sk-live-1234567890" } });
         let redacted = redact_host_config(&value);
         assert_eq!(
-            redacted["credentials"]["value"].as_str(),
+            redacted["data"]["value"].as_str(),
             Some("[redacted]")
         );
     }

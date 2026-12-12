@@ -16,6 +16,9 @@ use crate::error::{Result, ToolError};
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GREP_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_WALK_ENTRIES: usize = 20_000;
+/// Byte cap for a single path component (filename or directory name),
+/// matching the common filesystem limit (red-team B1).
+const MAX_PATH_COMPONENT_BYTES: usize = 255;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReadResult {
@@ -117,8 +120,21 @@ impl Workspace {
         let content =
             String::from_utf8(bytes).map_err(|_| ToolError::BinaryFile(path.to_owned()))?;
         let lines: Vec<&str> = content.lines().collect();
+        // Validate the paging arguments instead of silently coercing them
+        // (red-team B5): a zero or unbounded limit would otherwise mask
+        // caller mistakes with surprising result sets.
         let offset = offset.unwrap_or(0);
-        let limit = limit.unwrap_or(2000).max(1);
+        if offset > 1_000_000 {
+            return Err(ToolError::InvalidArgument(format!(
+                "offset must be 1000000 or fewer, got {offset}"
+            )));
+        }
+        let limit = limit.unwrap_or(2000);
+        if !(1..=10_000).contains(&limit) {
+            return Err(ToolError::InvalidArgument(format!(
+                "limit must be between 1 and 10000, got {limit}"
+            )));
+        }
         let selected: Vec<&str> = lines.iter().skip(offset).take(limit).copied().collect();
         let truncated = offset + selected.len() < lines.len();
         let selected_content = selected.join("\n");
@@ -383,7 +399,10 @@ impl Workspace {
         let mut normalized = PathBuf::new();
         for component in input.components() {
             match component {
-                Component::Normal(part) => normalized.push(part),
+                Component::Normal(part) => {
+                    validate_path_component(&part.to_string_lossy())?;
+                    normalized.push(part);
+                }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(ToolError::InvalidPath(value.to_owned()));
@@ -553,6 +572,23 @@ fn map_not_found(error: std::io::Error, path: String) -> ToolError {
     } else {
         ToolError::Io(error)
     }
+}
+
+/// Reject path components that exceed the common filesystem byte limit or
+/// contain control characters, so tool callers cannot create odd filenames
+/// (red-team B1).
+fn validate_path_component(part: &str) -> Result<()> {
+    if part.len() > MAX_PATH_COMPONENT_BYTES {
+        return Err(ToolError::InvalidPath(format!(
+            "path component exceeds {MAX_PATH_COMPONENT_BYTES} bytes: {part}"
+        )));
+    }
+    if part.chars().any(|ch| ch.is_control()) {
+        return Err(ToolError::InvalidPath(format!(
+            "path component contains control characters: {part}"
+        )));
+    }
+    Ok(())
 }
 
 fn truncate(value: &str, max: usize) -> String {

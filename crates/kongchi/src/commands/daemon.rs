@@ -1096,6 +1096,14 @@ fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, ApiError
     let previous_head = repo
         .branch_head(&target_branch)
         .map_err(|error| ApiError::conflict(format!("target branch is missing: {error}")))?;
+    // Landing is not transactional across the git repo and the store
+    // (red-team E2): a crash between the branch advance below and the `done`
+    // state update leaves the target branch moved while the run is still
+    // `running`. Recovery is idempotent — `advance_target_branch`
+    // compare-and-swaps from the current target head, and when that head is
+    // already the landed head the ancestry check passes and the ref update
+    // is a no-op — so landing the run again reconciles the intermediate
+    // state without duplicating work.
     advance_target_branch(&repo, &target_branch, &previous_head, &landed_head)?;
 
     let landing_dir = state.paths.data_dir.join("landing");

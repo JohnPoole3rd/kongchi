@@ -347,7 +347,10 @@ impl KongchiMcp {
         if force {
             return Ok(());
         }
-        let old = match workspace.read(path, None, Some(usize::MAX)) {
+        // Read the full old body for the guard; 10_000 lines is the file_read
+        // limit cap, and the guard classifies truncated very large files
+        // gracefully (red-team B5).
+        let old = match workspace.read(path, None, Some(10_000)) {
             Ok(read) => read.content,
             Err(ToolError::NotFound(_)) => String::new(),
             Err(ToolError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {

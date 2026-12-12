@@ -46,6 +46,24 @@ pub const CIRCUIT_BREAKER_DEFAULT_THRESHOLD: i64 = 3;
 pub const CIRCUIT_BREAKER_REASON: &str = "circuit_breaker_tripped";
 /// Per-event telemetry retention; aligns with `telemetry::DEFAULT_RETENTION_EVENTS`.
 pub const USAGE_EVENT_RETENTION: i64 = 2_000;
+/// Retention caps for append-heavy tables (red-team F3): after each insert
+/// only the newest rows in chronological order are kept, so a long-lived
+/// database cannot grow without bound.
+const AGENT_MESSAGE_RETENTION: i64 = 5_000;
+const OPERATOR_MESSAGE_RETENTION: i64 = 5_000;
+const EVIDENCE_RETENTION: i64 = 2_000;
+const AGENT_TRANSCRIPT_RETENTION: i64 = 2_000;
+/// Valid run states (red-team E1). `update_run_state` rejects anything
+/// outside this list. "created" is kept for legacy rows that the delete
+/// rollback path may restore verbatim.
+pub const RUN_STATES: &[&str] = &[
+    "created",
+    "plan_review",
+    "running",
+    "done",
+    "cancelled",
+    "deleting",
+];
 const MAX_TELEMETRY_EVENT_BYTES: usize = 4096;
 const TELEMETRY_EVENT_KINDS: &[&str] = &[
     telemetry_kinds::PROMPT_SIZE,
@@ -2513,6 +2531,7 @@ impl Store {
                 now,
             ],
         )?;
+        self.prune_retention(&conn, "agent_transcripts", AGENT_TRANSCRIPT_RETENTION)?;
         drop(conn);
         self.agent_transcript(&input.agent_session_id)?
             .ok_or_else(|| StoreError::NotFound(input.agent_session_id))
@@ -3868,6 +3887,21 @@ impl Store {
         .map_err(StoreError::from)
     }
 
+    /// Enforce a retention cap on one append-heavy table after an insert
+    /// (red-team F3). Keeps the newest rows chronologically; older rows are
+    /// deleted so message, evidence, and transcript tables stay bounded.
+    fn prune_retention(&self, conn: &Connection, table: &str, cap: i64) -> Result<()> {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE rowid NOT IN (
+                     SELECT rowid FROM {table} ORDER BY created_at DESC, rowid DESC LIMIT ?1
+                 )"
+            ),
+            params![cap],
+        )?;
+        Ok(())
+    }
+
     pub fn create_agent_message(&self, input: NewAgentMessage) -> Result<AgentMessage> {
         let from = self
             .get_task(&input.from_task_id)?
@@ -3898,6 +3932,7 @@ impl Store {
                 now,
             ],
         )?;
+        self.prune_retention(&conn, "agent_messages", AGENT_MESSAGE_RETENTION)?;
         drop(conn);
         self.get_agent_message(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
@@ -3980,6 +4015,7 @@ impl Store {
                     now,
                 ],
             )?;
+            self.prune_retention(&conn, "operator_messages", OPERATOR_MESSAGE_RETENTION)?;
         }
         self.get_operator_message(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("operator message {id}")))
@@ -4116,6 +4152,7 @@ impl Store {
                  VALUES (?1, ?2, ?3, 'operator', ?4, ?5, ?6, ?7, 1)",
                 params![id, task.run_id, to_task_id, to_task_id, kind, body, now],
             )?;
+            self.prune_retention(&conn, "agent_messages", AGENT_MESSAGE_RETENTION)?;
         }
         self.get_agent_message(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
@@ -4379,6 +4416,13 @@ impl Store {
                     StoreError::Invalid("usage event at must be a non-empty string".into())
                 })?
                 .to_owned();
+            // Red-team F2: require a real RFC3339 timestamp so malformed or
+            // adversarial `at` values cannot corrupt time-ordered telemetry.
+            if chrono::DateTime::parse_from_rfc3339(&at).is_err() {
+                return Err(StoreError::Invalid(
+                    "usage event at must be an RFC3339 timestamp".into(),
+                ));
+            }
             let run_id = optional_event_string(object, "run_id")?;
             let task_id = optional_event_string(object, "task_id")?;
             (at, run_id, task_id)
@@ -5021,6 +5065,7 @@ impl Store {
                 now,
             ],
         )?;
+        self.prune_retention(&conn, "evidence", EVIDENCE_RETENTION)?;
         drop(conn);
         self.list_evidence(&input.task_id)?
             .into_iter()
@@ -5373,6 +5418,14 @@ impl Store {
     }
 
     pub fn update_run_state(&self, id: &str, state: &str) -> Result<Run> {
+        // Red-team E1: whitelist run states so callers cannot write arbitrary
+        // state strings into the runs table.
+        if !RUN_STATES.contains(&state) {
+            return Err(StoreError::Conflict(format!(
+                "run state {state:?} is not valid; expected one of {}",
+                RUN_STATES.join(", ")
+            )));
+        }
         let now = now();
         let conn = self.lock()?;
         ensure_run_mutable(&conn, id)?;

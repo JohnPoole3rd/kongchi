@@ -7,6 +7,9 @@ pub enum ToolError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
     #[error("invalid path: {0}")]
     InvalidPath(String),
 
