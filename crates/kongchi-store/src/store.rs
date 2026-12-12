@@ -4212,6 +4212,29 @@ impl Store {
         Ok(())
     }
 
+    /// Re-point a conflict at a freshly respawned resolver task and put it
+    /// back into `resolving`. Used by the reconcile pass when the previous
+    /// resolver was cancelled or vanished.
+    pub fn reassign_merge_conflict_resolution(
+        &self,
+        id: &str,
+        resolution_task_id: &str,
+        run_head: &str,
+        task_head: &str,
+        files: &[String],
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        let files = serde_json::to_string(files)?;
+        conn.execute(
+            "UPDATE merge_conflicts
+             SET resolution_task_id = ?1, run_head = ?2, task_head = ?3, files = ?4,
+                 status = 'resolving', updated_at = ?5
+             WHERE id = ?6",
+            params![resolution_task_id, run_head, task_head, files, now(), id],
+        )?;
+        Ok(())
+    }
+
     pub fn create_broker_lease(
         &self,
         host: &str,
@@ -5413,7 +5436,7 @@ impl Store {
         let mut statement = tx.prepare(
             "SELECT id FROM tasks WHERE run_id = ?1 \
              AND state IN ('draft', 'ready', 'blocked') \
-             AND role NOT IN ('integrator', 'redteam')",
+             AND role NOT IN ('integrator', 'redteam', 'conflict')",
         )?;
         let ids: Vec<String> = statement
             .query_map(params![run_id], |row| row.get(0))?
@@ -7705,9 +7728,20 @@ mod tests {
             })
             .unwrap();
         store.update_task_state(&redteam.id, "ready").unwrap();
+        let resolver = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "resolve conflict".into(),
+                role: "conflict".into(),
+                risk: "medium".into(),
+                priority: 90,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store.update_task_state(&resolver.id, "ready").unwrap();
 
         // Wrap-up cancels work that has not started but keeps the completion
-        // roles (integrator, redteam) and anything already in flight.
+        // roles (integrator, redteam, conflict) and anything already in flight.
         let cancelled = store.cancel_unstarted_tasks(&run.id).unwrap();
         assert_eq!(cancelled, 2);
         assert_eq!(
@@ -7724,6 +7758,10 @@ mod tests {
         );
         assert_eq!(
             store.get_task(&redteam.id).unwrap().unwrap().state,
+            "ready"
+        );
+        assert_eq!(
+            store.get_task(&resolver.id).unwrap().unwrap().state,
             "ready"
         );
         assert_eq!(

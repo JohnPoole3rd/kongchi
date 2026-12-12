@@ -3645,14 +3645,30 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
     }
 }
 
-fn create_conflict_resolution(
+/// Outcome of preparing a conflict resolver: the resolver task and its
+/// worktree are created and pre-loaded with the merge. Callers own the
+/// `merge_conflicts` row that points at them.
+struct PreparedResolver {
+    resolution_id: String,
+    conflicted_files: Vec<String>,
+    /// The heads the resolver worktree was prepared against; callers can
+    /// record them on the conflict row.
+    run_head: String,
+    task_head: String,
+}
+
+/// Create a resolver task and worktree for a lane task's branch: the
+/// worktree starts at `run_head` with `task_branch` merged in (no-ff), so it
+/// carries the conflict markers for the resolver to combine. Shared by
+/// first-time conflict creation (auto-merge) and reconcile respawns.
+fn prepare_conflict_resolver(
     state: &AppState,
     run: &Run,
     task: &Task,
     run_head: &str,
     task_head: &str,
     task_branch: &str,
-) -> Result<kongchi_store::MergeConflict, ApiError> {
+) -> Result<PreparedResolver, ApiError> {
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
     let run_branch = format!("kongchi/run/{}", run.id);
@@ -3712,15 +3728,35 @@ fn create_conflict_resolution(
         &branch,
         Some(run_head),
     )?;
-    let mut conflict =
-        state
-            .store
-            .create_merge_conflict(&run.id, &task.id, run_head, task_head, &conflicted)?;
+    state.store.update_task_state(&resolution.id, "ready")?;
+    Ok(PreparedResolver {
+        resolution_id: resolution.id,
+        conflicted_files: conflicted,
+        run_head: run_head.to_owned(),
+        task_head: task_head.to_owned(),
+    })
+}
+
+fn create_conflict_resolution(
+    state: &AppState,
+    run: &Run,
+    task: &Task,
+    run_head: &str,
+    task_head: &str,
+    task_branch: &str,
+) -> Result<kongchi_store::MergeConflict, ApiError> {
+    let prepared = prepare_conflict_resolver(state, run, task, run_head, task_head, task_branch)?;
+    let mut conflict = state.store.create_merge_conflict(
+        &run.id,
+        &task.id,
+        run_head,
+        task_head,
+        &prepared.conflicted_files,
+    )?;
     state
         .store
-        .set_merge_conflict_resolution(&conflict.id, &resolution.id)?;
-    conflict.resolution_task_id = Some(resolution.id.clone());
-    state.store.update_task_state(&resolution.id, "ready")?;
+        .set_merge_conflict_resolution(&conflict.id, &prepared.resolution_id)?;
+    conflict.resolution_task_id = Some(prepared.resolution_id);
     Ok(conflict)
 }
 
@@ -5063,24 +5099,18 @@ impl Drop for VerifyGuard {
 
 fn reconcile_merge_conflicts(state: &AppState) -> Result<(), ApiError> {
     for conflict in state.store.list_resolving_merge_conflicts()? {
-        let Some(resolution_id) = &conflict.resolution_task_id else {
-            continue;
-        };
-        let Some(resolution) = state.store.get_task(resolution_id)? else {
-            let _ = state
-                .store
-                .set_merge_conflict_status(&conflict.id, "manual");
-            let _ = state.store.update_task_state(&conflict.task_id, "blocked");
-            continue;
-        };
-        match resolution.state.as_str() {
-            "blocked" | "cancelled" => {
-                let _ = state
-                    .store
-                    .set_merge_conflict_status(&conflict.id, "manual");
-                let _ = state.store.update_task_state(&conflict.task_id, "blocked");
-            }
-            "merged" => {
+        let resolution = conflict
+            .resolution_task_id
+            .as_deref()
+            .and_then(|id| state.store.get_task(id).ok().flatten());
+        match resolution.as_ref().map(|task| task.state.as_str()) {
+            // A blocked resolver is retryable; park the conflict as a manual
+            // decision so the operator can retry the resolver itself.
+            Some("blocked") => park_conflict_as_manual(state, &conflict),
+            // A cancelled or vanished resolver strands the lane task in a
+            // manual loop unless a fresh one is respawned.
+            Some("cancelled") | None => respawn_conflict_resolver(state, &conflict),
+            Some("merged") => {
                 let _ = state.store.update_task_state(&conflict.task_id, "merged");
                 let _ = state
                     .store
@@ -5090,6 +5120,84 @@ fn reconcile_merge_conflicts(state: &AppState) -> Result<(), ApiError> {
         }
     }
     Ok(())
+}
+
+fn park_conflict_as_manual(state: &AppState, conflict: &kongchi_store::MergeConflict) {
+    let _ = state
+        .store
+        .set_merge_conflict_status(&conflict.id, "manual");
+    let _ = state.store.update_task_state(&conflict.task_id, "blocked");
+}
+
+/// Re-spawn a resolver for a conflict whose resolver task is gone or
+/// cancelled, so a cancelled or missing resolver cannot strand the lane task
+/// in a permanent manual loop. The lane task stays `blocked` until the new
+/// resolver merges. Falls back to parking the conflict as a manual decision
+/// when the pieces needed to prepare a resolver are gone.
+fn respawn_conflict_resolver(state: &AppState, conflict: &kongchi_store::MergeConflict) {
+    let Ok(Some(run)) = state.store.get_run(&conflict.run_id) else {
+        park_conflict_as_manual(state, conflict);
+        return;
+    };
+    let Ok(Some(task)) = state.store.get_task(&conflict.task_id) else {
+        park_conflict_as_manual(state, conflict);
+        return;
+    };
+    if task.state == "cancelled" {
+        // The lane task itself was cancelled; nothing left to merge for it.
+        let _ = state
+            .store
+            .set_merge_conflict_status(&conflict.id, "resolved");
+        return;
+    }
+    let prepared = match (
+        state.store.get_worktree(&task.id),
+        Repo::discover(&run.repo),
+    ) {
+        (Ok(Some(worktree)), Ok(repo)) => {
+            let run_branch = format!("kongchi/run/{}", run.id);
+            let run_head = repo.branch_head(&run_branch).unwrap_or_default();
+            let task_head = repo.branch_head(&worktree.branch).unwrap_or_default();
+            prepare_conflict_resolver(state, &run, &task, &run_head, &task_head, &worktree.branch)
+        }
+        _ => Err(ApiError::internal(
+            "lane task has no worktree or repo for conflict respawn",
+        )),
+    };
+    match prepared {
+        Ok(prepared) => {
+            if let Err(error) = state.store.reassign_merge_conflict_resolution(
+                &conflict.id,
+                &prepared.resolution_id,
+                &prepared.run_head,
+                &prepared.task_head,
+                &prepared.conflicted_files,
+            ) {
+                tracing::warn!(
+                    conflict = %conflict.id,
+                    error = %error,
+                    "could not re-point conflict at respawned resolver"
+                );
+                park_conflict_as_manual(state, conflict);
+                return;
+            }
+            tracing::info!(
+                conflict = %conflict.id,
+                task = %task.id,
+                resolution = %prepared.resolution_id,
+                "respawned conflict resolver"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                conflict = %conflict.id,
+                task = %task.id,
+                error = %error.message,
+                "could not respawn conflict resolver; parking as manual"
+            );
+            park_conflict_as_manual(state, conflict);
+        }
+    }
 }
 
 const DISPATCH_MAX_ATTEMPTS: i64 = 6;
@@ -5351,7 +5459,8 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         // Persistent / deadline runs: once `ends_at` passes (or a wrap-up
         // action moved it to now), stop starting new work and let in-flight
         // tasks finish. Not-started tasks are cancelled; the scheduler keeps the
-        // integration and red-team completion tasks so the run can still land.
+        // integration, red-team, and conflict-resolution tasks so the run can
+        // still merge its conflicts and land.
         // A run is never landed automatically: once its work is complete it
         // stays `running` and waits for the user to approve landing.
         let wrapping_up = run_is_wrapping_up(&run);
@@ -9767,6 +9876,115 @@ mod tests {
             .active_merge_conflict_for_task(&task.id)
             .unwrap()
             .is_some());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconcile_respawns_a_cancelled_resolver() {
+        let dir = std::env::temp_dir().join(format!("kongchi-respawn-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("conflict.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+        let base = repo.head_sha().unwrap();
+
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            runtime_dir: dir.join("run"),
+        };
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let run = store
+            .create_run(NewRun::new("respawn run", dir.to_string_lossy()))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "original work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree("task-branch", &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("conflict.txt"), "task\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                "task-branch",
+                Some(&base),
+            )
+            .unwrap();
+        // The lane task reaches a conflict at merge time, i.e. once approved.
+        store.update_task_state(&task.id, "approved").unwrap();
+
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let run_wt = dir.join("run-wt");
+        repo.create_worktree(&run_branch, &run_wt, &base).unwrap();
+        std::fs::write(run_wt.join("conflict.txt"), "run\n").unwrap();
+        let run_head = repo
+            .commit_all(&run_wt, "run change", "Kongchi-Run: test")
+            .unwrap();
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths,
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+        let conflict =
+            create_conflict_resolution(&state, &run, &task, &run_head, &task_head, "task-branch")
+                .expect("create conflict resolution");
+        let first_resolver = conflict.resolution_task_id.expect("resolution task");
+
+        // A wrap-up or an explicit cancellation can kill the resolver before
+        // it runs; reconcile must respawn one instead of parking the lane.
+        store
+            .update_task_state(&first_resolver, "cancelled")
+            .unwrap();
+
+        reconcile_merge_conflicts(&state).unwrap();
+
+        let refreshed = store.get_merge_conflict(&conflict.id).unwrap().unwrap();
+        assert_eq!(refreshed.status, "resolving");
+        let second_resolver = refreshed.resolution_task_id.expect("respawned resolver");
+        assert_ne!(second_resolver, first_resolver);
+        let resolver_task = store.get_task(&second_resolver).unwrap().unwrap();
+        assert_eq!(resolver_task.role, "conflict");
+        assert_eq!(resolver_task.state, "ready");
+        assert!(store
+            .get_worktree(&second_resolver)
+            .unwrap()
+            .is_some());
+        // The lane task is untouched while the new resolver works.
+        assert_eq!(
+            store.get_task(&conflict.task_id).unwrap().unwrap().state,
+            "approved"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
