@@ -41,13 +41,12 @@ INSERT (`create_run`, `get_run`, `list_runs`, `active_runs`,
    - stops dispatching new tasks;
    - keeps processing in-flight work (verification, review, merge,
      integration task).
-3. **Completion**: once no unfinished tasks remain and the normal
-   landing gates pass (redteam gate when configured, integration
-   gate), the scheduler auto-lands the run (`done` + landing
-   bundle), reusing the same logic as the human `land` action. If
-   gates do not pass, the run stays `running` and is handed to a
-   human, who sees the usual landing blockers and the Land / Cancel
-   actions.
+3. **Completion**: once no unfinished tasks remain, the run stays
+   `running` and is handed to the user — it is never merged
+   automatically. The console marks it land-ready (normal landing
+   gates apply when the user lands it) and the user approves landing
+   with the usual Land action; nothing reaches the target branch
+   without that approval.
 
 Budget exhaustion still skips the run independently of the deadline.
 
@@ -58,8 +57,8 @@ Budget exhaustion still skips the run independently of the deadline.
 
 1. cancels all not-started tasks (`draft`, `ready`, `blocked`);
 2. sets `ends_at` to now, which puts the run into the wrap-up phase
-   (stop dispatching new work, let in-flight work finish, auto-land
-   when it completes).
+   (stop dispatching new work, let in-flight work finish, then wait
+   for the user to approve landing when it completes).
 
 The store gets two helpers: `set_run_ends_at(run_id, ends_at)` and
 `cancel_unstarted_tasks(run_id)` (also clears dispatch state for the
@@ -99,14 +98,12 @@ Inside the per-run loop of `scheduler_tick`:
   - `cancel_unstarted_tasks` (idempotent),
   - skip the dispatch step for the run,
   - keep verification / auto-merge / auto-review / integration steps.
-- after the other steps, when the run is in wrap-up and
-  `unfinished_tasks` is empty and the landing gates pass, call the
-  extracted `land_run_inner` (the `land_run` handler body, reused by
-  both the HTTP handler and the scheduler); gate failures simply
-  leave the run for a human.
+- a wrapping-up run is never landed by the scheduler: once its work
+  is complete it simply stays `running`, land-ready, until the user
+  approves landing with the normal Land action.
 
-`land_run` is refactored so the handler stays thin and the core is
-callable from the scheduler.
+`land_run` is refactored so the handler stays thin and the landing
+core is a separate `land_run_inner` step.
 
 ## Tests
 
@@ -117,9 +114,9 @@ callable from the scheduler.
   rejects persistent without ends_at, rejects a past ends_at;
   `wrap-up` cancels not-started tasks, sets ends_at, is idempotent,
   and conflicts on terminal runs.
-- **Scheduler**: a persistent run past its deadline stops dispatching,
-  cancels not-started tasks, and auto-lands once work completes;
-  gate failures leave the run running.
+- **Scheduler**: a persistent run past its deadline stops dispatching
+  and cancels not-started tasks, but is never merged automatically —
+  it stays `running` and land-ready until the user approves landing.
 - **MCP / CLI**: `run_create` persistent arguments and validation;
   `--ends-at` flag parsing.
 - **UI endpoints**: `/api/v1/ui/runs` surfaces `mode` and `ends_at`.

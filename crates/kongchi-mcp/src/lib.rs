@@ -778,9 +778,15 @@ pub struct RunCreateArgs {
     /// Target branch; defaults to main.
     #[serde(default)]
     pub base_branch: Option<String>,
-    /// auto or plan_approval.
+    /// auto, plan_approval, or persistent. Persistent runs keep working until
+    /// `ends_at` (or an early wrap-up), then wait for the user to approve
+    /// landing; they are never merged automatically.
     #[serde(default)]
     pub mode: Option<String>,
+    /// End of the working window as an RFC3339 timestamp in the future.
+    /// Required for `persistent` mode; optional elsewhere.
+    #[serde(default)]
+    pub ends_at: Option<String>,
     /// low, medium, or high.
     #[serde(default)]
     pub risk: Option<String>,
@@ -2028,9 +2034,9 @@ impl KongchiMcp {
             }
         }
         let mode = args.mode.unwrap_or_else(|| "auto".into());
-        if !matches!(mode.as_str(), "auto" | "plan_approval") {
+        if !matches!(mode.as_str(), "auto" | "plan_approval" | "persistent") {
             return Err(McpError::invalid_params(
-                "mode must be auto or plan_approval",
+                "mode must be auto, plan_approval, or persistent",
                 None,
             ));
         }
@@ -2044,6 +2050,31 @@ impl KongchiMcp {
         let mut input = NewRun::new(args.goal, repo.clone());
         input.mode = mode;
         input.risk = risk;
+        match args.ends_at.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => {
+                let deadline = chrono::DateTime::parse_from_rfc3339(raw).map_err(|_| {
+                    McpError::invalid_params("ends_at must be an RFC3339 timestamp", None)
+                })?;
+                if deadline <= chrono::Utc::now() {
+                    return Err(McpError::invalid_params(
+                        "ends_at must be in the future",
+                        None,
+                    ));
+                }
+                input.ends_at = Some(
+                    deadline
+                        .with_timezone(&chrono::Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                );
+            }
+            None if input.mode == "persistent" => {
+                return Err(McpError::invalid_params(
+                    "persistent runs require an ends_at timestamp",
+                    None,
+                ));
+            }
+            None => {}
+        }
         if let Some(branch) = args.base_branch {
             input.base_branch = branch;
         }

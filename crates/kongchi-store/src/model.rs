@@ -10,6 +10,9 @@ pub struct Run {
     pub state: String,
     pub mode: String,
     pub plan_approved_at: Option<String>,
+    /// End of the run's working window (RFC3339). Persistent runs require it;
+    /// the scheduler wraps the run up once it passes.
+    pub ends_at: Option<String>,
     pub risk: String,
     pub budget_usd: f64,
     pub spent_usd: f64,
@@ -33,6 +36,10 @@ pub struct NewRun {
     pub budget_usd: f64,
     #[serde(default = "default_mode")]
     pub mode: String,
+    /// End of the working window (RFC3339). Required for `persistent` mode;
+    /// optional elsewhere, where it still gates new dispatch once it passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<String>,
 }
 
 fn default_mode() -> String {
@@ -61,6 +68,7 @@ impl NewRun {
             risk: "medium".into(),
             budget_usd: 2.0,
             mode: "auto".into(),
+            ends_at: None,
         }
     }
 }

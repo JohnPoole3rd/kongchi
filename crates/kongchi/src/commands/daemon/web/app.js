@@ -644,12 +644,18 @@ async function runAction(runId, action) {
       if (!confirm(`Cancel run ${runId} and all unfinished tasks? Merged work stays on the run branch until cleanup.`)) return;
       await api(`/api/v1/runs/${runId}/cancel`, { method: "POST" });
     }
+    if (action === "wrap-up") {
+      if (!confirm(`Wrap up run ${runId}? Not-started tasks will be cancelled; in-flight work finishes and the run waits for you to approve landing.`)) return;
+      await api(`/api/v1/runs/${runId}/wrap-up`, { method: "POST" });
+    }
     if (action === "cleanup") {
       const branches = cleanup?.branches_deleted ?? 0;
       const worktrees = cleanup?.worktrees_removed ?? 0;
       toast(branches === 0 && worktrees === 0
         ? "Nothing to clean up"
         : `Removed ${branches} branch${branches === 1 ? "" : "es"} and ${worktrees} worktree${worktrees === 1 ? "" : "s"}`);
+    } else if (action === "wrap-up") {
+      toast("Run is wrapping up");
     } else {
       toast("Run updated");
     }
@@ -701,6 +707,12 @@ function renderRunCard(item) {
       : ready
         ? { key: "ready", label: "ready to land" }
         : { key: "blocked", label: blockers.length ? `${blockers.length} open task${blockers.length === 1 ? "" : "s"}` : "in progress" };
+  const endsAt = run.ends_at || null;
+  const showDeadline = Boolean(endsAt) && !landed;
+  const wrappingUp = showDeadline && new Date(endsAt).getTime() <= Date.now();
+  const deadlineLabel = run.mode === "persistent"
+    ? `persistent · ${wrappingUp ? "wrapping up" : `until ${fmtTime(endsAt)}`}`
+    : `${wrappingUp ? "wrapping up" : `until ${fmtTime(endsAt)}`}`;
   const deleteButton = h("button", {
     class: "btn small danger run-delete",
     type: "button",
@@ -725,6 +737,7 @@ function renderRunCard(item) {
   } else {
     actions = h("div", { class: "actions" },
       button("Land", () => runAction(run.id, "land"), "btn orange", !ready || state.actionBusy),
+      button("Wrap up", () => runAction(run.id, "wrap-up"), "btn small", state.actionBusy),
       h("span", {
         class: "dim",
         text: ready
@@ -751,6 +764,7 @@ function renderRunCard(item) {
   const children = [
     h("div", { class: "run-meta" },
       h("span", { class: `chip ${status.key}`, text: status.label }),
+      showDeadline ? h("span", { class: "chip deadline", text: deadlineLabel }) : null,
       h("span", { class: "mono dim", text: run.id }),
       button("Open run", () => openRunWorkspace(run.id), "btn small"),
       button("Health", () => openRunHealth(run), "btn small ghost"),
@@ -851,20 +865,44 @@ async function openNewRun() {
     preflightView(preflight),
     fieldText("run-goal", "Goal (one short sentence)", "", "text", undefined, 600),
     fieldText("run-base", "Base branch", settings.base_branch || "main"),
-    fieldSelect("run-mode", "Mode", "auto", [["auto", "automatic"], ["plan_approval", "plan approval"]]),
+    h("div", { class: "field" },
+      h("label", { for: "run-mode", text: "Mode" }),
+      h("select", {
+        id: "run-mode",
+        onchange: (event) => {
+          const wrap = $("run-ends-wrap");
+          if (wrap) wrap.style.display = event.target.value === "persistent" ? "" : "none";
+        },
+      },
+        h("option", { value: "auto", selected: true, text: "automatic" }),
+        h("option", { value: "plan_approval", text: "plan approval" }),
+        h("option", { value: "persistent", text: "persistent (until end time)" }),
+      ),
+    ),
+    h("div", { class: "field", id: "run-ends-wrap", style: "display:none" },
+      h("label", { for: "run-ends", text: "Ends at" }),
+      h("input", { id: "run-ends", type: "datetime-local" }),
+    ),
     fieldSelect("run-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
     fieldText("run-budget", "Budget (USD)", "2", "number", "any"),
   ], async () => {
+    const mode = val("run-mode");
+    const endsAt = val("run-ends");
+    if (mode === "persistent" && !endsAt) {
+      throw new Error("Persistent runs need an end time");
+    }
+    const body = {
+      repo: state.repo,
+      goal: val("run-goal").trim(),
+      base_branch: val("run-base").trim() || "main",
+      mode,
+      risk: val("run-risk"),
+      budget_usd: Number(val("run-budget")) || 0,
+    };
+    if (endsAt) body.ends_at = new Date(endsAt).toISOString();
     const run = await api(`/api/v1/runs?repo=${encodeURIComponent(state.repo)}`, {
       method: "POST",
-      body: JSON.stringify({
-        repo: state.repo,
-        goal: val("run-goal").trim(),
-        base_branch: val("run-base").trim() || "main",
-        mode: val("run-mode"),
-        risk: val("run-risk"),
-        budget_usd: Number(val("run-budget")) || 0,
-      }),
+      body: JSON.stringify(body),
     });
     toast(`Run created: ${short(run.id, 18)}`);
     state.renderedTab = "";
@@ -949,6 +987,7 @@ async function openRunDetails(run) {
         row("Base branch", info.base_branch),
         row("State", info.state),
         row("Mode", info.mode),
+        ...(info.ends_at ? [row("Ends at", fmtTime(info.ends_at))] : []),
         row("Risk", info.risk),
         row("Spend", `${fmtUSD(info.spent_usd)} / ${fmtUSD(info.budget_usd)}`),
         row("Created", fmtTime(info.created_at)),

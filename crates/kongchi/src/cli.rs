@@ -218,9 +218,15 @@ pub struct RunCreateArgs {
     /// Target branch.
     #[arg(long, default_value = "main")]
     pub base_branch: String,
-    /// Run mode.
-    #[arg(long, default_value = "auto", value_parser = ["auto", "plan_approval"])]
+    /// Run mode. `persistent` keeps working until `--ends-at` (or an early
+    /// wrap-up), then waits for the user to approve landing; it is never
+    /// merged automatically.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "plan_approval", "persistent"])]
     pub mode: String,
+    /// End of the working window (RFC3339, e.g. 2026-12-12T18:00:00Z).
+    /// Required for `persistent` mode; optional elsewhere.
+    #[arg(long)]
+    pub ends_at: Option<String>,
     /// Risk level.
     #[arg(long, default_value = "medium", value_parser = ["low", "medium", "high"])]
     pub risk: String,

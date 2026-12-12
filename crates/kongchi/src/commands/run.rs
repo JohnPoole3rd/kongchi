@@ -25,7 +25,7 @@ pub async fn run(cli: RunCli) -> anyhow::Result<ExitCode> {
 async fn create(config: &KongchiConfig, args: RunCreateArgs) -> anyhow::Result<ExitCode> {
     let repo = std::fs::canonicalize(&args.repo)
         .with_context(|| format!("resolving repo {}", args.repo.display()))?;
-    let body = json!({
+    let mut body = json!({
         "goal": args.goal,
         "repo": repo.to_string_lossy(),
         "base_branch": args.base_branch,
@@ -33,6 +33,9 @@ async fn create(config: &KongchiConfig, args: RunCreateArgs) -> anyhow::Result<E
         "risk": args.risk,
         "budget_usd": args.budget,
     });
+    if let Some(ends_at) = args.ends_at.filter(|value| !value.trim().is_empty()) {
+        body["ends_at"] = json!(ends_at);
+    }
     let url = format!("{}/api/v1/runs", server(config, args.server));
     let run = request(reqwest::Method::POST, &url, Some(&body)).await?;
     if args.json {

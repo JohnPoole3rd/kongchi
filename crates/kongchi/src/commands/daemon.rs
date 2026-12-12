@@ -327,6 +327,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/runs/{id}/duplicate", post(duplicate_run))
         .route("/api/v1/runs/{id}/land", post(land_run))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
+        .route("/api/v1/runs/{id}/wrap-up", post(wrap_up_run))
         .route("/api/v1/runs/{id}/cleanup", post(cleanup_run))
         .route("/api/v1/runs/{id}/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/runs/{id}/tasks/bulk", post(bulk_task_action))
@@ -545,9 +546,12 @@ async fn create_run(
             "base_branch must be a non-empty git branch name without whitespace",
         ));
     }
-    if !matches!(input.mode.as_str(), "auto" | "plan_approval") {
-        return Err(ApiError::bad_request("mode must be auto or plan_approval"));
+    if !matches!(input.mode.as_str(), "auto" | "plan_approval" | "persistent") {
+        return Err(ApiError::bad_request(
+            "mode must be auto, plan_approval, or persistent",
+        ));
     }
+    input.ends_at = normalize_ends_at(input.ends_at.as_deref(), input.mode == "persistent")?;
     if !matches!(input.risk.as_str(), "low" | "medium" | "high") {
         return Err(ApiError::bad_request("risk must be low, medium, or high"));
     }
@@ -596,6 +600,30 @@ async fn create_run(
 
     let run = state.store.create_run(input)?;
     Ok((StatusCode::CREATED, Json(run)))
+}
+
+/// Normalize a run's `ends_at`: it must parse as RFC3339 and lie in the future.
+/// Required for `persistent` runs, optional elsewhere (where it still gates new
+/// dispatch once it passes). Returns the stored RFC3339-millis-UTC form.
+fn normalize_ends_at(value: Option<&str>, required: bool) -> Result<Option<String>, ApiError> {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(raw) => {
+            let deadline = chrono::DateTime::parse_from_rfc3339(raw)
+                .map_err(|_| ApiError::bad_request("ends_at must be an RFC3339 timestamp"))?;
+            if deadline <= chrono::Utc::now() {
+                return Err(ApiError::bad_request("ends_at must be in the future"));
+            }
+            Ok(Some(
+                deadline
+                    .with_timezone(&chrono::Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            ))
+        }
+        None if required => {
+            Err(ApiError::bad_request("persistent runs require an ends_at timestamp"))
+        }
+        None => Ok(None),
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -923,6 +951,34 @@ async fn cancel_run(
     Ok(Json(json!({ "run": run, "cancelled_tasks": cancelled })))
 }
 
+/// Wrap a run up early: cancel work that has not started, move `ends_at` to now
+/// so the scheduler stops dispatching new tasks, and let in-flight work finish.
+/// Idempotent; once no unfinished tasks remain, the run waits for the user to
+/// approve landing — it is never merged automatically.
+async fn wrap_up_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    if matches!(run.state.as_str(), "done" | "cancelled" | "deleting") {
+        return Err(ApiError::conflict(format!(
+            "run {id} is {} and cannot be wrapped up",
+            run.state
+        )));
+    }
+    let cancelled = state.store.cancel_unstarted_tasks(&id)?;
+    let ends_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let run = state.store.set_run_ends_at(&id, &ends_at)?;
+    Ok(Json(json!({
+        "run": run,
+        "cancelled_tasks": cancelled,
+        "ends_at": ends_at,
+    })))
+}
+
 async fn cleanup_run(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1007,10 +1063,17 @@ async fn land_run(
         .store
         .get_run(&id)?
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    Ok(Json(land_run_inner(&state, &run)?))
+}
+
+/// Land a run: check the landing gates, advance the target branch, write the
+/// landing bundle, and mark the run done. Landing is always user-initiated —
+/// no run merges into its target branch without an explicit approval.
+fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, ApiError> {
     if state.config.load().scheduler.require_redteam_for_landing {
-        redteam_gate(&state, &run)?;
+        redteam_gate(state, run)?;
     }
-    integration_gate(&state, &run)?;
+    integration_gate(state, run)?;
     let tasks = state.store.list_tasks(&run.id)?;
     let unfinished = unfinished_tasks(&tasks);
     if !unfinished.is_empty() {
@@ -1059,21 +1122,21 @@ async fn land_run(
     }
 
     let run = state.store.update_run_state(&run.id, "done")?;
-    let cleanup = cleanup_run_branches(&state, &run);
+    let cleanup = cleanup_run_branches(state, &run);
     tracing::info!(
         run = %run.id,
         branches = cleanup.branches_deleted,
         worktrees = cleanup.worktrees_removed,
         "landed run and cleaned up its branches"
     );
-    Ok(Json(LandingResult {
+    Ok(LandingResult {
         run,
         target_branch,
         previous_head,
         landed_head,
         bundle: bundle_path.display().to_string(),
         cleanup,
-    }))
+    })
 }
 
 async fn get_run_plan(
@@ -1925,6 +1988,8 @@ struct DuplicateRunRequest {
     base_branch: Option<String>,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default)]
+    ends_at: Option<String>,
 }
 
 async fn duplicate_run(
@@ -1949,9 +2014,12 @@ async fn duplicate_run(
         )));
     }
     let mode = input.mode.unwrap_or_else(|| "plan_approval".into());
-    if !matches!(mode.as_str(), "auto" | "plan_approval") {
-        return Err(ApiError::bad_request("mode must be auto or plan_approval"));
+    if !matches!(mode.as_str(), "auto" | "plan_approval" | "persistent") {
+        return Err(ApiError::bad_request(
+            "mode must be auto, plan_approval, or persistent",
+        ));
     }
+    let ends_at = normalize_ends_at(input.ends_at.as_deref(), mode == "persistent")?;
     let branch = input
         .base_branch
         .as_deref()
@@ -1991,6 +2059,7 @@ async fn duplicate_run(
         risk: source.risk.clone(),
         budget_usd: source.budget_usd,
         mode,
+        ends_at,
     })?;
     let source_packages = state.store.run_nix_packages(&source.id)?;
     if !source_packages.is_empty() {
@@ -5279,6 +5348,17 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
             continue;
         }
 
+        // Persistent / deadline runs: once `ends_at` passes (or a wrap-up
+        // action moved it to now), stop starting new work and let in-flight
+        // tasks finish. Not-started tasks are cancelled; the scheduler keeps the
+        // integration and red-team completion tasks so the run can still land.
+        // A run is never landed automatically: once its work is complete it
+        // stays `running` and waits for the user to approve landing.
+        let wrapping_up = run_is_wrapping_up(&run);
+        if wrapping_up {
+            state.store.cancel_unstarted_tasks(&run.id)?;
+        }
+
         // A crash or a failed dispatch can leave a task in `assigned` with no
         // live agent. Put it back in the queue instead of stranding it, but
         // never reclaim a task whose dispatch is still in flight. The dispatch
@@ -5699,6 +5779,23 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         ensure_integration_task(state, &run)?;
     }
     Ok(())
+}
+
+/// A run is wrapping up once its `ends_at` deadline has passed (or a wrap-up
+/// action moved it to now). Runs without `ends_at` never wrap up on their own.
+fn run_is_wrapping_up(run: &Run) -> bool {
+    let Some(ends_at) = run
+        .ends_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let Ok(deadline) = chrono::DateTime::parse_from_rfc3339(ends_at) else {
+        return false;
+    };
+    chrono::Utc::now() >= deadline.with_timezone(&chrono::Utc)
 }
 
 async fn run_verification(state: &AppState, run: &Run, slots: &mut u32) -> Result<(), ApiError> {
@@ -12622,6 +12719,199 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_run_persistent_mode_requires_a_future_ends_at() {
+        let dir = test_git_repo("persistent-create");
+        let repo = dir.to_string_lossy().into_owned();
+        let future = (chrono::Utc::now() + chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+        let (status, value) = request_json(
+            test_state(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "persistent feature",
+                "repo": repo,
+                "mode": "persistent",
+                "ends_at": future,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["mode"], "persistent");
+        assert_eq!(value["state"], "running");
+        assert!(value["ends_at"].is_string(), "{value}");
+
+        for (name, body) in [
+            (
+                "persistent without ends_at",
+                json!({"goal": "persistent", "repo": repo, "mode": "persistent"}),
+            ),
+            (
+                "persistent with a past ends_at",
+                json!({"goal": "persistent", "repo": repo, "mode": "persistent", "ends_at": past}),
+            ),
+            (
+                "persistent with a malformed ends_at",
+                json!({"goal": "persistent", "repo": repo, "mode": "persistent", "ends_at": "tomorrow"}),
+            ),
+        ] {
+            let (status, value) =
+                request_json(test_state(), Method::POST, "/api/v1/runs", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {value}");
+            assert_eq!(value["error"]["code"], "invalid_request", "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wrap_up_run_cancels_unstarted_tasks_and_is_idempotent() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("wrap up", "/repo"))
+            .unwrap();
+        let unstarted = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "unstarted".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.25,
+            })
+            .unwrap();
+        state.store.update_task_state(&unstarted.id, "ready").unwrap();
+        let in_flight = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "in flight".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.25,
+            })
+            .unwrap();
+        state.store.update_task_state(&in_flight.id, "running").unwrap();
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/wrap-up", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert!(value["ends_at"].is_string(), "{value}");
+        assert_eq!(
+            state.store.get_task(&unstarted.id).unwrap().unwrap().state,
+            "cancelled"
+        );
+        assert_eq!(
+            state.store.get_task(&in_flight.id).unwrap().unwrap().state,
+            "running"
+        );
+        assert!(state.store.get_run(&run.id).unwrap().unwrap().ends_at.is_some());
+
+        // Idempotent: wrapping up again succeeds.
+        let (status, _) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/wrap-up", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // A terminal run conflicts.
+        state.store.update_run_state(&run.id, "cancelled").unwrap();
+        let (status, _) = request_json(
+            state,
+            Method::POST,
+            &format!("/api/v1/runs/{}/wrap-up", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn run_is_wrapping_up_detects_a_passed_deadline() {
+        let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut run = sample_run("persistent", None);
+        assert!(!run_is_wrapping_up(&run), "no ends_at never wraps up");
+
+        run.ends_at = Some(past);
+        assert!(run_is_wrapping_up(&run), "a passed deadline wraps up");
+
+        run.ends_at = Some(future);
+        assert!(!run_is_wrapping_up(&run), "a future deadline has not wrapped up");
+
+        run.ends_at = Some("not-a-timestamp".into());
+        assert!(!run_is_wrapping_up(&run), "an unparseable deadline is ignored");
+    }
+
+    #[tokio::test]
+    async fn persistent_run_waits_for_user_approval_at_its_deadline() {
+        let dir = test_git_repo("persistent-approval");
+        let state = test_state();
+        // Relax the landing gates so a deadline-complete run is land-ready.
+        let mut config = KongchiConfig::default();
+        config.scheduler.require_redteam_for_landing = false;
+        config.scheduler.require_integration_for_landing = false;
+        state.config.store(Arc::new(config));
+
+        let mut input = NewRun::new("persistent approval", dir.to_string_lossy().into_owned());
+        input.mode = "persistent".into();
+        input.ends_at = Some(
+            (chrono::Utc::now() - chrono::Duration::hours(1))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        );
+        let run = state.store.create_run(input).unwrap();
+
+        // One unstarted task; wrap-up cancels it as the deadline passes.
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "unstarted work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.25,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+
+        scheduler_tick(&state).await.unwrap();
+
+        // The deadline stops new work but never merges anything on its own: the
+        // run stays `running` and waits for the user to approve landing.
+        let run = state.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(
+            run.state, "running",
+            "a persistent run past its deadline is never landed automatically"
+        );
+        assert_eq!(
+            state.store.get_task(&task.id).unwrap().unwrap().state,
+            "cancelled"
+        );
+
+        // With the unstarted work cancelled, the run is land-ready — but only
+        // the user's Land action may merge it.
+        let tasks = state.store.list_tasks(&run.id).unwrap();
+        let landing = run_landing_value(&state, &run, &tasks);
+        assert_eq!(landing["ready"], true, "the run should be ready to land");
+        assert_eq!(landing["landed"], false, "nothing merges without approval");
+    }
+
+    #[tokio::test]
     async fn create_run_missing_goal_returns_a_json_bad_request() {
         let (status, value) = request_json(
             test_state(),
@@ -13026,6 +13316,7 @@ mod tests {
             state: "running".into(),
             mode: mode.into(),
             plan_approved_at: approved_at.map(str::to_owned),
+            ends_at: None,
             risk: "low".into(),
             budget_usd: 1.0,
             spent_usd: 0.0,
@@ -14494,6 +14785,7 @@ mod tests {
             state: "running".into(),
             mode: "auto".into(),
             plan_approved_at: None,
+            ends_at: None,
             risk: "low".into(),
             budget_usd: 1.0,
             spent_usd: 0.0,

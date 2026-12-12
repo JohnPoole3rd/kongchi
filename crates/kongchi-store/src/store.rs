@@ -187,6 +187,7 @@ CREATE TABLE IF NOT EXISTS runs (
     state TEXT NOT NULL,
     mode TEXT NOT NULL DEFAULT 'auto',
     plan_approved_at TEXT,
+    ends_at TEXT,
     risk TEXT NOT NULL,
     budget_usd REAL NOT NULL,
     spent_usd REAL NOT NULL DEFAULT 0,
@@ -714,6 +715,7 @@ impl Store {
         ensure_column(&conn, "runs", "base_sha", "TEXT")?;
         ensure_column(&conn, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
         ensure_column(&conn, "runs", "plan_approved_at", "TEXT")?;
+        ensure_column(&conn, "runs", "ends_at", "TEXT")?;
         ensure_column(&conn, "repo_devshells", "rejected_by", "TEXT")?;
         ensure_column(&conn, "repo_devshells", "rejected_at", "TEXT")?;
         ensure_column(
@@ -768,7 +770,7 @@ impl Store {
         }
         let id = format!("run_{}", Uuid::new_v4().simple());
         let now = now();
-        let state = if input.mode == "auto" {
+        let state = if matches!(input.mode.as_str(), "auto" | "persistent") {
             "running"
         } else {
             "plan_review"
@@ -794,11 +796,17 @@ impl Store {
         };
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        let ends_at = input
+            .ends_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         tx.execute(
             "INSERT INTO runs
-             (id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at,
+             (id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
               risk, budget_usd, spent_usd, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, 0, ?10, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, 0, ?11, ?11)",
             params![
                 id,
                 input.goal,
@@ -807,6 +815,7 @@ impl Store {
                 base_sha,
                 state,
                 input.mode,
+                ends_at,
                 input.risk,
                 input.budget_usd,
                 now,
@@ -827,7 +836,7 @@ impl Store {
     pub fn get_run(&self, id: &str) -> Result<Option<Run>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, risk,
+            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE id = ?1
@@ -845,7 +854,7 @@ impl Store {
     pub fn get_run_including_archived(&self, id: &str) -> Result<Option<Run>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, risk,
+            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs WHERE id = ?1",
             params![id],
@@ -940,7 +949,7 @@ impl Store {
     pub fn list_runs(&self) -> Result<Vec<Run>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, risk,
+            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE NOT EXISTS (
@@ -969,7 +978,7 @@ impl Store {
     pub fn active_runs(&self) -> Result<Vec<Run>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, risk,
+            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE state = 'running'
@@ -1092,16 +1101,16 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT r.id, r.goal, r.repo, r.base_branch, r.base_sha, r.state, r.mode,
-                    r.plan_approved_at, r.risk, r.budget_usd, r.spent_usd, r.created_at,
-                    r.updated_at, a.archived_at, a.archived_by
+                    r.plan_approved_at, r.ends_at, r.risk, r.budget_usd, r.spent_usd,
+                    r.created_at, r.updated_at, a.archived_at, a.archived_by
              FROM archived_runs a JOIN runs r ON r.id = a.run_id
              ORDER BY a.archived_at DESC, r.id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit], |row| {
             Ok(ArchivedRun {
                 run: map_run(row)?,
-                archived_at: row.get(13)?,
-                archived_by: row.get(14)?,
+                archived_at: row.get(14)?,
+                archived_by: row.get(15)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1112,7 +1121,7 @@ impl Store {
     pub fn list_runs_including_archived(&self) -> Result<Vec<Run>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, risk,
+            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs ORDER BY created_at DESC, id DESC LIMIT 200",
         )?;
@@ -5337,6 +5346,58 @@ impl Store {
         self.get_task_including_archived(id)
     }
 
+    /// Set a run's end of working window (RFC3339). Wrap-up actions move it to
+    /// the present to stop new dispatch; persistent runs set it at creation.
+    pub fn set_run_ends_at(&self, run_id: &str, ends_at: &str) -> Result<Run> {
+        let ends_at = ends_at.trim();
+        if ends_at.is_empty() {
+            return Err(StoreError::Invalid("ends_at must not be empty".into()));
+        }
+        let conn = self.lock()?;
+        ensure_run_mutable(&conn, run_id)?;
+        conn.execute(
+            "UPDATE runs SET ends_at = ?1, updated_at = ?2 WHERE id = ?3",
+            params![ends_at, now(), run_id],
+        )?;
+        drop(conn);
+        self.get_run_including_archived(run_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))
+    }
+
+    /// Cancel the tasks in a run that have not started yet (`draft`, `ready`,
+    /// `blocked`) and clear their dispatch state, leaving in-flight tasks alone
+    /// so a run can wrap up around them. The scheduler-queued completion roles
+    /// (`integrator`, `redteam`) are kept so the run can still land. Returns how
+    /// many were cancelled. Idempotent.
+    pub fn cancel_unstarted_tasks(&self, run_id: &str) -> Result<usize> {
+        let now = now();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        ensure_run_mutable(&tx, run_id)?;
+        let mut statement = tx.prepare(
+            "SELECT id FROM tasks WHERE run_id = ?1 \
+             AND state IN ('draft', 'ready', 'blocked') \
+             AND role NOT IN ('integrator', 'redteam')",
+        )?;
+        let ids: Vec<String> = statement
+            .query_map(params![run_id], |row| row.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(statement);
+        for id in &ids {
+            tx.execute(
+                "UPDATE tasks SET state = 'cancelled', updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )?;
+            tx.execute(
+                "DELETE FROM task_dispatch_state WHERE task_id = ?1",
+                params![id],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        Ok(ids.len())
+    }
+
     pub fn assign_task(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock()?;
         ensure_task_mutable(&conn, id)?;
@@ -6243,11 +6304,12 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         state: row.get(5)?,
         mode: row.get(6)?,
         plan_approved_at: row.get(7)?,
-        risk: row.get(8)?,
-        budget_usd: row.get(9)?,
-        spent_usd: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        ends_at: row.get(8)?,
+        risk: row.get(9)?,
+        budget_usd: row.get(10)?,
+        spent_usd: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
     })
 }
 
@@ -7539,6 +7601,99 @@ mod tests {
         store.update_task_state(&narrow.id, "cancelled").unwrap();
         assert!(store.plan_scope_conflicts(&run.id).unwrap().is_empty());
         assert_eq!(store.task_files(&docs.id).unwrap(), vec!["docs/**"]);
+    }
+
+    #[test]
+    fn persistent_run_round_trips_and_wrap_up_keeps_completion_roles() {
+        let store = Store::open_in_memory().unwrap();
+        let mut input = NewRun::new("persistent mode", "/repo");
+        input.mode = "persistent".into();
+        input.ends_at = Some("2030-01-01T00:00:00.000Z".into());
+        let run = store.create_run(input).unwrap();
+        assert_eq!(run.state, "running");
+        assert_eq!(run.mode, "persistent");
+        assert_eq!(run.ends_at.as_deref(), Some("2030-01-01T00:00:00.000Z"));
+
+        let implementer = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "unstarted work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.25,
+            })
+            .unwrap();
+        store.update_task_state(&implementer.id, "ready").unwrap();
+        let blocked = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "blocked work".into(),
+                role: "architect".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.25,
+            })
+            .unwrap();
+        store.update_task_state(&blocked.id, "blocked").unwrap();
+        let in_flight = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "running work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 0.25,
+            })
+            .unwrap();
+        store.update_task_state(&in_flight.id, "running").unwrap();
+        let integrator = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "integration".into(),
+                role: "integrator".into(),
+                risk: "medium".into(),
+                priority: 95,
+                budget_usd: 0.5,
+            })
+            .unwrap();
+        store.update_task_state(&integrator.id, "ready").unwrap();
+        let redteam = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "red team".into(),
+                role: "redteam".into(),
+                risk: "low".into(),
+                priority: 90,
+                budget_usd: 0.5,
+            })
+            .unwrap();
+        store.update_task_state(&redteam.id, "ready").unwrap();
+
+        // Wrap-up cancels work that has not started but keeps the completion
+        // roles (integrator, redteam) and anything already in flight.
+        let cancelled = store.cancel_unstarted_tasks(&run.id).unwrap();
+        assert_eq!(cancelled, 2);
+        assert_eq!(
+            store.get_task(&implementer.id).unwrap().unwrap().state,
+            "cancelled"
+        );
+        assert_eq!(
+            store.get_task(&blocked.id).unwrap().unwrap().state,
+            "cancelled"
+        );
+        assert_eq!(
+            store.get_task(&integrator.id).unwrap().unwrap().state,
+            "ready"
+        );
+        assert_eq!(
+            store.get_task(&redteam.id).unwrap().unwrap().state,
+            "ready"
+        );
+        assert_eq!(
+            store.get_task(&in_flight.id).unwrap().unwrap().state,
+            "running"
+        );
     }
 
     #[test]

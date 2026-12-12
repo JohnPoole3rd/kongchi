@@ -416,6 +416,7 @@ tr:hover td { background: #111315; }
 .chip.blocked, .chip.changes_requested, .chip.cancelled { color: var(--red); border-color: #5a201a; }
 .chip.submitted, .chip.ready, .chip.verifying { color: var(--yellow); border-color: #57451a; }
 .chip.playbook { color: var(--orange-soft); border-color: var(--orange-dim); }
+.chip.deadline { color: #9ec7d8; border-color: #2a4a55; }
 
 /* buttons + forms */
 .btn {
