@@ -208,6 +208,36 @@ small { font-size: 11px; }
 
 /* layout */
 .layout { padding: 18px 16px 60px; max-width: 1440px; width: 100%; margin: 0 auto; min-width: 0; }
+/* Content dissolves into the viewport edges instead of being hard-cut when it
+   scrolls out of view. Scroll-position classes (toggled in app.js) set the
+   fade distance, so a stack that fits — or that already sits at an edge —
+   does not fade there. mask-attachment: fixed anchors the gradient to the
+   viewport rather than the taller content column. */
+.layout {
+  --fade-top: 0px;
+  --fade-bottom: 0px;
+  mask-image: linear-gradient(to bottom, transparent 0, #000 var(--fade-top), #000 calc(100% - var(--fade-bottom)), transparent 100%);
+  mask-attachment: fixed;
+}
+html.scroll-top-fade .layout { --fade-top: 24px; }
+html.scroll-bottom-fade .layout { --fade-bottom: 24px; }
+/* Scrolling panes get the same treatment at a tighter distance. */
+.rail-nav,
+.git-rail-body,
+.git-diff-scroll,
+.chat-log {
+  --fade-top: 0px;
+  --fade-bottom: 0px;
+  mask-image: linear-gradient(to bottom, transparent 0, #000 var(--fade-top), #000 calc(100% - var(--fade-bottom)), transparent 100%);
+}
+.rail-nav.scroll-top-fade,
+.git-rail-body.scroll-top-fade,
+.git-diff-scroll.scroll-top-fade,
+.chat-log.scroll-top-fade { --fade-top: 14px; }
+.rail-nav.scroll-bottom-fade,
+.git-rail-body.scroll-bottom-fade,
+.git-diff-scroll.scroll-bottom-fade,
+.chat-log.scroll-bottom-fade { --fade-bottom: 14px; }
 .view { display: flex; flex-direction: column; gap: 18px; }
 .grid { display: grid; gap: 12px; }
 .grid.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -751,7 +781,7 @@ tr:hover td { background: #111315; }
 @media (min-width: 1101px) {
   body.git-tab { overflow: hidden; }
   body.git-tab .layout {
-    height: calc(100vh - 62px);
+    height: 100vh;
     padding-top: 18px;
     padding-bottom: 18px;
   }

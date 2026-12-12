@@ -289,6 +289,29 @@ $("repo-switch").addEventListener("click", openRepoSwitcher);
 $("status-toggle").addEventListener("click", openStatusModal);
 $("user-badge").addEventListener("click", openAccountModal);
 
+/* Edge fades track scroll position so only the sides that actually have
+   content scrolling out of view fade. Scroll events do not bubble, but the
+   capture phase catches them from every element, the document included. */
+function markScrollFade(el) {
+  const overflow = el.scrollHeight - el.clientHeight;
+  el.classList.toggle("scroll-top-fade", el.scrollTop > 2);
+  el.classList.toggle("scroll-bottom-fade", overflow > 2 && el.scrollTop < overflow - 2);
+}
+
+function updateScrollFades() {
+  document
+    .querySelectorAll(".rail-nav, .git-rail-body, .git-diff-scroll, .chat-log")
+    .forEach(markScrollFade);
+  markScrollFade(document.documentElement);
+}
+
+document.addEventListener("scroll", (event) => {
+  const el = event.target === document ? document.documentElement : event.target;
+  if (el instanceof Element) markScrollFade(el);
+}, true);
+window.addEventListener("resize", updateScrollFades);
+new MutationObserver(updateScrollFades).observe($("view"), { childList: true, subtree: true });
+
 /* ------------------------------------------------------------------- data */
 
 function unchanged(tab, data) {
