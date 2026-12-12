@@ -76,8 +76,11 @@ small { font-size: 11px; }
 .rail-logo .logo { width: 34px; height: 34px; }
 .rail-repo:hover,
 .rail-bottom > button:hover { color: var(--text); background: var(--panel-2); border-color: var(--line); }
-/* Repo switcher and tab icons share one scrolling zone between the pinned
-   brand and the pinned status/account block. */
+/* The repo folder carries the logo's orange as its identity, at rest and on hover. */
+.rail-repo,
+.rail-repo:hover { color: var(--orange); }
+/* The pinned repo switcher sits under the brand; the tab icons share the
+   scrolling zone between it and the pinned status/account block. */
 .rail-scroll {
   display: flex;
   flex-direction: column;
