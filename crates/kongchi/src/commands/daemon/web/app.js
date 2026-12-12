@@ -66,7 +66,6 @@ const state = {
   searchLoading: false,
   searchSeq: 0,
   searchFocus: false,
-  searchRepoOnly: false,
   pendingNotePath: "",
   pendingTaskId: initialTab === "tasks" ? initialSettingsRaw : "",
   schedulerPaused: false,
@@ -1401,7 +1400,7 @@ function renderSearchResults() {
   if (!state.searchQuery.trim()) {
     host.replaceChildren(h("div", { class: "empty" },
       h("p", { text: "Search across runs, tasks, notes, reviews, messages, and changed files." }),
-      h("p", { class: "dim", text: "Searches every repository unless “This repository only” is checked." }),
+      h("p", { class: "dim", text: "Scoped to the repository selected in the rail." }),
     ));
     return;
   }
@@ -1450,7 +1449,8 @@ async function loadSearch() {
   renderSearchResults();
   try {
     const params = new URLSearchParams({ q: query, limit: "8" });
-    if (state.searchRepoOnly && state.repo) params.set("repo", state.repo);
+    /* Search is always scoped to the repository selected in the rail. */
+    if (state.repo) params.set("repo", state.repo);
     const data = await api(`/api/v1/ui/search?${params.toString()}`);
     if (generation !== state.searchSeq) return;
     state.searchResults = data;
@@ -1492,21 +1492,10 @@ function renderSearch(seq) {
       }
     },
   });
-  const repoOnly = h("input", {
-    id: "search-repo-only",
-    type: "checkbox",
-    checked: state.searchRepoOnly,
-    onchange: (event) => {
-      state.searchRepoOnly = event.target.checked;
-      state.searchResults = null;
-      loadSearch();
-    },
-  });
   view.replaceChildren(
     h("div", { class: "search-page" },
       h("div", { class: "search-bar" },
         input,
-        h("label", { class: "check search-scope" }, repoOnly, h("span", { text: "This repository only" })),
         button("Search", () => { clearTimeout(searchTimer); loadSearch(); }, "btn orange"),
       ),
       h("div", { id: "search-results" },

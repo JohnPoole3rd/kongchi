@@ -1526,7 +1526,6 @@ body.operator-mode .chat-form {
   font-size: 13px;
 }
 .search-input:focus { outline: none; border-color: var(--orange); }
-.search-scope { white-space: nowrap; color: var(--muted); font-size: 11px; }
 .search-groups { display: flex; flex-direction: column; gap: 14px; }
 .search-list { display: flex; flex-direction: column; gap: 4px; }
 .search-result {
