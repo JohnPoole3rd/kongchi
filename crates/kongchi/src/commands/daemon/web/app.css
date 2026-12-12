@@ -70,9 +70,10 @@ small { font-size: 11px; }
   color: var(--muted);
   cursor: pointer;
 }
-.rail-logo { background: var(--panel-2); border-color: var(--line); }
-.rail-logo:hover { border-color: var(--orange-dim); }
-.rail-logo .logo { width: 34px; height: 34px; border: 0; }
+/* The mark carries its own orange frame in the SVG; the button stays a bare
+   icon like the other rail controls. */
+.rail-logo:hover { background: var(--panel-2); border-color: var(--line); }
+.rail-logo .logo { width: 34px; height: 34px; }
 .rail-repo:hover,
 .rail-bottom > button:hover { color: var(--text); background: var(--panel-2); border-color: var(--line); }
 /* Repo switcher and tab icons share one scrolling zone between the pinned
@@ -96,7 +97,7 @@ small { font-size: 11px; }
   width: 100%;
   flex: 0 0 auto;
 }
-.logo { width: 38px; height: 38px; border: 1px solid var(--line); }
+.logo { width: 38px; height: 38px; }
 .tab {
   display: inline-flex;
   align-items: center;
