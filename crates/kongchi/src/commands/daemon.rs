@@ -12772,6 +12772,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_cookie_works_over_plain_http() {
+        let mut state = test_state();
+        state.auth = Arc::new(auth::AuthState::new("control-token".into()));
+        let setup = auth_request(
+            &state,
+            Method::POST,
+            "/api/v1/auth/setup",
+            Some(json!({
+                "name": "Owner",
+                "password": "correct horse battery staple",
+                "color": "#e8792f",
+                "setup_code": "control-token"
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(setup.status(), StatusCode::OK);
+        let login = auth_request(
+            &state,
+            Method::POST,
+            "/api/v1/auth/login",
+            Some(json!({
+                "name": "Owner",
+                "password": "correct horse battery staple"
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(login.status(), StatusCode::OK);
+        for response in [&setup, &login] {
+            let cookie = response
+                .headers()
+                .get("set-cookie")
+                .and_then(|value| value.to_str().ok())
+                .expect("set-cookie header")
+                .to_owned();
+            // Browsers reject Secure cookies over plain HTTP on non-localhost
+            // origins, which would silently drop LAN/phone sessions.
+            assert!(cookie.contains("HttpOnly"), "{cookie}");
+            assert!(cookie.contains("SameSite=Strict"), "{cookie}");
+            assert!(!cookie.contains("Secure"), "{cookie}");
+        }
+    }
+
+    #[tokio::test]
     async fn console_requires_login_and_scopes_regular_users_to_granted_repos() {
         let mut state = test_state();
         state.auth = Arc::new(auth::AuthState::new("control-token".into()));

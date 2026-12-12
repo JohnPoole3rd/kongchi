@@ -611,14 +611,19 @@ fn session_expiry() -> String {
         .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/* No `Secure` flag: the daemon serves plain HTTP directly, and browsers
+   reject Secure cookies over HTTP on anything but localhost, which would
+   silently drop the session for LAN/phone clients. HttpOnly and
+   SameSite=Strict still guard the token against XSS and cross-site use;
+   reintroduce Secure (scheme-aware) if TLS terminates in front. */
 fn session_cookie_header(token: &str) -> String {
     format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age={SESSION_TTL_SECONDS}"
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
     )
 }
 
 fn clear_cookie_header() -> String {
-    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0")
+    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
 }
 
 /// Map an internal error to a generic client-facing message while recording the
