@@ -285,7 +285,9 @@ window.addEventListener("hashchange", () => {
   refresh();
 });
 
-$("add-repo").addEventListener("click", () => openAddRepo());
+$("repo-switch").addEventListener("click", openRepoSwitcher);
+$("status-toggle").addEventListener("click", openStatusModal);
+$("user-badge").addEventListener("click", openAccountModal);
 
 /* ------------------------------------------------------------------- data */
 
@@ -339,10 +341,8 @@ async function refresh({ silent = false } = {}) {
         history.replaceState(null, "", "#runs");
       }
       setRepoInUrl(state.repo);
-      renderRepoTabs();
       if (state.repo) return refresh({ silent: true });
     }
-    renderRepoTabs();
     renderHeader();
     if (state.tab !== tab) return;
     if (state.pendingTaskId) {
@@ -416,61 +416,115 @@ function renderHeader() {
   if (!overview) return;
   $("inbox-badge").textContent = String(overview.counts?.inbox ?? 0);
   const opencode = overview.opencode || {};
-  const host = $("host-status");
-  if (opencode.stale) {
-    host.textContent = "OpenCode restart needed";
-    host.className = "pill warn";
-  } else if (overview.host) {
-    host.textContent = opencode.managed ? "OpenCode ready" : `OpenCode ${short(overview.host, 26)}`;
-    host.className = "pill ok";
-  } else {
-    host.textContent = "OpenCode not ready";
-    host.className = "pill warn";
+  const hostOk = !opencode.stale && Boolean(overview.host);
+  const brokerOk = Boolean(overview.broker?.running);
+  const mcpOk = Boolean(overview.mcp?.enabled);
+  const glow = $("status-glow");
+  if (glow) glow.className = `status-glow ${hostOk && brokerOk && mcpOk ? "ok" : "warn"}`;
+  const switcher = $("repo-switch");
+  if (switcher) {
+    const repo = state.repos.find((entry) => entry.path === state.repo);
+    switcher.title = repo ? `Switch repository — current: ${repo.name}` : "Switch repository";
   }
-  host.title = opencode.last_error || overview.host || "Kongchi starts and supervises the OpenCode process";
-  const broker = overview.broker || {};
-  $("broker-status").textContent = broker.running ? "broker ready" : "broker off";
-  $("broker-status").className = `pill ${broker.running ? "ok" : "warn"}`;
-  const mcp = overview.mcp || {};
-  $("mcp-status").textContent = mcp.enabled ? "MCP ready" : "MCP off";
-  $("mcp-status").className = `pill ${mcp.enabled ? "ok" : "warn"}`;
 }
 
-function renderRepoTabs() {
-  const bar = $("repo-tabs");
-  bar.replaceChildren();
+/* ------------------------------------------------- rail modal windows */
+
+function openRepoSwitcher() {
+  const list = h("div", { class: "repo-list" });
   if (!state.repos.length) {
-    bar.append(h("p", { class: "sidebar-empty", text: "No repositories yet." }));
-    return;
+    list.append(h("p", { class: "sidebar-empty", text: "No repositories yet." }));
   }
   for (const repo of state.repos) {
-    bar.append(h("div", { class: "repo-row" },
+    list.append(h("div", { class: "repo-row" },
       h("button", {
         class: `repo-tab${state.repo === repo.path ? " active" : ""}`,
         type: "button",
         text: repo.name,
         title: repo.path,
-        onclick: () => selectRepo(repo.path),
+        onclick: () => {
+          $("modal").close();
+          selectRepo(repo.path);
+        },
       }),
       isAdmin()
         ? h("button", {
           class: "repo-remove",
           type: "button",
           text: "×",
-          title: `Remove ${repo.name} from the sidebar`,
-          "aria-label": `Remove ${repo.name} from the sidebar`,
-          onclick: (event) => {
+          title: `Remove ${repo.name}`,
+          "aria-label": `Remove ${repo.name}`,
+          onclick: async (event) => {
             event.stopPropagation();
-            removeRepoFromSidebar(repo);
+            await removeRepoFromSidebar(repo);
+            openRepoSwitcher();
           },
         })
         : null,
     ));
   }
+  openInfoModal("Switch repository", [
+    list,
+    isAdmin()
+      ? h("div", { class: "form-actions" },
+        button("+ Add repository", () => {
+          $("modal").close();
+          openAddRepo();
+        }, "btn small ghost"),
+      )
+      : null,
+  ]);
+}
+
+function openStatusModal() {
+  const overview = state.overview;
+  if (!overview) {
+    openInfoModal("Service status", [
+      h("div", { class: "empty", text: "Status unavailable — the console has not loaded overview data yet." }),
+    ]);
+    return;
+  }
+  const opencode = overview.opencode || {};
+  const broker = overview.broker || {};
+  const mcp = overview.mcp || {};
+  const hostOk = !opencode.stale && Boolean(overview.host);
+  const hostState = opencode.stale
+    ? "restart needed"
+    : hostOk
+      ? (opencode.managed ? "ready" : short(overview.host, 26))
+      : "not ready";
+  const rows = [
+    ["OpenCode", hostState, hostOk, opencode.last_error || "Kongchi starts and supervises the OpenCode process"],
+    ["Broker", broker.running ? "ready" : "off", broker.running, broker.running ? "The broker is accepting provider requests." : "The broker is not running."],
+    ["MCP", mcp.enabled ? "ready" : "off", mcp.enabled, mcp.enabled ? "The MCP tool server is enabled." : "The MCP tool server is disabled."],
+  ];
+  openInfoModal("Service status", rows.map(([name, value, ok, detail]) =>
+    h("div", { class: "status-row" },
+      h("span", { class: "settings-action-name", text: name }),
+      h("span", { class: `pill ${ok ? "ok" : "warn"}`, text: value }),
+      h("span", { class: "dim", text: detail }),
+    ),
+  ));
+}
+
+function openAccountModal() {
+  const account = state.user || {};
+  openInfoModal("Account", [
+    h("div", { class: "account-row" },
+      h("span", { class: "user-row-color", style: `background:${account.color || "#e8792f"}` }),
+      h("span", { text: account.name || "Signed in" }),
+      account.is_admin
+        ? h("span", { class: "user-admin-tag", text: "admin" })
+        : h("span", { class: "dim", text: "user" }),
+    ),
+    h("div", { class: "form-actions" },
+      button("Sign out", signOut, "btn small danger"),
+    ),
+  ]);
 }
 
 async function removeRepoFromSidebar(repo) {
-  if (!confirm(`Remove ${repo.name} from the sidebar?\n\nThe repository and its runs stay on disk. Add the path again to show it.`)) return;
+  if (!confirm(`Remove ${repo.name}?\n\nThe repository and its runs stay on disk. Add the path again to show it.`)) return;
   if (state.actionBusy) {
     toast("Another action is still running");
     return;
@@ -478,7 +532,7 @@ async function removeRepoFromSidebar(repo) {
   state.actionBusy = true;
   try {
     await api(`/api/v1/ui/repos?path=${encodeURIComponent(repo.path)}`, { method: "DELETE" });
-    toast(`${repo.name} removed from the sidebar`);
+    toast(`${repo.name} removed`);
     if (state.repo === repo.path) state.repo = "";
   } catch (error) {
     toast(error.message, true);
@@ -521,7 +575,6 @@ function selectRepo(path) {
     history.replaceState(null, "", "#runs");
   }
   setRepoInUrl(path);
-  renderRepoTabs();
   refresh();
 }
 
@@ -1352,13 +1405,12 @@ function renderSearch(seq) {
 
 function openSearchRun(run) {
   if (!state.repos.some((repo) => repo.path === run.repo)) {
-    toast("That repository is not in the sidebar", true);
+    toast("That repository is not registered yet", true);
     return;
   }
   if (run.repo !== state.repo) {
     state.repo = run.repo;
     setRepoInUrl(run.repo);
-    renderRepoTabs();
   }
   openRunWorkspace(run.id);
 }
@@ -1868,14 +1920,13 @@ async function openTaskLink(taskId) {
     const task = await api(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
     const run = await api(`/api/v1/runs/${encodeURIComponent(task.run_id)}`);
     if (!state.repos.some((repo) => repo.path === run.repo)) {
-      toast("That repository is not in the sidebar", true);
+      toast("That repository is not registered yet", true);
       location.hash = "runs";
       return;
     }
     if (run.repo !== state.repo) {
       state.repo = run.repo;
       setRepoInUrl(run.repo);
-      renderRepoTabs();
     }
     state.tab = "runs";
     state.runWorkspaceId = task.run_id;
@@ -5955,7 +6006,7 @@ function clientsPanel(hostData, settings) {
 function repoSettingsPanel(repoSettings) {
   if (!state.repo || !repoSettings) {
     return section("Repository settings", h("div", { class: "empty" },
-      h("p", { text: "Select a repository in the sidebar to edit its .kongchi/repo.toml." }),
+      h("p", { text: "Select a repository with the switcher to edit its .kongchi/repo.toml." }),
       button("Add repo", () => openAddRepo(), "btn orange"),
     ));
   }
@@ -6964,16 +7015,16 @@ function applyUserUi() {
   const badge = $("user-badge");
   badge.replaceChildren(
     h("span", { class: "user-dot", style: `background:${state.user.color}` }),
-    document.createTextNode(state.user.name),
-    state.user.is_admin ? h("span", { class: "user-admin-tag", text: "admin" }) : null,
+    h("span", { class: "user-name", text: state.user.name }),
   );
+  badge.title = state.user.is_admin ? `${state.user.name} (admin)` : state.user.name;
+  badge.setAttribute("aria-label", badge.title);
   badge.classList.remove("hidden");
   document.querySelectorAll("#main-tabs .tab").forEach((tab) => {
     if (["diagnostics", "usage"].includes(tab.dataset.tab)) {
       tab.classList.toggle("hidden", !isAdmin());
     }
   });
-  $("add-repo").classList.toggle("hidden", !isAdmin());
   if (!isAdmin()) {
     state.settingsTab = "users";
     if (["diagnostics", "usage"].includes(state.tab)) {

@@ -15,12 +15,11 @@
   --red: #ff5140;
   --yellow: #f0c24a;
   --mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  --sidebar-width: 224px;
 }
 
 * { box-sizing: border-box; border-radius: 0 !important; }
 /* The document must grow with its content: a fixed body height makes the
-   sticky top bar run out of containing block and detach after the first
+   sticky left rail run out of containing block and detach after the first
    viewport. */
 html { min-height: 100%; }
 body { min-height: 100vh; }
@@ -42,70 +41,120 @@ h2 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.08em; color: 
 h3 { font-size: 13px; }
 small { font-size: 11px; }
 
-/* top bar */
-.topbar {
-  display: flex;
-  align-items: stretch;
-  gap: 0;
-  padding: 0;
-  height: 62px;
-  background: rgba(8, 9, 10, 0.96);
-  border-bottom: 1px solid var(--line);
+/* left rail: logo, repo switcher, icon navigation, status, and account */
+.rail {
   position: sticky;
   top: 0;
+  align-self: start;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-right: 1px solid var(--line);
+  background: var(--panel);
   z-index: 20;
 }
-.brand { display: flex; align-items: center; gap: 10px; color: var(--text); width: var(--sidebar-width); min-width: var(--sidebar-width); padding: 0 14px; }
-.logo { width: 38px; height: 38px; border: 1px solid var(--line); }
-.brand-text { display: flex; flex-direction: column; line-height: 1.05; }
-.brand-text strong { letter-spacing: 0.22em; color: var(--orange); font-size: 15px; }
-.brand-text small { color: var(--dim); letter-spacing: 0.12em; font-size: 9px; }
-.tabs {
-  display: flex;
-  align-items: stretch;
-  gap: 0;
-  flex: 1;
-  min-width: 0;
+.rail-logo,
+.rail-repo,
+.rail-bottom > button {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  cursor: pointer;
 }
+.rail-logo { background: var(--panel-2); border-color: var(--line); }
+.rail-logo:hover { border-color: var(--orange-dim); }
+.rail-logo .logo { width: 34px; height: 34px; border: 0; }
+.rail-repo:hover,
+.rail-bottom > button:hover { color: var(--text); background: var(--panel-2); border-color: var(--line); }
+.rail-nav {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 0;
+}
+.logo { width: 38px; height: 38px; border: 1px solid var(--line); }
 .tab {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  position: relative;
+  width: 48px;
+  height: 48px;
   flex: 0 0 auto;
-  white-space: nowrap;
   background: transparent;
-  border: 0;
-  border-left: 1px solid var(--line);
-  padding: 0 12px;
+  border: 1px solid transparent;
   color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  font-size: 11px;
   cursor: pointer;
 }
-.tab:last-child { border-right: 1px solid var(--line); }
-.tab:hover { color: var(--text); background: var(--panel); }
+.tab:hover { color: var(--text); background: var(--panel-2); border-color: var(--line); }
 .tab.active { color: #0a0a0a; background: var(--orange); }
+.tab.active:hover { color: #0a0a0a; background: var(--orange); }
 .badge {
-  display: inline-block;
-  min-width: 17px;
-  padding: 0 4px;
-  margin-left: 4px;
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  min-width: 15px;
+  padding: 0 3px;
   background: var(--panel-3);
   color: var(--text);
   border: 1px solid var(--line);
-  font-size: 10px;
+  font-size: 9px;
+  line-height: 13px;
   text-align: center;
 }
 .tab.active .badge { background: #0a0a0a; color: var(--orange); border-color: #0a0a0a; }
-.top-right {
+.rail-bottom {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  flex-shrink: 0;
-  gap: 10px;
-  margin-left: 18px;
-  padding-left: 18px;
-  padding-right: 16px;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.rail-status { position: relative; }
+.status-glow {
+  width: 16px;
+  height: 16px;
+  border-radius: 50% !important;
+  background: var(--green);
+  box-shadow: 0 0 10px 3px rgba(89, 209, 140, 0.55);
+  animation: glow-pulse 2.4s ease-in-out infinite;
+}
+.status-glow.warn {
+  background: var(--orange);
+  box-shadow: 0 0 10px 3px rgba(255, 106, 0, 0.55);
+}
+@keyframes glow-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+.rail-user {
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 2px;
+  overflow: hidden;
+}
+.rail-user .user-dot { width: 10px; height: 10px; }
+.rail-user .user-name {
+  max-width: 42px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9px;
+  line-height: 1.2;
 }
 .pill {
   border: 1px solid var(--line);
@@ -120,36 +169,14 @@ small { font-size: 11px; }
   white-space: nowrap;
 }
 
-/* shell and repo sidebar */
+/* shell: left rail plus the main layout */
 .shell {
   display: grid;
-  /* The sidebar includes a 1px right border inside the column; add one pixel
-     so that border lines up with the top bar's first tab divider. */
-  grid-template-columns: calc(var(--sidebar-width) + 1px) minmax(0, 1fr);
-  min-height: calc(100vh - 62px);
+  grid-template-columns: 64px minmax(0, 1fr);
+  min-height: 100vh;
 }
-.sidebar {
-  position: sticky;
-  top: 62px;
-  align-self: start;
-  height: calc(100vh - 62px);
-  overflow-y: auto;
-  border-right: 1px solid var(--line);
-  background: var(--panel);
-  padding: 14px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 4px; }
-.sidebar-label {
-  color: var(--orange-soft);
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.16em;
-}
-.sidebar-head .btn { padding: 3px 7px; font-size: 10px; line-height: 1.2; white-space: nowrap; }
-.repo-list { display: flex; flex-direction: column; gap: 4px; }
+/* Repo rows are reused by the repository switcher modal. */
+.repo-list { display: flex; flex-direction: column; gap: 4px; width: 100%; }
 .repo-row { display: flex; align-items: stretch; gap: 4px; min-width: 0; }
 .repo-row .repo-tab { flex: 1; min-width: 0; }
 .repo-remove {
@@ -178,7 +205,6 @@ small { font-size: 11px; }
 }
 .repo-tab:hover { color: var(--text); background: var(--panel-2); }
 .repo-tab.active { color: var(--orange-soft); border-color: var(--orange-dim); background: var(--line-hot); }
-.sidebar-hint { color: var(--dim); font-size: 10px; line-height: 1.5; padding: 6px 4px 0; margin: 0; }
 
 /* layout */
 .layout { padding: 18px 16px 60px; max-width: 1440px; width: 100%; margin: 0 auto; min-width: 0; }
@@ -188,63 +214,18 @@ small { font-size: 11px; }
 .grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 .span-2 { grid-column: 1 / -1; }
-@media (max-width: 1700px) and (min-width: 1101px) {
-  .tab { padding: 0 8px; font-size: 10px; letter-spacing: 0.04em; }
-  .top-right {
-    gap: 6px;
-    margin-left: 10px;
-    padding-left: 10px;
-    padding-right: 10px;
-  }
-  .pill { padding: 4px 6px; font-size: 9px; }
-}
-@media (max-width: 1420px) {
-  .top-right .pill { display: none; }
-}
+/* The rail is a fixed-width icon column, so it needs no wrapping rules; only
+   the content grid adapts. Narrow screens get slightly smaller squares. */
 @media (max-width: 1000px) {
   .grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid.cols-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid.cols-2 { grid-template-columns: 1fr; }
-  .topbar { gap: 10px; }
-  .brand { min-width: auto; }
-}
-@media (max-width: 1100px) {
-  .topbar { flex-wrap: wrap; height: auto; padding-top: 8px; row-gap: 0; }
-  .brand { width: auto; min-width: 0; min-height: 46px; padding: 0 14px; }
-  .top-right {
-    margin-left: auto;
-    min-height: 46px;
-    padding-left: 0;
-  }
-  .tabs {
-    order: 3;
-    flex: 0 0 100%;
-    flex-wrap: wrap;
-    height: auto;
-    border-top: 1px solid var(--line);
-  }
-  .tab { padding: 0 12px; font-size: 11px; letter-spacing: 0.08em; min-height: 40px; }
-  .shell { grid-template-columns: 1fr; }
-  .sidebar {
-    position: static;
-    top: auto;
-    height: auto;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-    flex-direction: row;
-    align-items: center;
-    overflow-x: auto;
-    padding: 8px 12px;
-  }
-  .sidebar-head { flex: 0 0 auto; }
-  .repo-list { flex-direction: row; flex: 1; overflow-x: auto; }
-  .repo-tab { border: 1px solid var(--line); white-space: nowrap; }
-  .sidebar-hint { display: none; }
 }
 @media (max-width: 620px) {
   .grid.cols-4, .grid.cols-3 { grid-template-columns: 1fr; }
-  .brand-text small { display: none; }
-  .top-right .pill { display: none; }
+  .shell { grid-template-columns: 52px minmax(0, 1fr); }
+  .rail-logo, .rail-repo, .rail-bottom > button, .tab { width: 40px; height: 40px; }
+  .tab-icon-svg { width: 20px; height: 20px; }
 }
 
 /* cards */
@@ -1154,7 +1135,7 @@ body.operator-mode .shell {
   min-height: 0;
   height: auto;
 }
-body.operator-mode .sidebar {
+body.operator-mode .rail {
   height: 100%;
   max-height: 100%;
 }
@@ -1178,9 +1159,8 @@ body.operator-mode .chat-log {
 }
 
 @media (max-width: 1100px) {
-  body.operator-mode .shell { display: flex; flex-direction: column; }
-  body.operator-mode .sidebar { flex: 0 0 auto; height: auto; max-height: none; }
-  body.operator-mode .layout { flex: 1; min-height: 0; }
+  body.operator-mode .rail { height: 100%; max-height: none; }
+  body.operator-mode .layout { min-height: 0; }
 }
 
 .task-title {
@@ -1580,11 +1560,11 @@ body.operator-mode .chat-log {
   padding: 0 12px;
 }
 .tab-icon-svg {
-  width: 16px;
-  height: 16px;
+  width: 22px;
+  height: 22px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 2;
+  stroke-width: 1.8;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -1647,15 +1627,6 @@ body.operator-mode .chat-log {
 .auth-field input:focus { outline: 1px solid var(--orange-dim); border-color: var(--orange-dim); }
 .auth-submit { margin-top: 4px; padding: 9px 12px; }
 .auth-error { color: #ff8b8b; font-size: 12px; margin: 0; }
-.user-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid var(--line);
-  padding: 4px 8px;
-  color: var(--text);
-  font-size: 11px;
-}
 .user-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .user-row-color { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 6px; }
 .user-admin-tag { color: var(--orange-soft); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; }
