@@ -2470,6 +2470,11 @@ async fn update_task_state(
     // Any explicit state change is an event: retry immediately and re-evaluate
     // dependency/backoff state instead of waiting out an old backoff window.
     let _ = state.store.clear_task_dispatch_state(&id);
+    if state_value == "ready" {
+        // Operator reset: a fresh ready retry starts without prior breaker
+        // streak state (mirrors CircuitBreaker::reset).
+        let _ = state.store.reset_task_failure_state(&id);
+    }
     if let Some(depends_on) = input.depends_on {
         state.store.set_task_dependencies(&id, &depends_on)?;
     }
@@ -2997,6 +3002,14 @@ async fn submit_work(
     let head = match repo.commit_all(&worktree_path, &task.title, &trailers) {
         Ok(head) => head,
         Err(kongchi_git::GitError::NothingToCommit) => {
+            // A submission with nothing to commit is a non-productive outcome;
+            // repeated ones trip the circuit breaker instead of looping forever.
+            record_breaker_failure(
+                state,
+                &task.id,
+                kongchi_store::model::failure_classes::NO_OP_SUBMIT,
+                kongchi_store::model::failure_classes::NO_OP_SUBMIT,
+            );
             return Err(ApiError::conflict(format!(
                 "task {} has no changes to submit",
                 task.id
@@ -4146,6 +4159,16 @@ async fn dispatch_inner(
         }
     };
     if let Some((reason, detail)) = worktree_precondition_problem(&repo, &worktree, &run) {
+        if reason == "worktree_no_tracked_files" {
+            // An empty worktree is a non-productive dispatch outcome; repeated
+            // ones feed the circuit breaker before the task is blocked.
+            record_breaker_failure(
+                state,
+                &task.id,
+                kongchi_store::model::failure_classes::EMPTY_WORKTREE,
+                kongchi_store::model::failure_classes::EMPTY_WORKTREE,
+            );
+        }
         block_task_with_reason(state, &task.id, reason, &detail);
         return Err(ApiError::with_code(StatusCode::CONFLICT, reason, detail));
     }
@@ -5380,6 +5403,58 @@ fn dispatch_backoff_delay(attempts: i64, task_id: &str) -> Duration {
     Duration::from_secs(capped + jitter)
 }
 
+/// Record one non-productive task outcome against the persisted circuit
+/// breaker (`task_failure_state`). A trip blocks the task with the stable
+/// `circuit_breaker_tripped` reason so the scheduler stops retrying it.
+/// Best-effort: breaker bookkeeping must never fail the caller's primary
+/// flow, mirroring the `let _ =` style used for dispatch-reason updates.
+fn record_breaker_failure(
+    state: &AppState,
+    task_id: &str,
+    failure_class: &str,
+    fingerprint: &str,
+) {
+    match state.store.record_task_failure(
+        task_id,
+        failure_class,
+        fingerprint,
+        kongchi_store::store::CIRCUIT_BREAKER_DEFAULT_THRESHOLD,
+    ) {
+        Ok(failure) if failure.tripped => {
+            let detail = format!(
+                "circuit breaker tripped after {} repeated {} outcomes",
+                failure.streak, failure.failure_class
+            );
+            tracing::warn!(task = %task_id, detail, "blocking task on circuit breaker trip");
+            let _ = state.store.set_task_dispatch_reason(
+                task_id,
+                kongchi_store::store::CIRCUIT_BREAKER_REASON,
+                &detail,
+            );
+            match state.store.get_task(task_id) {
+                Ok(Some(task))
+                    if matches!(
+                        task.state.as_str(),
+                        "ready" | "changes_requested" | "assigned" | "running"
+                    ) =>
+                {
+                    if let Err(error) = state.store.update_task_state(task_id, "blocked") {
+                        tracing::warn!(task = %task_id, error = %error, "recording blocked task state");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(task = %task_id, error = %error, "reading task for breaker block decision");
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(task = %task_id, error = %error, "recording circuit breaker failure");
+        }
+    }
+}
+
 fn record_scheduler_dispatch_failure(
     state: &AppState,
     task_id: &str,
@@ -5405,6 +5480,18 @@ fn record_scheduler_dispatch_failure(
             block_ready_task_with_reason(state, task_id, &error.message);
         }
         DispatchErrorClass::Transient => {
+            // Repeated identical transient failures feed the circuit breaker;
+            // the fingerprint ties the streak to normalized error text, so a
+            // different failure restarts the streak (CircuitBreaker semantics).
+            record_breaker_failure(
+                state,
+                task_id,
+                kongchi_store::model::failure_classes::IDENTICAL_FAILURE,
+                &crate::circuit_breaker::failure_fingerprint(&format!(
+                    "{}: {}",
+                    error.code, error.message
+                )),
+            );
             let previous = state
                 .store
                 .task_dispatch_state(task_id)
@@ -15515,6 +15602,107 @@ mod tests {
             classify_dispatch_error(&blocked),
             DispatchErrorClass::Blocked
         );
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_wiring_records_trips_and_resets() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("breaker wiring", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: "breaker".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "ready")
+            .unwrap();
+
+        // Two non-productive outcomes stay below the default threshold of 3.
+        for _ in 0..2 {
+            record_breaker_failure(
+                &state,
+                &task.id,
+                kongchi_store::model::failure_classes::NO_OP_SUBMIT,
+                kongchi_store::model::failure_classes::NO_OP_SUBMIT,
+            );
+        }
+        assert!(!state.store.circuit_breaker_open(&task.id).unwrap());
+        let ready = state.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(ready.state, "ready");
+
+        // The third identical outcome trips the breaker: the task blocks with
+        // the stable reason so the scheduler stops retrying it.
+        record_breaker_failure(
+            &state,
+            &task.id,
+            kongchi_store::model::failure_classes::NO_OP_SUBMIT,
+            kongchi_store::model::failure_classes::NO_OP_SUBMIT,
+        );
+        assert!(state.store.circuit_breaker_open(&task.id).unwrap());
+        let blocked = state.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(blocked.state, "blocked");
+        let dispatch = state
+            .store
+            .task_dispatch_state(&task.id)
+            .unwrap()
+            .expect("dispatch reason recorded");
+        assert_eq!(
+            dispatch.reason.as_deref(),
+            Some(kongchi_store::store::CIRCUIT_BREAKER_REASON)
+        );
+
+        // An operator reset to ready clears the breaker for fresh retries.
+        let (status, _) = request_json(
+            state.clone(),
+            Method::PATCH,
+            &format!("/api/v1/tasks/{}", task.id),
+            Some(json!({ "state": "ready" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!state.store.circuit_breaker_open(&task.id).unwrap());
+        let requeued = state.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(requeued.state, "ready");
+
+        // Transient dispatch failures feed the identical-failure class with a
+        // normalized-error fingerprint; repeats build a streak, so a third
+        // identical failure would trip the breaker.
+        let error = ApiError::internal("host unavailable");
+        let class = record_scheduler_dispatch_failure(&state, &task.id, &error);
+        assert_eq!(class, DispatchErrorClass::Transient);
+        let failure = state
+            .store
+            .task_failure_state(&task.id)
+            .unwrap()
+            .expect("failure state recorded");
+        assert_eq!(
+            failure.failure_class,
+            kongchi_store::model::failure_classes::IDENTICAL_FAILURE
+        );
+        assert_eq!(failure.streak, 1);
+        assert!(!failure.tripped);
+        assert_eq!(
+            failure.fingerprint,
+            crate::circuit_breaker::failure_fingerprint("internal: host unavailable")
+        );
+        record_scheduler_dispatch_failure(&state, &task.id, &error);
+        let failure = state
+            .store
+            .task_failure_state(&task.id)
+            .unwrap()
+            .expect("failure state recorded");
+        assert_eq!(failure.streak, 2);
+        assert!(!failure.tripped);
     }
 
     #[tokio::test]
