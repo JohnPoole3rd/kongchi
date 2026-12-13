@@ -15656,10 +15656,17 @@ mod tests {
             .task_dispatch_state(&task.id)
             .unwrap()
             .expect("dispatch reason recorded");
+        // The stable trip code lands in error_class (machine-readable, matching
+        // the dispatch-state convention used across the daemon); the
+        // human-readable detail lands in reason.
         assert_eq!(
-            dispatch.reason.as_deref(),
+            dispatch.error_class.as_deref(),
             Some(kongchi_store::store::CIRCUIT_BREAKER_REASON)
         );
+        assert!(dispatch
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("circuit breaker tripped")));
 
         // An operator reset to ready clears the breaker for fresh retries.
         let (status, _) = request_json(
