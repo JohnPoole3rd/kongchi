@@ -189,10 +189,19 @@ fn check_console_request(request: &Request) -> Result<(), String> {
         }
     }
 
+    // Machine clients — the OpenCode host's MCP driver, for example — carry
+    // the bearer token that guards /mcp and send no browser headers, so the
+    // CSRF signal and JSON content-type requirements apply to console
+    // origins only; the token is the boundary on those endpoints.
+    let path = request.uri().path();
+    let machine_endpoint =
+        path == "/mcp" || path.starts_with("/mcp/") || path.starts_with("/api/v1/mcp/");
+
     if matches!(
         *request.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    ) {
+    ) && !machine_endpoint
+    {
         if !saw_csrf_signal {
             return Err("console mutations require an Origin or Sec-Fetch-Site header".to_owned());
         }
@@ -3456,6 +3465,24 @@ mod tests {
         let request = build_request(Method::POST, "192.168.1.10:8787")
             .header(header::ORIGIN, "http://192.168.1.10:8787")
             .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_ok());
+    }
+
+    #[test]
+    fn mcp_machine_endpoints_skip_browser_csrf_signals() {
+        // The OpenCode host's MCP client authenticates with the bearer token
+        // and sends no Origin/Sec-Fetch-Site; DELETE carries no JSON body at
+        // all, so neither requirement may block it.
+        let request = build_request(Method::POST, "127.0.0.1:8787")
+            .uri("/mcp")
+            .body(Body::empty())
+            .expect("request");
+        assert!(check_console_request(&request).is_ok());
+
+        let request = build_request(Method::DELETE, "127.0.0.1:8787")
+            .uri("/api/v1/mcp/sessions/ses_1")
             .body(Body::empty())
             .expect("request");
         assert!(check_console_request(&request).is_ok());
