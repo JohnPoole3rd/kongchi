@@ -66,6 +66,28 @@ pub const RUN_STATES: &[&str] = &[
     "cancelled",
     "deleting",
 ];
+/// Task-state whitelist mirroring [`RUN_STATES`], so store callers cannot
+/// write arbitrary state strings into the tasks table. Covers the full
+/// lifecycle: creation, dispatch (`assigned`), execution, review verdicts,
+/// merge transitions, terminal states, and the two review-recovery states
+/// from `model::task_states`.
+pub const TASK_STATES: &[&str] = &[
+    "draft",
+    "assigned",
+    "ready",
+    "running",
+    "submitted",
+    "verifying",
+    "reviewing",
+    "changes_requested",
+    "blocked",
+    "approved",
+    "merging",
+    "merged",
+    "cancelled",
+    "review_error",
+    "awaiting_human_merge",
+];
 const MAX_TELEMETRY_EVENT_BYTES: usize = 4096;
 const TELEMETRY_EVENT_KINDS: &[&str] = &[
     telemetry_kinds::PROMPT_SIZE,
@@ -5640,6 +5662,14 @@ impl Store {
     }
 
     pub fn update_task_state(&self, id: &str, state: &str) -> Result<Task> {
+        // Mirror update_run_state: whitelist task states so callers cannot
+        // write arbitrary state strings into the tasks table.
+        if !TASK_STATES.contains(&state) {
+            return Err(StoreError::Conflict(format!(
+                "task state {state:?} is not valid; expected one of {}",
+                TASK_STATES.join(", ")
+            )));
+        }
         let now = now();
         let conn = self.lock()?;
         ensure_task_mutable(&conn, id)?;
@@ -6406,6 +6436,21 @@ impl Store {
             params![id],
             map_repo_playbook_proposal,
         )
+        .map_err(StoreError::from)
+    }
+
+    /// Fetch a single playbook proposal by id, so HTTP handlers can resolve
+    /// the proposal's repo for authorization before mutating it.
+    pub fn get_repo_playbook_proposal(&self, id: &str) -> Result<Option<RepoPlaybookProposal>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, repo, body, base_revision, status, proposed_by_kind, proposed_by_id,
+                    created_at, decided_at, decided_by, decision_note
+             FROM repo_playbook_proposals WHERE id = ?1",
+            params![id],
+            map_repo_playbook_proposal,
+        )
+        .optional()
         .map_err(StoreError::from)
     }
 
@@ -8610,6 +8655,51 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    #[test]
+    fn task_state_whitelist_rejects_unknown_states() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("state guard", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "guard".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        assert_eq!(task.state, "draft");
+        let error = store.update_task_state(&task.id, "banana").unwrap_err();
+        assert!(
+            matches!(error, StoreError::Conflict(_)),
+            "unknown task state must be rejected: {error:?}"
+        );
+        let ready = store.update_task_state(&task.id, "ready").unwrap();
+        assert_eq!(ready.state, "ready");
+    }
+
+    #[test]
+    fn get_repo_playbook_proposal_finds_by_id() {
+        let store = Store::open_in_memory().unwrap();
+        let proposal = store
+            .create_repo_playbook_proposal("/repo", "guidance", 0, Some("operator"))
+            .unwrap();
+        let fetched = store
+            .get_repo_playbook_proposal(&proposal.id)
+            .unwrap()
+            .expect("proposal by id");
+        assert_eq!(fetched.id, proposal.id);
+        assert_eq!(fetched.repo, "/repo");
+        assert_eq!(fetched.status, "pending");
+        assert!(store
+            .get_repo_playbook_proposal("pbp_missing")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
