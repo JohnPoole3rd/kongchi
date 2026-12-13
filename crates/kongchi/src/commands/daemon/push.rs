@@ -18,7 +18,6 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -290,7 +289,7 @@ mod tests {
         let digest = [0xab; 32];
         let (r, s) = es256_sign(&scalar, &digest, &random_bytes_32);
         let z = reduce(&from_bytes_be(&digest), &n);
-        let w = inv_mod(&s, &n);
+        let w = inv_mod(&from_bytes_be(&s), &n);
         let u1 = mul_mod(&z, &w, &n);
         let u2 = mul_mod(&from_bytes_be(&r), &w, &n);
         let sum = point_add(scalar_mul(&u1, &generator()), scalar_mul(&u2, &point))
