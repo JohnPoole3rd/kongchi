@@ -2,6 +2,7 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(not(target_os = "linux"))]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path, PathBuf};
@@ -221,6 +222,26 @@ impl Workspace {
         if metadata.is_dir() {
             return Err(ToolError::NotAFile(path.to_owned()));
         }
+        #[cfg(target_os = "linux")]
+        {
+            // Delete through a parent handle resolved beneath the workspace
+            // without following symlinks, so a race between check and
+            // mutation cannot redirect it outside the root.
+            let parent = self.open_rel(
+                rel.parent().unwrap_or(Path::new(".")),
+                libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+            )?;
+            let name = rel
+                .file_name()
+                .ok_or_else(|| ToolError::InvalidPath(rel.display().to_string()))
+                .and_then(|name| {
+                    CString::new(name.as_encoded_bytes())
+                        .map_err(|_| ToolError::InvalidPath(rel.display().to_string()))
+                })?;
+            self.unlink_at(&parent, &name)?;
+        }
+        #[cfg(not(target_os = "linux"))]
         fs::remove_file(absolute)?;
         Ok(())
     }
@@ -246,6 +267,37 @@ impl Workspace {
                 format!("destination exists: {}", to.display()),
             )));
         }
+        #[cfg(target_os = "linux")]
+        {
+            // Rename between parent handles resolved beneath the workspace
+            // without following symlinks.
+            let from_parent = self.open_rel(
+                from.parent().unwrap_or(Path::new(".")),
+                libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+            )?;
+            let to_parent = self.open_rel(
+                to.parent().unwrap_or(Path::new(".")),
+                libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+            )?;
+            let from_name = from
+                .file_name()
+                .ok_or_else(|| ToolError::InvalidPath(from.display().to_string()))
+                .and_then(|name| {
+                    CString::new(name.as_encoded_bytes())
+                        .map_err(|_| ToolError::InvalidPath(from.display().to_string()))
+                })?;
+            let to_name = to
+                .file_name()
+                .ok_or_else(|| ToolError::InvalidPath(to.display().to_string()))
+                .and_then(|name| {
+                    CString::new(name.as_encoded_bytes())
+                        .map_err(|_| ToolError::InvalidPath(to.display().to_string()))
+                })?;
+            self.rename_at(&from_parent, &from_name, &to_parent, &to_name)?;
+        }
+        #[cfg(not(target_os = "linux"))]
         fs::rename(source, destination)?;
         Ok(())
     }
@@ -258,9 +310,30 @@ impl Workspace {
         if metadata.file_type().is_symlink() {
             return Err(ToolError::Symlink(rel.display().to_string()));
         }
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(mode & 0o777);
-        fs::set_permissions(absolute, permissions)?;
+        #[cfg(target_os = "linux")]
+        {
+            // chmod through a parent handle resolved beneath the workspace
+            // without following symlinks.
+            let parent = self.open_rel(
+                rel.parent().unwrap_or(Path::new(".")),
+                libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+            )?;
+            let name = rel
+                .file_name()
+                .ok_or_else(|| ToolError::InvalidPath(rel.display().to_string()))
+                .and_then(|name| {
+                    CString::new(name.as_encoded_bytes())
+                        .map_err(|_| ToolError::InvalidPath(rel.display().to_string()))
+                })?;
+            self.fchmod_at(&parent, &name, mode & 0o777)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(mode & 0o777);
+            fs::set_permissions(absolute, permissions)?;
+        }
         Ok(())
     }
 
@@ -533,6 +606,56 @@ impl Workspace {
         )
         .into())
     }
+
+    /// Delete a name inside an anchored parent directory handle.
+    #[cfg(target_os = "linux")]
+    fn unlink_at(&self, parent: &File, name: &std::ffi::CStr) -> Result<()> {
+        let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
+    /// Rename between two anchored parent directory handles.
+    #[cfg(target_os = "linux")]
+    fn rename_at(
+        &self,
+        from_parent: &File,
+        from_name: &std::ffi::CStr,
+        to_parent: &File,
+        to_name: &std::ffi::CStr,
+    ) -> Result<()> {
+        let rc = unsafe {
+            libc::renameat(
+                from_parent.as_raw_fd(),
+                from_name.as_ptr(),
+                to_parent.as_raw_fd(),
+                to_name.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
+    /// chmod a name inside an anchored parent without following symlinks.
+    #[cfg(target_os = "linux")]
+    fn fchmod_at(&self, parent: &File, name: &std::ffi::CStr, mode: u32) -> Result<()> {
+        let rc = unsafe {
+            libc::fchmodat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                mode as libc::mode_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -605,7 +728,7 @@ fn truncate(value: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use uuid::Uuid;
 
     fn workspace() -> (Workspace, PathBuf) {
@@ -637,6 +760,32 @@ mod tests {
         workspace.move_path("src/lib.rs", "src/main.rs").unwrap();
         workspace.delete("src/main.rs").unwrap();
         assert!(!dir.join("src/main.rs").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mutations_anchor_and_reject_symlink_sources() {
+        let (workspace, dir) = workspace();
+        // The full lifecycle runs through handles resolved beneath the root,
+        // so every mutation stays inside the workspace.
+        workspace.write("notes/draft.md", "draft").unwrap();
+        workspace
+            .move_path("notes/draft.md", "notes/final.md")
+            .unwrap();
+        assert!(!dir.join("notes/draft.md").exists());
+        assert!(dir.join("notes/final.md").exists());
+        workspace.chmod("notes/final.md", 0o600).unwrap();
+        let mode = fs::metadata(dir.join("notes/final.md")).unwrap();
+        assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+        workspace.delete("notes/final.md").unwrap();
+        assert!(!dir.join("notes/final.md").exists());
+
+        // A symlinked source cannot be moved.
+        symlink("/tmp", dir.join("notes/link")).unwrap();
+        assert!(matches!(
+            workspace.move_path("notes/link", "notes/moved"),
+            Err(ToolError::Symlink(_))
+        ));
         let _ = fs::remove_dir_all(dir);
     }
 
