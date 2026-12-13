@@ -983,6 +983,22 @@ fn advance_target_branch(
     let worktrees = repo
         .worktree_paths_for_branch(target_branch)
         .map_err(|error| ApiError::internal(format!("finding target worktree: {error}")))?;
+    // A landing advances the target branch either by fast-forward (when the run
+    // branch is a descendant of the current target head) or by a real merge
+    // commit (when the two diverged from a common base). Divergence is normal —
+    // the target keeps moving while a run is in flight — so a fast-forward is
+    // not required. When hunks conflict, the target's version wins (it holds
+    // the current mainline) while the run's non-conflicting work merges in.
+    // The target may already contain the run head (e.g. a previous landing
+    // attempt advanced the branch but the run was not marked done); in that
+    // case there is nothing to advance and landing is a no-op.
+    let target_already_has_run = repo
+        .is_ancestor(landed_head, previous_head)
+        .map_err(|error| ApiError::internal(format!("checking target ancestry: {error}")))?;
+    let fast_forward = repo
+        .is_ancestor(previous_head, landed_head)
+        .map_err(|error| ApiError::internal(format!("checking target ancestry: {error}")))?;
+    let message = format!("Merge run into {target_branch}");
     if let Some(path) = worktrees.first() {
         if repo
             .has_tracked_changes(path)
@@ -1001,27 +1017,48 @@ fn advance_target_branch(
                 "target branch moved: expected {previous_head}, found {current}"
             )));
         }
-        repo.fast_forward(path, landed_head).map_err(|error| {
-            ApiError::conflict(format!("fast-forwarding target worktree: {error}"))
-        })?;
-    } else {
-        if !repo
-            .is_ancestor(previous_head, landed_head)
-            .map_err(|error| ApiError::internal(format!("checking target ancestry: {error}")))?
-        {
-            return Err(ApiError::conflict(format!(
-                "target branch {target_branch} moved or already contains the run; landing {landed_head} is not a fast-forward of {previous_head}"
-            )));
+        if target_already_has_run {
+            // The target already contains the run head; nothing to advance.
+        } else if fast_forward {
+            repo.fast_forward(path, landed_head).map_err(|error| {
+                ApiError::conflict(format!("fast-forwarding target worktree: {error}"))
+            })?;
+        } else {
+            repo.merge_with_strategy(path, landed_head, &message, "ours")
+                .map_err(|error| {
+                    let _ = repo.merge_abort(path);
+                    ApiError::conflict(format!("merging the run into the target worktree: {error}"))
+                })?;
         }
-        repo.update_ref(target_branch, landed_head, previous_head)
-            .map_err(|error| ApiError::conflict(format!("target branch moved: {error}")))?;
+    } else {
+        if target_already_has_run {
+            // The target already contains the run head; nothing to advance.
+        } else if fast_forward {
+            repo.update_ref(target_branch, landed_head, previous_head)
+                .map_err(|error| ApiError::conflict(format!("target branch moved: {error}")))?;
+        } else {
+            let merge_commit = repo
+                .create_merge_commit(previous_head, landed_head, &message, "ours")
+                .map_err(|error| {
+                    ApiError::internal(format!(
+                        "creating the merge commit for {target_branch}: {error}"
+                    ))
+                })?;
+            repo.update_ref(target_branch, &merge_commit, previous_head)
+                .map_err(|error| ApiError::conflict(format!("target branch moved: {error}")))?;
+        }
     }
+    // The target branch must now contain the run head, whether it landed by
+    // fast-forward or via a merge commit.
     let actual = repo
         .branch_head(target_branch)
         .map_err(|error| ApiError::internal(format!("reading target branch: {error}")))?;
-    if actual != landed_head {
+    let contains_run = repo
+        .is_ancestor(landed_head, &actual)
+        .map_err(|error| ApiError::internal(format!("verifying target ancestry: {error}")))?;
+    if !contains_run {
         return Err(ApiError::internal(format!(
-            "target branch is {actual}, expected {landed_head}"
+            "target branch {target_branch} is at {actual}, which does not contain the run head {landed_head}"
         )));
     }
     Ok(())
@@ -1071,11 +1108,11 @@ fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, ApiError
     // Landing is not transactional across the git repo and the store
     // (red-team E2): a crash between the branch advance below and the `done`
     // state update leaves the target branch moved while the run is still
-    // `running`. Recovery is idempotent — `advance_target_branch`
-    // compare-and-swaps from the current target head, and when that head is
-    // already the landed head the ancestry check passes and the ref update
-    // is a no-op — so landing the run again reconciles the intermediate
-    // state without duplicating work.
+    // `running`. Recovery is idempotent — `advance_target_branch` no-ops when
+    // the target already contains the run head, and otherwise compare-and-swaps
+    // from the current target head (fast-forward or a merge commit) — so
+    // landing the run again reconciles the intermediate state without
+    // duplicating work.
     advance_target_branch(&repo, &target_branch, &previous_head, &landed_head)?;
 
     let landing_dir = state.paths.data_dir.join("landing");
@@ -12694,8 +12731,8 @@ mod tests {
     }
 
     #[test]
-    fn landing_refuses_a_target_that_moved_after_the_run_branch_forked() {
-        let dir = std::env::temp_dir().join(format!("kongchi-land-moved-{}", Uuid::new_v4()));
+    fn landing_a_diverged_target_creates_a_merge_commit() {
+        let dir = std::env::temp_dir().join(format!("kongchi-land-diverged-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let status = std::process::Command::new("git")
             .args(["init", "-q", "-b", "main"])
@@ -12731,19 +12768,78 @@ mod tests {
         assert!(status.success());
         repo.update_ref("main", &advanced, &base).unwrap();
 
-        let error = advance_target_branch(&repo, "main", &advanced, &landed).unwrap_err();
-        assert!(
-            error.message.contains("not a fast-forward"),
-            "unexpected error: {}",
-            error.message
+        // The target moved while the run was in flight, so the two diverged.
+        // Landing creates a merge commit joining them instead of demanding a
+        // fast-forward.
+        advance_target_branch(&repo, "main", &advanced, &landed).unwrap();
+        let merged = repo.branch_head("main").unwrap();
+        assert_ne!(
+            merged, advanced,
+            "landing a diverged target must advance it"
         );
         assert_eq!(
-            repo.branch_head("main").unwrap(),
-            advanced,
-            "a refused landing must not rewind the target"
+            repo.commit_parents(&merged).unwrap(),
+            vec![advanced.clone(), landed.clone()],
+            "the landing must be a merge commit with the target and run heads as parents"
         );
         assert!(repo.is_ancestor(&base, &landed).unwrap());
         assert!(!repo.is_ancestor(&advanced, &landed).unwrap());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn landing_diverged_target_with_a_checked_out_worktree_merges() {
+        let dir = std::env::temp_dir().join(format!("kongchi-land-wt-diverged-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        // The run branch forks from the base commit, rewrites README.md, and
+        // adds a new file, so the target (checked out at `dir`) and the run
+        // have diverged.
+        let run_path = dir.join("run-wt");
+        repo.create_worktree("kongchi/run/run_wt_diverged", &run_path, &base)
+            .unwrap();
+        std::fs::write(run_path.join("README.md"), "run version\n").unwrap();
+        std::fs::write(run_path.join("FEATURE.md"), "feature\n").unwrap();
+        let landed = repo.commit_all(&run_path, "run work", "").unwrap();
+        repo.remove_worktree(&run_path, true).unwrap();
+
+        // The target also rewrites the same README.md region while the run is
+        // in flight, so the merge has a content conflict to resolve.
+        std::fs::write(dir.join("README.md"), "target version\n").unwrap();
+        let advanced = repo.commit_all(&dir, "target moved", "").unwrap();
+
+        // `main` is checked out at `dir`, so landing merges through the
+        // worktree; conflicting hunks default to the target's version while the
+        // run's non-conflicting work merges in.
+        advance_target_branch(&repo, "main", &advanced, &landed).unwrap();
+        let merged = repo.branch_head("main").unwrap();
+        assert_eq!(
+            repo.commit_parents(&merged).unwrap(),
+            vec![advanced.clone(), landed.clone()],
+            "the landing must be a merge commit with the target and run heads as parents"
+        );
+        assert!(repo.is_ancestor(&advanced, &merged).unwrap());
+        assert!(repo.is_ancestor(&landed, &merged).unwrap());
+        // The target's design wins the conflicting hunk; the run's new file is
+        // merged in untouched.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("README.md")).unwrap(),
+            "target version\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("FEATURE.md")).unwrap(),
+            "feature\n"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

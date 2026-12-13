@@ -656,7 +656,7 @@ Static review of `crates/kongchi/src/commands/daemon.rs` (15,026 lines), `crates
 
 **Landing** — sound, one non-transactional window:
 - `land_run_inner` (daemon.rs:1072) is user-initiated only; gates: optional `require_redteam_for_landing` → `redteam_gate` (line 3525), always `integration_gate` (line 3476), then rejects any unfinished tasks with a state summary (lines 1082-1090).
-- `advance_target_branch` (daemon.rs:1005) enforces fast-forward: refuses when the target worktree has local changes, when the branch moved (`current != previous_head`), or when ancestry check fails; verifies final head equals `landed_head` afterwards.
+- `advance_target_branch` (daemon.rs:977) advances the target three ways: no-op when it already contains the run head (idempotent retry), fast-forward when the run head is a descendant of the target head, or a real merge commit (`git merge --no-ff -X ours`, or `merge-tree` + `commit-tree` when the target is not checked out) when the two diverged; refuses when the target worktree has local changes or moved unexpectedly, and verifies the final head contains `landed_head`.
 - Landing bundle written to `data_dir/landing/<run>.json` with mode 0600 (lines 1121-1131).
 - **Finding (low)**: branch advance happens *before* `update_run_state("done")` (lines 1113-1135). A crash between the two leaves the target branch advanced while the run is still `running`. Recovery is safe (retry re-computes `previous_head` from the already-advanced branch and the ancestry/update-ref path is idempotent), but the window is worth a comment or a two-phase marker.
 
