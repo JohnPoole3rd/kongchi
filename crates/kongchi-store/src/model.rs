@@ -581,6 +581,11 @@ pub mod task_states {
     /// Approval succeeded but auto-merge is disabled, skipped, or failed.
     /// A human or an explicit merge request must finish the merge.
     pub const AWAITING_HUMAN_MERGE: &str = "awaiting_human_merge";
+    /// Automatic retries were exhausted before verification or review could
+    /// pass (failed checks, reviewer stalls, or implementer timeouts). The
+    /// task needs rework: a human should fix, retry, or cancel it. Unlike
+    /// [`AWAITING_HUMAN_MERGE`], merge is not the offered action.
+    pub const NEEDS_REWORK: &str = "needs_rework";
 }
 
 /// Review verdict recorded by the daemon when a review fails before producing

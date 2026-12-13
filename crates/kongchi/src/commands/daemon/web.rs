@@ -1537,6 +1537,7 @@ fn needs_human(state: &str) -> bool {
             | "approved"
             | "review_error"
             | "awaiting_human_merge"
+            | "needs_rework"
     )
 }
 
@@ -1996,6 +1997,7 @@ async fn agents(
         "reviewing",
         "changes_requested",
         "blocked",
+        "needs_rework",
         "approved",
         "merged",
         "cancelled",
@@ -3649,5 +3651,13 @@ mod tests {
                 .as_deref(),
             Some("2026-01-02T01:04:05.000Z")
         );
+    }
+
+    #[test]
+    fn needs_rework_counts_as_needing_a_human() {
+        // A rework-parked task belongs in the inbox; in-flight states do not.
+        assert!(needs_human("needs_rework"));
+        assert!(needs_human("awaiting_human_merge"));
+        assert!(!needs_human("running"));
     }
 }
