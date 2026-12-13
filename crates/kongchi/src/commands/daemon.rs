@@ -6049,7 +6049,8 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                         tracing::info!(
                             task = %task.id,
                             session = %result.session_id,
-                            "scheduler retried task with review feedback"
+                            feedback_source = if feedback.is_some() { "review" } else { "verification" },
+                            "scheduler retried task after failure"
                         );
                     }
                     Err(error) => {
