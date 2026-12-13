@@ -439,7 +439,11 @@ async fn require_bearer(State(token): State<String>, request: Request, next: Nex
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if provided == Some(token.as_str()) {
+    // Constant-time compare so token prefixes do not leak via response
+    // timing (mirrors the console session path in auth.rs).
+    let authorized = provided
+        .is_some_and(|provided| auth::constant_time_eq(provided.as_bytes(), token.as_bytes()));
+    if authorized {
         next.run(request).await
     } else {
         StatusCode::UNAUTHORIZED.into_response()
@@ -2685,13 +2689,37 @@ async fn stop_agent_session(
     })))
 }
 
+/// Derive the daemon URL for the host-config document from the bind address.
+/// The managed host connects over loopback, so wildcard or named binds
+/// collapse to 127.0.0.1 to keep the derived URL valid under the
+/// plain-http loopback rule in the host-config validator.
+fn default_daemon_url(bind: &str) -> String {
+    let bind = bind.trim();
+    let (host, port) = match bind.rsplit_once(':') {
+        Some((host, port)) => (host, port),
+        None => (bind, "8787"),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = if host == "::1" || host.starts_with("127.") {
+        host
+    } else {
+        "127.0.0.1"
+    };
+    let authority = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    format!("http://{authority}:{port}")
+}
+
 async fn host_config(
     State(state): State<AppState>,
     Query(query): Query<HostConfigQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let daemon_url = query
         .daemon_url
-        .unwrap_or_else(|| format!("http://{}", state.bind));
+        .unwrap_or_else(|| default_daemon_url(&state.bind));
     let mut spec = crate::host_config::HostConfigSpec::new(daemon_url);
     spec.repo = query.repo.filter(|repo| !repo.trim().is_empty());
     spec.broker_url = query.broker_url.filter(|url| !url.trim().is_empty());
@@ -3013,7 +3041,7 @@ async fn submit_work(
             return Err(ApiError::conflict(format!(
                 "task {} has no changes to submit",
                 task.id
-            )))
+            )));
         }
         Err(error) => {
             return Err(ApiError::internal(format!(
@@ -3101,11 +3129,62 @@ fn default_evidence_kind() -> String {
     "check".into()
 }
 
+/// Evidence field bounds and kind vocabulary: evidence is stored verbatim, so
+/// free-form fields need caps and the kind needs a whitelist to keep the
+/// table from filling with unbounded garbage.
+const EVIDENCE_KINDS: &[&str] = &["check", "image", "screenshot", "log", "verify", "test"];
+const EVIDENCE_NAME_MAX_CHARS: usize = 200;
+const EVIDENCE_COMMAND_MAX_CHARS: usize = 4000;
+const EVIDENCE_CWD_MAX_CHARS: usize = 1000;
+
+fn validate_evidence_fields(
+    kind: &str,
+    name: &str,
+    command: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<(), ApiError> {
+    if !EVIDENCE_KINDS.contains(&kind) {
+        return Err(ApiError::bad_request(format!(
+            "kind must be one of {}",
+            EVIDENCE_KINDS.join(", ")
+        )));
+    }
+    if name.trim().is_empty() {
+        return Err(ApiError::bad_request("name must not be empty"));
+    }
+    if name.chars().count() > EVIDENCE_NAME_MAX_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "name must be {EVIDENCE_NAME_MAX_CHARS} characters or fewer"
+        )));
+    }
+    if let Some(command) = command.filter(|value| !value.trim().is_empty()) {
+        if command.chars().count() > EVIDENCE_COMMAND_MAX_CHARS {
+            return Err(ApiError::bad_request(format!(
+                "command must be {EVIDENCE_COMMAND_MAX_CHARS} characters or fewer"
+            )));
+        }
+    }
+    if let Some(cwd) = cwd.filter(|value| !value.trim().is_empty()) {
+        if cwd.chars().count() > EVIDENCE_CWD_MAX_CHARS {
+            return Err(ApiError::bad_request(format!(
+                "cwd must be {EVIDENCE_CWD_MAX_CHARS} characters or fewer"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn create_evidence(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     Json(input): Json<EvidenceRequest>,
 ) -> Result<(StatusCode, Json<Evidence>), ApiError> {
+    validate_evidence_fields(
+        &input.kind,
+        &input.name,
+        input.command.as_deref(),
+        input.cwd.as_deref(),
+    )?;
     if input.kind == "image" {
         let data = input
             .output_tail
@@ -3786,13 +3865,52 @@ struct RegisterSessionRequest {
     role: Option<String>,
 }
 
+/// Bounds on MCP session registration input: the session id becomes workspace
+/// map keys and agent-session rows, so it must be short and charset-safe, and
+/// the role must be one of the console's task roles.
+const MCP_SESSION_ID_MAX_CHARS: usize = 128;
+const MCP_SESSION_ROLES: &[&str] = &[
+    "implementer",
+    "architect",
+    "reviewer",
+    "redteam",
+    "integrator",
+];
+
+fn validate_mcp_session_input(session_id: &str, role: Option<&str>) -> Result<(), ApiError> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err(ApiError::bad_request("session_id must not be empty"));
+    }
+    if session_id.chars().count() > MCP_SESSION_ID_MAX_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "session_id must be {MCP_SESSION_ID_MAX_CHARS} characters or fewer"
+        )));
+    }
+    if !session_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(ApiError::bad_request(
+            "session_id may contain letters, digits, dots, dashes, and underscores only",
+        ));
+    }
+    if let Some(role) = role.map(str::trim) {
+        if !MCP_SESSION_ROLES.contains(&role) {
+            return Err(ApiError::bad_request(format!(
+                "role must be one of {}",
+                MCP_SESSION_ROLES.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn register_mcp_session(
     State(state): State<McpSessionState>,
     Json(input): Json<RegisterSessionRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    if input.session_id.trim().is_empty() {
-        return Err(ApiError::bad_request("session_id must not be empty"));
-    }
+    validate_mcp_session_input(&input.session_id, input.role.as_deref())?;
     let workspace = Workspace::open(&input.root)
         .map_err(|error| ApiError::bad_request(format!("opening workspace: {error}")))?;
     if let Some(task_id) = &input.task_id {
@@ -3902,6 +4020,48 @@ struct DispatchOptions {
     agent: String,
     model: Option<String>,
     prompt: Option<String>,
+}
+
+/// Validate the OpenCode server URL supplied at dispatch time. The daemon
+/// dials this URL directly and sends the caller's password in the
+/// Authorization header, so the scheme must be http(s) and the host must be
+/// loopback (or `localhost`) or the configured external server — otherwise
+/// any console user could point the daemon at internal or cloud-metadata
+/// endpoints (SSRF).
+fn validate_dispatch_server(raw: &str, state: &AppState) -> Result<Url, ApiError> {
+    let url = Url::parse(raw)
+        .map_err(|error| ApiError::bad_request(format!("invalid server URL: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ApiError::bad_request(
+            "server URL scheme must be http or https",
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| ApiError::bad_request("server URL must include a host"))?
+        .to_ascii_lowercase();
+    if host == "localhost" || host == "::1" || host.starts_with("127.") {
+        return Ok(url);
+    }
+    // Non-loopback hosts are allowed only when they match the configured
+    // external OpenCode server.
+    let configured_host = state
+        .config
+        .load()
+        .opencode
+        .server
+        .as_deref()
+        .and_then(|server| {
+            Url::parse(server)
+                .ok()
+                .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+        });
+    if configured_host.as_deref() == Some(host.as_str()) {
+        return Ok(url);
+    }
+    Err(ApiError::bad_request(
+        "server host must be loopback (127.0.0.0/8, ::1, localhost) or the configured opencode.server",
+    ))
 }
 
 /// Stable, fail-closed worktree preconditions checked immediately before an
@@ -4191,8 +4351,7 @@ async fn dispatch_inner(
         ));
     }
 
-    let url = Url::parse(&options.server)
-        .map_err(|error| ApiError::bad_request(format!("invalid server URL: {error}")))?;
+    let url = validate_dispatch_server(&options.server, state)?;
     let endpoint = Endpoint::new(url, options.password);
     let client = OpencodeClient::new(&endpoint)
         .map_err(|error| ApiError::internal(format!("building OpenCode client: {error}")))?;
@@ -5408,12 +5567,7 @@ fn dispatch_backoff_delay(attempts: i64, task_id: &str) -> Duration {
 /// `circuit_breaker_tripped` reason so the scheduler stops retrying it.
 /// Best-effort: breaker bookkeeping must never fail the caller's primary
 /// flow, mirroring the `let _ =` style used for dispatch-reason updates.
-fn record_breaker_failure(
-    state: &AppState,
-    task_id: &str,
-    failure_class: &str,
-    fingerprint: &str,
-) {
+fn record_breaker_failure(state: &AppState, task_id: &str, failure_class: &str, fingerprint: &str) {
     match state.store.record_task_failure(
         task_id,
         failure_class,
@@ -8750,6 +8904,116 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn dispatch_server_validation_allows_loopback_and_configured_hosts() {
+        let state = test_state();
+        // Loopback and localhost are always allowed.
+        assert!(validate_dispatch_server("http://127.0.0.1:44887", &state).is_ok());
+        assert!(validate_dispatch_server("https://localhost:8443/rpc", &state).is_ok());
+        // Internal and cloud-metadata targets are rejected.
+        let error = validate_dispatch_server("http://169.254.169.254/latest/meta-data", &state)
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        let error = validate_dispatch_server("http://10.0.0.5:9000", &state).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        // Non-http schemes are rejected.
+        assert!(validate_dispatch_server("ftp://127.0.0.1", &state).is_err());
+        // A configured external server host is allowed; other hosts are not.
+        let mut config = KongchiConfig::default();
+        config.opencode.server = Some("https://opencode.internal.example:443".into());
+        state.config.store(Arc::new(config));
+        assert!(validate_dispatch_server("https://opencode.internal.example:443", &state).is_ok());
+        assert!(validate_dispatch_server("https://elsewhere.example:443", &state).is_err());
+    }
+
+    #[test]
+    fn host_config_derives_loopback_url_for_wildcard_binds() {
+        assert_eq!(default_daemon_url("0.0.0.0:8787"), "http://127.0.0.1:8787");
+        assert_eq!(default_daemon_url("[::]:8787"), "http://127.0.0.1:8787");
+        assert_eq!(
+            default_daemon_url("localhost:8787"),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            default_daemon_url("192.168.1.10:8787"),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            default_daemon_url("127.0.0.1:9000"),
+            "http://127.0.0.1:9000"
+        );
+        assert_eq!(default_daemon_url("[::1]:9000"), "http://[::1]:9000");
+        // The derived URL passes the host-config validator.
+        let spec = crate::host_config::HostConfigSpec::new(default_daemon_url("0.0.0.0:8787"));
+        assert!(crate::host_config::build_host_config_document(&spec).is_ok());
+    }
+
+    #[test]
+    fn mcp_session_registration_validates_ids_and_roles() {
+        assert!(validate_mcp_session_input("ses_abc-123.x_Y", None).is_ok());
+        assert!(validate_mcp_session_input("  spaced-id  ", Some("implementer")).is_ok());
+        assert!(validate_mcp_session_input("", None).is_err());
+        assert!(validate_mcp_session_input(&"s".repeat(129), None).is_err());
+        assert!(validate_mcp_session_input("ses with spaces", None).is_err());
+        assert!(validate_mcp_session_input("ses/../../escape", None).is_err());
+        assert!(validate_mcp_session_input("ses_1", Some("reviewer")).is_ok());
+        assert!(validate_mcp_session_input("ses_1", Some("banana")).is_err());
+        assert!(validate_mcp_session_input("ses_1", Some("")).is_err());
+    }
+
+    #[tokio::test]
+    async fn require_bearer_accepts_only_the_exact_token() {
+        let app = Router::new()
+            .route("/guarded", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                "s3cret-token".to_string(),
+                require_bearer,
+            ))
+            .with_state("s3cret-token".to_string());
+
+        let good = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/guarded")
+                    .header(AUTHORIZATION, "Bearer s3cret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good.status(), StatusCode::OK);
+
+        let bad = app
+            .oneshot(
+                Request::builder()
+                    .uri("/guarded")
+                    .header(AUTHORIZATION, "Bearer s3cret-tokeX")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn evidence_fields_are_bounded_and_kind_is_whitelisted() {
+        assert!(
+            validate_evidence_fields("check", "build output", Some("cargo test"), None).is_ok()
+        );
+        assert!(validate_evidence_fields("image", "screenshot", None, None).is_ok());
+        assert!(validate_evidence_fields("verify", "x", None, Some("/repo")).is_ok());
+        assert!(validate_evidence_fields("banana", "x", None, None).is_err());
+        assert!(validate_evidence_fields("check", "", None, None).is_err());
+        let long_name = "n".repeat(201);
+        let long_command = "c".repeat(4001);
+        let long_cwd = "p".repeat(1001);
+        assert!(validate_evidence_fields("check", &long_name, None, None).is_err());
+        assert!(validate_evidence_fields("check", "x", Some(long_command.as_str()), None).is_err());
+        assert!(validate_evidence_fields("check", "x", None, Some(long_cwd.as_str())).is_err());
+    }
+
     async fn body_json(response: Response) -> Value {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&body).unwrap()
@@ -11021,19 +11285,17 @@ mod tests {
     #[tokio::test]
     async fn inbox_includes_pending_playbook_proposals() {
         let state = test_state();
+        // The playbook endpoints validate the repo path like the write
+        // handlers, so the fixture uses a real git repository.
+        let repo_dir = test_git_repo("inbox");
+        let repo = repo_dir.to_string_lossy().to_string();
         state
             .store
-            .write_repo_playbook(
-                "/repo",
-                "# Current\n\nOld line.\n",
-                0,
-                "human",
-                Some("human"),
-            )
+            .write_repo_playbook(&repo, "# Current\n\nOld line.\n", 0, "human", Some("human"))
             .unwrap();
         let proposal = state
             .store
-            .create_repo_playbook_proposal("/repo", "# Current\n\nNew line.\n", 1, Some("operator"))
+            .create_repo_playbook_proposal(&repo, "# Current\n\nNew line.\n", 1, Some("operator"))
             .unwrap();
         let value = get_json(state.clone(), "/api/v1/ui/inbox").await;
         assert_eq!(value["count"], 1);
@@ -11043,13 +11305,18 @@ mod tests {
         assert_eq!(proposals[0]["status"], "pending");
         assert_eq!(proposals[0]["current_body"], "# Current\n\nOld line.\n");
         assert_eq!(proposals[0]["current_revision"], 1);
-        let notes = get_json(state.clone(), "/api/v1/ui/repos/playbook?repo=/repo").await;
+        let notes = get_json(
+            state.clone(),
+            &format!("/api/v1/ui/repos/playbook?repo={repo}"),
+        )
+        .await;
         assert_eq!(
             notes["proposals"][0]["current_body"],
             "# Current\n\nOld line.\n"
         );
         let overview = get_json(state, "/api/v1/ui/overview").await;
         assert_eq!(overview["counts"]["inbox"], 1);
+        std::fs::remove_dir_all(&repo_dir).ok();
     }
 
     #[test]
@@ -15622,10 +15889,7 @@ mod tests {
                 budget_usd: 0.1,
             })
             .unwrap();
-        state
-            .store
-            .update_task_state(&task.id, "ready")
-            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
 
         // Two non-productive outcomes stay below the default threshold of 3.
         for _ in 0..2 {

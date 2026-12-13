@@ -11,8 +11,8 @@ use std::time::{Duration as StdDuration, Instant};
 use argon2::password_hash::{PasswordHash, SaltString};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::header::{self, HeaderValue};
-use axum::http::{Method, StatusCode};
+use axum::http::header::{self, HeaderName, HeaderValue};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -38,6 +38,10 @@ const MAX_LOGIN_FAILURES: u32 = 5;
 /// counter resets when an attacker rotates usernames; this budget caps the
 /// aggregate so credential stuffing cannot run indefinitely.
 const MAX_GLOBAL_LOGIN_FAILURES: u32 = 25;
+/// Upper bound on tracked per-name failure entries (red-team L6): a spray of
+/// unique usernames must not grow the throttle map without limit. Expired
+/// entries are pruned first; arbitrary overflow entries are evicted after.
+const MAX_TRACKED_LOGIN_NAMES: usize = 4096;
 /// A real Argon2 hash so a missing user takes the same verification path as a
 /// wrong password. This avoids a trivial user-enumeration timing signal.
 static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
@@ -123,6 +127,24 @@ impl AuthState {
         let Ok(mut failures) = self.failures.lock() else {
             return;
         };
+        // Bound the tracking map (red-team L6): drop entries whose window has
+        // passed or that are no longer locked, then arbitrary overflow entries
+        // if still at capacity. The global budget above still caps aggregate
+        // spray damage even when per-name history is evicted.
+        if failures.len() >= MAX_TRACKED_LOGIN_NAMES {
+            failures.retain(|_, entry| {
+                entry.locked_until.is_some_and(|until| until > now)
+                    || entry
+                        .first
+                        .is_none_or(|first| now.duration_since(first) <= LOGIN_WINDOW)
+            });
+            while failures.len() >= MAX_TRACKED_LOGIN_NAMES {
+                let Some(overflow) = failures.keys().next().cloned() else {
+                    break;
+                };
+                failures.remove(&overflow);
+            }
+        }
         let entry = failures
             .entry(name.to_ascii_lowercase())
             .or_insert_with(LoginFailure::default);
@@ -201,6 +223,25 @@ impl AuthUser {
                 "repo_forbidden",
                 "you do not have access to this repository",
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+impl AuthUser {
+    /// Test constructor: a non-admin console user scoped to the given repos.
+    pub(super) fn for_tests(id: &str, name: &str, repos: &[&str]) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            color: "#8b8b8b".into(),
+            is_admin: false,
+            repos: Some(Arc::new(
+                repos
+                    .iter()
+                    .map(|repo| (*repo).to_owned())
+                    .collect::<HashSet<String>>(),
+            )),
         }
     }
 }
@@ -479,7 +520,7 @@ fn query_value(query: &str, key: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(super) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -611,19 +652,38 @@ fn session_expiry() -> String {
         .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/* No `Secure` flag: the daemon serves plain HTTP directly, and browsers
-   reject Secure cookies over HTTP on anything but localhost, which would
-   silently drop the session for LAN/phone clients. HttpOnly and
-   SameSite=Strict still guard the token against XSS and cross-site use;
-   reintroduce Secure (scheme-aware) if TLS terminates in front. */
-fn session_cookie_header(token: &str) -> String {
+/* The `Secure` flag is scheme-aware: requests that arrived over TLS (see
+`request_is_https`) get it, so the session token is never sent in clear
+text behind a terminating proxy. Plain HTTP deployments (LAN/phone
+clients) keep the cookie without `Secure`, which browsers would reject
+over HTTP outside localhost. HttpOnly and SameSite=Strict always guard
+the token against XSS and cross-site use. */
+fn session_cookie_header(token: &str, secure: bool) -> String {
+    let secure_flag = if secure { "; Secure" } else { "" };
     format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}{secure_flag}"
     )
 }
 
-fn clear_cookie_header() -> String {
-    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+fn clear_cookie_header(secure: bool) -> String {
+    let secure_flag = if secure { "; Secure" } else { "" };
+    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure_flag}")
+}
+
+/// True when the request arrived over TLS terminated in front of the daemon,
+/// detected via the standard `X-Forwarded-Proto` header.
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+
+fn request_is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get(X_FORWARDED_PROTO)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .next()
+                .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+        })
 }
 
 /// Map an internal error to a generic client-facing message while recording the
@@ -644,12 +704,16 @@ fn with_cookie<T: IntoResponse>(body: T, cookie: Option<String>) -> Response {
     response
 }
 
-fn create_session(state: &AppState, user: &ConsoleUser) -> Result<(String, String), ApiError> {
+fn create_session(
+    state: &AppState,
+    user: &ConsoleUser,
+    secure: bool,
+) -> Result<(String, String), ApiError> {
     let token = random_token();
     state
         .store
         .create_console_session(&user.id, &token_hash(&token), &session_expiry())?;
-    Ok((token.clone(), session_cookie_header(&token)))
+    Ok((token.clone(), session_cookie_header(&token, secure)))
 }
 
 fn user_json(state: &AppState, user: &ConsoleUser) -> Result<Value, ApiError> {
@@ -713,7 +777,12 @@ async fn me(State(state): State<AppState>, request: Request) -> Response {
 /// console username (red-team L5).
 const SETUP_ATTEMPT_KEY: &str = "setup:first-admin";
 
-async fn setup(State(state): State<AppState>, Json(input): Json<Credentials>) -> Response {
+async fn setup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<Credentials>,
+) -> Response {
+    let secure = request_is_https(&headers);
     // Throttle setup attempts so the control-token setup code cannot be
     // brute-forced (red-team L5).
     if !state.auth.login_allowed(SETUP_ATTEMPT_KEY) {
@@ -756,14 +825,19 @@ async fn setup(State(state): State<AppState>, Json(input): Json<Credentials>) ->
         Err(error) => return ApiError::from(error).into_response(),
     };
     state.auth.clear_login_failures(SETUP_ATTEMPT_KEY);
-    let (_, cookie) = match create_session(&state, &user) {
+    let (_, cookie) = match create_session(&state, &user, secure) {
         Ok(session) => session,
         Err(error) => return error.into_response(),
     };
     with_cookie(Json(json!({ "user": user })), Some(cookie))
 }
 
-async fn login(State(state): State<AppState>, Json(input): Json<LoginInput>) -> Response {
+async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<LoginInput>,
+) -> Response {
+    let secure = request_is_https(&headers);
     let count = match state.store.console_user_count() {
         Ok(count) => count,
         Err(error) => return internal_error("console_user_count", error).into_response(),
@@ -813,7 +887,7 @@ async fn login(State(state): State<AppState>, Json(input): Json<LoginInput>) -> 
         .into_response();
     }
     state.auth.clear_login_failures(&name);
-    let (_, cookie) = match create_session(&state, &secret.user) {
+    let (_, cookie) = match create_session(&state, &secret.user, secure) {
         Ok(session) => session,
         Err(error) => return error.into_response(),
     };
@@ -834,7 +908,10 @@ async fn logout(State(state): State<AppState>, request: Request) -> Response {
     if let Some(token) = session_cookie(&request) {
         let _ = state.store.delete_console_session(&token_hash(&token));
     }
-    with_cookie(Json(json!({ "ok": true })), Some(clear_cookie_header()))
+    with_cookie(
+        Json(json!({ "ok": true })),
+        Some(clear_cookie_header(request_is_https(request.headers()))),
+    )
 }
 
 async fn list_users(
@@ -921,9 +998,10 @@ async fn delete_user(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Extension(user): Extension<AuthUser>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     state.store.delete_console_user(&id)?;
-    let cookie = (user.id == id).then(clear_cookie_header);
+    let cookie = (user.id == id).then(|| clear_cookie_header(request_is_https(&headers)));
     Ok(with_cookie(
         Json(json!({ "deleted": true, "id": id })),
         cookie,
@@ -1013,5 +1091,50 @@ mod tests {
         assert!(validate_color("#abc").is_err());
         assert!(validate_password("short").is_err());
         assert!(validate_password("long enough password").is_ok());
+    }
+
+    #[test]
+    fn secure_cookie_flag_follows_the_tls_signal() {
+        let plain = session_cookie_header("token123", false);
+        assert!(!plain.contains("Secure"));
+        assert!(plain.contains("HttpOnly"));
+        assert!(plain.contains("SameSite=Strict"));
+        let secure = session_cookie_header("token123", true);
+        assert!(secure.contains("; Secure"));
+        assert!(secure.contains("HttpOnly"));
+        assert!(clear_cookie_header(true).contains("; Secure"));
+        assert!(!clear_cookie_header(false).contains("Secure"));
+
+        let mut headers = HeaderMap::new();
+        assert!(!request_is_https(&headers));
+        headers.insert(X_FORWARDED_PROTO, "https".parse().unwrap());
+        assert!(request_is_https(&headers));
+        headers.insert(X_FORWARDED_PROTO, "HTTP".parse().unwrap());
+        assert!(!request_is_https(&headers));
+        headers.insert(X_FORWARDED_PROTO, "https, http".parse().unwrap());
+        assert!(request_is_https(&headers));
+    }
+
+    #[test]
+    fn constant_time_comparison_matches_only_identical_tokens() {
+        assert!(constant_time_eq(b"token-a", b"token-a"));
+        assert!(!constant_time_eq(b"token-a", b"token-b"));
+        assert!(!constant_time_eq(b"token-a", b"token-ab"));
+        assert!(!constant_time_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn login_failure_map_stays_bounded_under_username_spray() {
+        let state = AuthState::new("control-token".into());
+        for index in 0..(MAX_TRACKED_LOGIN_NAMES + 500) {
+            state.record_login_failure(&format!("user-{index}"));
+        }
+        let tracked = state.failures.lock().unwrap().len();
+        assert!(
+            tracked <= MAX_TRACKED_LOGIN_NAMES,
+            "throttle map grew to {tracked} entries"
+        );
+        // The global budget still engages even after per-name eviction.
+        assert!(state.global_failures.lock().unwrap().locked_until.is_some());
     }
 }

@@ -99,6 +99,7 @@ pub(super) fn routes() -> Router<AppState> {
 }
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+const PERMISSIONS_POLICY: HeaderName = HeaderName::from_static("permissions-policy");
 
 pub(super) async fn guard_console(request: Request, next: Next) -> Response {
     if let Err(message) = check_console_request(&request) {
@@ -130,6 +131,16 @@ pub(super) async fn guard_console(request: Request, next: Next) -> Response {
             "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; \
              script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
              form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("same-origin"),
+    );
+    response.headers_mut().insert(
+        PERMISSIONS_POLICY,
+        axum::http::HeaderValue::from_static(
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
         ),
     );
     response
@@ -724,6 +735,9 @@ async fn cleanup_orphan_branches(
     let repo = query
         .repo
         .ok_or_else(|| ApiError::bad_request("repo is required"))?;
+    // Normalize like the other repo endpoints so cleanup targets the same
+    // canonical path the rest of the console uses.
+    let repo = validate_repo(&repo)?.to_string_lossy().to_string();
     Ok(Json(super::cleanup_orphan_branches(&state, &repo)?))
 }
 
@@ -911,9 +925,11 @@ async fn list_repos(
 
 async fn add_repo(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Json(args): Json<AddRepoArgs>,
 ) -> Result<Json<Value>, ApiError> {
     let repo = validate_repo(&args.path)?;
+    user.require_repo(&repo.to_string_lossy())?;
     let name = repo
         .file_name()
         .and_then(|name| name.to_str())
@@ -1049,12 +1065,14 @@ async fn list_notes(
     State(state): State<AppState>,
     Query(query): Query<NotesQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    // Normalize like the write handlers so note storage keys stay canonical.
+    let repo = validate_repo(&query.repo)?.to_string_lossy().to_string();
     let notes = state
         .store
-        .list_repo_notes(&query.repo, query.prefix.as_deref(), 500)?;
+        .list_repo_notes(&repo, query.prefix.as_deref(), 500)?;
     let prefix = query.prefix.as_deref().unwrap_or("");
     Ok(Json(json!({
-        "repo": query.repo,
+        "repo": repo,
         "prefix": prefix,
         "folders": note_folders(&notes, prefix),
         "notes": notes,
@@ -1089,10 +1107,11 @@ async fn delete_note(
     Extension(user): Extension<AuthUser>,
     Query(query): Query<NoteDeleteQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    user.require_repo(&query.repo)?;
+    let repo = validate_repo(&query.repo)?.to_string_lossy().to_string();
+    user.require_repo(&repo)?;
     let deleted = state
         .store
-        .delete_repo_note(&query.repo, &query.path, query.revision)?;
+        .delete_repo_note(&repo, &query.path, query.revision)?;
     Ok(Json(json!({ "deleted": deleted, "path": query.path })))
 }
 
@@ -1211,16 +1230,18 @@ async fn get_playbook(
     State(state): State<AppState>,
     Query(query): Query<NotesQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let playbook = state.store.get_repo_playbook(&query.repo)?;
+    // Normalize like the write handlers so playbook keys stay canonical.
+    let repo = validate_repo(&query.repo)?.to_string_lossy().to_string();
+    let playbook = state.store.get_repo_playbook(&repo)?;
     let proposals = state
         .store
-        .list_repo_playbook_proposals(&query.repo, None, 20)?
+        .list_repo_playbook_proposals(&repo, None, 20)?
         .into_iter()
         .map(|proposal| proposal_with_current(&state.store, proposal))
         .collect::<Vec<_>>();
-    let versions = state.store.list_repo_playbook_versions(&query.repo, 20)?;
+    let versions = state.store.list_repo_playbook_versions(&repo, 20)?;
     Ok(Json(json!({
-        "repo": query.repo,
+        "repo": repo,
         "playbook": playbook,
         "proposals": proposals,
         "versions": versions,
@@ -1246,8 +1267,17 @@ async fn put_playbook(
 
 async fn decide_playbook_proposal(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Json(input): Json<PlaybookDecision>,
 ) -> Result<Json<Value>, ApiError> {
+    // The proposal id arrives in the JSON body, so the query-parameter repo
+    // scoping in the auth middleware cannot see it; resolve the proposal's
+    // repo and check user scope before mutating.
+    let proposal = state
+        .store
+        .get_repo_playbook_proposal(&input.id)?
+        .ok_or_else(|| ApiError::not_found(format!("playbook proposal {}", input.id)))?;
+    user.require_repo(&proposal.repo)?;
     let proposal = state.store.decide_repo_playbook_proposal(
         &input.id,
         input.approve,
@@ -1260,9 +1290,11 @@ async fn decide_playbook_proposal(
 
 async fn revert_playbook(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Json(input): Json<PlaybookRevert>,
 ) -> Result<Json<Value>, ApiError> {
     let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
+    user.require_repo(&repo)?;
     let playbook = state
         .store
         .revert_repo_playbook(&repo, input.revision, Some("human"))?;
@@ -3648,6 +3680,192 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("2026-01-02T01:04:05.000Z")
+        );
+    }
+
+    fn web_test_state() -> AppState {
+        AppState {
+            config: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: "/tmp/config".into(),
+                data_dir: "/tmp/data".into(),
+                cache_dir: "/tmp/cache".into(),
+                runtime_dir: "/tmp/run".into(),
+            },
+            store: std::sync::Arc::new(Store::open_in_memory().unwrap()),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: std::sync::Arc::new(super::super::auth::AuthState::disabled()),
+            verifying: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
+            injected_notes: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            chat_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            broker: None,
+            managed_host: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+                KongchiConfig::default().scheduler.max_concurrent,
+            )),
+            scheduler_paused: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn test_web_git_repo(prefix: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kongchi-web-{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[tokio::test]
+    async fn repo_scoped_handlers_enforce_user_repo_access() {
+        let state = web_test_state();
+        let repo_dir = test_web_git_repo("authz");
+        let repo = repo_dir.to_string_lossy().to_string();
+
+        // add_repo: a user scoped elsewhere cannot register a valid repo path.
+        let error = add_repo(
+            State(state.clone()),
+            Extension(AuthUser::for_tests("u1", "scoped", &["/elsewhere"])),
+            Json(AddRepoArgs { path: repo.clone() }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "repo_forbidden");
+
+        // add_repo: a user scoped to the repo registers it.
+        let response = add_repo(
+            State(state.clone()),
+            Extension(AuthUser::for_tests("u2", "owner", &[repo.as_str()])),
+            Json(AddRepoArgs { path: repo.clone() }),
+        )
+        .await
+        .expect("in-scope add_repo");
+        assert!(response.0["repo"]["path"].is_string());
+
+        // decide: the proposal's repo comes from the body, so scope is checked
+        // against the proposal record, not a query parameter.
+        let proposal = state
+            .store
+            .create_repo_playbook_proposal(&repo, "guidance", 0, Some("operator"))
+            .unwrap();
+        let error = decide_playbook_proposal(
+            State(state.clone()),
+            Extension(AuthUser::for_tests("u3", "scoped", &["/elsewhere"])),
+            Json(PlaybookDecision {
+                id: proposal.id.clone(),
+                approve: true,
+                note: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "repo_forbidden");
+        let decided = decide_playbook_proposal(
+            State(state.clone()),
+            Extension(AuthUser::for_tests("u4", "owner", &[repo.as_str()])),
+            Json(PlaybookDecision {
+                id: proposal.id,
+                approve: true,
+                note: None,
+            }),
+        )
+        .await
+        .expect("in-scope decide");
+        assert_eq!(decided.0["proposal"]["status"], "approved");
+
+        // revert: scope is checked against the body-supplied repo path.
+        let error = revert_playbook(
+            State(state.clone()),
+            Extension(AuthUser::for_tests("u5", "scoped", &["/elsewhere"])),
+            Json(PlaybookRevert {
+                repo: repo.clone(),
+                revision: 1,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "repo_forbidden");
+
+        std::fs::remove_dir_all(&repo_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn note_and_playbook_handlers_normalize_repo_paths() {
+        let state = web_test_state();
+        let repo_dir = test_web_git_repo("normalize");
+        let canonical = repo_dir.to_string_lossy().to_string();
+
+        // Trailing slashes and dot segments normalize to the canonical path.
+        let listed = list_notes(
+            State(state.clone()),
+            Query(NotesQuery {
+                repo: format!("{canonical}/"),
+                prefix: None,
+            }),
+        )
+        .await
+        .expect("list_notes normalizes");
+        assert_eq!(listed.0["repo"], canonical.as_str());
+
+        let playbook = get_playbook(
+            State(state.clone()),
+            Query(NotesQuery {
+                repo: format!("{canonical}/./"),
+                prefix: None,
+            }),
+        )
+        .await
+        .expect("get_playbook normalizes");
+        assert_eq!(playbook.0["repo"], canonical.as_str());
+
+        let cleanup = cleanup_orphan_branches(
+            State(state),
+            Query(RepoQuery {
+                repo: Some(format!("{canonical}/")),
+            }),
+        )
+        .await
+        .expect("cleanup normalizes");
+        assert!(cleanup.0.branches_deleted <= 1);
+
+        std::fs::remove_dir_all(&repo_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn guard_console_adds_referrer_and_permissions_policies() {
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route("/api/v1/thing", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn(guard_console));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/thing")
+                    .header(header::HOST, "console.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers().get(header::REFERRER_POLICY).unwrap(),
+            "same-origin"
+        );
+        assert!(response.headers().contains_key(PERMISSIONS_POLICY));
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
         );
     }
 }
