@@ -73,6 +73,8 @@ const state = {
   lastInboxCount: 0,
   inboxSeen: false,
   notificationsEnabled: localStorage.getItem("kongchi.notifications") === "1",
+  pushStatus: null,
+  pushBusy: false,
   usageSince: "",
   usageSinceAt: "",
   usageReady: false,
@@ -2601,6 +2603,158 @@ async function toggleNotifications() {
   toast("Desktop notifications enabled");
   state.renderedTab = "";
   await refresh({ silent: true });
+}
+
+/* ------------------------------------------------- web push (PWA) support */
+
+/* Web push API contract, fixed in the run plan so lanes run in parallel. */
+const PUSH_API = {
+  status: "/api/push/status",
+  subscribe: "/api/push/subscribe",
+  test: "/api/push/test",
+};
+
+function pushSupported() {
+  return "serviceWorker" in navigator
+    && "PushManager" in window
+    && "Notification" in window;
+}
+
+/* Convert a base64url VAPID public key into the Uint8Array that
+   PushManager.subscribe expects for applicationServerKey. */
+function vapidKeyToUint8Array(base64Url) {
+  const padding = "=".repeat((4 - (base64Url.length % 4)) % 4);
+  const base64 = (base64Url + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = window.atob(base64);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
+/* Register the root-scope service worker and wait until it is active, with a
+   timeout so a stuck install cannot hang the enable flow. */
+async function registerPushServiceWorker() {
+  const registration = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+  await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise((resolve) => setTimeout(resolve, 8000)),
+  ]);
+  return registration;
+}
+
+async function fetchPushStatus() {
+  if (!pushSupported()) return null;
+  try {
+    return await api(PUSH_API.status);
+  } catch (_error) {
+    /* status is best-effort; the enable flow re-fetches when needed */
+    return null;
+  }
+}
+
+async function refreshPushStatus() {
+  state.pushStatus = await fetchPushStatus();
+}
+
+async function enablePushNotifications() {
+  if (state.pushBusy) {
+    toast("Another notification action is already running");
+    return;
+  }
+  if (!pushSupported()) {
+    toast("This browser does not support push notifications", true);
+    return;
+  }
+  state.pushBusy = true;
+  try {
+    let permission = Notification.permission;
+    if (permission === "denied") {
+      toast("Notifications are blocked for this site. Allow them in your browser settings, then try again.", true);
+      return;
+    }
+    if (permission !== "granted") {
+      permission = await Notification.requestPermission();
+    }
+    if (permission !== "granted") {
+      toast("Notification permission was not granted", true);
+      return;
+    }
+    const registration = await registerPushServiceWorker();
+    const status = await fetchPushStatus();
+    if (!status || !status.vapidPublicKey) {
+      toast("The server has no VAPID public key configured for push", true);
+      return;
+    }
+    let subscription = await registration.pushManager.getSubscription();
+    if (!subscription) {
+      subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: vapidKeyToUint8Array(status.vapidPublicKey),
+      });
+    }
+    const payload = subscription.toJSON();
+    await api(PUSH_API.subscribe, {
+      method: "POST",
+      body: JSON.stringify({
+        endpoint: payload.endpoint,
+        keys: { p256dh: payload.keys?.p256dh, auth: payload.keys?.auth },
+      }),
+    });
+    state.pushStatus = { ...status, subscribed: true };
+    toast("Push notifications enabled on this device");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.pushBusy = false;
+    state.renderedTab = "";
+    await refresh({ silent: true });
+  }
+}
+
+async function disablePushNotifications() {
+  if (state.pushBusy) {
+    toast("Another notification action is already running");
+    return;
+  }
+  state.pushBusy = true;
+  try {
+    try {
+      await api(PUSH_API.subscribe, { method: "DELETE" });
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+    if ("serviceWorker" in navigator) {
+      const registration = await navigator.serviceWorker.getRegistration("/");
+      const subscription = registration ? await registration.pushManager.getSubscription() : null;
+      if (subscription) await subscription.unsubscribe();
+    }
+    if (state.pushStatus) state.pushStatus = { ...state.pushStatus, subscribed: false };
+    toast("Push notifications disabled on this device");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.pushBusy = false;
+    state.renderedTab = "";
+    await refresh({ silent: true });
+  }
+}
+
+async function sendTestPush() {
+  if (state.pushBusy) {
+    toast("Another notification action is already running");
+    return;
+  }
+  state.pushBusy = true;
+  try {
+    const data = await api(PUSH_API.test, { method: "POST" });
+    toast(data?.title ? `${data.title}${data.body ? ` — ${data.body}` : ""}` : "Test notification sent");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.pushBusy = false;
+    state.renderedTab = "";
+    await refresh({ silent: true });
+  }
 }
 
 async function verifyTaskNow(task) {
@@ -5721,11 +5875,13 @@ async function renderSettings(seq) {
     view.replaceChildren(h("div", { class: "view" }, nav, usersPanel(null, null)));
     return;
   }
-  const [settingsData, providerData, hostData] = await Promise.all([
+  const [settingsData, providerData, hostData, pushStatus] = await Promise.all([
     api("/api/v1/ui/settings"),
     api("/api/v1/ui/providers"),
     api("/api/v1/ui/hosts"),
+    fetchPushStatus(),
   ]);
+  state.pushStatus = pushStatus;
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "settings")) return;
   const settings = settingsData.settings || {};
   const repoSettings = state.repo
@@ -5738,7 +5894,7 @@ async function renderSettings(seq) {
     ? await api("/api/v1/ui/users/audit?limit=100")
     : null;
   if (seq !== undefined && (seq !== state.refreshSeq || state.tab !== "settings")) return;
-  if (unchanged(`settings:${state.settingsTab}`, [settingsData, providerData, hostData, repoSettings, usersData, auditData])) return;
+  if (unchanged(`settings:${state.settingsTab}`, [settingsData, providerData, hostData, repoSettings, usersData, auditData, pushStatus])) return;
 
   const nav = h("div", { class: "settings-nav", role: "tablist" },
     ...SETTINGS_TABS.filter(([id]) => id !== "users" || isAdmin()).map(([id, label]) => h("button", {
@@ -5934,6 +6090,26 @@ function generalPanel(settings) {
   const scheduler = settings.scheduler || {};
   const opencode = settings.opencode || {};
   const notify = settings.notify || {};
+  const push = state.pushStatus || {};
+  const pushAvailable = pushSupported();
+  const pushSubscribed = Boolean(push.subscribed);
+  const pushEnabled = Boolean(push.enabled);
+  const pushBusyNow = state.pushBusy;
+  let pushStatusText;
+  let pushStatusClass;
+  if (!pushAvailable) {
+    pushStatusText = "unsupported";
+    pushStatusClass = "warn";
+  } else if (pushSubscribed) {
+    pushStatusText = "subscribed";
+    pushStatusClass = "ok";
+  } else if (pushEnabled) {
+    pushStatusText = "ready to enable";
+    pushStatusClass = "warn";
+  } else {
+    pushStatusText = "push disabled";
+    pushStatusClass = "warn";
+  }
   return section("General",
     h("div", {},
       h("div", { class: "settings-stack" },
@@ -5982,6 +6158,28 @@ function generalPanel(settings) {
           fieldText("notify-ntfy-server", "ntfy server", notify.ntfy_server || "https://ntfy.sh"),
           fieldText("notify-ntfy-token", "ntfy token (optional)", notify.ntfy_token),
           fieldText("notify-reminder-secs", "Re-push unresolved items every (seconds, 0 = once)", notify.ntfy_reminder_secs ?? 3600, "number"),
+        ]),
+        settingsSection("Push notifications (PWA)", [
+          h("p", {
+            class: "hint",
+            text: "Deliver push to this device with a service worker (Web Push + VAPID). On iOS, install the console to the Home Screen first (Share → Add to Home Screen) — iOS only allows notifications for installed PWAs.",
+          }),
+          h("div", { class: "settings-action-row" },
+            h("span", { class: "settings-action-name", text: "Status" }),
+            h("span", { class: `pill ${pushStatusClass}`, text: pushStatusText }),
+            h("span", { class: "settings-action-note", text: pushAvailable
+              ? "Subscribing registers this device to receive push while the console is installed."
+              : "This browser lacks service worker / push support." }),
+          ),
+          h("div", { class: "settings-action-row" },
+            button(pushSubscribed ? "Disable notifications" : "Enable notifications",
+              pushSubscribed ? disablePushNotifications : enablePushNotifications,
+              "btn small", pushBusyNow || !pushAvailable),
+            button("Send test notification", sendTestPush, "btn small ghost", pushBusyNow || !pushAvailable || !pushSubscribed),
+            h("span", { class: "settings-action-note", text: pushSubscribed
+              ? "This device is subscribed; send a test to confirm delivery."
+              : "Enable subscribes this device; the test button sends one notification." }),
+          ),
         ]),
       ),
       h("div", { class: "form-actions" },
@@ -7288,6 +7486,7 @@ function startConsole() {
     });
   }
   view.replaceChildren(section("Loading", h("div", { class: "empty", text: "Reading local state…" })));
+  refreshPushStatus();
   refresh();
 }
 
