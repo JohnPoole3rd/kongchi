@@ -612,10 +612,10 @@ fn session_expiry() -> String {
 }
 
 /* No `Secure` flag: the daemon serves plain HTTP directly, and browsers
-   reject Secure cookies over HTTP on anything but localhost, which would
-   silently drop the session for LAN/phone clients. HttpOnly and
-   SameSite=Strict still guard the token against XSS and cross-site use;
-   reintroduce Secure (scheme-aware) if TLS terminates in front. */
+reject Secure cookies over HTTP on anything but localhost, which would
+silently drop the session for LAN/phone clients. HttpOnly and
+SameSite=Strict still guard the token against XSS and cross-site use;
+reintroduce Secure (scheme-aware) if TLS terminates in front. */
 fn session_cookie_header(token: &str) -> String {
     format!(
         "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"

@@ -3014,7 +3014,7 @@ async fn submit_work(
             return Err(ApiError::conflict(format!(
                 "task {} has no changes to submit",
                 task.id
-            )))
+            )));
         }
         Err(error) => {
             return Err(ApiError::internal(format!(
@@ -5409,12 +5409,7 @@ fn dispatch_backoff_delay(attempts: i64, task_id: &str) -> Duration {
 /// `circuit_breaker_tripped` reason so the scheduler stops retrying it.
 /// Best-effort: breaker bookkeeping must never fail the caller's primary
 /// flow, mirroring the `let _ =` style used for dispatch-reason updates.
-fn record_breaker_failure(
-    state: &AppState,
-    task_id: &str,
-    failure_class: &str,
-    fingerprint: &str,
-) {
+fn record_breaker_failure(state: &AppState, task_id: &str, failure_class: &str, fingerprint: &str) {
     match state.store.record_task_failure(
         task_id,
         failure_class,
@@ -15623,10 +15618,7 @@ mod tests {
                 budget_usd: 0.1,
             })
             .unwrap();
-        state
-            .store
-            .update_task_state(&task.id, "ready")
-            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
 
         // Two non-productive outcomes stay below the default threshold of 3.
         for _ in 0..2 {
