@@ -10,7 +10,7 @@ use axum::http::header::{self, HeaderName};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, Paths, RepoConfig};
 use kongchi_git::Repo;
