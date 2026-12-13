@@ -392,7 +392,16 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
                     .with_nix_env(nix_config.clone(), nix_paths.clone()))
             },
             LocalSessionManager::default().into(),
-            StreamableHttpServerConfig::default(),
+            // The console serves on any bind address and /mcp is guarded by
+            // its bearer token, so rmcp's loopback-only Host default would
+            // reject the LAN and hostname headers real clients send —
+            // including the daemon's own 0.0.0.0 bind. An empty allowlist
+            // accepts any Host; the token remains the boundary.
+            {
+                let mut mcp_config = StreamableHttpServerConfig::default();
+                mcp_config.allowed_hosts = Vec::new();
+                mcp_config
+            },
         );
         let token = mcp.token.clone();
         let mcp_router = Router::new().nest_service("/mcp", service).route_layer(
@@ -9076,6 +9085,49 @@ mod tests {
         let value = body_json(response).await;
         assert_eq!(value["status"], "ok");
         assert_eq!(value["name"], "kongchi");
+    }
+
+    #[tokio::test]
+    async fn mcp_accepts_non_loopback_host_headers() {
+        // The console serves on any bind address, so the MCP endpoint must
+        // accept Host headers from LAN clients and public hostnames, not just
+        // loopback. The bearer token remains the boundary.
+        let dir = std::env::temp_dir().join(format!("kongchi-mcp-host-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let response = app(
+            test_state(),
+            Some(McpContext {
+                workspaces: McpWorkspaces::new(),
+                default_workspace: Workspace::open(&dir).unwrap(),
+                token: "test-token".into(),
+            }),
+        )
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .header("host", "192.168.1.10:8787")
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .uri("/mcp")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": { "name": "test", "version": "0" }
+                        }
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]
