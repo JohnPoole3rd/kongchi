@@ -2480,12 +2480,22 @@ impl Store {
 
     /// Number of implementer dispatch attempts for a task. Integrator and
     /// reviewer sessions are deliberately excluded from the retry counter.
+    ///
+    /// The count is per submission cycle: sessions started since the task's
+    /// latest changeset, or all sessions when the task has never submitted
+    /// one. Exhaustion checks therefore budget retries after the last real
+    /// submission instead of over the task's whole lifetime, so a task that
+    /// already produced a changeset gets a fair retry budget after it.
     pub fn count_implementer_attempts(&self, task_id: &str) -> Result<u32> {
         let conn = self.lock()?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM agent_sessions
              WHERE task_id = ?1
-               AND role IN ('implementer', 'kongchi-implementer')",
+               AND role IN ('implementer', 'kongchi-implementer')
+               AND created_at >= COALESCE(
+                   (SELECT MAX(created_at) FROM changesets WHERE task_id = ?1),
+                   ''
+               )",
             params![task_id],
             |row| row.get(0),
         )?;
@@ -5249,6 +5259,48 @@ impl Store {
         )
         .optional()
         .map_err(StoreError::from)
+    }
+
+    /// Re-enter a task that already has a changeset into the verification
+    /// cycle without recording a new changeset. Used when an implementer
+    /// confirms an intact worktree instead of adding commits: the
+    /// changeset's verification evidence and the reviews of its head are
+    /// cleared so checks and review run afresh, the task moves to
+    /// `submitted`, and dispatch state is cleared.
+    pub fn resubmit_changeset(
+        &self,
+        id: &str,
+        changeset_id: &str,
+        head_sha: &str,
+    ) -> Result<Option<Task>> {
+        let mut conn = self.lock()?;
+        ensure_task_mutable(&conn, id)?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE tasks SET state = 'submitted', updated_at = ?1
+             WHERE id = ?2 AND state NOT IN ('cancelled', 'merged')",
+            params![now(), id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::Conflict(format!(
+                "task {id} was cancelled before its confirmation could be resubmitted"
+            )));
+        }
+        tx.execute(
+            "DELETE FROM task_dispatch_state WHERE task_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM evidence WHERE task_id = ?1 AND changeset_id = ?2 AND kind = 'verify'",
+            params![id, changeset_id],
+        )?;
+        tx.execute(
+            "DELETE FROM reviews WHERE task_id = ?1 AND head_sha = ?2",
+            params![id, head_sha],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.get_task_including_archived(id)
     }
 
     pub fn create_evidence(&self, input: NewEvidence) -> Result<Evidence> {
@@ -9658,6 +9710,34 @@ mod tests {
         store.finish_agent_session("s4", "finished").unwrap();
         store.finish_agent_session("s5", "finished").unwrap();
         assert_eq!(store.count_active_reviewers().unwrap(), 0);
+    }
+
+    #[test]
+    fn implementer_attempt_budget_restarts_after_a_changeset() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("attempt budget", "/repo"))
+            .unwrap();
+        let task = test_task(&store, &run.id, "work");
+        // Before any submission the counter is the lifetime session count.
+        store
+            .create_agent_session(&task.id, "kongchi-implementer", "s1", None)
+            .unwrap();
+        store
+            .create_agent_session(&task.id, "kongchi-implementer", "s2", None)
+            .unwrap();
+        assert_eq!(store.count_implementer_attempts(&task.id).unwrap(), 2);
+        // A submission starts a fresh retry budget: only sessions created
+        // since the changeset count, so a long-lived task is not exhausted
+        // by its first post-submission failure.
+        store
+            .create_changeset(&task.id, "base", "head", "summary", "sha256", &[])
+            .unwrap();
+        assert_eq!(store.count_implementer_attempts(&task.id).unwrap(), 0);
+        store
+            .create_agent_session(&task.id, "kongchi-implementer", "s3", None)
+            .unwrap();
+        assert_eq!(store.count_implementer_attempts(&task.id).unwrap(), 1);
     }
 
     #[test]

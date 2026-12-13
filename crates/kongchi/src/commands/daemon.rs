@@ -3042,18 +3042,13 @@ async fn submit_work(
     let head = match repo.commit_all(&worktree_path, &task.title, &trailers) {
         Ok(head) => head,
         Err(kongchi_git::GitError::NothingToCommit) => {
-            // A submission with nothing to commit is a non-productive outcome;
-            // repeated ones trip the circuit breaker instead of looping forever.
-            record_breaker_failure(
-                state,
-                &task.id,
-                kongchi_store::model::failure_classes::NO_OP_SUBMIT,
-                kongchi_store::model::failure_classes::NO_OP_SUBMIT,
-            );
-            return Err(ApiError::conflict(format!(
-                "task {} has no changes to submit",
-                task.id
-            )));
+            // A clean worktree is a valid submission outcome: confirm the
+            // intact work below instead of recording a no-op failure. The
+            // circuit breaker still guards the genuinely non-productive
+            // dispatch outcomes (empty worktree, repeated transient errors).
+            repo.head_sha_in(&worktree_path).map_err(|error| {
+                ApiError::internal(format!("reading task {} HEAD: {error}", task.id))
+            })?
         }
         Err(error) => {
             return Err(ApiError::internal(format!(
@@ -3062,6 +3057,24 @@ async fn submit_work(
             )))
         }
     };
+
+    // A clean worktree at the head of an existing changeset is a
+    // confirmation of intact work, not a new submission: re-enter the
+    // verification cycle on that changeset instead of recording a duplicate
+    // changeset or a no-op failure.
+    if let Some(existing) = state
+        .store
+        .get_changeset(&task.id)
+        .map_err(ApiError::from)?
+    {
+        if existing.head_sha == head {
+            state
+                .store
+                .resubmit_changeset(&task.id, &existing.id, &existing.head_sha)
+                .map_err(ApiError::from)?;
+            return Ok(existing);
+        }
+    }
 
     let name_status = repo
         .diff_name_status(&worktree_path, &base)
@@ -4479,6 +4492,16 @@ async fn dispatch_inner(
     let mut sections = Vec::new();
     push_context_section(&mut sections, "Role instruction", "role", base_prompt);
     push_context_section(&mut sections, "Worktree snapshot", "workspace", snapshot);
+    // A retried task sees exactly why the previous attempt failed, so the
+    // agent fixes the recorded cause instead of re-guessing it.
+    if let Some(context) = verification_failure_context(state, &task) {
+        push_context_section(
+            &mut sections,
+            "Prior verification failures",
+            "verification",
+            context,
+        );
+    }
     if let Some(environment) = &nix_environment {
         push_context_section(
             &mut sections,
@@ -6673,6 +6696,46 @@ fn implementer_retry_prompt(task: &Task, run: &Run, feedback: Option<&str>) -> S
     }
 }
 
+/// Why the previous attempt failed, for re-dispatch context: the exact failed
+/// check commands and bounded log tails recorded against the task's latest
+/// changeset. Returns `None` when there is no changeset or nothing failed, so
+/// first dispatches and healthy retries stay slim.
+fn verification_failure_context(state: &AppState, task: &Task) -> Option<String> {
+    let changeset = state.store.get_changeset(&task.id).ok().flatten()?;
+    let evidence = state.store.list_evidence(&task.id).ok()?;
+    let failed: Vec<&Evidence> = evidence
+        .iter()
+        .filter(|item| {
+            item.kind == "verify"
+                && item.changeset_id.as_deref() == Some(changeset.id.as_str())
+                && item.exit_code.is_some_and(|code| code != 0)
+        })
+        .collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let mut text = format!(
+        "Verification of the current change set ({} -> {}) failed these checks:",
+        changeset.base_sha, changeset.head_sha
+    );
+    for item in failed {
+        let command = item.command.as_deref().unwrap_or("(no command recorded)");
+        let exit = item.exit_code.unwrap_or_default();
+        text.push_str(&format!("\n- `{command}` exited {exit}"));
+        if let Some(tail) = item
+            .output_tail
+            .as_deref()
+            .map(str::trim)
+            .filter(|tail| !tail.is_empty())
+        {
+            let tail = head_text(tail, VERIFY_FAILURE_TAIL_MAX_BYTES);
+            text.push_str("\n  ");
+            text.push_str(&tail.replace('\n', "\n  "));
+        }
+    }
+    Some(head_text(&text, VERIFY_CONTEXT_MAX_BYTES))
+}
+
 fn review_is_settled(reviews: &[Review], head_sha: &str) -> bool {
     let for_head: Vec<_> = reviews
         .iter()
@@ -7422,6 +7485,8 @@ const REVIEW_FEEDBACK_NOTES_MAX_BYTES: usize = 4_000;
 const REVIEW_FEEDBACK_FINDINGS_MAX_BYTES: usize = 6_000;
 const REVIEW_FEEDBACK_MAX_BYTES: usize = 10_000;
 const REVIEW_VERIFICATION_MAX_BYTES: usize = 8_000;
+const VERIFY_FAILURE_TAIL_MAX_BYTES: usize = 2_000;
+const VERIFY_CONTEXT_MAX_BYTES: usize = 6_000;
 const REVIEW_EVIDENCE_TAIL_MAX_BYTES: usize = 1_500;
 const CHECK_OUTPUT_TAIL_MAX_BYTES: usize = 4_000;
 const NIX_OUTPUT_MAX_BYTES: usize = 256 * 1024;
@@ -15965,6 +16030,154 @@ mod tests {
             classify_dispatch_error(&blocked),
             DispatchErrorClass::Blocked
         );
+    }
+
+    #[test]
+    fn verification_failure_context_reports_failed_checks() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("failure context", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "lane".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        // Without a changeset there is nothing to report.
+        assert!(verification_failure_context(&state, &task).is_none());
+
+        let changeset = state
+            .store
+            .create_changeset(&task.id, "base123", "head456", "summary", "sha256", &[])
+            .unwrap();
+        for (name, command, exit) in [
+            ("nix build", "nix build --no-link .#checks", Some(1)),
+            ("cargo test", "cargo test --workspace", Some(0)),
+        ] {
+            state
+                .store
+                .create_evidence(NewEvidence {
+                    task_id: task.id.clone(),
+                    changeset_id: Some(changeset.id.clone()),
+                    kind: "verify".into(),
+                    name: name.into(),
+                    command: Some(command.into()),
+                    cwd: None,
+                    exit_code: exit,
+                    duration_ms: None,
+                    output_sha256: None,
+                    output_tail: Some(format!("{name} detail")),
+                    attestation: serde_json::json!({}),
+                })
+                .unwrap();
+        }
+        let context =
+            verification_failure_context(&state, &task).expect("failed checks should be reported");
+        assert!(context.contains("nix build --no-link .#checks"));
+        assert!(context.contains("exited 1"));
+        assert!(context.contains("nix build detail"));
+        // A passing check is not part of the failure context.
+        assert!(!context.contains("cargo test --workspace"));
+    }
+
+    #[tokio::test]
+    async fn submit_confirms_intact_work_and_rearms_verification() {
+        let state = test_state();
+        let dir = std::env::temp_dir().join(format!("kongchi-confirm-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+        let mut input = NewRun::new("confirm run", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = state.store.create_run(input).unwrap();
+        let task = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "confirm lane".into(),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 50,
+                    budget_usd: 1.0,
+                },
+                &["src/lane.rs".into()],
+            )
+            .unwrap();
+        let branch = format!("kongchi/{}/{}", run.id, task.id);
+        let path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
+        repo.create_worktree(&branch, &path, &base).unwrap();
+        state
+            .store
+            .create_worktree_record(&task.id, &path.to_string_lossy(), &branch, Some(&base))
+            .unwrap();
+
+        // The first submission commits the work and records the changeset.
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        std::fs::write(path.join("src/lane.rs"), "pub fn lane() {}\n").unwrap();
+        let worktree = state.store.get_worktree(&task.id).unwrap().unwrap();
+        let first = submit_work(&state, &task, &worktree, &run, "confirm lane")
+            .await
+            .unwrap();
+        assert_ne!(first.head_sha, base);
+
+        // Seed the previous cycle's evidence and review verdict.
+        state
+            .store
+            .create_evidence(NewEvidence {
+                task_id: task.id.clone(),
+                changeset_id: Some(first.id.clone()),
+                kind: "verify".into(),
+                name: "check".into(),
+                command: Some("nix build".into()),
+                cwd: None,
+                exit_code: Some(1),
+                duration_ms: None,
+                output_sha256: None,
+                output_tail: Some("error".into()),
+                attestation: serde_json::json!({}),
+            })
+            .unwrap();
+        state
+            .store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: first.head_sha.clone(),
+                reviewer: "reviewer".into(),
+                verdict: "request_changes".into(),
+                confidence: 0.9,
+                notes: None,
+                findings: vec![],
+            })
+            .unwrap();
+
+        // The worktree is now clean at the submitted head: a second
+        // submission confirms the intact work instead of failing or
+        // duplicating the changeset.
+        let worktree = state.store.get_worktree(&task.id).unwrap().unwrap();
+        let second = submit_work(&state, &task, &worktree, &run, "confirm lane")
+            .await
+            .unwrap();
+        assert_eq!(second.id, first.id);
+        let task = state.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(task.state, "submitted");
+        // The fresh cycle re-arms checks and review on the confirmed head.
+        assert!(state.store.list_evidence(&task.id).unwrap().is_empty());
+        assert!(state.store.list_reviews(&task.id).unwrap().is_empty());
     }
 
     #[tokio::test]
