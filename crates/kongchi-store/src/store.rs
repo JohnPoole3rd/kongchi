@@ -13,13 +13,13 @@ use crate::model::{
     BrokerRequest, ChangeSet, ConsoleAudit, ConsoleUser, ConsoleUserSecret, ConsoleUserUpdate,
     Evidence, FileHit, Finding, MergeConflict, NewAgentContext, NewAgentMessage,
     NewAgentTranscript, NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv,
-    NewOperatorMessage, NewReview, NewRun, NewTask, NewUsageEvent, NewUserMessage, NixEnv,
-    OperatorMessage, RepoDevshell, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
-    RepoPlaybookVersion, RetainedScope, Review, ReviewChurn, ReviewerSpend, Run, RunActivity,
-    ScopeConflict, SearchMessage, SearchNote, SearchResults, SearchReview, SearchRun, SearchTask,
-    Task, TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome, TaskFailureState,
-    UsageEvent, UsageReport, UsageRunSummary, UsageTotals, UserMessage, Worktree,
-    REVIEW_ERROR_VERDICT,
+    NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask, NewUsageEvent,
+    NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDevshell, RepoEntry, RepoNote,
+    RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review, ReviewChurn,
+    ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults,
+    SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit,
+    TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals,
+    UserMessage, Worktree, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -40,6 +40,8 @@ pub const TASK_PRIORITY_MIN: i64 = 0;
 pub const TASK_PRIORITY_MAX: i64 = 100;
 /// Task write-scope limits (also enforced at creation).
 pub const MAX_TASK_FILES: usize = 64;
+pub const MAX_PUSH_ENDPOINT_CHARS: usize = 2048;
+pub const MAX_PUSH_KEY_CHARS: usize = 512;
 pub const MAX_TASK_FILE_CHARS: usize = 256;
 pub const MAX_TASK_FILES_BYTES: usize = 8192;
 /// Repeated non-productive outcomes that trip a task's circuit breaker.
@@ -757,6 +759,14 @@ CREATE TABLE IF NOT EXISTS operator_sessions (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint TEXT PRIMARY KEY,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 "#;
 
@@ -6703,6 +6713,103 @@ impl Store {
             |row| row.get(0),
         )?;
         Ok(count > 0)
+    }
+
+    /* ------------------------------------------------ web push subscriptions */
+
+    /// Insert or refresh a Web Push subscription keyed by its endpoint URL.
+    /// Re-subscribing the same device updates the keys in place instead of
+    /// duplicating rows (the console may re-register after a key rotation).
+    pub fn upsert_push_subscription(&self, input: NewPushSubscription) -> Result<PushSubscription> {
+        let endpoint = input.endpoint.trim();
+        if endpoint.is_empty() {
+            return Err(StoreError::Invalid(
+                "push subscription endpoint must not be empty".into(),
+            ));
+        }
+        if endpoint.len() > MAX_PUSH_ENDPOINT_CHARS {
+            return Err(StoreError::Invalid(format!(
+                "push subscription endpoint exceeds {MAX_PUSH_ENDPOINT_CHARS} characters"
+            )));
+        }
+        for (label, key) in [("p256dh", input.p256dh.trim()), ("auth", input.auth.trim())] {
+            if key.is_empty() {
+                return Err(StoreError::Invalid(format!(
+                    "push subscription {label} key must not be empty"
+                )));
+            }
+            if key.len() > MAX_PUSH_KEY_CHARS {
+                return Err(StoreError::Invalid(format!(
+                    "push subscription {label} key exceeds {MAX_PUSH_KEY_CHARS} characters"
+                )));
+            }
+        }
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(endpoint) DO UPDATE SET
+                 p256dh = excluded.p256dh,
+                 auth = excluded.auth,
+                 updated_at = excluded.updated_at",
+            params![endpoint, input.p256dh.trim(), input.auth.trim(), now],
+        )?;
+        conn.query_row(
+            "SELECT endpoint, p256dh, auth, created_at, updated_at
+             FROM push_subscriptions WHERE endpoint = ?1",
+            params![endpoint],
+            |row| {
+                Ok(PushSubscription {
+                    endpoint: row.get(0)?,
+                    p256dh: row.get(1)?,
+                    auth: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )
+        .map_err(StoreError::from)
+    }
+
+    /// List stored push subscriptions (oldest first), capped at `limit`.
+    pub fn list_push_subscriptions(&self, limit: i64) -> Result<Vec<PushSubscription>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT endpoint, p256dh, auth, created_at, updated_at
+             FROM push_subscriptions ORDER BY created_at ASC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit.max(1)], |row| {
+            Ok(PushSubscription {
+                endpoint: row.get(0)?,
+                p256dh: row.get(1)?,
+                auth: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        let mut subscriptions = Vec::new();
+        for row in rows {
+            subscriptions.push(row?);
+        }
+        Ok(subscriptions)
+    }
+
+    /// Delete one subscription by endpoint. Returns whether a row was removed.
+    pub fn delete_push_subscription(&self, endpoint: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let removed = conn.execute(
+            "DELETE FROM push_subscriptions WHERE endpoint = ?1",
+            params![endpoint.trim()],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Delete every stored subscription (device teardown / console reset).
+    pub fn delete_all_push_subscriptions(&self) -> Result<usize> {
+        let conn = self.lock()?;
+        let removed = conn.execute("DELETE FROM push_subscriptions", params![])?;
+        Ok(removed)
     }
 }
 

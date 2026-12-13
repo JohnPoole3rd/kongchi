@@ -456,6 +456,53 @@ impl Repo {
         self.head_sha_in(worktree)
     }
 
+    /// Merge `branch` into the branch checked out at `worktree`, always creating
+    /// a merge commit (never fast-forwards). `strategy` is a merge strategy
+    /// option such as "ours" (prefer the current branch when hunks conflict) or
+    /// "theirs" (prefer the incoming branch). Used to land a run whose branch
+    /// has diverged from its target, where a fast-forward is not possible.
+    pub fn merge_with_strategy(
+        &self,
+        worktree: &Path,
+        branch: &str,
+        message: &str,
+        strategy: &str,
+    ) -> Result<String> {
+        self.run_in(
+            worktree,
+            &["merge", "--no-ff", "-X", strategy, "-m", message, branch],
+        )?;
+        self.head_sha_in(worktree)
+    }
+
+    /// Build a merge commit joining `into` and `from` without a worktree.
+    /// `git merge-tree` (with `strategy` resolving conflicting hunks) computes
+    /// the merged tree, and `git commit-tree` wraps it with both parents. Used
+    /// to land a diverged run when the target branch is not checked out
+    /// anywhere; returns the merge commit OID for the caller to point a ref at.
+    pub fn create_merge_commit(
+        &self,
+        into: &str,
+        from: &str,
+        message: &str,
+        strategy: &str,
+    ) -> Result<String> {
+        let tree = self
+            .run(&["merge-tree", "--write-tree", "-X", strategy, into, from])?
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if tree.is_empty() {
+            return Err(GitError::Command("merge-tree produced no tree".to_owned()));
+        }
+        Ok(self
+            .run(&["commit-tree", &tree, "-p", into, "-p", from, "-m", message])?
+            .trim()
+            .to_owned())
+    }
+
     fn run(&self, args: &[&str]) -> Result<String> {
         self.run_in(&self.root, args)
     }

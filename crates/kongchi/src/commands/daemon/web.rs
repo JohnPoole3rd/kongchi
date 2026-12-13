@@ -10,7 +10,7 @@ use axum::http::header::{self, HeaderName};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, Paths, RepoConfig};
 use kongchi_git::Repo;
@@ -34,6 +34,15 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/assets/app.css", get(css))
         .route("/assets/app.js", get(js))
         .route("/assets/logo.svg", get(logo))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/sw.js", get(sw))
+        .route("/icons/{file}", get(icon))
+        .route("/api/push/status", get(push_status))
+        .route(
+            "/api/push/subscribe",
+            post(push_subscribe).delete(push_unsubscribe),
+        )
+        .route("/api/push/test", post(push_test))
         .route("/api/v1/ui/overview", get(overview))
         .route("/api/v1/ui/runs", get(runs))
         .route("/api/v1/ui/search", get(search))
@@ -271,6 +280,195 @@ async fn js() -> Response {
 
 async fn logo() -> Response {
     asset("image/svg+xml", include_str!("web/logo.svg"))
+}
+
+/* ------------------------------------------------------------- PWA statics */
+
+async fn manifest() -> Response {
+    asset(
+        "application/manifest+json; charset=utf-8",
+        include_str!("web/manifest.webmanifest"),
+    )
+}
+
+async fn sw() -> Response {
+    asset(
+        "application/javascript; charset=utf-8",
+        include_str!("web/sw.js"),
+    )
+}
+
+/// PWA icons served from `/icons/{file}`; the list is fixed so the path
+/// parameter can never escape the icons directory.
+async fn icon(AxumPath(file): AxumPath<String>) -> Response {
+    let body: &'static [u8] = match file.as_str() {
+        "apple-touch-icon.png" => include_bytes!("web/icons/apple-touch-icon.png"),
+        "icon-192.png" => include_bytes!("web/icons/icon-192.png"),
+        "icon-512.png" => include_bytes!("web/icons/icon-512.png"),
+        "icon-512-maskable.png" => include_bytes!("web/icons/icon-512-maskable.png"),
+        _ => return (StatusCode::NOT_FOUND, "icon not found").into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/* -------------------------------------------------------------- web push */
+
+/// Cap on subscriptions listed or fanned out to per request.
+const PUSH_SUBSCRIPTION_LIST_LIMIT: i64 = 100;
+
+#[derive(Deserialize)]
+struct PushKeysInput {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Deserialize)]
+struct PushSubscribeInput {
+    endpoint: String,
+    keys: PushKeysInput,
+}
+
+#[derive(Deserialize, Default)]
+struct PushEndpointQuery {
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+/// Load the VAPID key pair, reporting push as disabled when it is unavailable
+/// so the console degrades gracefully instead of failing the whole status.
+fn vapid_keys_or_disabled(state: &AppState) -> Option<super::push::VapidKeyPair> {
+    match super::push::load_or_create_keypair(&state.paths.config_dir) {
+        Ok(keys) => Some(keys),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "web push VAPID key pair unavailable; reporting push disabled"
+            );
+            None
+        }
+    }
+}
+
+async fn push_status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let subscribed = !state
+        .store
+        .list_push_subscriptions(PUSH_SUBSCRIPTION_LIST_LIMIT)?
+        .is_empty();
+    let vapid_public_key = vapid_keys_or_disabled(&state)
+        .map(|keys| keys.public_key_b64url())
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "enabled": !vapid_public_key.is_empty(),
+        "vapidPublicKey": vapid_public_key,
+        "subscribed": subscribed,
+    })))
+}
+
+async fn push_subscribe(
+    State(state): State<AppState>,
+    Json(input): Json<PushSubscribeInput>,
+) -> Result<Json<Value>, ApiError> {
+    let subscription =
+        state
+            .store
+            .upsert_push_subscription(kongchi_store::NewPushSubscription {
+                endpoint: input.endpoint,
+                p256dh: input.keys.p256dh,
+                auth: input.keys.auth,
+            })?;
+    Ok(Json(
+        json!({ "ok": true, "endpoint": subscription.endpoint }),
+    ))
+}
+
+/// Remove the calling device's subscription. The console client may send a
+/// `?endpoint=` (or a JSON body with `endpoint`) to remove just one device;
+/// without one, every subscription stored for this console is removed.
+async fn push_unsubscribe(
+    State(state): State<AppState>,
+    Query(query): Query<PushEndpointQuery>,
+    body: Option<Json<PushEndpointBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let endpoint = body
+        .and_then(|Json(body)| body.endpoint)
+        .or(query.endpoint)
+        .map(|endpoint| endpoint.trim().to_owned())
+        .filter(|endpoint| !endpoint.is_empty());
+    let removed = match endpoint {
+        Some(endpoint) => {
+            if state.store.delete_push_subscription(&endpoint)? {
+                1
+            } else {
+                0
+            }
+        }
+        None => state.store.delete_all_push_subscriptions()?,
+    };
+    Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+#[derive(Deserialize)]
+struct PushEndpointBody {
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+async fn push_test(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let keys = vapid_keys_or_disabled(&state)
+        .ok_or_else(|| ApiError::internal("web push is disabled: no VAPID key pair"))?;
+    let subscriptions = state
+        .store
+        .list_push_subscriptions(PUSH_SUBSCRIPTION_LIST_LIMIT)?;
+    if subscriptions.is_empty() {
+        return Err(ApiError::bad_request(
+            "no push subscriptions stored; enable notifications on a device first",
+        ));
+    }
+    let title = "Kongchi console";
+    let body = "Test notification from the Kongchi console.";
+    let payload = json!({ "title": title, "body": body, "url": "/" });
+    let client = reqwest::Client::new();
+    let mut sent = 0usize;
+    let mut failed = 0usize;
+    for subscription in &subscriptions {
+        match super::push::send_push(&client, &keys, subscription, &payload).await {
+            Ok(status) => {
+                tracing::debug!(
+                    endpoint = %subscription.endpoint,
+                    status,
+                    "test push delivered"
+                );
+                sent += 1;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    endpoint = %subscription.endpoint,
+                    error = %error,
+                    "test push failed"
+                );
+                failed += 1;
+            }
+        }
+    }
+    if sent == 0 {
+        return Err(ApiError::internal(
+            "no push service accepted the test notification",
+        ));
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "title": title,
+        "body": body,
+        "sent": sent,
+        "failed": failed,
+    })))
 }
 
 /* ------------------------------------------------------------------ overview */
