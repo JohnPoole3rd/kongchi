@@ -926,3 +926,23 @@ pub struct RepoPlaybookProposal {
     pub decided_by: Option<String>,
     pub decision_note: Option<String>,
 }
+
+/// A Web Push subscription for the console PWA (one row per device/browser).
+/// The endpoint URL is the device key; `p256dh` and `auth` are the base64url
+/// encryption keys reported by `PushSubscription.toJSON()` in the browser.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushSubscription {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Input for registering a push subscription.
+#[derive(Debug, Clone)]
+pub struct NewPushSubscription {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+}

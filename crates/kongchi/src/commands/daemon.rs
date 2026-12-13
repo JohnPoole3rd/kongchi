@@ -46,6 +46,7 @@ use crate::commands::managed_host::ManagedHost;
 mod auth;
 mod diagnostics;
 mod notify;
+mod push;
 mod web;
 
 static RESTARTING: AtomicBool = AtomicBool::new(false);
