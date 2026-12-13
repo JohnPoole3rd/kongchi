@@ -345,10 +345,11 @@ fn vapid_keys_or_disabled(state: &AppState) -> Option<super::push::VapidKeyPair>
     }
 }
 
-async fn push_status(
-    State(state): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    let subscribed = !state.store.list_push_subscriptions(PUSH_SUBSCRIPTION_LIST_LIMIT)?.is_empty();
+async fn push_status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let subscribed = !state
+        .store
+        .list_push_subscriptions(PUSH_SUBSCRIPTION_LIST_LIMIT)?
+        .is_empty();
     let vapid_public_key = vapid_keys_or_disabled(&state)
         .map(|keys| keys.public_key_b64url())
         .unwrap_or_default();
@@ -363,12 +364,17 @@ async fn push_subscribe(
     State(state): State<AppState>,
     Json(input): Json<PushSubscribeInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let subscription = state.store.upsert_push_subscription(kongchi_store::NewPushSubscription {
-        endpoint: input.endpoint,
-        p256dh: input.keys.p256dh,
-        auth: input.keys.auth,
-    })?;
-    Ok(Json(json!({ "ok": true, "endpoint": subscription.endpoint })))
+    let subscription =
+        state
+            .store
+            .upsert_push_subscription(kongchi_store::NewPushSubscription {
+                endpoint: input.endpoint,
+                p256dh: input.keys.p256dh,
+                auth: input.keys.auth,
+            })?;
+    Ok(Json(
+        json!({ "ok": true, "endpoint": subscription.endpoint }),
+    ))
 }
 
 /// Remove the calling device's subscription. The console client may send a
@@ -403,12 +409,12 @@ struct PushEndpointBody {
     endpoint: Option<String>,
 }
 
-async fn push_test(
-    State(state): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
+async fn push_test(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let keys = vapid_keys_or_disabled(&state)
         .ok_or_else(|| ApiError::internal("web push is disabled: no VAPID key pair"))?;
-    let subscriptions = state.store.list_push_subscriptions(PUSH_SUBSCRIPTION_LIST_LIMIT)?;
+    let subscriptions = state
+        .store
+        .list_push_subscriptions(PUSH_SUBSCRIPTION_LIST_LIMIT)?;
     if subscriptions.is_empty() {
         return Err(ApiError::bad_request(
             "no push subscriptions stored; enable notifications on a device first",

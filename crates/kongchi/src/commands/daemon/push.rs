@@ -26,8 +26,6 @@ use url::Url;
 
 use kongchi_store::PushSubscription;
 
-mod p256;
-
 /// VAPID token lifetime: 12 hours, per Web Push protocol guidance.
 const VAPID_TOKEN_TTL_SECS: i64 = 12 * 60 * 60;
 /// Default `sub` claim for the VAPID JWT; override with `KONGCHI_VAPID_SUBJECT`
@@ -179,8 +177,7 @@ pub fn load_or_create_keypair(config_dir: &Path) -> Result<VapidKeyPair> {
 
 /// Derive the VAPID audience (origin) from a push endpoint URL.
 pub fn audience_from_endpoint(endpoint: &str) -> Result<String> {
-    let url =
-        Url::parse(endpoint).with_context(|| format!("invalid push endpoint {endpoint}"))?;
+    let url = Url::parse(endpoint).with_context(|| format!("invalid push endpoint {endpoint}"))?;
     let host = url.host_str().context("push endpoint has no host")?;
     let mut audience = format!("{}://{}", url.scheme(), host);
     if let Some(port) = url.port() {
@@ -192,12 +189,13 @@ pub fn audience_from_endpoint(endpoint: &str) -> Result<String> {
 
 /// Build a VAPID JWT (ES256) authorizing a push send to `audience`.
 pub fn vapid_token(keys: &VapidKeyPair, audience: &str) -> Result<String> {
-    let subject = std::env::var(VAPID_SUBJECT_ENV)
-        .unwrap_or_else(|_| VAPID_DEFAULT_SUBJECT.to_owned());
+    let subject =
+        std::env::var(VAPID_SUBJECT_ENV).unwrap_or_else(|_| VAPID_DEFAULT_SUBJECT.to_owned());
     let now = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .context("system clock is before the UNIX epoch")?,
+            .context("system clock is before the UNIX epoch")?
+            .as_secs(),
     )
     .context("system timestamp overflows i64 seconds")?;
     let header = json!({ "typ": "JWT", "alg": "ES256" });
@@ -266,7 +264,7 @@ mod tests {
     /// The generator must satisfy the P-256 curve equation y^2 = x^3 - 3x + b.
     #[test]
     fn generator_is_on_the_curve() {
-        use p256::*;
+        use super::p256::*;
         let p = prime();
         let g = generator();
         let three = [3, 0, 0, 0];
@@ -284,7 +282,7 @@ mod tests {
     /// x(u1*G + u2*Q) mod n == r, with u1 = z*s^-1 and u2 = r*s^-1.
     #[test]
     fn es256_signature_verifies() {
-        use p256::*;
+        use super::p256::*;
         let keys = VapidKeyPair::generate().unwrap();
         let scalar = from_bytes_be(&keys.private);
         let n = order();
@@ -295,21 +293,15 @@ mod tests {
         let w = inv_mod(&s, &n);
         let u1 = mul_mod(&z, &w, &n);
         let u2 = mul_mod(&from_bytes_be(&r), &w, &n);
-        let sum = point_add(
-            scalar_mul(&u1, &generator()),
-            scalar_mul(&u2, &point),
-        )
-        .expect("verification point is not infinity");
+        let sum = point_add(scalar_mul(&u1, &generator()), scalar_mul(&u2, &point))
+            .expect("verification point is not infinity");
         assert_eq!(reduce(&sum.x, &n), from_bytes_be(&r));
     }
 
     /// The key pair must survive a persist/load round trip unchanged.
     #[test]
     fn keypair_roundtrips_through_the_config_dir() {
-        let dir = std::env::temp_dir().join(format!(
-            "kongchi-vapid-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("kongchi-vapid-test-{}", uuid::Uuid::new_v4()));
         let keys = load_or_create_keypair(&dir).unwrap();
         assert_eq!(keys.public.len(), 65);
         assert_eq!(keys.public[0], 0x04);
@@ -351,6 +343,9 @@ mod tests {
 
 /* ------------------------------------------------------- P-256 arithmetic */
 
+// Some helpers (e.g. hex rendering, curve_b) are exercised only by the
+// embedded tests; allow dead code so non-test builds stay warning-free.
+#[allow(dead_code)]
 mod p256 {
     //! Minimal secp256r1 (P-256) arithmetic: 256-bit field and scalar ops
     //! plus affine point math, enough for key generation, scalar
@@ -625,16 +620,8 @@ mod p256 {
         let numerator = sub_mod(&mul_mod(&three, &x2, &m), &three, &m);
         let denominator = add_mod(&p.y, &p.y, &m);
         let lambda = mul_mod(&numerator, &inv_mod(&denominator, &m), &m);
-        let x3 = sub_mod(
-            &mul_mod(&lambda, &lambda, &m),
-            &add_mod(&p.x, &p.x, &m),
-            &m,
-        );
-        let y3 = sub_mod(
-            &mul_mod(&lambda, &sub_mod(&p.x, &x3, &m), &m),
-            &p.y,
-            &m,
-        );
+        let x3 = sub_mod(&mul_mod(&lambda, &lambda, &m), &add_mod(&p.x, &p.x, &m), &m);
+        let y3 = sub_mod(&mul_mod(&lambda, &sub_mod(&p.x, &x3, &m), &m), &p.y, &m);
         Point { x: x3, y: y3 }
     }
 
@@ -657,16 +644,8 @@ mod p256 {
                         &inv_mod(&sub_mod(&q.x, &p.x, &m), &m),
                         &m,
                     );
-                    let x3 = sub_mod(
-                        &sub_mod(&mul_mod(&lambda, &lambda, &m), &p.x, &m),
-                        &q.x,
-                        &m,
-                    );
-                    let y3 = sub_mod(
-                        &mul_mod(&lambda, &sub_mod(&p.x, &x3, &m), &m),
-                        &p.y,
-                        &m,
-                    );
+                    let x3 = sub_mod(&sub_mod(&mul_mod(&lambda, &lambda, &m), &p.x, &m), &q.x, &m);
+                    let y3 = sub_mod(&mul_mod(&lambda, &sub_mod(&p.x, &x3, &m), &m), &p.y, &m);
                     Some(Point { x: x3, y: y3 })
                 }
             }
@@ -709,8 +688,8 @@ mod p256 {
             if is_zero(&k) {
                 continue;
             }
-            let point = scalar_mul(&k, &generator())
-                .expect("a nonzero scalar maps to a curve point");
+            let point =
+                scalar_mul(&k, &generator()).expect("a nonzero scalar maps to a curve point");
             let r = reduce(&point.x, &n);
             if is_zero(&r) {
                 continue;

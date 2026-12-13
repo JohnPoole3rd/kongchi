@@ -14,12 +14,12 @@ use crate::model::{
     Evidence, FileHit, Finding, MergeConflict, NewAgentContext, NewAgentMessage,
     NewAgentTranscript, NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv,
     NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask, NewUsageEvent,
-    NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDevshell, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
-    RepoPlaybookVersion, RetainedScope, Review, ReviewChurn, ReviewerSpend, Run, RunActivity,
-    ScopeConflict, SearchMessage, SearchNote, SearchResults, SearchReview, SearchRun, SearchTask,
-    Task, TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome, TaskFailureState,
-    UsageEvent, UsageReport, UsageRunSummary, UsageTotals, UserMessage, Worktree,
-    REVIEW_ERROR_VERDICT,
+    NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDevshell, RepoEntry, RepoNote,
+    RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review, ReviewChurn,
+    ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults,
+    SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit,
+    TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals,
+    UserMessage, Worktree, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -6633,10 +6633,7 @@ impl Store {
                 "push subscription endpoint exceeds {MAX_PUSH_ENDPOINT_CHARS} characters"
             )));
         }
-        for (label, key) in [
-            ("p256dh", input.p256dh.trim()),
-            ("auth", input.auth.trim()),
-        ] {
+        for (label, key) in [("p256dh", input.p256dh.trim()), ("auth", input.auth.trim())] {
             if key.is_empty() {
                 return Err(StoreError::Invalid(format!(
                     "push subscription {label} key must not be empty"
