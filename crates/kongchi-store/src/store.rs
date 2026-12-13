@@ -87,6 +87,7 @@ pub const TASK_STATES: &[&str] = &[
     "cancelled",
     "review_error",
     "awaiting_human_merge",
+    "needs_rework",
 ];
 const MAX_TELEMETRY_EVENT_BYTES: usize = 4096;
 const TELEMETRY_EVENT_KINDS: &[&str] = &[
@@ -5385,16 +5386,17 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(id.clone()))
     }
 
-    /// Move a task from `changes_requested` to the human-merge state after its
-    /// automatic review retry is exhausted. Conditional on the current state
-    /// so a cancellation or merge that won the race is not resurrected.
-    pub fn mark_review_awaiting_human(&self, id: &str) -> Result<Option<Task>> {
+    /// Move a task from `changes_requested` to `needs_rework` after its
+    /// automatic review retry is exhausted: the task needs a human fix, retry,
+    /// or cancel rather than a merge. Conditional on the current state so a
+    /// cancellation or merge that won the race is not resurrected.
+    pub fn mark_needs_rework(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock()?;
         ensure_task_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE tasks SET state = ?1, updated_at = ?2
              WHERE id = ?3 AND state = 'changes_requested'",
-            params![task_states::AWAITING_HUMAN_MERGE, now(), id],
+            params![task_states::NEEDS_REWORK, now(), id],
         )?;
         drop(conn);
         if changed == 0 {
@@ -7957,14 +7959,12 @@ mod tests {
             .update_task_state(&task.id, "changes_requested")
             .unwrap();
         let moved = store
-            .mark_review_awaiting_human(&task.id)
+            .mark_needs_rework(&task.id)
             .unwrap()
             .expect("task should move");
-        assert_eq!(moved.state, "awaiting_human_merge");
-        assert!(store
-            .mark_review_awaiting_human(&task.id)
-            .unwrap()
-            .is_none());
+        // A failed retry parks the task for rework, not for a human merge.
+        assert_eq!(moved.state, "needs_rework");
+        assert!(store.mark_needs_rework(&task.id).unwrap().is_none());
     }
 
     #[test]

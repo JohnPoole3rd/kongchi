@@ -2246,7 +2246,9 @@ function runNixView(nix, run) {
 function bulkEligible(tasks, action) {
   if (action === "queue") return tasks.filter((entry) => entry.task.state === "draft");
   if (action === "retry") {
-    return tasks.filter((entry) => ["changes_requested", "blocked"].includes(entry.task.state));
+    return tasks.filter((entry) =>
+      ["changes_requested", "blocked", "needs_rework"].includes(entry.task.state)
+    );
   }
   if (action === "retry_review") {
     return tasks.filter((entry) => ["changes_requested", "blocked", "review_error"].includes(entry.task.state));
@@ -3650,7 +3652,7 @@ async function renderInbox(seq) {
   const devshells = data.devshells || [];
   const messages = data.user_messages || [];
   const unreadMessages = messages.filter((message) => !message.read_at);
-  const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "approved", "awaiting_human_merge", "review_error"].includes(item.task.state));
+  const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "needs_rework", "approved", "awaiting_human_merge", "review_error"].includes(item.task.state));
   const groups = new Map();
   const groupFor = (repo) => {
     const key = repo || "unknown repo";
@@ -3665,6 +3667,7 @@ async function renderInbox(seq) {
     draft: 0,
     changes_requested: 1,
     blocked: 2,
+    needs_rework: 2,
     review_error: 3,
     awaiting_human_merge: 4,
     approved: 5,
@@ -3883,6 +3886,7 @@ function nextStep(stateName) {
     draft: "Not queued. Queue it to start, or cancel it so the run can land.",
     changes_requested: "The reviewer requested changes. Retry the implementer, or cancel the task.",
     blocked: "A decision is needed. Resolve the cause, then retry or cancel.",
+    needs_rework: "Retries ran out before the task passed. Retry the implementer, or cancel the task.",
     submitted: "Submitted. Verification and review run automatically.",
     reviewing: "A reviewer is working on this change.",
     approved: "Approved. Merge it into the run branch.",
@@ -3906,7 +3910,7 @@ function taskCard(item) {
   const approved = currentReview?.verdict === "approve";
   const verified = ["passed", "unverified"].includes(item.verification);
   const canQueue = task.state === "draft";
-  const canRetry = ["changes_requested", "blocked"].includes(task.state);
+  const canRetry = ["changes_requested", "blocked", "needs_rework"].includes(task.state);
   const canRetryReview = Boolean(changeset) && ["changes_requested", "blocked", "review_error"].includes(task.state) && !mergeConflict;
   const canApprove = !mergeConflict && Boolean(changeset) && verified && !approved && !reviewerActive && !["merged", "cancelled"].includes(task.state);
   const canMerge = !mergeConflict && Boolean(changeset)
@@ -3933,6 +3937,8 @@ function taskCard(item) {
           ? { tone: "warn", title: "Review is in progress", hint: "No reviewer session is active right now." }
           : task.state === "changes_requested"
             ? { tone: "warn", title: "Changes requested", hint: "Retry the implementer or cancel." }
+            : task.state === "needs_rework"
+              ? { tone: "warn", title: "Needs rework", hint: "Retries ran out. Retry the implementer, or cancel." }
             : task.state === "awaiting_human_merge"
               ? { tone: "warn", title: "Awaiting human decision", hint: "Review raised no actionable in-scope finding. Merge or cancel." }
               : task.state === "review_error"

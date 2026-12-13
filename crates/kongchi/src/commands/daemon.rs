@@ -1372,6 +1372,9 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
                 "awaiting_human_merge" => {
                     Some("review complete; a human merge is required".to_owned())
                 }
+                "needs_rework" => {
+                    Some("retries exhausted; fix, retry, or cancel the task".to_owned())
+                }
                 "approved" => Some(if state.config.load().scheduler.auto_merge {
                     "approved; automatic merge is pending".to_owned()
                 } else {
@@ -5247,7 +5250,12 @@ fn spawn_operator_waker(state: AppState) {
 /// How often the daemon looks for things that need the user.
 const ATTENTION_SWEEP_SECS: u64 = 30;
 /// Task states that may need a human judgment call.
-const ATTENTION_TASK_STATES: [&str; 3] = ["blocked", "awaiting_human_merge", "review_error"];
+const ATTENTION_TASK_STATES: [&str; 4] = [
+    "blocked",
+    "awaiting_human_merge",
+    "needs_rework",
+    "review_error",
+];
 
 fn spawn_attention_watcher(state: AppState) {
     tokio::spawn(async move {
@@ -5279,6 +5287,10 @@ fn sweep_attention(state: &AppState) -> Result<(), ApiError> {
                         &["warning", "inbox"],
                     ),
                     "awaiting_human_merge" => ("Review the task and merge or land it.", &["inbox"]),
+                    "needs_rework" => (
+                        "Retries ran out; fix the task, retry it, or cancel it.",
+                        &["warning", "inbox"],
+                    ),
                     _ => (
                         "The review failed; retry the review or inspect the task.",
                         &["warning", "inbox"],
@@ -5883,10 +5895,10 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 );
                 let _ = state
                     .store
-                    .update_task_state(&task.id, task_states::AWAITING_HUMAN_MERGE);
+                    .update_task_state(&task.id, task_states::NEEDS_REWORK);
                 let _ = state.store.set_task_dispatch_reason(
                     &task.id,
-                    task_states::AWAITING_HUMAN_MERGE,
+                    task_states::NEEDS_REWORK,
                     "blocked_retries_exhausted",
                 );
                 continue;
@@ -5981,10 +5993,10 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                         attempts,
                         "review retries exhausted; handing task to a human"
                     );
-                    if state.store.mark_review_awaiting_human(&task.id)?.is_some() {
+                    if state.store.mark_needs_rework(&task.id)?.is_some() {
                         let _ = state.store.set_task_dispatch_reason(
                             &task.id,
-                            task_states::AWAITING_HUMAN_MERGE,
+                            task_states::NEEDS_REWORK,
                             "review_retries_exhausted",
                         );
                     }
@@ -11372,6 +11384,38 @@ mod tests {
     }
 
     #[test]
+    fn needs_rework_task_reports_retry_guidance() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("rework guidance", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "lane".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "needs_rework")
+            .unwrap();
+        let health = run_health_value(&state, &run).unwrap();
+        let tasks = health["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["task"]["state"], "needs_rework");
+        assert_eq!(
+            tasks[0]["reason"],
+            "retries exhausted; fix, retry, or cancel the task"
+        );
+    }
+
+    #[test]
     fn task_titles_and_run_goals_are_capped() {
         let state = test_state();
         let run = state
@@ -15523,7 +15567,7 @@ mod tests {
         scheduler_tick(&state).await.expect("retry tick");
 
         let task = state.store.get_task(&task.id).unwrap().expect("task");
-        assert_eq!(task.state, "awaiting_human_merge");
+        assert_eq!(task.state, "needs_rework");
         assert_eq!(*mock.sessions.lock().unwrap(), 0);
         assert_eq!(
             state
@@ -15592,7 +15636,7 @@ mod tests {
         scheduler_tick(&state).await.expect("exhaustion tick");
 
         let task = state.store.get_task(&task.id).unwrap().expect("task");
-        assert_eq!(task.state, "awaiting_human_merge");
+        assert_eq!(task.state, "needs_rework");
         assert_eq!(*mock.sessions.lock().unwrap(), 1);
         assert_eq!(
             state
