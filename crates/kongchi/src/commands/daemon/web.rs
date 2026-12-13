@@ -2423,6 +2423,7 @@ struct SchedulerSettings {
     require_integration_for_landing: Option<bool>,
     max_worktree_bytes: Option<u64>,
     worktree_check_secs: Option<u64>,
+    implementer_timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2501,6 +2502,11 @@ async fn put_settings(
         }
         if let Some(value) = scheduler.worktree_check_secs {
             config.scheduler.worktree_check_secs = value.max(1);
+        }
+        if let Some(value) = scheduler.implementer_timeout_secs {
+            // The implementer monitor clamps to 60s at use; keep the stored
+            // value sane so the UI never shows an unusable timeout.
+            config.scheduler.implementer_timeout_secs = value.max(60);
         }
     }
     if let Some(models) = update.models {

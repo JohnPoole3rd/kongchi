@@ -5978,6 +5978,7 @@ function generalPanel(settings) {
           fieldText("scheduler-auto-merge", "Automatic merge into run branch", scheduler.auto_merge, "checkbox"),
           fieldText("scheduler-redteam", "Require red-team before landing", scheduler.require_redteam_for_landing, "checkbox"),
           fieldText("scheduler-integration", "Require final integration before landing", scheduler.require_integration_for_landing, "checkbox"),
+          fieldText("scheduler-implementer-timeout", "Implementer session timeout (seconds)", scheduler.implementer_timeout_secs, "number"),
         ]),
         settingsSection("Notifications", [
           h("p", {
@@ -6313,6 +6314,7 @@ async function persistSettings(payload, message) {
 async function saveGeneralSettings() {
   if (!requireNumbers([
     ["scheduler-max", "Parallel agents"],
+    ["scheduler-implementer-timeout", "Implementer session timeout"],
     ["notify-reminder-secs", "Notification reminder interval"],
   ])) return;
   await persistSettings({
@@ -6323,6 +6325,7 @@ async function saveGeneralSettings() {
       auto_merge: checked("scheduler-auto-merge"),
       require_redteam_for_landing: checked("scheduler-redteam"),
       require_integration_for_landing: checked("scheduler-integration"),
+      implementer_timeout_secs: num("scheduler-implementer-timeout"),
     },
     notify: {
       ntfy_topic: val("notify-ntfy-topic"),

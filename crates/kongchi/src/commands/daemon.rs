@@ -10196,6 +10196,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_update_applies_implementer_timeout() {
+        let mut state = test_state();
+        let dir = std::env::temp_dir().join(format!("kongchi-settings-{}", Uuid::new_v4()));
+        state.paths.config_dir = dir.clone();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            "/api/v1/ui/settings",
+            Some(json!({"scheduler": {"implementer_timeout_secs": 5400}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["saved"], true);
+        assert_eq!(state.config.load().scheduler.implementer_timeout_secs, 5400);
+        // The value lands in kongchi.toml so the next restart keeps it.
+        let text = std::fs::read_to_string(dir.join("kongchi.toml")).unwrap();
+        assert!(text.contains("implementer_timeout_secs = 5400"));
+        // An implausibly small value clamps to the 60-second floor.
+        let (_, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            "/api/v1/ui/settings",
+            Some(json!({"scheduler": {"implementer_timeout_secs": 5}})),
+        )
+        .await;
+        assert_eq!(value["saved"], true);
+        assert_eq!(state.config.load().scheduler.implementer_timeout_secs, 60);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn diagnostics_endpoints_are_available_and_redacted() {
         let mut config = KongchiConfig::default();
         config.opencode.password = Some("console-secret".into());

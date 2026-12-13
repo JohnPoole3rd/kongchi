@@ -90,8 +90,8 @@ pub struct SchedulerConfig {
     /// Timeout for host-side Nix verification builds. Cold Nix builds can
     /// exceed the sandbox shell timeout, so this is separate.
     pub nix_timeout_secs: u64,
-    /// Maximum wall-clock time for one implementer session. Large but scoped
-    /// tasks may need more than the 30-minute default.
+    /// Maximum wall-clock time for one implementer session. The default is
+    /// one hour; long tasks can raise it from the console's settings.
     pub implementer_timeout_secs: u64,
 }
 
@@ -108,7 +108,7 @@ impl Default for SchedulerConfig {
             max_worktree_bytes: 0,
             worktree_check_secs: 5,
             nix_timeout_secs: 1800,
-            implementer_timeout_secs: 1800,
+            implementer_timeout_secs: 3600,
         }
     }
 }
@@ -518,6 +518,7 @@ mod tests {
         assert_eq!(parsed.limits.max_agents, 40);
         assert_eq!(parsed.limits.run_budget_usd, 2.0);
         assert!(!parsed.scheduler.enabled);
+        assert_eq!(parsed.scheduler.implementer_timeout_secs, 3600);
         assert_eq!(parsed.models.implementer, "deepseek/deepseek-flash");
         assert_eq!(parsed.models.redteam, "deepseek/deepseek-flash");
         assert!(!parsed.sandbox.allow_degraded);
