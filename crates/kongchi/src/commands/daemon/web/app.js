@@ -1055,7 +1055,6 @@ async function openNewRun() {
     ),
     fieldSelect("run-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
     fieldText("run-budget", "Budget (USD)", "2", "number", "any"),
-    fieldText("run-create-tasks", "Remind me to create tasks for this run after saving", true, "checkbox"),
   ], async () => {
     const mode = val("run-mode");
     const endsAt = val("run-ends");
@@ -1075,16 +1074,8 @@ async function openNewRun() {
       method: "POST",
       body: JSON.stringify(body),
     });
+    toast(`Run created: ${short(run.id, 18)}`);
     state.renderedTab = "";
-    /* The checkbox is the tell inside the form: when it is on, the toast
-       after saving points the operator at the next step — describing the
-       run's work as tasks through the run card's existing Add task
-       affordance. No fixed task set, no extra window. */
-    if ($("run-create-tasks")?.checked) {
-      toast(`Run ${short(run.id, 18)} created — now add tasks for it from the run card`);
-    } else {
-      toast(`Run created: ${short(run.id, 18)}`);
-    }
     await refresh({ silent: true });
   });
 }
