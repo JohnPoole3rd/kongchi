@@ -300,6 +300,69 @@ mod tests {
         assert_eq!(reduce(&sum.x, &n), from_bytes_be(&r));
     }
 
+    /// Known-answer test pinning the P-256 constants, the field arithmetic,
+    /// and a fixed-nonce ES256 signature. Expected values come from SEC 2
+    /// and an independent big-integer computation of the same algorithm.
+    #[test]
+    fn p256_known_answers() {
+        use super::p256::*;
+        // Constants match SEC 2 / the P-256 spec.
+        let p = prime();
+        let n = order();
+        let g = generator();
+        assert_eq!(
+            to_hex_be(&p),
+            "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+        );
+        assert_eq!(
+            to_hex_be(&n),
+            "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+        );
+        assert_eq!(
+            to_hex_be(&g.x),
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+        );
+        assert_eq!(
+            to_hex_be(&g.y),
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+        );
+        assert_eq!(
+            to_hex_be(&curve_b()),
+            "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
+        );
+        // Field arithmetic against hand-computed values.
+        let one = from_hex_be("0000000000000000000000000000000000000000000000000000000000000001");
+        let two = from_hex_be("0000000000000000000000000000000000000000000000000000000000000002");
+        let three = from_hex_be("0000000000000000000000000000000000000000000000000000000000000003");
+        let six = from_hex_be("0000000000000000000000000000000000000000000000000000000000000006");
+        assert_eq!(to_hex_be(&mul_mod(&two, &three, &p)), to_hex_be(&six));
+        let p_minus_one = sub_mod(&p, &one, &p);
+        assert!(is_zero(&add_mod(&p_minus_one, &one, &p)));
+        assert_eq!(
+            to_hex_be(&sub_mod(&two, &three, &p)),
+            to_hex_be(&p_minus_one)
+        );
+        assert_eq!(
+            to_hex_be(&mul_mod(&two, &inv_mod(&two, &p), &p)),
+            to_hex_be(&one)
+        );
+        // Fixed-nonce ES256 signature: scalar 0x11*32, nonce 0x22*32,
+        // digest 0xab*32. Expected (r, s) from an independent computation.
+        fn fixed_nonce() -> anyhow::Result<[u8; 32]> {
+            Ok([0x22; 32])
+        }
+        let scalar = from_bytes_be(&[0x11; 32]);
+        let (r, s) = es256_sign(&scalar, &[0xab; 32], &fixed_nonce);
+        assert_eq!(
+            to_hex_be(&from_bytes_be(&r)),
+            "d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf3"
+        );
+        assert_eq!(
+            to_hex_be(&from_bytes_be(&s)),
+            "4d0f2badbe551e8d65ee0b618db5b1051951e580b4e8ff83e46d12feac20a475"
+        );
+    }
+
     /// The key pair must survive a persist/load round trip unchanged.
     #[test]
     fn keypair_roundtrips_through_the_config_dir() {
@@ -447,25 +510,21 @@ mod p256 {
         Ordering::Equal
     }
 
-    /// The P-256 field prime: p = 2^256 - 2^224 + 2^192 + 2^160 + 2^96 - 1.
-    /// Built from its bit pattern so the constant cannot be mistyped.
+    /// The P-256 field prime: p = 2^256 - 2^224 + 2^192 + 2^96 - 1, i.e.
+    /// `ffffffff00000001000000000000000000000000ffffffffffffffffffffffff`
+    /// (verified against ring's `src/ec/suite_b/ops/p256.rs`, aws-lc's
+    /// `kP256Field`, and NIST CAVP P-256 test vectors). Built from its bit
+    /// pattern so the constant cannot be mistyped: bits 224..256 (the
+    /// `2^256 - 2^224` part), bit 192, and bits 0..96 (the `2^96 - 1`
+    /// low part).
     pub fn prime() -> U256 {
         let mut v = [0u64; 4];
         for bit in 224..256 {
             set_bit(&mut v, bit);
         }
         set_bit(&mut v, 192);
-        set_bit(&mut v, 160);
-        set_bit(&mut v, 96);
-        // Subtract 1 with a borrow chain (the lowest set bit is 96).
-        let mut borrow = 1u64;
-        for limb in v.iter_mut() {
-            let (d, b) = limb.overflowing_sub(borrow);
-            *limb = d;
-            borrow = b as u64;
-            if borrow == 0 {
-                break;
-            }
+        for bit in 0..96 {
+            set_bit(&mut v, bit);
         }
         v
     }
@@ -658,7 +717,8 @@ mod p256 {
     pub fn scalar_mul(k: &U256, g: &Point) -> Option<Point> {
         let mut result: Option<Point> = None;
         for bit in (0..256).rev() {
-            result = point_add(result, result.map(|p| point_double(&p)));
+            // Double the accumulator: result = 2 * result (identity on None).
+            result = result.map(|p| point_double(&p));
             if (k[bit / 64] >> (bit % 64)) & 1 == 1 {
                 result = point_add(result, Some(*g));
             }
