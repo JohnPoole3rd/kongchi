@@ -18,6 +18,9 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+// base64 0.22 provides `GeneralPurpose::encode`/`decode` through the
+// `Engine` trait, so the trait must be in scope at every call site.
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
