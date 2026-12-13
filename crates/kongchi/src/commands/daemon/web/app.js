@@ -1055,7 +1055,7 @@ async function openNewRun() {
     ),
     fieldSelect("run-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
     fieldText("run-budget", "Budget (USD)", "2", "number", "any"),
-    fieldText("run-create-tasks", "Create tasks for this run right after saving", true, "checkbox"),
+    fieldText("run-create-tasks", "Remind me to create tasks for this run after saving", true, "checkbox"),
   ], async () => {
     const mode = val("run-mode");
     const endsAt = val("run-ends");
@@ -1076,46 +1076,12 @@ async function openNewRun() {
       body: JSON.stringify(body),
     });
     state.renderedTab = "";
-    /* With the checkbox on, submit seeds the run with a starter task set
-       (plan, implement, integrate) through the same task endpoints the add
-       form uses — no follow-up window. Seeding failures degrade to a toast
-       so a run is never lost to a task problem. */
-    let seeded = 0;
-    let seedError = "";
+    /* The checkbox is the tell inside the form: when it is on, the toast
+       after saving points the operator at the next step — describing the
+       run's work as tasks through the run card's existing Add task
+       affordance. No fixed task set, no extra window. */
     if ($("run-create-tasks")?.checked) {
-      const goalText = body.goal || "the run goal";
-      const specs = [
-        { title: `Plan and spec: ${goalText}`, role: "architect", priority: 70 },
-        { title: `Implement: ${goalText}`, role: "implementer", priority: 60 },
-        { title: `Review and integrate: ${goalText}`, role: "integrator", priority: 50 },
-      ];
-      try {
-        for (const spec of specs) {
-          const task = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/tasks`, {
-            method: "POST",
-            body: JSON.stringify({
-              title: spec.title,
-              role: spec.role,
-              risk: body.risk,
-              priority: spec.priority,
-              budget_usd: body.budget_usd > 0 ? body.budget_usd / specs.length : 0.25,
-              files: [],
-            }),
-          });
-          await api(`/api/v1/tasks/${encodeURIComponent(task.id)}`, {
-            method: "PATCH",
-            body: JSON.stringify({ state: "ready" }),
-          });
-          seeded += 1;
-        }
-      } catch (error) {
-        seedError = error.message;
-      }
-    }
-    if (seedError) {
-      toast(`Run ${short(run.id, 18)} created, but task seeding failed: ${seedError}`, true);
-    } else if (seeded) {
-      toast(`Run ${short(run.id, 18)} created with ${seeded} tasks`);
+      toast(`Run ${short(run.id, 18)} created — now add tasks for it from the run card`);
     } else {
       toast(`Run created: ${short(run.id, 18)}`);
     }
