@@ -10088,6 +10088,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transcript_endpoint_preserves_opencode_message_shapes() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("transcript-shapes", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "transcript shapes task".into(),
+                role: "reviewer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        let session = state
+            .store
+            .create_agent_session(&task.id, "kongchi-reviewer", "ses_shapes", None)
+            .unwrap();
+        state
+            .store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id,
+                run_id: Some(run.id),
+                messages: json!({
+                    "cursor": {},
+                    "data": [
+                        {"id": "msg_idle", "outcome": "succeeded", "time": {"created": 1}, "type": "idle"},
+                        {"agent": "kongchi-reviewer", "content": [
+                            {"type": "reasoning", "text": "weighing the diff"},
+                            {"type": "text", "text": "{\"verdict\":\"approve\"}"}
+                        ]},
+                        {"id": "msg_prompt", "text": "Review the change below."}
+                    ]
+                }),
+                bytes: 200,
+            })
+            .unwrap();
+        let value = get_json(
+            state.clone(),
+            "/api/v1/agent-sessions/ses_shapes/transcript?repo=/repo",
+        )
+        .await;
+        let data = &value["transcript"]["messages"]["data"];
+        // The viewer branches on three OpenCode shapes: a status event, an
+        // agent turn with typed content parts, and a bare-text prompt. All
+        // three must survive the endpoint so each renders as prose rather
+        // than raw JSON.
+        assert_eq!(data[0]["type"], "idle");
+        assert_eq!(data[1]["agent"], "kongchi-reviewer");
+        assert_eq!(data[1]["content"][0]["type"], "reasoning");
+        assert_eq!(data[1]["content"][0]["text"], "weighing the diff");
+        assert_eq!(data[2]["text"], "Review the change below.");
+    }
+
+    #[tokio::test]
     async fn search_file_history_and_preflight_endpoints_are_usable() {
         let repo = test_git_repo("search-route");
         std::fs::create_dir_all(repo.join(".kongchi")).unwrap();

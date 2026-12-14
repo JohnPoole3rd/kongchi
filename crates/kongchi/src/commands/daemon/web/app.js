@@ -5212,22 +5212,28 @@ async function inspectContext(session) {
 }
 
 function transcriptParts(message) {
-  const content = message?.content ?? message?.parts;
-  if (Array.isArray(content)) return content;
-  if (typeof content === "string" && content.trim()) return [{ type: "text", text: content }];
-  return [];
+  // OpenCode emits three message shapes: agent turns carry a typed
+  // `content`/`parts` array, the opening prompt is a bare `text` string, and
+  // status events ({id, outcome, time, type}) carry neither. Normalize all of
+  // them to a parts list so the viewer never falls through to raw JSON.
+  if (Array.isArray(message?.content)) return message.content;
+  if (Array.isArray(message?.parts)) return message.parts;
+  const text = typeof message?.text === "string" ? message.text
+    : typeof message?.content === "string" ? message.content
+    : "";
+  return text.trim() ? [{ type: "text", text }] : [];
 }
 
 function transcriptMessageNode(message, index) {
-  const role = message?.role || message?.type || message?.info?.role || "message";
+  // Agent turns are labeled by `agent`; the opening prompt has no role field
+  // and is just `text`; status events carry a `type`. Fall back in that order.
+  const role = message?.agent || message?.role || message?.type
+    || (typeof message?.text === "string" && message.text.trim() ? "user" : "message");
   const created = message?.time?.created ?? message?.created ?? message?.info?.time?.created;
   const parts = transcriptParts(message);
   const body = parts.length
     ? parts.map((part) => {
       const type = part?.type || "part";
-      if (type === "text" && part.text) {
-        return h("pre", { class: "context-pre", text: part.text });
-      }
       if (type === "tool_use" || type === "tool_call" || type === "tool") {
         const name = part.name || part.tool || part?.state?.title || "tool";
         const detail = part.input ?? part.args ?? part.state ?? part;
@@ -5245,6 +5251,18 @@ function transcriptMessageNode(message, index) {
           h("div", { class: "transcript-tool-head" }, h("strong", { text: "tool result" })),
           h("pre", { class: "context-pre", text: typeof output === "string" ? output : JSON.stringify(output, null, 2) }),
         );
+      }
+      // Any part carrying readable text (text, reasoning, …) renders as a
+      // prose block; a non-generic type becomes a label so reasoning stays
+      // distinguishable from the assistant's answer.
+      if (typeof part?.text === "string" && part.text.trim()) {
+        const label = type === "text" || type === "part" ? null : type;
+        return label
+          ? h("div", { class: "transcript-tool" },
+              h("div", { class: "transcript-tool-head" }, h("strong", { text: label })),
+              h("pre", { class: "context-pre", text: part.text }),
+            )
+          : h("pre", { class: "context-pre", text: part.text });
       }
       return h("pre", { class: "context-pre", text: JSON.stringify(part, null, 2) });
     })
@@ -5293,8 +5311,15 @@ async function inspectTranscript(session) {
       transcriptView(transcript.messages),
     ]);
   } catch (error) {
-    if (generation === modalGeneration) {
-      $("modal").close();
+    if (generation !== modalGeneration) return;
+    $("modal").close();
+    if (error?.status === 404) {
+      // A session that has not finished yet has no captured stream; show an
+      // informative empty state instead of an error toast.
+      openInfoModal(`Transcript ${short(session.id, 18)}`, [
+        h("div", { class: "empty", text: "No transcript captured yet — it is recorded when the session completes or is stopped." }),
+      ]);
+    } else {
       toast(error.message, true);
     }
   }
