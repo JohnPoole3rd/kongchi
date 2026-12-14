@@ -12,6 +12,7 @@ pub use model::{
     NewEvidence, NewNixEnv, NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask,
     NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDevshell, RepoEntry, RepoNote,
     RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, Review, Run, RunActivity,
-    ScopeConflict, SearchResults, Task, TaskEdit, TaskEditOutcome, UserMessage, Worktree,
+    ScopeConflict, SearchResults, Task, TaskEdit, TaskEditOutcome, TranscriptMatch,
+    TranscriptSearch, UserMessage, Worktree,
 };
 pub use store::{extract_note_links, normalize_note_path, RepoNoteMove, RepoNoteWrite, Store};

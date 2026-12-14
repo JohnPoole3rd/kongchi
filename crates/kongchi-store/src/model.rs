@@ -192,6 +192,35 @@ pub struct NewAgentTranscript {
     pub bytes: u64,
 }
 
+/// One transcript search result: the producing session's role, task, and
+/// timestamp, plus a bounded excerpt of the matched transcript text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptMatch {
+    pub agent_session_id: String,
+    pub role: String,
+    pub task_id: String,
+    pub created_at: String,
+    pub excerpt: String,
+}
+
+/// Search parameters for [`Store::search_transcripts`]. Transcripts are
+/// searched directly; scope is the caller's run (default) or repository.
+#[derive(Debug, Clone, Default)]
+pub struct TranscriptSearch<'a> {
+    /// Repository for `"repo"`-scope search; the caller's repository.
+    pub repo: Option<&'a str>,
+    /// Run for `"run"`-scope search; the caller's current run.
+    pub run_id: Option<&'a str>,
+    /// `"run"` (default) or `"repo"`.
+    pub scope: Option<&'a str>,
+    /// Words matched against flattened transcript text. An empty query
+    /// returns the newest transcripts in scope.
+    pub query: &'a str,
+    /// Maximum transcripts returned; `0` selects the default of 10, values
+    /// are clamped to 1..=50.
+    pub limit: usize,
+}
+
 /// One recorded event in a run's activity timeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunActivity {

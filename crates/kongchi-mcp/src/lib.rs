@@ -13,7 +13,7 @@ use std::sync::Arc;
 use kongchi_sandbox::{CgroupLimits, SandboxExtras, SandboxSizes};
 use kongchi_store::{
     extract_note_links, NewOperatorMessage, NewRun, NewTask, NewUserMessage, RepoNote,
-    RepoNoteMove, RepoNoteWrite, Store, StoreError,
+    RepoNoteMove, RepoNoteWrite, Store, StoreError, TranscriptSearch,
 };
 use kongchi_tools::budget::BudgetTracker;
 use kongchi_tools::{
@@ -93,6 +93,8 @@ impl McpWorkspaces {
 struct NoteScope {
     store: Arc<Store>,
     repo: String,
+    run_id: Option<String>,
+    session_id: String,
     author_kind: String,
     task_id: Option<String>,
     role: Option<String>,
@@ -271,6 +273,8 @@ impl KongchiMcp {
             return Ok(NoteScope {
                 store,
                 repo,
+                run_id: None,
+                session_id: session,
                 author_kind: "operator".into(),
                 task_id: None,
                 role: Some("operator".into()),
@@ -289,6 +293,8 @@ impl KongchiMcp {
         Ok(NoteScope {
             store,
             repo: run.repo,
+            run_id: Some(run.id),
+            session_id: session,
             author_kind: "agent".into(),
             task_id: Some(task.id),
             role: Some(Self::normalized_role(&agent.role)),
@@ -768,6 +774,22 @@ pub struct NotePinArgs {
     pub pinned: bool,
     #[serde(default)]
     pub expected_revision: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TranscriptSearchArgs {
+    /// Words to match against the transcripts' message text. Omit or leave
+    /// empty to list the newest transcripts in scope.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Granularity: "run" (default — this run's transcripts) or "repo"
+    /// (every run in this repository). Transcripts are not searched across
+    /// repositories.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Maximum transcripts to return (1-50). Defaults to 10.
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1573,6 +1595,31 @@ impl KongchiMcp {
             .set_repo_note_pinned(&scope.repo, &args.path, args.pinned, args.expected_revision)
             .map_err(store_failure)?;
         ok_json(&json!({ "note": note, "reference_only": true }))
+    }
+
+    #[tool(
+        description = "Search the captured transcripts of agent sessions for this run or repository. Transcripts are the raw message streams; each result carries the producing role, task, timestamp, and a bounded excerpt around the first match. Use it to see how peers approached similar work before re-deriving it."
+    )]
+    async fn search_transcripts(
+        &self,
+        Parameters(args): Parameters<TranscriptSearchArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let scope = self.note_scope(&ctx)?;
+        let matches = scope
+            .store
+            .search_transcripts(TranscriptSearch {
+                repo: Some(&scope.repo),
+                run_id: scope.run_id.as_deref(),
+                scope: args.scope.as_deref(),
+                query: args.query.as_deref().unwrap_or(""),
+                limit: args.limit.unwrap_or(10),
+            })
+            .map_err(store_failure)?;
+        ok_json(&json!({
+            "count": matches.len(),
+            "transcripts": matches,
+        }))
     }
 
     #[tool(
@@ -2677,6 +2724,8 @@ mod tests {
         let agent_scope = NoteScope {
             store: store.clone(),
             repo: "/repo".into(),
+            run_id: Some("run_agent".into()),
+            session_id: "ses_agent".into(),
             author_kind: "agent".into(),
             task_id: Some("tsk_agent".into()),
             role: Some("implementer".into()),
@@ -2684,6 +2733,8 @@ mod tests {
         let operator_scope = NoteScope {
             store,
             repo: "/repo".into(),
+            run_id: None,
+            session_id: "ses_operator".into(),
             author_kind: "operator".into(),
             task_id: None,
             role: Some("operator".into()),
@@ -2710,6 +2761,22 @@ mod tests {
         assert!(!can_modify_note(&agent_scope, &note(false, "human")));
         assert!(can_modify_note(&operator_scope, &note(true, "agent")));
         assert!(can_modify_note(&operator_scope, &note(false, "human")));
+    }
+
+    #[test]
+    fn transcript_search_args_default_to_empty_query_and_ten_results() {
+        let args: TranscriptSearchArgs = serde_json::from_value(json!({})).unwrap();
+        assert!(args.query.is_none());
+        assert!(args.scope.is_none());
+        assert!(args.limit.is_none());
+        let args = TranscriptSearchArgs {
+            query: Some("nix cache".into()),
+            scope: Some("repo".into()),
+            limit: Some(5),
+        };
+        assert_eq!(args.query.as_deref(), Some("nix cache"));
+        assert_eq!(args.scope.as_deref(), Some("repo"));
+        assert_eq!(args.limit, Some(5));
     }
 
     #[test]
