@@ -1227,6 +1227,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "toml",
  "tower",
  "tracing",
  "tracing-subscriber",

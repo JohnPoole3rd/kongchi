@@ -5,6 +5,7 @@ mod check_commands;
 mod circuit_breaker;
 mod cli;
 mod commands;
+mod dep_approvals;
 mod host_config;
 mod output;
 mod telemetry;

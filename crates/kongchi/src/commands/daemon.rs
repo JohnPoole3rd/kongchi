@@ -329,6 +329,10 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             "/api/v1/devshells",
             get(list_devshells).post(decide_devshell),
         )
+        .route(
+            "/api/v1/dep-approvals",
+            get(list_dep_approvals).post(decide_dep_approval),
+        )
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{id}", get(get_run).delete(delete_run))
         .route(
@@ -1977,6 +1981,46 @@ async fn decide_devshell(
                 .decide_repo_devshell(&input.repo, &input.source_hash, false, "human")?;
         Ok(Json(json!({"devshell": row})))
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DepApprovalQuery {
+    repo: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_dep_approvals(
+    State(state): State<AppState>,
+    Query(query): Query<DepApprovalQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = state
+        .store
+        .list_repo_dep_approvals(&query.repo, query.limit.unwrap_or(20))?;
+    Ok(Json(json!({
+        "repo": query.repo,
+        "dep_approvals": rows,
+    })))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DecideDepApprovalRequest {
+    repo: String,
+    source_hash: String,
+    approve: bool,
+}
+
+async fn decide_dep_approval(
+    State(state): State<AppState>,
+    Json(input): Json<DecideDepApprovalRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let row = state.store.decide_repo_dep_approval(
+        &input.repo,
+        &input.source_hash,
+        input.approve,
+        "human",
+    )?;
+    Ok(Json(json!({"dep_approval": row})))
 }
 
 async fn get_run_nix(
@@ -5512,6 +5556,19 @@ fn sweep_attention(state: &AppState) -> Result<(), ApiError> {
             &["package"],
         );
     }
+    for approval in state.store.list_pending_dep_approvals(None, 50)? {
+        notify::push_attention(
+            &config,
+            &format!("dep-approval:{}:{}", approval.repo, approval.source_hash),
+            "Dependency approval",
+            &format!(
+                "Dependency changes for a changeset are waiting for approval.\n\nRepository: {}",
+                approval.repo
+            ),
+            3,
+            &["package"],
+        );
+    }
     for message in state.store.list_unnotified_user_messages(50)? {
         notify::push_attention(
             &config,
@@ -7140,6 +7197,45 @@ fn env_path_from_file(path: &std::path::Path) -> Option<String> {
     value.get("PATH")?.as_str().map(String::from)
 }
 
+/// Fail-closed dependency approval for a changeset's declared dependency
+/// delta. The delta is diffed from the base commit's manifests to the
+/// worktree, hashed by content, and recorded as an approval revision: an
+/// unchanged delta reuses its revision instead of re-requesting approval,
+/// mirroring the devshell flow. Returns `Err` with a human-readable reason
+/// when verification must block; an empty delta needs no decision and passes.
+fn dep_approval_gate(
+    state: &AppState,
+    repo: &str,
+    base_sha: &str,
+    worktree: &std::path::Path,
+) -> Result<(), String> {
+    let git = kongchi_git::Repo::discover(repo)
+        .map_err(|error| format!("could not inspect the repository for dependency approval: {error}"))?;
+    let diff = crate::dep_approvals::collect_diff(&git, worktree, base_sha)
+        .map_err(|error| format!("could not diff the changeset's dependencies: {error}"))?;
+    if diff.is_empty() {
+        return Ok(());
+    }
+    let source_hash = crate::dep_approvals::diff_hash(&diff);
+    let diff_json = serde_json::to_string(&diff).unwrap_or_else(|_| "{}".to_string());
+    let row = state
+        .store
+        .ensure_repo_dep_approval(repo, &source_hash, base_sha, &diff_json)
+        .map_err(|error| format!("could not record the dependency approval request: {error}"))?;
+    match row.status.as_str() {
+        "approved" => Ok(()),
+        "pending" => Err(format!(
+            "dependency changes are awaiting human approval (revision {source_hash}); approve them in the console, then retry the task"
+        )),
+        "rejected" => Err(format!(
+            "dependency changes were rejected (revision {source_hash}); revise the dependencies or approve the revision in the console, then retry the task"
+        )),
+        other => Err(format!(
+            "dependency approval revision {source_hash} is in unexpected status {other}"
+        )),
+    }
+}
+
 /// Configured checks win outside this helper. With no configuration, marker
 /// checks always run; a root `flake.nix` adds `nix flake check` instead of
 /// replacing them. A nested flake is ignored because a bare `nix flake check`
@@ -7449,6 +7545,26 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             crate::build_cache::HOST_TOOLCHAIN.to_string(),
         ),
     };
+    // Dependency approval gate: a changeset that adds, changes, or removes a
+    // declared dependency needs a human decision before verification fetches
+    // it. Fail-closed like cache preparation: an undetermined delta blocks
+    // the task with evidence instead of warming an unreviewed dependency set.
+    if let Err(detail) = dep_approval_gate(&state, &run.repo, &changeset.base_sha, &worktree) {
+        blocking_evidence(
+            &state,
+            &task,
+            &changeset.id,
+            0,
+            "dependency approval",
+            &detail,
+            std::time::Instant::now(),
+            &worktree_display,
+            build_timeout,
+            "kongchi-dep-approval",
+        );
+        let _ = state.store.update_task_state(&task.id, "blocked");
+        return;
+    }
     // The shared per-repo build cache: dependency directories plus build
     // output, warmed once and reused by every later check of this repo.
     // Fail-closed: a cache that cannot be prepared blocks the task rather

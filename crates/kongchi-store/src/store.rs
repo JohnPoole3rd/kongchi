@@ -14,7 +14,8 @@ use crate::model::{
     Evidence, FileHit, Finding, MergeConflict, NewAgentContext, NewAgentMessage,
     NewAgentTranscript, NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv,
     NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask, NewUsageEvent,
-    NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDevshell, RepoEntry, RepoNote,
+    NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDepApproval, RepoDevshell,
+    RepoEntry, RepoNote,
     RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review, ReviewChurn,
     ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults,
     SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit,
@@ -516,6 +517,24 @@ CREATE TABLE IF NOT EXISTS repo_devshells (
 
 CREATE INDEX IF NOT EXISTS repo_devshells_repo_idx
     ON repo_devshells(repo, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS repo_dep_approvals (
+    repo TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    source_sha TEXT NOT NULL,
+    diff_json TEXT,
+    status TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    approved_by TEXT,
+    approved_at TEXT,
+    rejected_by TEXT,
+    rejected_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo, source_hash)
+);
+
+CREATE INDEX IF NOT EXISTS repo_dep_approvals_repo_idx
+    ON repo_dep_approvals(repo, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS agent_messages (
     id TEXT PRIMARY KEY,
@@ -3613,6 +3632,139 @@ impl Store {
         drop(conn);
         self.repo_devshell(repo, source_hash)?
             .ok_or_else(|| StoreError::NotFound(format!("devshell {source_hash}")))
+    }
+
+    pub fn repo_dep_approval(
+        &self,
+        repo: &str,
+        source_hash: &str,
+    ) -> Result<Option<RepoDepApproval>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT repo, source_hash, source_sha, diff_json, status,
+                    requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
+             FROM repo_dep_approvals WHERE repo = ?1 AND source_hash = ?2",
+            params![repo, source_hash],
+            map_repo_dep_approval,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// List dependency-approval revisions of one repository, newest first.
+    pub fn list_repo_dep_approvals(
+        &self,
+        repo: &str,
+        limit: usize,
+    ) -> Result<Vec<RepoDepApproval>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT repo, source_hash, source_sha, diff_json, status,
+                    requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
+             FROM repo_dep_approvals WHERE repo = ?1
+             ORDER BY updated_at DESC, source_hash ASC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![repo, limit], map_repo_dep_approval)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// List dependency-approval revisions still awaiting a human decision.
+    /// Optionally scoped to a single repository; the oldest waiting revision
+    /// comes first.
+    pub fn list_pending_dep_approvals(
+        &self,
+        repo: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RepoDepApproval>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let conn = self.lock()?;
+        let mut statement = if repo.is_some() {
+            conn.prepare(
+                "SELECT repo, source_hash, source_sha, diff_json, status,
+                        requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
+                 FROM repo_dep_approvals
+                 WHERE status = 'pending' AND repo = ?1
+                 ORDER BY requested_at ASC LIMIT ?2",
+            )?
+        } else {
+            conn.prepare(
+                "SELECT repo, source_hash, source_sha, diff_json, status,
+                        requested_at, approved_by, approved_at, rejected_by, rejected_at, updated_at
+                 FROM repo_dep_approvals
+                 WHERE status = 'pending'
+                 ORDER BY requested_at ASC LIMIT ?1",
+            )?
+        };
+        let rows = match repo {
+            Some(repo) => statement.query_map(params![repo, limit], map_repo_dep_approval)?,
+            None => statement.query_map(params![limit], map_repo_dep_approval)?,
+        };
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Register a changeset's dependency delta as pending, snapshotting the
+    /// diff so an approval request can show what changed. An existing row is
+    /// never downgraded or overwritten; approval is tied to the exact diff
+    /// content hash, so an unchanged delta reuses its revision.
+    pub fn ensure_repo_dep_approval(
+        &self,
+        repo: &str,
+        source_hash: &str,
+        source_sha: &str,
+        diff_json: &str,
+    ) -> Result<RepoDepApproval> {
+        let now = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO repo_dep_approvals
+             (repo, source_hash, source_sha, diff_json, status, requested_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?5)
+             ON CONFLICT(repo, source_hash) DO NOTHING",
+            params![repo, source_hash, source_sha, diff_json, now],
+        )?;
+        drop(conn);
+        self.repo_dep_approval(repo, source_hash)?
+            .ok_or_else(|| StoreError::NotFound(format!("dep approval {source_hash}")))
+    }
+
+    /// Record a human decision on a dependency-approval revision.
+    pub fn decide_repo_dep_approval(
+        &self,
+        repo: &str,
+        source_hash: &str,
+        approved: bool,
+        actor: &str,
+    ) -> Result<RepoDepApproval> {
+        let now = now();
+        let conn = self.lock()?;
+        let changed = if approved {
+            conn.execute(
+                "UPDATE repo_dep_approvals
+                 SET status = 'approved', approved_by = ?1, approved_at = ?2,
+                     rejected_by = NULL, rejected_at = NULL, updated_at = ?2
+                 WHERE repo = ?3 AND source_hash = ?4",
+                params![actor, now, repo, source_hash],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE repo_dep_approvals
+                 SET status = 'rejected', approved_by = NULL, approved_at = NULL,
+                     rejected_by = ?1, rejected_at = ?2, updated_at = ?2
+                 WHERE repo = ?3 AND source_hash = ?4",
+                params![actor, now, repo, source_hash],
+            )?
+        };
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "dep approval {source_hash} for {repo}"
+            )));
+        }
+        drop(conn);
+        self.repo_dep_approval(repo, source_hash)?
+            .ok_or_else(|| StoreError::NotFound(format!("dep approval {source_hash}")))
     }
 
     pub fn console_user_count(&self) -> Result<usize> {
@@ -7171,6 +7323,22 @@ fn map_repo_devshell(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoDevshell> 
     })
 }
 
+fn map_repo_dep_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoDepApproval> {
+    Ok(RepoDepApproval {
+        repo: row.get(0)?,
+        source_hash: row.get(1)?,
+        source_sha: row.get(2)?,
+        diff: row.get(3)?,
+        status: row.get(4)?,
+        requested_at: row.get(5)?,
+        approved_by: row.get(6)?,
+        approved_at: row.get(7)?,
+        rejected_by: row.get(8)?,
+        rejected_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
 fn map_broker_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerRequest> {
     Ok(BrokerRequest {
         id: row.get(0)?,
@@ -10464,6 +10632,69 @@ mod tests {
             .last_approved_devshell("/repo", "source-hash")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn dep_approval_revisions_are_keyed_on_diff_content() {
+        let store = Store::open_in_memory().unwrap();
+        // The same dependency delta re-detected on a later run reuses one
+        // revision: ensure never downgrades or overwrites an existing row.
+        let first = store
+            .ensure_repo_dep_approval("/repo", "diff-hash-1", "base-sha", r#"{"manifests":[]}"#)
+            .unwrap();
+        assert_eq!(first.status, "pending");
+        assert_eq!(first.source_sha, "base-sha");
+        assert_eq!(
+            first.diff.as_deref(),
+            Some(r#"{"manifests":[]}"#),
+            "the diff snapshot is stored for the approval request"
+        );
+        let again = store
+            .ensure_repo_dep_approval("/repo", "diff-hash-1", "later-sha", r#"{"manifests":[]}"#)
+            .unwrap();
+        assert_eq!(again.source_hash, first.source_hash);
+        assert_eq!(again.status, "pending");
+        assert_eq!(again.source_sha, "base-sha", "an existing row is never overwritten");
+        // A different delta is a different revision.
+        let second = store
+            .ensure_repo_dep_approval("/repo", "diff-hash-2", "base-sha", r#"{"manifests":[]}"#)
+            .unwrap();
+        assert_eq!(second.status, "pending");
+        assert_ne!(second.source_hash, first.source_hash);
+        assert_eq!(store.list_repo_dep_approvals("/repo", 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn dep_approval_decision_records_actor_and_status() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .ensure_repo_dep_approval("/repo", "diff-hash-1", "base-sha", "{}")
+            .unwrap();
+        store
+            .ensure_repo_dep_approval("/repo", "diff-hash-2", "base-sha", "{}")
+            .unwrap();
+        assert_eq!(store.list_pending_dep_approvals(None, 10).unwrap().len(), 2);
+
+        let approved = store
+            .decide_repo_dep_approval("/repo", "diff-hash-1", true, "human")
+            .unwrap();
+        assert_eq!(approved.status, "approved");
+        assert_eq!(approved.approved_by.as_deref(), Some("human"));
+        assert!(approved.approved_at.is_some());
+        assert!(approved.rejected_by.is_none());
+
+        let rejected = store
+            .decide_repo_dep_approval("/repo", "diff-hash-2", false, "human")
+            .unwrap();
+        assert_eq!(rejected.status, "rejected");
+        assert_eq!(rejected.rejected_by.as_deref(), Some("human"));
+        assert!(rejected.rejected_at.is_some());
+        // Decided revisions drop out of the pending list.
+        assert!(store.list_pending_dep_approvals(None, 10).unwrap().is_empty());
+        // An unknown revision is a 404, not a silent no-op.
+        assert!(store
+            .decide_repo_dep_approval("/repo", "diff-hash-3", true, "human")
+            .is_err());
     }
 
     #[test]

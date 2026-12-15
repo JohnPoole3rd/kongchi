@@ -387,6 +387,29 @@ impl Repo {
             .collect())
     }
 
+    /// Repository-relative paths tracked at a revision, in git's sorted
+    /// order. Unlike [`Repo::list_files`] this does not need a worktree, so
+    /// callers can compare a commit's tree with a working copy.
+    pub fn list_files_at(&self, revision: &str) -> Result<Vec<String>> {
+        Ok(self
+            .run(&["ls-tree", "-r", "--name-only", revision])?
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Contents of a file at a revision, or `None` when the path does not
+    /// exist there. Used to read manifest state across commits (for example
+    /// dependency approval diffs) without checking anything out.
+    pub fn show_file(&self, revision: &str, path: &str) -> Result<Option<String>> {
+        let listing = self.run(&["ls-tree", "--name-only", revision, "--", path])?;
+        if listing.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.run(&["show", &format!("{revision}:{path}")])?))
+    }
+
     pub fn tracked_file_count(&self, worktree: &Path) -> Result<usize> {
         Ok(self
             .run_in(worktree, &["ls-files"])?
@@ -678,6 +701,19 @@ mod tests {
         assert!(tree.contains("real.txt"));
         assert!(!tree.contains(".tmp-cargo-home"));
         repo.remove_worktree(&worktree, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_files_and_contents_at_a_revision() {
+        let (repo, dir) = test_repo();
+        // The initial commit tracks README.md only.
+        let files = repo.list_files_at("main").unwrap();
+        assert_eq!(files, vec!["README.md".to_string()]);
+        let readme = repo.show_file("main", "README.md").unwrap();
+        assert_eq!(readme.as_deref(), Some("# test\n"));
+        // A path that does not exist at the revision reads as None.
+        assert_eq!(repo.show_file("main", "Cargo.toml").unwrap(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
