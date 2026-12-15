@@ -193,6 +193,21 @@ recorded, not claimed as passes — per run playbook):
 | Secret-shape grep over `docs/security/2026-12-15/` | no secret-shaped assignments; only long hex strings are the ECDSA KAT test vectors and the base commit hash (not secrets) |
 | Deliverable existence check | all 4 lane `findings.md` present and complete (severity/repro/impact/fix per finding); all 4 lane summary notes present (`a`, `b`→`injection`, `c`, `d`); 3 crypto harnesses present in the lane C dir |
 
+Addendum (final-integration pass): the change set also carries one product
+glue fix — `crates/kongchi-store/src/store.rs` `now()` is now strictly
+monotonic (atomic millisecond CAS over the wall clock), so `created_at`
+ordering and "since this instant" comparisons (e.g.
+`count_implementer_attempts` vs. the latest changeset) are deterministic
+even when rows are written within the same wall-clock millisecond. This
+fixes the previously failing
+`store::tests::implementer_attempt_budget_restarts_after_a_changeset`
+(assertion `count == 0` after `create_changeset`). Full-workspace
+re-verification requires `nix build` / `cargo test`, which remain
+seccomp-blocked in the integration sandbox (probes recorded above); the
+runnable selftests were re-run on the final change set and pass (crypto
+harness 13/13 PASS, `perl -c` on both harnesses, `sh -n` on the e2e/soak
+scripts).
+
 Structural substitutes used where the toolchain was blocked (grep/awk/
 cross-reference reads), per the run plan's fallback. No test success is
 claimed for anything that was not run.
