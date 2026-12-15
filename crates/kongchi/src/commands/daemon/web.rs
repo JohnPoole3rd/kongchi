@@ -3905,6 +3905,7 @@ mod tests {
             auth: std::sync::Arc::new(super::super::auth::AuthState::disabled()),
             verifying: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
             injected_notes: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            nudged_runs: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             chat_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: std::sync::Arc::new(std::sync::RwLock::new(None)),
