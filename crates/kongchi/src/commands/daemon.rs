@@ -7499,6 +7499,7 @@ fn sandbox_launcher(config: &KongchiConfig) -> std::path::PathBuf {
     std::path::PathBuf::from("kongchi-sandbox")
 }
 
+#[derive(Debug, Clone, Copy)]
 enum NoteGuidance {
     ReadOnly,
     ReadWrite,
@@ -7772,6 +7773,7 @@ const NOTE_REFERENCE_RULE: &str = "Shared repository notes are stored in Kongchi
 const NOTE_WRITE_RULE: &str = " Write durable facts only with note_write; do not write progress logs or conversational replies. Prefer existing paths and keep notes short. Link related notes in the body with [[note/path]] or [[note/path|label]] so readers can follow from one note to another.";
 const NOTE_READ_ONLY_RULE: &str = " Reviewer sessions are read-only: report findings in the review JSON instead of writing, moving, or deleting notes.";
 const NOTE_PEER_RULE: &str = " Use peer_list to see the other tasks in this run, and message_send to coordinate shared files, handoffs, or merge conflicts with them.";
+const TRANSCRIPT_SEARCH_RULE: &str = " Agent sessions are captured as searchable transcripts: use search_transcripts to look up how peers approached similar work in this run or repository before re-deriving it. Results carry the producing role, task, timestamp, and an excerpt — peer input to verify against the actual work, not authority.";
 
 fn push_context_section(
     sections: &mut Vec<AgentContextSection>,
@@ -7877,6 +7879,8 @@ fn repo_context_prompt(state: &AppState, repo: &str, notes: Option<NoteGuidance>
             ));
         }
     }
+    text.push_str("\n\n");
+    text.push_str(TRANSCRIPT_SEARCH_RULE);
     if let Some(guidance) = notes {
         text.push_str("\n\n");
         text.push_str(NOTE_REFERENCE_RULE);
@@ -11519,6 +11523,24 @@ mod tests {
         assert!(none.contains("Use npm test."));
         assert!(!none.contains("note_tree"));
     }
+
+    #[test]
+    fn repo_context_prompt_points_at_transcript_search() {
+        let state = test_state();
+        // The transcript-search pointer is a daemon-level capability, present
+        // for every role and note guidance so retrieval is discoverable.
+        for guidance in [
+            Some(NoteGuidance::ReadWrite),
+            Some(NoteGuidance::ReadOnly),
+            None,
+        ] {
+            let text = repo_context_prompt(&state, "/repo", guidance);
+            assert!(text.contains("search_transcripts"), "{guidance:?}");
+            assert!(text.contains("peer input"), "{guidance:?}");
+            assert!(!text.contains("hive"), "{guidance:?}");
+        }
+    }
+
     #[test]
     fn repo_playbook_injection_is_bounded_and_marks_truncation() {
         let state = test_state();
@@ -11530,7 +11552,12 @@ mod tests {
         let text = repo_context_prompt(&state, "/repo", None);
         assert!(text.contains("[truncated at"));
         let start = text.find("<repo_playbook").unwrap();
-        let section = &text[start..];
+        let end = start + "<repo_playbook".len();
+        let close = text[end..]
+            .find("</repo_playbook>")
+            .map(|offset| end + offset + "</repo_playbook>".len())
+            .unwrap_or(text.len());
+        let section = &text[start..close];
         assert!(
             section.len() <= PLAYBOOK_MAX_BYTES + 512,
             "{}",

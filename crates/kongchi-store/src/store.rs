@@ -18,8 +18,8 @@ use crate::model::{
     RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review, ReviewChurn,
     ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults,
     SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit,
-    TaskEditOutcome, TaskFailureState, UsageEvent, UsageReport, UsageRunSummary, UsageTotals,
-    UserMessage, Worktree, REVIEW_ERROR_VERDICT,
+    TaskEditOutcome, TaskFailureState, TranscriptMatch, TranscriptSearch, UsageEvent, UsageReport,
+    UsageRunSummary, UsageTotals, UserMessage, Worktree, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -30,6 +30,11 @@ const NOTES_PER_REPO_MAX: usize = 200;
 const NOTE_TAGS_MAX: usize = 8;
 const PLAYBOOK_BODY_MAX_BYTES: usize = 16 * 1024;
 const PLAYBOOK_VERSIONS_KEPT: i64 = 50;
+/// Transcript search caps. Transcripts are the raw captured message
+/// streams; search scans the newest candidates in scope and returns bounded
+/// excerpts around the first match.
+const TRANSCRIPT_SEARCH_CANDIDATES: i64 = 200;
+const TRANSCRIPT_EXCERPT_MAX_CHARS: usize = 400;
 
 /// Task-title limit shared with task creation and the console edit form.
 pub const MAX_TASK_TITLE_CHARS: usize = 200;
@@ -463,6 +468,9 @@ CREATE TABLE IF NOT EXISTS agent_transcripts (
 
 CREATE INDEX IF NOT EXISTS agent_transcripts_task_idx
     ON agent_transcripts(task_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS agent_transcripts_run_idx
+    ON agent_transcripts(run_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS nix_envs (
     hash TEXT PRIMARY KEY,
@@ -2647,6 +2655,98 @@ impl Store {
         )
         .optional()
         .map_err(StoreError::from)
+    }
+
+    /// Search captured agent transcripts directly. Candidates are the newest
+    /// `TRANSCRIPT_SEARCH_CANDIDATES` rows in scope; when a query is given,
+    /// each candidate's flattened message text is scored by how many query
+    /// words it contains, and only matches are returned, ranked by score then
+    /// recency, each carrying a bounded excerpt around the first match. An
+    /// empty query returns the newest transcripts in scope. Scope is `"run"`
+    /// (default — the caller's run) or `"repo"` (every run in the caller's
+    /// repository); transcripts are never searched across repositories.
+    pub fn search_transcripts(&self, input: TranscriptSearch<'_>) -> Result<Vec<TranscriptMatch>> {
+        let scope: &str = match input.scope.unwrap_or("run") {
+            found @ ("run" | "repo") => found,
+            other => {
+                return Err(StoreError::Invalid(format!(
+                    "transcript scope must be run or repo; got `{other}`"
+                )))
+            }
+        };
+        let (run_id, repo) = match scope {
+            "run" if input.run_id.is_some() => (input.run_id, None),
+            // A run-scoped caller without a run (e.g. an operator session)
+            // falls back to repo scope so the search stays scoped.
+            _ => (None, input.repo),
+        };
+        let limit = if input.limit == 0 {
+            10
+        } else {
+            input.limit.clamp(1, 50)
+        };
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT agent_transcripts.id, agent_transcripts.agent_session_id,
+                    agent_transcripts.task_id, agent_transcripts.run_id,
+                    agent_transcripts.role, agent_transcripts.messages_json,
+                    agent_transcripts.bytes, agent_transcripts.created_at
+             FROM agent_transcripts
+             LEFT JOIN runs ON runs.id = agent_transcripts.run_id
+             WHERE (?1 IS NULL OR agent_transcripts.run_id = ?1)
+               AND (?2 IS NULL OR runs.repo = ?2)
+             ORDER BY agent_transcripts.created_at DESC
+             LIMIT ?3",
+        )?;
+        let candidates = statement
+            .query_map(
+                params![run_id, repo, TRANSCRIPT_SEARCH_CANDIDATES],
+                map_agent_transcript,
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(statement);
+        drop(conn);
+        let query = input.query.trim();
+        if query.is_empty() {
+            return Ok(candidates
+                .into_iter()
+                .take(limit)
+                .map(|t| {
+                    let text = transcript_text(&t.messages);
+                    transcript_match(t, &text, None)
+                })
+                .collect());
+        }
+        let mut needles: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .filter(|word| word.len() >= 2)
+            .collect();
+        if needles.is_empty() {
+            needles.push(query.to_lowercase());
+        }
+        let mut scored: Vec<(i64, TranscriptMatch)> = candidates
+            .into_iter()
+            .filter_map(|t| {
+                let text = transcript_text(&t.messages);
+                let lower = text.to_lowercase();
+                let mut score = 0i64;
+                let mut first_pos = None;
+                for needle in &needles {
+                    if let Some(pos) = lower.find(needle.as_str()) {
+                        score += 1;
+                        first_pos = Some(first_pos.map_or(pos, |p: usize| p.min(pos)));
+                    }
+                }
+                (score > 0).then(|| (score, transcript_match(t, &text, first_pos)))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.created_at.cmp(&a.1.created_at))
+        });
+        scored.truncate(limit);
+        Ok(scored.into_iter().map(|(_, m)| m).collect())
     }
 
     /// Search runs, tasks, notes, reviews, messages, and changed files.
@@ -6927,6 +7027,89 @@ fn map_agent_transcript(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTransc
     })
 }
 
+/// Flatten an OpenCode message stream into one searchable string. Handles a
+/// bare array of entries and the `{cursor, data}` wrapper; each entry
+/// contributes its `content` part texts plus any direct `text` field. Events
+/// without text contribute nothing.
+fn transcript_text(messages: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let push = |out: &mut String, text: &str| {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(text);
+    };
+    let entries: &[serde_json::Value] = match messages {
+        serde_json::Value::Array(arr) => arr,
+        serde_json::Value::Object(_) => messages
+            .get("data")
+            .and_then(|data| data.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        _ => &[],
+    };
+    for entry in entries {
+        if let Some(parts) = entry.get("content").and_then(|content| content.as_array()) {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(|text| text.as_str()) {
+                    push(&mut out, text);
+                }
+            }
+        }
+        if let Some(text) = entry.get("text").and_then(|text| text.as_str()) {
+            push(&mut out, text);
+        }
+    }
+    out
+}
+
+/// Build a bounded excerpt of the transcript text around `first_pos` (the
+/// byte offset of the first matched query word), or the head of the text when
+/// there is no match position.
+fn transcript_excerpt(text: &str, first_pos: Option<usize>, max_chars: usize) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let start = match first_pos {
+        Some(pos) => floor_char_boundary(text, pos.saturating_sub(max_chars / 4)),
+        None => 0,
+    };
+    let end = floor_char_boundary(text, (start + max_chars).min(text.len()));
+    let mut excerpt = text[start..end].trim().to_string();
+    if end < text.len() {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+/// The largest index `i <= s.len()` for which `s.get(..i)` is valid UTF-8.
+fn floor_char_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// One transcript search result: who said it, when, and the matched excerpt.
+fn transcript_match(
+    session: AgentTranscript,
+    text: &str,
+    first_pos: Option<usize>,
+) -> TranscriptMatch {
+    TranscriptMatch {
+        agent_session_id: session.agent_session_id,
+        role: session.role,
+        task_id: session.task_id,
+        created_at: session.created_at,
+        excerpt: transcript_excerpt(text, first_pos, TRANSCRIPT_EXCERPT_MAX_CHARS),
+    }
+}
+
 fn map_nix_env(row: &rusqlite::Row<'_>) -> rusqlite::Result<NixEnv> {
     let packages_json: String = row.get(5)?;
     let env_json: String = row.get(6)?;
@@ -9836,7 +10019,10 @@ mod tests {
         assert_eq!(store.count_implementer_attempts(&task.id).unwrap(), 2);
         // A submission starts a fresh retry budget: only sessions created
         // since the changeset count, so a long-lived task is not exhausted
-        // by its first post-submission failure.
+        // by its first post-submission failure. The brief gap keeps the
+        // changeset timestamp strictly after the pre-submission sessions
+        // even though store timestamps carry millisecond precision.
+        std::thread::sleep(std::time::Duration::from_millis(2));
         store
             .create_changeset(&task.id, "base", "head", "summary", "sha256", &[])
             .unwrap();
@@ -9926,6 +10112,119 @@ mod tests {
                 .messages["data"][0]["content"],
             "second"
         );
+    }
+
+    #[test]
+    fn transcript_search_is_run_scoped_ranks_and_excerpts() {
+        let store = Store::open_in_memory().unwrap();
+        let run_a = store.create_run(NewRun::new("search a", "/repo-a")).unwrap();
+        let run_b = store.create_run(NewRun::new("search b", "/repo-b")).unwrap();
+        let record = |run: &Run, role: &str, session_id: &str, messages: serde_json::Value| {
+            let task = store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: format!("task {session_id}"),
+                    role: role.into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 0.5,
+                })
+                .unwrap();
+            let session = store
+                .create_agent_session(&task.id, role, session_id, None)
+                .unwrap();
+            let bytes = serde_json::to_string(&messages).unwrap().len() as u64;
+            store
+                .create_agent_transcript(NewAgentTranscript {
+                    agent_session_id: session.id,
+                    run_id: Some(run.id.clone()),
+                    messages,
+                    bytes,
+                })
+                .unwrap();
+        };
+        record(
+            &run_a,
+            "kongchi-implementer",
+            "ses_cache",
+            serde_json::json!([
+                {"agent": "kongchi-implementer", "content": [
+                    {"type": "text", "text": "the nix build cache lives in /nix/store"},
+                    {"type": "reasoning", "text": "reasoning about the cache location"}
+                ]}
+            ]),
+        );
+        record(
+            &run_a,
+            "kongchi-implementer",
+            "ses_flake",
+            serde_json::json!([
+                {"id": "msg_1", "text": "we chose nix because the flake cache is fast and reproducible"}
+            ]),
+        );
+        record(
+            &run_b,
+            "kongchi-reviewer",
+            "ses_upstream",
+            serde_json::json!([
+                {"agent": "kongchi-reviewer", "content": [
+                    {"type": "text", "text": "nix upstream pins differ per release"}
+                ]}
+            ]),
+        );
+
+        // Run scope: only run_a's transcripts, ranked by query word hits.
+        // "nix flake cache" matches the flake transcript in all three words,
+        // so it ranks above the cache transcript, and the excerpt carries the
+        // match.
+        let run_hits = store
+            .search_transcripts(TranscriptSearch {
+                run_id: Some(&run_a.id),
+                query: "nix flake cache",
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(run_hits.len(), 2);
+        assert!(run_hits[0].excerpt.contains("flake"), "{}", run_hits[0].excerpt);
+        assert!(run_hits[0].role.contains("implementer"));
+        assert!(!run_hits[0].excerpt.is_empty());
+
+        // Repo scope: /repo-a keeps both implementer transcripts and excludes
+        // run_b's reviewer transcript.
+        let repo_hits = store
+            .search_transcripts(TranscriptSearch {
+                repo: Some("/repo-a"),
+                query: "nix",
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(repo_hits.len(), 2);
+        assert!(repo_hits
+            .iter()
+            .all(|hit| hit.role.contains("implementer")));
+
+        // A different repository's scope returns only its own transcript.
+        let repo_b = store
+            .search_transcripts(TranscriptSearch {
+                repo: Some("/repo-b"),
+                query: "nix",
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(repo_b.len(), 1);
+        assert_eq!(repo_b[0].role, "kongchi-reviewer");
+
+        // An empty query returns the newest transcripts in scope, bounded by
+        // the limit.
+        let recent = store
+            .search_transcripts(TranscriptSearch {
+                run_id: Some(&run_a.id),
+                query: "",
+                limit: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(recent.len(), 1);
     }
 
     #[test]
