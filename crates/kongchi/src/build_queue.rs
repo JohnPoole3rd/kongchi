@@ -1,0 +1,194 @@
+//! A serialized build queue over the shared per-repo build cache.
+//!
+//! Builds are the resource-contending part of a run: agents edit in parallel,
+//! but only a bounded number of builds may run at once so they never swamp
+//! the box (the overnight failure was 16 concurrent full-workspace builds on
+//! 6 cores). The queue is language-agnostic — a job is just "one repo needs a
+//! build slot" — and enforces two things:
+//!
+//! 1. A global concurrency cap (`[build] queue_concurrency`, default 1).
+//! 2. A per-repo lock, so two builds of the same repo never race on the
+//!    shared dependency/target cache even when the global cap is > 1.
+//!
+//! Waiting is normal: a queued task is not a failed task. The existing
+//! scheduler retry/backoff handles long queues. Native per-language locks
+//! (cargo's target-dir lock, npm's cache lock) remain as a secondary safety
+//! net if two builds ever slip through.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// A held build slot. Dropping it releases both the per-repo lock and the
+/// global concurrency permit, so the next queued build can start.
+pub struct BuildPermit {
+    queue: Arc<BuildQueue>,
+    _global: OwnedSemaphorePermit,
+    _repo: OwnedSemaphorePermit,
+}
+
+/// The queue itself. Shared as an `Arc` through [`AppState`]; every build
+/// acquires a slot through [`BuildQueue::acquire`].
+pub struct BuildQueue {
+    global: Arc<Semaphore>,
+    /// One single-permit semaphore per repo, created lazily. Keyed by the
+    /// repo identity the caller passes (the repo path).
+    per_repo: Mutex<HashMap<String, Arc<Semaphore>>>,
+    running: AtomicUsize,
+}
+
+impl BuildQueue {
+    /// A queue allowing `concurrency` builds at once. `0` is treated as `1`:
+    /// the intended setting is one build at a time, and a zero-permit queue
+    /// would deadlock every caller.
+    pub fn new(concurrency: u32) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(concurrency.max(1) as usize)),
+            per_repo: Mutex::new(HashMap::new()),
+            running: AtomicUsize::new(0),
+        }
+    }
+
+    /// Acquire a build slot for `repo`/`task_id`, waiting (FIFO) until both
+    /// the per-repo lock and a global permit are free. The slot is held until
+    /// the returned [`BuildPermit`] drops.
+    pub async fn acquire(self: &Arc<Self>, repo: &str, task_id: &str) -> BuildPermit {
+        let repo_lock = {
+            let mut repos = self.per_repo.lock().unwrap_or_else(|e| e.into_inner());
+            repos
+                .entry(repo.to_string())
+                .or_insert_with(|| Arc::new(Semaphore::new(1)))
+                .clone()
+        };
+        // Consistent acquisition order (repo lock, then global permit) means
+        // no deadlock: a repo lock is only ever held while waiting for a
+        // global permit, never for another repo's lock.
+        let repo_permit = repo_lock
+            .acquire_owned()
+            .await
+            .expect("repo semaphore is never closed");
+        let global_permit = self
+            .global
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("global semaphore is never closed");
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let _ = task_id;
+        BuildPermit {
+            queue: self.clone(),
+            _global: global_permit,
+            _repo: repo_permit,
+        }
+    }
+
+    /// Number of builds currently holding a slot. Useful for console
+    /// observability: contention is visible before it becomes a death spiral.
+    pub fn running_count(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for BuildPermit {
+    fn drop(&mut self) {
+        self.queue.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn short() -> Duration {
+        Duration::from_millis(100)
+    }
+
+    #[tokio::test]
+    async fn serializes_same_repo_builds() {
+        // Even with a generous global cap, two builds of one repo never run
+        // at once: they share the dependency/target cache.
+        let queue = Arc::new(BuildQueue::new(4));
+        let first = queue.acquire("repo-a", "task-1").await;
+        assert_eq!(queue.running_count(), 1);
+
+        let second = tokio::time::timeout(short(), queue.acquire("repo-a", "task-2")).await;
+        assert!(
+            second.is_err(),
+            "same-repo build must wait for the first"
+        );
+
+        drop(first);
+        let second = tokio::time::timeout(short(), queue.acquire("repo-a", "task-2"))
+            .await
+            .expect("released slot must admit the next build");
+        assert_eq!(queue.running_count(), 1);
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn limits_global_concurrency() {
+        let queue = Arc::new(BuildQueue::new(2));
+        let a = queue.acquire("repo-a", "task-1").await;
+        let b = queue.acquire("repo-b", "task-2").await;
+        assert_eq!(queue.running_count(), 2);
+
+        // The third distinct repo must wait for a permit.
+        let c = tokio::time::timeout(short(), queue.acquire("repo-c", "task-3")).await;
+        assert!(c.is_err(), "global cap must bound concurrent builds");
+
+        drop(b);
+        let c = tokio::time::timeout(short(), queue.acquire("repo-c", "task-3"))
+            .await
+            .expect("released permit must admit the next build");
+        assert_eq!(queue.running_count(), 2);
+        drop(a);
+        drop(c);
+    }
+
+    #[tokio::test]
+    async fn distinct_repos_run_concurrently_up_to_the_cap() {
+        let queue = Arc::new(BuildQueue::new(3));
+        let permits: Vec<_> = vec![
+            queue.acquire("repo-a", "task-1").await,
+            queue.acquire("repo-b", "task-2").await,
+            queue.acquire("repo-c", "task-3").await,
+        ];
+        assert_eq!(queue.running_count(), 3);
+        // A fourth repo queues behind the cap.
+        assert!(tokio::time::timeout(short(), queue.acquire("repo-d", "task-4"))
+            .await
+            .is_err());
+        drop(permits);
+        assert_eq!(queue.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn zero_concurrency_clamps_to_one() {
+        let queue = Arc::new(BuildQueue::new(0));
+        let first = queue.acquire("repo-a", "task-1").await;
+        assert_eq!(queue.running_count(), 1);
+        assert!(tokio::time::timeout(short(), queue.acquire("repo-b", "task-2"))
+            .await
+            .is_err());
+        drop(first);
+        assert_eq!(queue.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_permit_frees_the_slot() {
+        let queue = Arc::new(BuildQueue::new(1));
+        let permit = queue.acquire("repo-a", "task-1").await;
+        assert_eq!(queue.running_count(), 1);
+        drop(permit);
+        assert_eq!(queue.running_count(), 0);
+        // The slot is free again; a new build is admitted.
+        let next = tokio::time::timeout(short(), queue.acquire("repo-a", "task-2"))
+            .await
+            .expect("released slot must admit the next build");
+        assert_eq!(queue.running_count(), 1);
+        drop(next);
+    }
+}
