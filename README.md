@@ -432,7 +432,11 @@ nix build --no-link .#checks.x86_64-linux.kongchi
 - The sandbox fails closed if its confinement cannot be installed.
 - Red-team agents and a deterministic red-team suite exercise the boundary.
 
-Details: [`docs/SANDBOX.md`](docs/SANDBOX.md) and [`docs/BROKER.md`](docs/BROKER.md).
+Details: [`docs/SANDBOX.md`](docs/SANDBOX.md), [`docs/BROKER.md`](docs/BROKER.md),
+and the security-audit rollups in
+[`docs/security/audit-2026-12-15-v2/SUMMARY.md`](docs/security/audit-2026-12-15-v2/SUMMARY.md)
+(64 deduped findings across 8 lanes; v1:
+[`docs/security/2026-12-15/SUMMARY.md`](docs/security/2026-12-15/SUMMARY.md)).
 
 ---
 

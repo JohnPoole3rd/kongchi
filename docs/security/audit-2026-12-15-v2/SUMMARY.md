@@ -239,17 +239,17 @@ path normalization (v1 lane D).
 
 ## Per-lane raw tallies (for reconciliation)
 
-| Lane | crit | high | med | low | info | total |
-|---|---|---|---|---|---|---|
-| daemon-surface | 0 | 0 | 1 | 4 | 2 | 7 |
-| console-pwa | 0 | 0 | 1 | 3 | 3 | 7 |
-| store | 0 | 0 | 2 | 7 | 4 | 13 |
-| mcp | 0 | 0 | 2 | 4 | 2 | 8 |
-| sandbox | 0 | 0 | 0 | 7 | 2 | 9 |
-| secrets | 0 | 0 | 2 | 5 | 0 | 7 |
-| prompts | 0 | 0 | 4 | 5 | 2 | 11 |
-| supply-chain | 0 | 0 | 2 | 4 | 3 | 9 |
-| **total** | **0** | **0** | **14** | **39** | **18** | **71** |
+| Lane | crit | high | med | low | info | total | Detailed report |
+|---|---|---|---|---|---|---|---|
+| daemon-surface | 0 | 0 | 1 | 4 | 2 | 7 | [findings.md](daemon-surface/findings.md) |
+| console-pwa | 0 | 0 | 1 | 3 | 3 | 7 | [findings.md](console-pwa/findings.md) |
+| store | 0 | 0 | 2 | 7 | 4 | 13 | [findings.md](store/findings.md) |
+| mcp | 0 | 0 | 2 | 4 | 2 | 8 | [findings.md](mcp/findings.md) |
+| sandbox | 0 | 0 | 0 | 7 | 2 | 9 | [findings.md](sandbox/findings.md) |
+| secrets | 0 | 0 | 2 | 5 | 0 | 7 | [findings.md](secrets/findings.md) |
+| prompts | 0 | 0 | 4 | 5 | 2 | 11 | [findings.md](prompts/findings.md) |
+| supply-chain | 0 | 0 | 2 | 4 | 3 | 9 | [findings.md](supply-chain/findings.md) |
+| **total** | **0** | **0** | **14** | **39** | **18** | **71** | — |
 
 (Consolidated after the 7 cross-lane merges: 14 med / 33 low / 17 info = 64.)
 
