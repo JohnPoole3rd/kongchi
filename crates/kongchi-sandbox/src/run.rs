@@ -79,6 +79,7 @@ pub fn enter(rootfs: &Path, worktree: &Path, command: &[String]) -> io::Result<i
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use std::hash::BuildHasher;
 
     const MOUNT_ATTR_RDONLY: u64 = 0x1;
     const MOUNT_ATTR_NOSUID: u64 = 0x2;
@@ -1319,7 +1320,8 @@ mod linux {
                 continue;
             }
             valid_lines += 1;
-            let mount_point = Path::new(&unescape_mountinfo_field(fields[4]));
+            let mount_point_field = unescape_mountinfo_field(fields[4]);
+            let mount_point = Path::new(&mount_point_field);
             if !canonical.starts_with(mount_point) {
                 continue;
             }

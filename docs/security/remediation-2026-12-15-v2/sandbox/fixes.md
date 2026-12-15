@@ -21,9 +21,11 @@ No new Cargo dependencies. No files outside the lane scope edited.
   `ENOSYS` instead of blanket `EPERM`, so libuv/glibc runtimes fall back to
   the inspectable `clone` syscall instead of failing thread creation
   (closes the v1 D-01 node-crash gap in the same policy pass).
-- **Verification**: `grep -n "SYS_umount," crates/kongchi-sandbox/src/seccomp.rs`
-  → line 119; `grep -n -A2 "SYS_clone3 as u32"` → lines 200-202 (jump +
-  `SECCOMP_RET_ERRNO | ENOSYS`). rustfmt-clean. Runtime seccomp probes are
+- **Verification**: `grep -n -B1 "        160," crates/kongchi-sandbox/src/seccomp.rs`
+  → the arch-gated legacy-umount entry (line ~121; the raw number replaces
+  `libc::SYS_umount`, which libc 0.2.191 no longer exports — see the
+  Resubmission pass below); `grep -n -A2 "SYS_clone3 as u32"` → jump +
+  `SECCOMP_RET_ERRNO | ENOSYS`. rustfmt-clean. Runtime seccomp probes are
   blocked in this sandbox (no registry for a test binary — see verification
   log); the deny-list entry is structural and mirrors the existing
   `SYS_mount`/`SYS_umount2` treatment.
@@ -212,6 +214,39 @@ No new Cargo dependencies. No files outside the lane scope edited.
 | `cargo check -p kongchi-sandbox` | starts (toolchain works) but fails on network: repeated `spurious network error ... Could not resolve hostname (Could not resolve host: index.crates.io)` — loopback-only sandbox, no registry mirror |
 | `cargo check --offline -p kongchi-sandbox` | exit 101: `no matching package named 'aes-gcm' found ... offline mode` — no vendored registry cache in this sandbox (matches the run-plan toolchain caveat; integrator should run `cargo check`/`cargo test` where the registry is reachable) |
 | structural greps (S-01…S-09, module tests) | all present — see per-finding entries above |
+
+### Resubmission pass (workspace verification failure: `cargo test --workspace` exit 101)
+
+Three compile errors from the first attempt were fixed (the agent sandbox has no
+crates.io registry, so the fixes are structural + rustfmt-verified; the
+verification harness has a registry cache and re-ran compilation):
+
+1. `seccomp.rs` — `libc::SYS_umount` does not exist in libc 0.2.191 (the
+   constant was dropped upstream; x86_64 moved to `umount2`). Replaced with
+   the raw syscall number `160` (x86_64 legacy umount), arch-gated as before;
+   comment updated to explain the literal.
+2. `run.rs` (linux mod) — `RandomState::new().build_hasher()` needs the
+   `BuildHasher` trait in scope. Added `use std::hash::BuildHasher;`.
+3. `run.rs` (`source_is_read_only`) — `Path::new(&unescape_mountinfo_field(...))`
+   borrowed a dropped temporary. Bound the unescaped field to
+   `mount_point_field` first, then borrowed from it.
+
+Logic bugs found while re-reviewing the daemon module (same failure class,
+caught before the harness did):
+
+4. `sandbox_hardening.rs::normalize_under` did not match its documented/tested
+   contract: relative candidates were not joined onto the root, absolute
+   candidates were incorrectly prefixed with the root, and `..` escapes that
+   pop exactly to (or past) the root boundary were not rejected. Rewrote:
+   relative (incl. empty) candidates join onto root; absolute candidates are
+   taken as-is; the result must be non-empty and `starts_with(root)`, else
+   fail closed. All six module tests now match the implementation.
+5. `sandbox_hardening.rs::resolve_and_check` ancestor fallback pushed the
+   same `normalized.file_name()` on every pop, so multi-level missing paths
+   (e.g. `sub/new/file.txt` under an existing `sub/`) accumulated a wrong
+   tail. Rewrote the loop to push the component actually popped at each level.
+6. `sandbox_hardening.rs::unique_child` used `.build_hasher()` without
+   importing `BuildHasher`. Added the import alongside `Hasher`.
 
 Test counts: `run.rs` 13 `#[test]` (incl. 3 new `path_policy_tests`),
 `sandbox_hardening.rs` 6 `#[test]`. No compile/test success is claimed in

@@ -42,14 +42,15 @@ use std::path::{Component, Path, PathBuf};
 /// closed when the candidate would escape the root. The result is the
 /// cleaned absolute path `root.join(cleaned)`.
 pub fn normalize_under(root: &Path, candidate: &Path) -> io::Result<PathBuf> {
-    if candidate.as_os_str().is_empty() {
-        return Err(escape_error(candidate));
-    }
-    let mut cleaned = PathBuf::new();
-    if candidate.is_absolute() {
-        // Absolute candidates are allowed only when they stay under root.
-        cleaned.push(root);
-    }
+    // Relative candidates (including the empty candidate, which means "the
+    // workspace itself") join onto root; absolute candidates are taken as-is
+    // and must still live under root.
+    let base = if candidate.is_absolute() {
+        PathBuf::new()
+    } else {
+        root.to_path_buf()
+    };
+    let mut cleaned = base;
     for component in candidate.components() {
         match component {
             Component::CurDir => {}
@@ -60,11 +61,14 @@ pub fn normalize_under(root: &Path, candidate: &Path) -> io::Result<PathBuf> {
             }
             Component::Normal(part) => cleaned.push(part),
             Component::RootDir | Component::Prefix(_) => {
-                // Already handled by the absolute branch above.
+                // The separator itself carries no state.
             }
         }
     }
-    if cleaned.as_os_str().is_empty() {
+    // Fail closed: the result must be non-empty and stay under root, so a
+    // `..` that pops past the root (e.g. `../escape`) is rejected rather
+    // than silently re-rooted somewhere else.
+    if cleaned.as_os_str().is_empty() || !cleaned.starts_with(root) {
         return Err(escape_error(candidate));
     }
     Ok(cleaned)
@@ -85,9 +89,10 @@ pub fn resolve_and_check(root: &Path, candidate: &Path) -> io::Result<PathBuf> {
         Ok(path) => path,
         Err(_) => {
             // Path does not exist yet: canonicalize the deepest existing
-            // ancestor and re-append the missing tail.
+            // ancestor and re-append the missing tail, one component at a
+            // time, so each popped level accumulates into the tail.
             let mut ancestor = normalized.clone();
-            let mut tail = Vec::new();
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
             loop {
                 match std::fs::canonicalize(&ancestor) {
                     Ok(base) => {
@@ -98,15 +103,11 @@ pub fn resolve_and_check(root: &Path, candidate: &Path) -> io::Result<PathBuf> {
                         return check_within(&root, &result, candidate);
                     }
                     Err(_) => {
-                        if !ancestor.pop() {
+                        let Some(name) = ancestor.file_name() else {
                             return Err(escape_error(candidate));
-                        }
-                        if let Some(name) = normalized.file_name() {
-                            tail.push(name.to_os_string());
-                        }
-                        // `ancestor` is now root itself or shallower; the
-                        // loop above re-appends the accumulated tail.
-                        if ancestor.as_os_str().is_empty() {
+                        };
+                        tail.push(name.to_os_string());
+                        if !ancestor.pop() {
                             return Err(escape_error(candidate));
                         }
                     }
@@ -121,7 +122,7 @@ pub fn resolve_and_check(root: &Path, candidate: &Path) -> io::Result<PathBuf> {
 /// daemon creates on a task's behalf. The random component prevents
 /// pre-creation/symlink races on shared temp locations.
 pub fn unique_child(root: &Path, stem: &str) -> PathBuf {
-    use std::hash::Hasher;
+    use std::hash::{BuildHasher, Hasher};
     use std::time::{SystemTime, UNIX_EPOCH};
     let random = std::collections::hash_map::RandomState::new()
         .build_hasher()
