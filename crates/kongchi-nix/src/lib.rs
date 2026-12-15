@@ -611,11 +611,11 @@ pub async fn detect_devshell(repo: &str, base_sha: &str) -> anyhow::Result<Optio
     let listing = git_output(repo, &["ls-tree", "-r", "--name-only", base_sha])?;
     let paths = devshell_paths(&listing)?;
     let mut hasher = Sha256::new();
-    // Revisions are scoped to the exact base commit. Nix can read any tracked
-    // file, so a hash over only `*.nix` cannot authorize a different commit.
-    hasher.update(b"kongchi-devshell-v2\0");
-    hasher.update(base_sha.as_bytes());
-    hasher.update(b"\0");
+    // The devshell identity is its content: the Nix files and flake.lock that
+    // define the environment. The base commit is recorded as metadata
+    // (source_sha) rather than hashed, so an ordinary branch advance does not
+    // re-request approval when the devshell definition is unchanged.
+    hasher.update(b"kongchi-devshell-v3\0");
     let mut total = 0usize;
     let mut files = BTreeMap::new();
     for path in &paths {
@@ -1158,7 +1158,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_ne!(second.source_hash, third.source_hash);
+        // A documentation-only commit does not change the devshell definition,
+        // so the identity (and thus the approval) is unchanged even though the
+        // base commit moved. Only the Nix files + flake.lock feed the hash.
+        assert_eq!(second.source_hash, third.source_hash);
         assert_eq!(third.source_sha, sha);
         let _ = std::fs::remove_dir_all(dir);
     }
