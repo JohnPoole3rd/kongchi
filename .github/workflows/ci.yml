@@ -1,0 +1,62 @@
+# CI for the Kongchi repo — SP-01 / V2-12.
+#
+# Design rules baked in here:
+# - Least privilege: read-only GITHUB_TOKEN for every job; no
+#   `pull_request_target` trigger, so untrusted PR code never runs with write
+#   scopes or secrets exposure (the classic follow-on flaw called out in the
+#   audit finding).
+# - Third-party actions pinned by commit SHA where the SHA could be verified
+#   offline; the Nix installer action is pinned by tag until a SHA can be
+#   verified against the network (Renovate keeps it current —
+#   .github/renovate.json).
+# - All toolchain steps run through the repo's locked flake devshell, so CI
+#   uses the same cargo/rustc/cargo-deny/cargo-audit versions as local dev
+#   (pinned nixpkgs rev + flake.lock).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flake-check:
+    name: nix flake check (build + workspace tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2, pinned by SHA
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - name: Flake check
+        run: nix flake check --print-build-logs
+
+  lint:
+    name: rustfmt + clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2, pinned by SHA
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - name: rustfmt
+        run: nix develop -c cargo fmt --all --check
+      - name: clippy
+        run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
+
+  supply-chain:
+    name: cargo deny + cargo audit (advisories, bans, licenses, sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2, pinned by SHA
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - name: cargo deny
+        run: nix develop -c cargo deny check --config .github/cargo-deny.toml
+      - name: cargo audit
+        run: nix develop -c cargo audit

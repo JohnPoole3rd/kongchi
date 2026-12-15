@@ -1,12 +1,32 @@
 {
   description = "Kongchi — a Rust orchestrator for OpenCode coding agents";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  # SP-03 / V2-45: pin the flake input to a rev instead of the floating
+  # `nixos-unstable` branch, so `nix flake update` (review-gated by Renovate,
+  # see .github/renovate.json) cannot silently pull a moving toolchain.
+  # Rev below matches the committed flake.lock entry.
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/2786a2a72088ecf32aea5b3ec52099e6a7cff78f";
 
   outputs = { self, nixpkgs }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      # SP-06 / V2-14 (flake side): keep the Nix store copy of the source tree
+      # free of transient build artifacts. Secret-file hygiene (ignore patterns
+      # for keys/certs/databases) is owned by the secrets lane via .gitignore;
+      # this filter only trims generated/transient noise from `src = ./.`.
+      srcFiltered = pkgs:
+        pkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = path: _type:
+            let
+              base = builtins.baseNameOf path;
+            in
+            builtins.match "\\.tmp-.*" base == null
+            && builtins.match "target" base == null
+            && builtins.match "result" base == null
+            && builtins.match "\\.kongchi" base == null;
+        };
     in
     {
       devShells = forAll (pkgs: {
@@ -18,6 +38,15 @@
             clippy
             pkg-config
             git
+            # SP-04 / V2-46: soak + supply-chain tooling resolved from the repo
+            # flake (locked via flake.lock) instead of floating `nixpkgs#…`
+            # refs. scripts/ui-soak.sh should consume these via
+            # `nix develop` / `nix build .#devShells.<system>.default`.
+            nodejs
+            chromium
+            playwright-driver
+            cargo-deny
+            cargo-audit
           ];
           RUST_BACKTRACE = "1";
         };
@@ -27,7 +56,7 @@
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "kongchi";
           version = "0.1.0";
-          src = ./.;
+          src = srcFiltered pkgs;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = with pkgs; [ pkg-config makeWrapper ];
           buildInputs = with pkgs; [ sqlite.out ];
@@ -54,7 +83,7 @@
         kongchi = pkgs.rustPlatform.buildRustPackage {
           pname = "kongchi-check";
           version = "0.1.0";
-          src = ./.;
+          src = srcFiltered pkgs;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = with pkgs; [ pkg-config git perl ];
           buildInputs = with pkgs; [ sqlite.out ];

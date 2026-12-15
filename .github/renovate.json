@@ -1,0 +1,28 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "SP-01/V2-12 + SP-03/V2-45: keep dependency and flake-input updates flowing through PR review. Renovate (not Dependabot) because it also manages nix flake inputs and flake.lock.",
+  "extends": ["config:recommended"],
+  "timezone": "UTC",
+  "packageRules": [
+    {
+      "description": "Cargo dependencies: batch updates, human review of Cargo.lock bumps (SP-02/V2-13, SP-08/V2-61)",
+      "matchManagers": ["cargo"],
+      "groupName": "cargo dependencies",
+      "rangeStrategy": "bump",
+      "commitMessageAction": "Bump"
+    },
+    {
+      "description": "Nix flake inputs + flake.lock: batch lock bumps, require review of flake.lock diffs (SP-03/V2-45)",
+      "matchManagers": ["nix"],
+      "groupName": "nix flake inputs",
+      "lockFileMaintenance": {
+        "enabled": true
+      }
+    },
+    {
+      "description": "GitHub Actions: keep CI actions current; pin by SHA when verified (SP-01/V2-12)",
+      "matchManagers": ["github-actions"],
+      "groupName": "github actions"
+    }
+  ]
+}

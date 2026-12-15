@@ -1,0 +1,50 @@
+# cargo-deny policy for the Kongchi workspace.
+# SP-01 / V2-12 (advisory gating) + SP-08 / V2-61 (duplicate-version policy).
+# Invoked from .github/workflows/ci.yml as:
+#   cargo deny check --config .github/cargo-deny.toml
+# (kept under .github/ to stay within the supply-chain lane's file scope;
+#  move to a root-level deny.toml if the layout grows.)
+
+[advisories]
+version = 2
+# Fail on known-vulnerable crates; yanked crates are warnings until the
+# lockfile is refreshed (SP-02/V2-13 tracked here: bundled SQLite age is
+# gated by this advisories check once CI can reach the advisory DB).
+yanked = "warn"
+ignore = []
+
+[bans]
+# SP-08 / V2-61: track duplicate crate versions (audit-surface sprawl).
+# Current tree has several duplicate pairs (base64, digest, getrandom,
+# rand_core, syn, hashbrown, block-buffer, cpufeatures, crypto-common,
+# windows-sys) — mid-migration majors, not defects. Warn now; tighten to
+# "deny" once the tree is consolidated via targeted `cargo update`.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# Generous allow-list covering the current dependency tree (workspace is
+# GPL-3.0-or-later). Tune after the first networked `cargo deny check
+# licenses` run in CI; unknown licenses fail closed by default.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BlueOak-1.0.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
