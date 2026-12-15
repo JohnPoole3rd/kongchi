@@ -40,6 +40,7 @@ use tokio::net::TcpListener;
 use url::Url;
 use uuid::Uuid;
 
+use crate::build_queue::BuildQueue;
 use crate::cli::DaemonArgs;
 use crate::commands::managed_host::ManagedHost;
 
@@ -109,6 +110,10 @@ struct AppState {
     /// every tick. In-memory by design: restarting the daemon re-nudges empty
     /// queues, which is harmless.
     nudged_runs: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Serialized build queue over the shared per-repo build cache. Builds
+    /// (the resource-contending part of a run) acquire a slot here; agents
+    /// keep working in parallel. Sized by `[build] queue_concurrency`.
+    build_queue: Arc<BuildQueue>,
     chat_lock: Arc<tokio::sync::Mutex<()>>,
     broker: Option<crate::broker::BrokerState>,
     managed_host: Arc<std::sync::RwLock<Option<Arc<ManagedHost>>>>,
@@ -195,6 +200,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
 
     let managed_host = Arc::new(std::sync::RwLock::new(None));
     let max_concurrent = config.scheduler.max_concurrent.max(1);
+    let build_concurrency = config.build.queue_concurrency;
     let state = AppState {
         config: Arc::new(ArcSwap::from_pointee(config)),
         paths: paths.clone(),
@@ -206,6 +212,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        build_queue: Arc::new(BuildQueue::new(build_concurrency)),
         chat_lock: Arc::new(tokio::sync::Mutex::new(())),
         broker: Some(broker),
         managed_host: managed_host.clone(),
@@ -7070,6 +7077,66 @@ async fn run_host_nix_check_with_program(
     }
 }
 
+/// One-time dependency warm: fetch the repo's dependencies into the shared
+/// cache using the pinned toolchain. This is the only networked step of a
+/// build; every later check runs offline from the cache. Fails closed: a warm
+/// that cannot complete blocks the task rather than verifying against an
+/// incomplete cache.
+async fn warm_build_cache(
+    cache: &crate::build_cache::RepoCache,
+    ecosystem: crate::check_commands::Ecosystem,
+    worktree: &std::path::Path,
+    base_env_file: Option<&std::path::Path>,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let Some(command) = crate::check_commands::warm_command(ecosystem) else {
+        return Ok(());
+    };
+    let mut parts = command.split_whitespace();
+    let Some(program) = parts.next() else {
+        return Ok(());
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(parts)
+        .current_dir(worktree)
+        .envs(cache.host_env(ecosystem, true))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // Prefer the pinned toolchain's PATH when the task has a captured Nix
+    // environment, so the warm uses the same compiler/runtime as the build.
+    if let Some(path) = base_env_file.and_then(env_path_from_file) {
+        cmd.env("PATH", path);
+    }
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => {
+            let tail = tail_text(
+                &String::from_utf8_lossy(&output.stderr),
+                CHECK_OUTPUT_TAIL_MAX_BYTES,
+            );
+            Err(format!(
+                "dependency warm `{command}` failed (exit {}): {tail}",
+                output.status.code().unwrap_or(1)
+            ))
+        }
+        Ok(Err(error)) => Err(format!(
+            "could not start dependency warm `{command}`: {error}"
+        )),
+        Err(_) => Err(format!(
+            "dependency warm `{command}` timed out after {timeout_secs}s"
+        )),
+    }
+}
+
+/// Extract the PATH from a captured Nix environment file (a JSON object).
+fn env_path_from_file(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("PATH")?.as_str().map(String::from)
+}
+
 /// Configured checks win outside this helper. With no configuration, marker
 /// checks always run; a root `flake.nix` adds `nix flake check` instead of
 /// replacing them. A nested flake is ignored because a bare `nix flake check`
@@ -7356,7 +7423,8 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     }
 
     let launcher = sandbox_launcher(&state.config.load());
-    let timeout = state.config.load().sandbox.shell_timeout_secs.clamp(1, 900);
+    let build_cfg = state.config.load().build.clone();
+    let build_timeout = build_cfg.timeout_secs.clamp(1, 7200);
     let nix_timeout = bounded_nix_timeout(state.config.load().scheduler.nix_timeout_secs);
     let limits = super::sandbox_limits(&state.config.load());
     let sandbox_extras = match state.store.task_nix_env(&task.id) {
@@ -7367,6 +7435,43 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         }
         _ => SandboxExtras::default(),
     };
+    // The shared per-repo build cache: dependency directories plus build
+    // output, warmed once and reused by every later check of this repo.
+    // Fail-closed: a cache that cannot be prepared blocks the task rather
+    // than verifying against an unknown environment.
+    let cache_root = build_cfg
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| state.paths.cache_dir.join("build"));
+    let cache = match crate::build_cache::RepoCache::prepare(&cache_root, &run.repo, &worktree) {
+        Ok(cache) => cache,
+        Err(error) => {
+            let detail = format!("could not prepare the shared build cache: {error}");
+            blocking_evidence(
+                &state,
+                &task,
+                &changeset.id,
+                0,
+                "build cache preparation",
+                &detail,
+                std::time::Instant::now(),
+                &worktree_display,
+                build_timeout,
+                "kongchi-build-cache",
+            );
+            let _ = state.store.update_task_state(&task.id, "blocked");
+            return;
+        }
+    };
+    let base_env_file = sandbox_extras.env_file.clone();
+    tracing::debug!(
+        task = %task.id,
+        cache = %cache.root.display(),
+        cache_key = %cache.key,
+        needs_warm = cache.needs_warm,
+        running_builds = state.build_queue.running_count(),
+        "prepared shared build cache"
+    );
     let mut blocked = false;
 
     for (index, check) in checks.iter().enumerate() {
@@ -7393,16 +7498,64 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 }
             }
         } else {
+            // Serialize this build through the shared queue, warm the cache if
+            // it is cold/stale, then run the check offline against the shared
+            // cache mounted at /cache.
+            let _permit = state.build_queue.acquire(&run.repo, &task.id).await;
+            let ecosystem = crate::check_commands::ecosystem_for_command(check);
+            if cache.needs_warm {
+                if let Some(ecosystem) = ecosystem {
+                    if let Err(detail) = warm_build_cache(
+                        &cache,
+                        ecosystem,
+                        &worktree,
+                        base_env_file.as_deref(),
+                        build_timeout,
+                    )
+                    .await
+                    {
+                        blocking_evidence(
+                            &state,
+                            &task,
+                            &changeset.id,
+                            index,
+                            check,
+                            &detail,
+                            started,
+                            &worktree_display,
+                            build_timeout,
+                            "kongchi-build-warm",
+                        );
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            // Merge the task's captured Nix environment with the cache and
+            // offline variables for this check's ecosystem. Fall back to the
+            // task environment alone if the merged file cannot be written.
+            let check_env = match cache.merged_env_file(
+                &task.id,
+                base_env_file.as_deref(),
+                &cache.sandbox_env(ecosystem, build_cfg.offline),
+            ) {
+                Ok(path) => SandboxExtras {
+                    env_file: Some(path),
+                },
+                Err(_) => sandbox_extras.clone(),
+            };
             let mut command = tokio::process::Command::new(&launcher);
             command
                 .arg("run")
                 .arg("--root")
                 .arg(&worktree)
+                .arg("--cache")
+                .arg(&cache.root)
                 .arg("--timeout")
-                .arg(timeout.to_string())
+                .arg(build_timeout.to_string())
                 .args(limits.args())
                 .envs(super::sandbox_sizes(&state.config.load()).env_pairs())
-                .envs(sandbox_extras.env_pairs())
+                .envs(check_env.env_pairs())
                 .arg("--")
                 .arg("/bin/sh")
                 .arg("-lc")
@@ -7427,7 +7580,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                         ),
                         started,
                         &worktree_display,
-                        timeout,
+                        build_timeout,
                         "kongchi-sandbox",
                     );
                     blocked = true;
@@ -7462,7 +7615,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 name: &name,
                 command: Some(check.clone()),
                 cwd: Some(&worktree_display),
-                timeout_secs: Some(if host_nix { nix_timeout } else { timeout }),
+                timeout_secs: Some(if host_nix { nix_timeout } else { build_timeout }),
                 executor: if host_nix {
                     "kongchi-host-nix"
                 } else {
@@ -9131,6 +9284,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -10825,6 +10979,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -10924,6 +11079,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11017,6 +11173,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11234,6 +11391,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -12593,11 +12751,11 @@ mod tests {
         assert!(detect_checks_for_files(&["crates/app/flake.nix".to_owned()]).is_empty());
         assert_eq!(
             detect_checks_for_files(&["Cargo.toml".to_owned()]),
-            vec!["cargo test".to_owned()]
+            vec!["cargo test --workspace".to_owned()]
         );
         assert_eq!(
             detect_checks_for_files(&["Cargo.toml".to_owned(), "flake.nix".to_owned()]),
-            vec!["cargo test".to_owned(), "nix flake check".to_owned()]
+            vec!["cargo test --workspace".to_owned(), "nix flake check".to_owned()]
         );
         assert_eq!(
             detect_checks_for_files(&["flake.nix".to_owned(), "crates/app/flake.nix".to_owned()]),
@@ -13286,6 +13444,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -13397,6 +13556,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -15249,6 +15409,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),

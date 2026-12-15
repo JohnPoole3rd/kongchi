@@ -3906,6 +3906,7 @@ mod tests {
             verifying: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
             injected_notes: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             nudged_runs: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            build_queue: std::sync::Arc::new(crate::build_queue::BuildQueue::new(1)),
             chat_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: std::sync::Arc::new(std::sync::RwLock::new(None)),
