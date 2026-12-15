@@ -108,6 +108,13 @@ fn header_filters() -> Vec<libc::sock_filter> {
 
 #[cfg(target_os = "linux")]
 fn install_denylist() -> io::Result<()> {
+    install_program(denylist_filters())
+}
+
+/// Build the deny-list seccomp program. Split out from installation so the
+/// filter layout can be unit-tested without installing it.
+#[cfg(target_os = "linux")]
+fn denylist_filters() -> Vec<libc::sock_filter> {
     let blocked: &[libc::c_long] = &[
         libc::SYS_mount,
         libc::SYS_umount2,
@@ -159,12 +166,24 @@ fn install_denylist() -> io::Result<()> {
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
-        // clone3 takes a pointer to a flags struct, which this filter cannot
-        // inspect safely. glibc falls back to clone on EPERM.
-        libc::SYS_clone3,
     ];
 
     let mut filters = header_filters();
+    // clone3 takes a pointer to a flags struct, which this filter cannot
+    // inspect safely. Answer ENOSYS so libc runtimes fall back to the older
+    // clone syscall, whose flags this filter can inspect. Returning EPERM
+    // instead would break thread creation: glibc >= 2.34 (pthread_create via
+    // clone3) only retries with clone on ENOSYS and fails hard on EPERM.
+    filters.push(jump(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        libc::SYS_clone3 as u32,
+        0,
+        1,
+    ));
+    filters.push(stmt(
+        BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+    ));
     // Classic seccomp can inspect clone's flags. Permit ordinary thread
     // creation but reject namespace-creating clones, which cannot be mapped
     // by the parent and would otherwise leave a partially privileged child.
@@ -196,7 +215,7 @@ fn install_denylist() -> io::Result<()> {
         ));
     }
     filters.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-    install_program(filters)
+    filters
 }
 
 /// Experimental allowlist. Unknown syscalls fail with ENOSYS so libc and
@@ -448,3 +467,31 @@ const ALLOWED: &[libc::c_long] = &[
     libc::SYS_pidfd_send_signal,
     libc::SYS_ioctl,
 ];
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// clone3 must answer ENOSYS, not EPERM: glibc >= 2.34 creates threads
+    /// with clone3 and only falls back to clone on ENOSYS, so an EPERM
+    /// answer would break every threaded program (rustc, cargo, test
+    /// binaries) inside the sandbox.
+    #[test]
+    fn denylist_answers_clone3_with_enosys_for_libc_fallback() {
+        let filters = denylist_filters();
+        let pos = filters
+            .iter()
+            .position(|filter| {
+                filter.code == (BPF_JMP | BPF_JEQ | BPF_K)
+                    && filter.k == libc::SYS_clone3 as u32
+            })
+            .expect("denylist must match clone3");
+        // Fall through to the ENOSYS answer on a match; skip it otherwise so
+        // the remaining rules still see every other syscall.
+        assert_eq!(filters[pos].jt, 0);
+        assert_eq!(filters[pos].jf, 1);
+        let answer = &filters[pos + 1];
+        assert_eq!(answer.code, BPF_RET | BPF_K);
+        assert_eq!(answer.k, SECCOMP_RET_ERRNO | libc::ENOSYS as u32);
+    }
+}
