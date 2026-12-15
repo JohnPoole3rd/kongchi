@@ -100,6 +100,14 @@ pub struct SandboxExtras {
     pub env_file: Option<std::path::PathBuf>,
 }
 
+/// Optional file the launcher writes a `timed_out` marker into when a command
+/// exceeds its timeout. Callers (daemon/MCP shell tool) set this to a
+/// per-command path and read it back, so a timeout is no longer inferred
+/// solely from exit code 124 — which a task command can also produce
+/// legitimately (`exit 124`, `timeout 124 ...`). The 124 exit code itself is
+/// kept for backward compatibility.
+pub const TIMEOUT_REPORT_ENV: &'static str = "KONGCHI_SANDBOX_TIMEOUT_FILE";
+
 impl SandboxExtras {
     pub const ENV_FILE: &'static str = "KONGCHI_SANDBOX_ENV_FILE";
 

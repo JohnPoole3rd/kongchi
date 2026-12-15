@@ -117,10 +117,16 @@ pub fn restrict(writable: &[&str], readonly: &[&str], host_dev_fd: Option<i32>) 
             "Landlock is unavailable; refusing to run unsandboxed",
         )
     })?;
-    if abi < 1 {
+    // Fail closed relative to the declared minimum in `lib.rs`: on older
+    // kernels the ruleset would silently drop abstract-socket/signal scoping
+    // (or newer access rights), so refuse to run rather than sandbox less.
+    if abi < crate::MIN_LANDLOCK_ABI {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Landlock ABI is invalid",
+            format!(
+                "Landlock ABI {abi} is below the required ABI {}",
+                crate::MIN_LANDLOCK_ABI
+            ),
         ));
     }
 

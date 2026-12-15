@@ -111,6 +111,12 @@ fn install_denylist() -> io::Result<()> {
     let blocked: &[libc::c_long] = &[
         libc::SYS_mount,
         libc::SYS_umount2,
+        // Legacy umount(2) (x86_64 syscall 160). aarch64 has no separate
+        // umount syscall, so the entry is architecture-gated. Without it a
+        // task can re-acquire capabilities via capset and dismantle its own
+        // sandbox mounts through the legacy syscall.
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_umount,
         libc::SYS_pivot_root,
         libc::SYS_chroot,
         libc::SYS_setns,
@@ -159,9 +165,6 @@ fn install_denylist() -> io::Result<()> {
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
-        // clone3 takes a pointer to a flags struct, which this filter cannot
-        // inspect safely. glibc falls back to clone on EPERM.
-        libc::SYS_clone3,
     ];
 
     let mut filters = header_filters();
@@ -186,6 +189,21 @@ fn install_denylist() -> io::Result<()> {
     filters.push(stmt(
         BPF_RET | BPF_K,
         SECCOMP_RET_ERRNO | libc::EPERM as u32,
+    ));
+    // clone3 takes a pointer to a flags struct, which this filter cannot
+    // inspect safely. ENOSYS (rather than a blanket EPERM) tells runtimes
+    // such as libuv/glibc that the syscall is unavailable, so they fall back
+    // to the inspectable clone syscall instead of failing thread creation
+    // outright (v1 D-01).
+    filters.push(jump(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        libc::SYS_clone3 as u32,
+        0,
+        1,
+    ));
+    filters.push(stmt(
+        BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
     ));
     filters.reserve(blocked.len() * 2 + 1);
     for &number in blocked {
