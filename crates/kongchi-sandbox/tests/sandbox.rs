@@ -61,3 +61,53 @@ fn sandbox_confines_writes_and_runs_commands() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn cache_mount_is_writable_and_persists_to_the_host() {
+    if !probe().required_ok {
+        eprintln!("skipping: host lacks required Landlock/userns support");
+        return;
+    }
+
+    let root = temp_root();
+    let cache = std::env::temp_dir().join(format!(
+        "kongchi-sandbox-cache-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&cache).expect("create host cache dir");
+
+    let output = Command::new(sandbox())
+        .arg("run")
+        .arg("--root")
+        .arg(&root)
+        .arg("--cache")
+        .arg(&cache)
+        .arg("--timeout")
+        .arg("30")
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-lc")
+        .arg("mkdir -p /cache/cargo && echo artifact > /cache/cargo/libfoo.rmeta && ls /cache")
+        .output()
+        .expect("run sandbox launcher with cache");
+
+    assert!(
+        output.status.success(),
+        "sandbox failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("cargo"), "stdout: {stdout}");
+    assert_eq!(
+        std::fs::read_to_string(cache.join("cargo/libfoo.rmeta"))
+            .expect("cache write visible on host"),
+        "artifact\n"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(cache);
+}

@@ -85,6 +85,21 @@ mod linux {
     const MOUNT_ATTR_NOSUID: u64 = 0x2;
     const MOUNT_ATTR_NODEV: u64 = 0x4;
 
+    /// Landlock path rules for the task after `pivot_root`: paths the task may
+    /// write, and paths it may only read and execute. The shared build cache
+    /// mount (`/cache`) is writable so dependency and target directories
+    /// survive the disposable rootfs and are reused by later builds.
+    pub(super) const LANDLOCK_WRITABLE_PATHS: [&str; 7] = [
+        "/work",
+        "/tmp",
+        "/home/agent",
+        "/dev",
+        "/dev/pts",
+        "/dev/shm",
+        "/cache",
+    ];
+    pub(super) const LANDLOCK_READONLY_PATHS: [&str; 2] = ["/", "/proc"];
+
     pub fn run(
         root: &Path,
         command: &[String],
@@ -504,15 +519,8 @@ mod linux {
 
         // Fail closed: without both confinement layers the command must not run.
         let landlock = crate::landlock::restrict(
-            &[
-                "/work",
-                "/tmp",
-                "/home/agent",
-                "/dev",
-                "/dev/pts",
-                "/dev/shm",
-            ],
-            &["/", "/proc"],
+            &LANDLOCK_WRITABLE_PATHS,
+            &LANDLOCK_READONLY_PATHS,
             Some(host_dev_fd),
         );
         libc::close(host_dev_fd);
@@ -1789,6 +1797,45 @@ mod env_tests {
         let path = write_env(&" ".repeat(256 * 1024 + 1));
         assert!(load(&path, &worktree).is_err());
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn rejects_malformed_env_file_bodies() {
+        let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
+        // Non-JSON text, non-object JSON, and broken syntax all fail closed
+        // rather than falling back to an empty environment.
+        for body in [
+            "not json at all",
+            r#"["PATH"]"#,
+            r#""just a string""#,
+            "42",
+            r#"{"PATH": "#,
+        ] {
+            let path = write_env(body);
+            assert!(load(&path, &worktree).is_err(), "accepted {body}");
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn rejects_non_string_env_values() {
+        let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
+        // Values must be strings; numbers, arrays, and null are rejected even
+        // when the key itself is on the allowlist.
+        for body in [
+            r#"{"PATH": 5}"#,
+            r#"{"CARGO_TARGET_DIR": ["/cache/cargo"]}"#,
+            r#"{"GOPROXY": null}"#,
+            r#"{"npm_config_cache": {"path": "/cache/npm"}}"#,
+        ] {
+            let path = write_env(body);
+            assert!(load(&path, &worktree).is_err(), "accepted {body}");
+            let _ = std::fs::remove_file(path);
+        }
         let _ = std::fs::remove_dir_all(worktree);
     }
 
