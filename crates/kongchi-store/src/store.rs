@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
@@ -6913,8 +6913,33 @@ impl Store {
     }
 }
 
+/// Current UTC timestamp: RFC3339, millisecond precision, `Z` suffix.
+///
+/// Successive calls are guaranteed to return strictly increasing values,
+/// even when several rows are written within the same wall-clock
+/// millisecond. That keeps `ORDER BY created_at` and "since this instant"
+/// comparisons (e.g. [`Store::count_implementer_attempts`]) deterministic
+/// instead of tie-broken by identical timestamps.
 fn now() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_MILLIS: AtomicI64 = AtomicI64::new(0);
+    let wall = Utc::now().timestamp_millis();
+    let millis = loop {
+        let prev = LAST_MILLIS.load(Ordering::Acquire);
+        let candidate = wall.max(prev.saturating_add(1));
+        match LAST_MILLIS.compare_exchange_weak(
+            prev,
+            candidate,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break candidate,
+            Err(_) => continue,
+        }
+    };
+    DateTime::from_timestamp_millis(millis)
+        .map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
