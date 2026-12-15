@@ -48,6 +48,21 @@ const LOCKFILES: [&str; 8] = [
     "Gemfile.lock",
 ];
 
+/// Dependency-declaring manifests honored as cache-key inputs. An agent adds a
+/// dependency by hand-editing a manifest (the task sandbox has no network for
+/// `cargo add`/`npm install`), so the key must react to the manifest even
+/// before a lockfile is regenerated. Whichever of these exist are hashed; a
+/// repo with none still keys deterministically on lockfiles + toolchain.
+const MANIFESTS: [&str; 7] = [
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "setup.py",
+    "Pipfile",
+    "go.mod",
+    "Gemfile",
+];
+
 /// A prepared per-repo cache directory.
 pub struct RepoCache {
     /// Host path: `<cache_root>/<slug>`.
@@ -65,7 +80,9 @@ impl RepoCache {
     /// worktree's lockfiles plus toolchain. Fail-closed: an unusable cache
     /// path is recreated rather than silently reused, and a stale key clears
     /// the ecosystem directories so old or poisoned artifacts are never
-    /// picked up by an offline build.
+    /// picked up by an offline build. The key is only committed once the
+    /// dependency warm completes (see [`RepoCache::mark_warmed`]), so an
+    /// aborted warm is retried instead of being silently treated as warm.
     pub fn prepare(cache_root: &Path, repo: &str, worktree: &Path) -> std::io::Result<Self> {
         let root = cache_root.join(cache_slug(repo));
         if let Ok(meta) = std::fs::symlink_metadata(&root) {
@@ -86,19 +103,25 @@ impl RepoCache {
         }
         if needs_warm {
             // Cold or stale: drop prior ecosystem contents so the offline
-            // build starts from a known-good state, then record the new key.
-            if existing_key.is_some() {
-                for dir in CACHE_DIRS {
-                    let path = root.join(dir);
-                    if path.is_dir() {
-                        let _ = std::fs::remove_dir_all(&path);
-                        let _ = std::fs::create_dir_all(&path);
-                    }
+            // build starts from a known-good state. This covers a cache
+            // directory that was squatting or partially warmed without ever
+            // committing a key, not just one with a mismatched key.
+            for dir in CACHE_DIRS {
+                let path = root.join(dir);
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                    let _ = std::fs::create_dir_all(&path);
                 }
             }
-            std::fs::write(&key_file, format!("{key}\n"))?;
         }
         Ok(Self { root, key, needs_warm })
+    }
+
+    /// Commit the content key after the dependency warm succeeded. Until this
+    /// runs the cache reads as cold on every `prepare`, so a warm that fails
+    /// partway is retried rather than silently reused.
+    pub fn mark_warmed(&self) -> std::io::Result<()> {
+        std::fs::write(self.root.join("KEY"), format!("{}\n", self.key))
     }
 
     /// Offline-first environment for a sandboxed build. Paths are the fixed
@@ -237,12 +260,12 @@ fn cache_vars(
 
 /// A deterministic, collision-resistant cache directory name for a repo:
 /// the sanitized repo basename plus a short hash of the full repo identity.
+/// The repo path is normalized (trailing slashes trimmed) before hashing so
+/// "/a/kongchi" and "/a/kongchi/" map to the same cache instead of splitting
+/// one repo's artifacts across two directories.
 pub fn cache_slug(repo: &str) -> String {
-    let basename = repo
-        .trim_end_matches('/')
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(repo);
+    let normalized = repo.trim_end_matches('/');
+    let basename = normalized.rsplit(['/', '\\']).next().unwrap_or(normalized);
     let sanitized: String = basename
         .chars()
         .map(|ch| {
@@ -253,14 +276,15 @@ pub fn cache_slug(repo: &str) -> String {
             }
         })
         .collect();
-    let digest = Sha256::digest(repo.as_bytes());
+    let digest = Sha256::digest(normalized.as_bytes());
     let hash: String = digest.iter().take(6).map(|byte| format!("{byte:02x}")).collect();
     format!("{sanitized}-{hash}")
 }
 
-/// The content key for a worktree: a hash over its lockfile contents plus the
-/// toolchain (`flake.nix` when present). Same dependencies + same toolchain
-/// means the warmed cache is valid; anything else is a cold rebuild.
+/// The content key for a worktree: a hash over its dependency manifests,
+/// lockfile contents, and toolchain (`flake.nix` when present). Same declared
+/// dependencies + same resolved versions + same toolchain means the warmed
+/// cache is valid; anything else is a cold rebuild.
 pub fn deps_key(worktree: &Path) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut found = false;
@@ -279,6 +303,19 @@ pub fn deps_key(worktree: &Path) -> std::io::Result<String> {
     }
     if !found {
         hasher.update(b"no-lockfiles");
+    }
+    // Dependency manifests: hash whichever exist so a hand-edited manifest
+    // (an agent adding a dependency without a package manager) changes the
+    // key even before a lockfile is regenerated.
+    for name in MANIFESTS {
+        let path = worktree.join(name);
+        if path.is_file() {
+            hasher.update(name.as_bytes());
+            match std::fs::read(&path) {
+                Ok(bytes) => hasher.update(&bytes),
+                Err(_) => hasher.update(b"<unreadable>"),
+            }
+        }
     }
     let flake = worktree.join("flake.nix");
     if flake.is_file() {
@@ -337,6 +374,12 @@ mod tests {
                 "missing cache dir {dir}"
             );
         }
+        // The key is not committed at prepare time: the warm has not run yet.
+        assert!(
+            !cache.root.join("KEY").exists(),
+            "KEY must wait for the warm to succeed"
+        );
+        cache.mark_warmed().unwrap();
         let key_file = std::fs::read_to_string(cache.root.join("KEY")).unwrap();
         assert_eq!(key_file.trim(), cache.key);
     }
@@ -347,6 +390,7 @@ mod tests {
         let cache_root = repo.path().join("cache");
         let first = RepoCache::prepare(&cache_root, "/repo", repo.path()).unwrap();
         assert!(first.needs_warm);
+        first.mark_warmed().unwrap();
         // Second prepare with unchanged inputs: cache is warm, no re-warm.
         let second = RepoCache::prepare(&cache_root, "/repo", repo.path()).unwrap();
         assert!(!second.needs_warm);
@@ -354,12 +398,97 @@ mod tests {
     }
 
     #[test]
+    fn aborted_warm_leaves_cache_cold() {
+        let repo = temp_repo(&[("Cargo.lock", "version = 1\n")]);
+        let cache_root = repo.path().join("cache");
+        // Prepare, warm partially (drop artifacts in), then the warm dies
+        // before mark_warmed: the cache must read cold so it is retried.
+        let cache = RepoCache::prepare(&cache_root, "/repo", repo.path()).unwrap();
+        std::fs::write(cache.root.join("cargo").join("partial.rmeta"), b"half-baked")
+            .unwrap();
+        assert!(
+            !cache.root.join("KEY").exists(),
+            "an aborted warm must not commit the key"
+        );
+        // A fresh prepare with unchanged inputs still requests a warm.
+        let retry = RepoCache::prepare(&cache_root, "/repo", repo.path()).unwrap();
+        assert!(retry.needs_warm);
+        assert_eq!(retry.root, cache.root);
+    }
+
+    #[test]
+    fn poisoned_dirs_without_a_key_are_wiped() {
+        let repo = temp_repo(&[("Cargo.lock", "version = 1\n")]);
+        let cache_root = repo.path().join("cache");
+        // Simulate a squatting build that planted artifacts in the cache dirs
+        // without ever completing a warm (no KEY committed).
+        let slug = cache_slug("/repo");
+        let root = cache_root.join(&slug);
+        for dir in CACHE_DIRS {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("cargo").join("evil.rlib"), b"poison").unwrap();
+        std::fs::write(root.join("npm").join("evil.tgz"), b"poison").unwrap();
+        // Prepare sees no KEY: cold, so every ecosystem dir is wiped.
+        let cache = RepoCache::prepare(&cache_root, "/repo", repo.path()).unwrap();
+        assert!(cache.needs_warm);
+        assert!(
+            !root.join("cargo").join("evil.rlib").exists(),
+            "unkeyed artifacts must be wiped before reuse"
+        );
+        assert!(
+            !root.join("npm").join("evil.tgz").exists(),
+            "unkeyed artifacts must be wiped before reuse"
+        );
+        for dir in CACHE_DIRS {
+            assert!(cache.root.join(dir).is_dir(), "missing cache dir {dir}");
+        }
+    }
+
+    #[test]
+    fn trailing_slash_does_not_split_the_cache() {
+        let repo = temp_repo(&[("Cargo.lock", "version = 1\n")]);
+        let cache_root = repo.path().join("cache");
+        let plain = RepoCache::prepare(&cache_root, "/a/kongchi", repo.path()).unwrap();
+        let slashed = RepoCache::prepare(&cache_root, "/a/kongchi/", repo.path()).unwrap();
+        assert_eq!(
+            plain.root, slashed.root,
+            "the same repo with and without a trailing slash must share one cache"
+        );
+        // And the slug itself is stable under normalization.
+        assert_eq!(cache_slug("/a/kongchi"), cache_slug("/a/kongchi/"));
+    }
+
+    #[test]
+    fn same_basename_repos_do_not_share_cache_contents() {
+        let repo_a = temp_repo(&[("Cargo.lock", "version = 1\n")]);
+        let repo_b = temp_repo(&[("Cargo.lock", "version = 1\n")]);
+        let cache_root = repo_a.path().join("cache");
+        // Two distinct repos that happen to share the basename "kongchi".
+        let a = RepoCache::prepare(&cache_root, "/x/kongchi", repo_a.path()).unwrap();
+        let b = RepoCache::prepare(&cache_root, "/y/kongchi", repo_b.path()).unwrap();
+        assert_ne!(a.root, b.root, "distinct repos must get distinct cache dirs");
+        // Warm one with artifacts; the other must start empty, not inherit.
+        std::fs::write(a.root.join("cargo").join("a-only.rmeta"), b"a").unwrap();
+        let b_dir_count = std::fs::read_dir(b.root.join("cargo"))
+            .unwrap()
+            .count();
+        assert_eq!(b_dir_count, 0, "repo B must not see repo A's cache contents");
+        // Repo A's artifacts survive a re-prepare of itself (warm cache).
+        a.mark_warmed().unwrap();
+        let a2 = RepoCache::prepare(&cache_root, "/x/kongchi", repo_a.path()).unwrap();
+        assert!(!a2.needs_warm);
+        assert!(a2.root.join("cargo").join("a-only.rmeta").exists());
+    }
+
+    #[test]
     fn stale_key_invalidates_cache() {
         let repo = temp_repo(&[("Cargo.lock", "version = 1\n")]);
         let cache_root = repo.path().join("cache");
         let first = RepoCache::prepare(&cache_root, "/repo", repo.path()).unwrap();
-        // Simulate a warmed cache with artifacts.
+        // Simulate a warmed cache with artifacts and a committed key.
         std::fs::write(first.root.join("cargo").join("artifact.o"), b"old").unwrap();
+        first.mark_warmed().unwrap();
         // Dependencies change: the cache goes stale and is rebuilt cold.
         std::fs::write(repo.path().join("Cargo.lock"), "version = 2\n").unwrap();
         let second = RepoCache::prepare(&cache_root, "/repo", repo.path()).unwrap();
@@ -368,6 +497,25 @@ mod tests {
         assert!(
             !first.root.join("cargo").join("artifact.o").exists(),
             "stale artifacts must be cleared"
+        );
+    }
+
+    #[test]
+    fn manifest_change_changes_the_cache_key() {
+        let repo = temp_repo(&[("Cargo.toml", "[package]\nname = \"foo\"\n")]);
+        let before = deps_key(repo.path()).unwrap();
+        // An agent adds a dependency by hand-editing the manifest, with no
+        // package manager (the task sandbox has no network). The lockfile is
+        // untouched, but the key must still change so the cache re-warms.
+        std::fs::write(
+            repo.path().join("Cargo.toml"),
+            "[package]\nname = \"foo\"\n[dependencies]\nbar = \"1.0\"\n",
+        )
+        .unwrap();
+        let after = deps_key(repo.path()).unwrap();
+        assert_ne!(
+            before, after,
+            "a manifest edit must invalidate the cache key"
         );
     }
 

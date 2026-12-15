@@ -7099,7 +7099,10 @@ async fn warm_build_cache(
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(parts)
         .current_dir(worktree)
-        .envs(cache.host_env(ecosystem, true))
+        // The warm is the networked step: keep the cache-path variables so
+        // dependencies land in the shared cache, but leave the offline knobs
+        // off so the fetch can actually reach the network.
+        .envs(cache.host_env(ecosystem, false))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -7473,6 +7476,9 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         "prepared shared build cache"
     );
     let mut blocked = false;
+    // Set when a sandboxed check runs, so the cache key is committed only
+    // after the build cache has actually been exercised.
+    let mut sandbox_check_ran = false;
 
     for (index, check) in checks.iter().enumerate() {
         let started = std::time::Instant::now();
@@ -7502,6 +7508,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             // it is cold/stale, then run the check offline against the shared
             // cache mounted at /cache.
             let _permit = state.build_queue.acquire(&run.repo, &task.id).await;
+            sandbox_check_ran = true;
             let ecosystem = crate::check_commands::ecosystem_for_command(check);
             if cache.needs_warm {
                 if let Some(ecosystem) = ecosystem {
@@ -7635,6 +7642,14 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             tracing::warn!(task = %task.id, check = %check, "verification command is unavailable; marking unverified");
         } else if code != 0 {
             tracing::info!(task = %task.id, check = %check, code, "verification check failed");
+        }
+    }
+
+    // Commit the cache key only after the checks ran without blocking, so a
+    // failed or aborted warm leaves the cache cold and retried.
+    if sandbox_check_ran && !blocked {
+        if let Err(error) = cache.mark_warmed() {
+            tracing::warn!(task = %task.id, "could not record the warmed cache key: {error}");
         }
     }
 
