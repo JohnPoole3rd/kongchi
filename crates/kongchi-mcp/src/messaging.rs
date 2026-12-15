@@ -7,11 +7,14 @@
 
 use std::sync::Arc;
 
+use crate::validation;
 use kongchi_store::{AgentMessage, AgentSession, NewAgentMessage, NewTask, Store, Task};
 use serde::Serialize;
 
 const MAX_BODY_BYTES: usize = 16 * 1024;
-const MAX_KIND_CHARS: usize = 32;
+const MAX_FOCUS_CHARS: usize = 200;
+const MAX_REASON_CHARS: usize = 4_000;
+const MAX_REDTEAM_PER_HOUR: usize = 2;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentIdentity {
@@ -76,11 +79,15 @@ impl Messaging {
             return Err("target task is not in the sender's run".into());
         }
 
-        let kind = kind
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("note");
-        let kind: String = kind.chars().take(MAX_KIND_CHARS).collect();
+        // MC-07: enforce the documented kind vocabulary so downstream
+        // kind-branching consumers see a controlled set of values.
+        let kind = match kind.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(kind) => {
+                validation::validate_message_kind(kind)?;
+                kind.to_owned()
+            }
+            None => "note".to_owned(),
+        };
 
         self.store
             .create_agent_message(NewAgentMessage {
@@ -97,6 +104,11 @@ impl Messaging {
     /// Ask the orchestrator to run a red-team task in the caller's run. The
     /// request is also queued as a message so the red-team agent sees the
     /// focus and can reply to the requesting task.
+    ///
+    /// MC-02: repeated requests are deduplicated against an open red-team
+    /// task in the same run (the new focus/reason is queued as a handoff
+    /// message instead of spawning another task), and new red-team tasks are
+    /// rate-limited to 2 per run per hour.
     pub fn request_redteam(
         &self,
         session_id: &str,
@@ -107,8 +119,45 @@ impl Messaging {
         if focus.is_empty() {
             return Err("red-team focus must not be empty".into());
         }
-        let focus: String = focus.chars().take(200).collect();
+        let focus: String = focus.chars().take(MAX_FOCUS_CHARS).collect();
+        let reason: Option<String> = reason
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(MAX_REASON_CHARS).collect());
         let (agent, caller) = self.resolve(session_id)?;
+
+        // Dedup: reuse an open red-team task in this run instead of
+        // spawning another; the new focus/reason still reaches the agent.
+        if let Some(open) = self.open_redteam_task(&caller.run_id)? {
+            self.queue_redteam_handoff(&caller, &agent, &open.id, &focus, reason.as_deref())?;
+            return Ok(RedteamRequest {
+                task_id: open.id,
+                run_id: open.run_id,
+            });
+        }
+
+        // Rate limit: at most MAX_REDTEAM_PER_HOUR new red-team tasks per
+        // run per hour, so a looping agent cannot explode the task list or
+        // burn the per-request budget unbounded.
+        let since = chrono::Utc::now() - chrono::Duration::hours(1);
+        let recent = self
+            .store
+            .list_tasks(&caller.run_id)
+            .map_err(|error| error.to_string())?
+            .iter()
+            .filter(|task| task.role == "redteam")
+            .filter(|task| {
+                chrono::DateTime::parse_from_rfc3339(&task.created_at)
+                    .map(|created| created >= since)
+                    .unwrap_or(false)
+            })
+            .count();
+        if recent >= MAX_REDTEAM_PER_HOUR {
+            return Err(format!(
+                "red-team request rate limit reached for this run ({MAX_REDTEAM_PER_HOUR} new tasks/hour)"
+            ));
+        }
+
         let title = format!("Red-team: {focus}");
         let task = self
             .store
@@ -125,29 +174,60 @@ impl Messaging {
             .store
             .update_task_state(&task.id, "ready")
             .map_err(|error| error.to_string())?;
-
-        let mut body = format!(
-            "Red-team request from task {} ({}): {focus}",
-            caller.id, agent.role
-        );
-        if let Some(reason) = reason.map(str::trim).filter(|value| !value.is_empty()) {
-            body.push_str(&format!("\n\nReason: {reason}"));
-        }
-        self.store
-            .create_agent_message(NewAgentMessage {
-                run_id: caller.run_id.clone(),
-                from_task_id: caller.id,
-                from_session_id: agent.session_id,
-                to_task_id: task.id.clone(),
-                kind: "handoff".into(),
-                body,
-            })
-            .map_err(|error| error.to_string())?;
+        self.queue_redteam_handoff(&caller, &agent, &task.id, &focus, reason.as_deref())?;
 
         Ok(RedteamRequest {
             task_id: task.id,
             run_id: task.run_id,
         })
+    }
+
+    /// The caller run's open red-team task, if any (MC-02 dedup).
+    fn open_redteam_task(&self, run_id: &str) -> Result<Option<Task>, String> {
+        const OPEN_STATES: [&str; 6] = [
+            "draft",
+            "ready",
+            "blocked",
+            "submitted",
+            "reviewing",
+            "running",
+        ];
+        Ok(self
+            .store
+            .list_tasks(run_id)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|task| task.role == "redteam" && OPEN_STATES.contains(&task.state.as_str())))
+    }
+
+    /// Queue the focus/reason as a handoff message for a red-team task so
+    /// the red-team agent sees every request, deduplicated or not.
+    fn queue_redteam_handoff(
+        &self,
+        caller: &Task,
+        agent: &AgentSession,
+        redteam_task_id: &str,
+        focus: &str,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        let mut body = format!(
+            "Red-team request from task {} ({}): {focus}",
+            caller.id, agent.role
+        );
+        if let Some(reason) = reason {
+            body.push_str(&format!("\n\nReason: {reason}"));
+        }
+        self.store
+            .create_agent_message(NewAgentMessage {
+                run_id: caller.run_id.clone(),
+                from_task_id: caller.id.clone(),
+                from_session_id: agent.session_id.clone(),
+                to_task_id: redteam_task_id.to_owned(),
+                kind: "handoff".into(),
+                body,
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     pub fn inbox(
@@ -305,5 +385,80 @@ mod tests {
         assert!(messaging.send(&unknown, &beta, "nope", None).is_err());
         assert!(messaging.whoami("missing").is_err());
         assert!(messaging.send("ses_alpha", &beta, "   ", None).is_err());
+    }
+
+    #[test]
+    fn message_kind_must_be_in_vocabulary() {
+        let (store, alpha, beta, _, _) = fixtures();
+        let messaging = Messaging::new(store);
+        // MC-07: free-form kinds are rejected; the documented vocabulary is
+        // enforced, with "note" as the default.
+        assert!(messaging
+            .send("ses_alpha", &beta, "ok", Some("bug"))
+            .is_err());
+        assert!(messaging
+            .send("ses_alpha", &beta, "ok", Some("handoff"))
+            .is_ok());
+        let default = messaging.send("ses_alpha", &beta, "ok", None).unwrap();
+        assert_eq!(default.kind, "note");
+        // Whitespace-only kind falls back to the default.
+        let padded = messaging
+            .send("ses_alpha", &beta, "ok", Some("  "))
+            .unwrap();
+        assert_eq!(padded.kind, "note");
+    }
+
+    #[test]
+    fn redteam_requests_dedup_against_open_task_and_rate_limit() {
+        let (store, alpha, _, _, _) = fixtures();
+        let messaging = Messaging::new(store.clone());
+
+        let first = messaging
+            .request_redteam("ses_alpha", "probe file capabilities", None)
+            .unwrap();
+        // MC-02: a second request reuses the open red-team task instead of
+        // spawning another one; the new focus is queued as a handoff.
+        let second = messaging
+            .request_redteam("ses_alpha", "probe network egress", None)
+            .unwrap();
+        assert_eq!(first.task_id, second.task_id);
+        let handoffs = store.list_agent_messages(&first.task_id, true, 10).unwrap();
+        assert_eq!(handoffs.len(), 2);
+        assert!(handoffs
+            .iter()
+            .any(|message| message.body.contains("probe network egress")));
+
+        // Close it, then two more requests exhaust the 2-new-tasks/hour cap.
+        store
+            .update_task_state(&first.task_id, "cancelled")
+            .unwrap();
+        let third = messaging
+            .request_redteam("ses_alpha", "probe scheduler priority", None)
+            .unwrap();
+        assert_ne!(first.task_id, third.task_id);
+        store
+            .update_task_state(&third.task_id, "cancelled")
+            .unwrap();
+        let fourth = messaging.request_redteam("ses_alpha", "one more");
+        assert!(fourth.is_err());
+        assert!(fourth.unwrap_err().contains("rate limit"));
+    }
+
+    #[test]
+    fn redteam_reason_is_capped() {
+        let (store, alpha, _, _, _) = fixtures();
+        let messaging = Messaging::new(store.clone());
+        let long_reason = "x".repeat(5_000);
+        let request = messaging
+            .request_redteam("ses_alpha", "focus", Some(&long_reason))
+            .unwrap();
+        let messages = store
+            .list_agent_messages(&request.task_id, true, 10)
+            .unwrap();
+        // MC-02: reason is capped at 4000 chars, so the stored handoff
+        // body stays bounded.
+        assert!(messages[0].body.len() < 5_000);
+        assert!(messages[0].body.contains(&"x".repeat(4_000)));
+        assert!(!messages[0].body.contains(&"x".repeat(4_001)));
     }
 }
