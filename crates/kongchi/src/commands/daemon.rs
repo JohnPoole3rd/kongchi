@@ -103,6 +103,12 @@ struct AppState {
     auth: Arc<auth::AuthState>,
     verifying: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     injected_notes: Arc<std::sync::Mutex<std::collections::HashMap<String, InjectedNoteState>>>,
+    /// Runs nudged for more work, mapped to the timestamp of the last nudge.
+    /// A run is nudged again only after its tasks change since that nudge (the
+    /// operator acted), so a run that decided its goal is met is not re-woken
+    /// every tick. In-memory by design: restarting the daemon re-nudges empty
+    /// queues, which is harmless.
+    nudged_runs: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     chat_lock: Arc<tokio::sync::Mutex<()>>,
     broker: Option<crate::broker::BrokerState>,
     managed_host: Arc<std::sync::RwLock<Option<Arc<ManagedHost>>>>,
@@ -199,6 +205,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         auth: Arc::new(auth::AuthState::new(control_token)),
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         chat_lock: Arc::new(tokio::sync::Mutex::new(())),
         broker: Some(broker),
         managed_host: managed_host.clone(),
@@ -5235,6 +5242,92 @@ fn notify_blocked_tasks(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Task states that mean work is actively moving toward the goal. A run with
+/// no task in one of these states has an empty queue and is a candidate for a
+/// "plan the next batch" nudge to the operator. `blocked` counts: the
+/// scheduler actively retries blocked tasks, so the run is not exhausted.
+const IN_FLIGHT_TASK_STATES: [&str; 10] = [
+    "ready",
+    "assigned",
+    "running",
+    "blocked",
+    "submitted",
+    "verifying",
+    "reviewing",
+    "changes_requested",
+    "approved",
+    "merging",
+];
+
+/// A dispatchable run whose task queue is empty (nothing in flight) has an
+/// exhausted — or never-started — plan. Mark it as nudged and return it so the
+/// caller can wake the operator to decide whether the goal is met or to create
+/// the next batch of tasks. The watermark recorded here stops the next tick
+/// from re-nudging while the operator works; a run is only due again after its
+/// tasks change (the operator acted), so a "goal met" decision that creates no
+/// tasks ends the loop instead of refiring every tick.
+fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut nudged = state
+        .nudged_runs
+        .lock()
+        .map_err(|_| ApiError::internal("nudged_runs lock poisoned"))?;
+    let mut due = Vec::new();
+    for run in state.store.active_runs()? {
+        if !run_is_dispatchable(&run) || run_is_wrapping_up(&run) {
+            continue;
+        }
+        if run.budget_usd > 0.0 && run.spent_usd >= run.budget_usd {
+            continue;
+        }
+        let tasks = state.store.list_tasks(&run.id)?;
+        let in_flight = tasks
+            .iter()
+            .any(|task| IN_FLIGHT_TASK_STATES.contains(&task.state.as_str()));
+        if in_flight {
+            continue;
+        }
+        // Re-arm only after the operator acted on the last nudge: a task was
+        // touched at or after it. A run that has never been nudged is always
+        // due, so a cold start generates its first batch.
+        if let Some(watermark) = nudged.get(&run.id) {
+            let acted = tasks
+                .iter()
+                .any(|task| task.updated_at.as_str() >= watermark.as_str());
+            if !acted {
+                continue;
+            }
+        }
+        nudged.insert(run.id.clone(), now.clone());
+        due.push(run);
+    }
+    Ok(due)
+}
+
+/// The prompt that wakes the operator for a run whose queue is empty. Mode
+/// aware: a persistent run keeps generating work toward the goal until its
+/// deadline, while other modes may stop once the goal is met.
+fn nudge_prompt(run: &Run) -> String {
+    let deadline = run
+        .ends_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("none");
+    let guidance = if run.mode == "persistent" {
+        "The task queue for this run is empty. Keep generating work toward the goal until the deadline: create the next batch of tasks that moves the goal forward in whatever way you judge best. The run should stay busy working the goal until time runs out."
+    } else {
+        "The task queue for this run is empty. Decide whether the goal has been met: if it has and the work is complete, no new tasks are needed and the run will wait for landing approval; otherwise, create the next batch of tasks that moves the goal forward."
+    };
+    format!(
+        "Kongchi run {id} ({mode} mode) for repository {repo}.\nGoal: {goal}\nDeadline: {deadline}\n\n{guidance}\n\nUse the task tools to add or adjust tasks for this run. Act on the run; do not just describe it.",
+        id = run.id,
+        mode = run.mode,
+        repo = run.repo,
+        goal = run.goal,
+    )
+}
+
 fn spawn_operator_waker(state: AppState) {
     tokio::spawn(async move {
         loop {
@@ -5877,6 +5970,35 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         .load(std::sync::atomic::Ordering::Relaxed)
         .max(1);
     reconcile_merge_conflicts(state)?;
+    // A dispatchable run with no work in flight has an exhausted (or
+    // never-started) plan. Wake the operator to decide whether the goal is met
+    // or to generate the next batch of tasks. The turn is fire-and-forget; the
+    // watermark that `mark_runs_for_nudge` records keeps the next tick from
+    // re-nudging while it runs, and a failed turn clears the watermark so the
+    // next tick retries.
+    for run in mark_runs_for_nudge(state)? {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let prompt = nudge_prompt(&run);
+            match web::run_operator_turn(&state, std::path::Path::new(&run.repo), &prompt, &[])
+                .await
+            {
+                Ok((_session_id, _reply, _messages)) => {
+                    tracing::info!(run = %run.id, "operator woken to plan the next tasks");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        run = %run.id,
+                        error = %error.message,
+                        "operator nudge failed; will retry on a later tick"
+                    );
+                    if let Ok(mut nudged) = state.nudged_runs.lock() {
+                        nudged.remove(&run.id);
+                    }
+                }
+            }
+        });
+    }
     let active = state.store.count_active_agents()?;
     let mut slots = max.saturating_sub(active);
     if slots == 0 {
@@ -9008,6 +9130,7 @@ mod tests {
             auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -10701,6 +10824,7 @@ mod tests {
             auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -10799,6 +10923,7 @@ mod tests {
             auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -10891,6 +11016,7 @@ mod tests {
             auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11107,6 +11233,7 @@ mod tests {
             auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11197,6 +11324,39 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].kind, "blocked");
         assert!(messages[0].body.contains(&task.id));
+    }
+
+    #[test]
+    fn empty_queue_nudges_the_operator_until_work_resumes() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("ship the feature", "/repo"))
+            .unwrap();
+        // Nothing is in flight, so the run is due for a nudge and gets marked
+        // to avoid re-nudging on the next tick.
+        let due = mark_runs_for_nudge(&state).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, run.id);
+        // The operator acts: a task is created and put in flight.
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "build it".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+        // While work is in flight the run is not due for a nudge.
+        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+        // The work completes and the queue empties again: the run is due once
+        // more, because the operator acted after the previous nudge.
+        state.store.update_task_state(&task.id, "merged").unwrap();
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -13125,6 +13285,7 @@ mod tests {
             auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -13235,6 +13396,7 @@ mod tests {
             auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -15086,6 +15248,7 @@ mod tests {
             auth: Arc::new(auth::AuthState::disabled()),
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             chat_lock: Arc::new(tokio::sync::Mutex::new(())),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
