@@ -3390,8 +3390,21 @@ pub(super) async fn run_operator_turn(
     message: &str,
     images: &[String],
 ) -> Result<(String, String, Vec<Value>), ApiError> {
-    let repo_key = repo.to_string_lossy().to_string();
     let _guard = state.chat_lock.lock().await;
+    run_operator_turn_locked(state, repo, message, images).await
+}
+
+/// Body of [`run_operator_turn`] for callers that already hold the chat lock.
+/// The nudge path uses this to re-check the run's queue under the lock before
+/// prompting, so a nudge decided while another operator turn was still running
+/// cannot claim the queue is empty after that turn filled it.
+pub(super) async fn run_operator_turn_locked(
+    state: &AppState,
+    repo: &Path,
+    message: &str,
+    images: &[String],
+) -> Result<(String, String, Vec<Value>), ApiError> {
+    let repo_key = repo.to_string_lossy().to_string();
 
     let (server, password) = host_settings(state)
         .ok_or_else(|| ApiError::conflict("the managed OpenCode host is not ready"))?;

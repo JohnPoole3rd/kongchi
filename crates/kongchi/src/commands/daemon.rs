@@ -5332,10 +5332,7 @@ fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
             continue;
         }
         let tasks = state.store.list_tasks(&run.id)?;
-        let in_flight = tasks
-            .iter()
-            .any(|task| IN_FLIGHT_TASK_STATES.contains(&task.state.as_str()));
-        if in_flight {
+        if tasks_in_flight(&tasks) {
             continue;
         }
         // Re-arm only after the operator acted on the last nudge: a task was
@@ -5353,6 +5350,25 @@ fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
         due.push(run);
     }
     Ok(due)
+}
+
+fn tasks_in_flight(tasks: &[Task]) -> bool {
+    tasks
+        .iter()
+        .any(|task| IN_FLIGHT_TASK_STATES.contains(&task.state.as_str()))
+}
+
+/// True when a run has no task in flight, so the operator should be asked to
+/// plan the next batch. Shared by the nudge decision and the re-check the
+/// nudge turn makes under the operator lock: the queue can fill between the
+/// two (another operator turn holds the lock in the meantime). A failed read
+/// fails open — send the nudge rather than leave the run stalled.
+fn queue_needs_nudge(state: &AppState, run: &Run) -> bool {
+    state
+        .store
+        .list_tasks(&run.id)
+        .map(|tasks| !tasks_in_flight(&tasks))
+        .unwrap_or(true)
 }
 
 /// The prompt that wakes the operator for a run whose queue is empty. Mode
@@ -6043,9 +6059,27 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
     for run in mark_runs_for_nudge(state)? {
         let state = state.clone();
         tokio::spawn(async move {
+            // The nudge decision was made before this turn could take the
+            // chat lock; a console reply or operator turn that held the lock
+            // may have filled the queue in the meantime. Re-check under the
+            // lock so the prompt never claims an empty queue that is no
+            // longer empty.
+            let _guard = state.chat_lock.lock().await;
+            if !queue_needs_nudge(&state, &run) {
+                tracing::info!(
+                    run = %run.id,
+                    "nudge skipped; the queue filled while the nudge waited for the operator"
+                );
+                return;
+            }
             let prompt = nudge_prompt(&run);
-            match web::run_operator_turn(&state, std::path::Path::new(&run.repo), &prompt, &[])
-                .await
+            match web::run_operator_turn_locked(
+                &state,
+                std::path::Path::new(&run.repo),
+                &prompt,
+                &[],
+            )
+            .await
             {
                 Ok((_session_id, _reply, _messages)) => {
                     tracing::info!(run = %run.id, "operator woken to plan the next tasks");
@@ -10008,6 +10042,34 @@ mod tests {
         )
         .await;
         assert_eq!(value["paused"], false);
+    }
+
+    #[tokio::test]
+    async fn nudge_recheck_skips_a_queue_that_filled_while_waiting() {
+        // The nudge decision runs before the turn takes the chat lock, and
+        // another operator turn can fill the queue while it waits. The
+        // re-check under the lock must suppress the stale empty-queue prompt.
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("nudge", "/repo"))
+            .unwrap();
+        assert!(queue_needs_nudge(&state, &run));
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "planned work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+        assert!(!queue_needs_nudge(&state, &run));
+        state.store.update_task_state(&task.id, "merged").unwrap();
+        assert!(queue_needs_nudge(&state, &run));
     }
 
     #[tokio::test]
