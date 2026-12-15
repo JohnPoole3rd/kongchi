@@ -2117,6 +2117,13 @@ async fn session_state(client: &OpencodeClient, session_id: &str) -> String {
     }
 }
 
+/// Runs whose agent sessions still belong in the live agents view. Landed,
+/// cancelled, and removed runs keep their rows for history, but their agents
+/// must not linger in the graph or the session list.
+fn run_has_live_agents(run: &kongchi_store::Run) -> bool {
+    !matches!(run.state.as_str(), "done" | "cancelled" | "deleting")
+}
+
 async fn agents(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
@@ -2128,6 +2135,7 @@ async fn agents(
             .store
             .list_runs()?
             .into_iter()
+            .filter(run_has_live_agents)
             .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
             .collect(),
     )
@@ -2265,6 +2273,7 @@ async fn agents(
             .store
             .list_operator_messages(repo, false, 100)?
             .into_iter()
+            .filter(|message| runs.contains_key(&message.run_id))
             .map(|message| {
                 let task = tasks.get(&message.task_id);
                 json!({
@@ -4096,5 +4105,33 @@ mod tests {
         assert!(needs_human("needs_rework"));
         assert!(needs_human("awaiting_human_merge"));
         assert!(!needs_human("running"));
+    }
+
+    #[test]
+    fn landed_and_removed_runs_keep_their_agents_out_of_the_live_view() {
+        // Landed (done), cancelled, and removed (deleting) runs keep their
+        // session rows for history, but their agents must not show up in the
+        // live graph after the run is no longer running.
+        let run = |state: &str| kongchi_store::Run {
+            id: format!("run_{state}"),
+            goal: "goal".into(),
+            repo: "/repo".into(),
+            base_branch: "main".into(),
+            base_sha: None,
+            state: state.into(),
+            mode: "standard".into(),
+            plan_approved_at: None,
+            ends_at: None,
+            risk: "low".into(),
+            budget_usd: 0.0,
+            spent_usd: 0.0,
+            created_at: "2026-12-15T00:00:00Z".into(),
+            updated_at: "2026-12-15T00:00:00Z".into(),
+        };
+        assert!(run_has_live_agents(&run("running")));
+        assert!(run_has_live_agents(&run("created")));
+        assert!(!run_has_live_agents(&run("done")));
+        assert!(!run_has_live_agents(&run("cancelled")));
+        assert!(!run_has_live_agents(&run("deleting")));
     }
 }
