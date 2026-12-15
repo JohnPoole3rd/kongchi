@@ -1,5 +1,5 @@
 base_branch = "main"
-checks = ["nix build --no-link .#checks.x86_64-linux.kongchi"]
+checks = ["cargo test --workspace"]
 paths = ["**"]
 deny_paths = [
     ".git/**",
