@@ -10142,8 +10142,12 @@ mod tests {
     #[test]
     fn transcript_search_is_run_scoped_ranks_and_excerpts() {
         let store = Store::open_in_memory().unwrap();
-        let run_a = store.create_run(NewRun::new("search a", "/repo-a")).unwrap();
-        let run_b = store.create_run(NewRun::new("search b", "/repo-b")).unwrap();
+        let run_a = store
+            .create_run(NewRun::new("search a", "/repo-a"))
+            .unwrap();
+        let run_b = store
+            .create_run(NewRun::new("search b", "/repo-b"))
+            .unwrap();
         let record = |run: &Run, role: &str, session_id: &str, messages: serde_json::Value| {
             let task = store
                 .create_task(NewTask {
@@ -10210,7 +10214,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(run_hits.len(), 2);
-        assert!(run_hits[0].excerpt.contains("flake"), "{}", run_hits[0].excerpt);
+        assert!(
+            run_hits[0].excerpt.contains("flake"),
+            "{}",
+            run_hits[0].excerpt
+        );
         assert!(run_hits[0].role.contains("implementer"));
         assert!(!run_hits[0].excerpt.is_empty());
 
@@ -10224,9 +10232,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(repo_hits.len(), 2);
-        assert!(repo_hits
-            .iter()
-            .all(|hit| hit.role.contains("implementer")));
+        assert!(repo_hits.iter().all(|hit| hit.role.contains("implementer")));
 
         // A different repository's scope returns only its own transcript.
         let repo_b = store

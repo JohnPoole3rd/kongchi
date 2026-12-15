@@ -333,8 +333,10 @@ fn http(base: &str, method: &str, path: &str, body: Option<&str>) -> std::io::Re
     let authorization = control_token()
         .map(|token| format!("Authorization: Bearer {token}\r\n"))
         .unwrap_or_default();
+    // The console CSRF guard requires an Origin or Sec-Fetch-Site signal on
+    // mutations; this token-carrying client sends the same-origin signal.
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{authorization}Content-Type: application/json\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes())?;
@@ -1991,7 +1993,7 @@ fn e2e_gauntlet_dependencies_crash_archive_race() {
 
     print_step(
         "G4",
-        "move the target branch during a run; land must refuse",
+        "move the target branch during a run; land adapts and preserves both sides",
     );
     let move_run = create_run(&base, &repo, "GAUNTLET-MOVE: target branch movement");
     let move_run_id = move_run
@@ -2034,36 +2036,33 @@ fn e2e_gauntlet_dependencies_crash_archive_race() {
     git(&repo, &["commit", "-q", "-m", "move the target branch"]);
     let moved_head = git(&repo, &["rev-parse", "smoke-base"]);
     assert_ne!(old_head, moved_head);
-    let refused = api(
-        &base,
-        "POST",
-        &format!("/api/v1/runs/{move_run_id}/land"),
-        None,
-    );
-    assert_eq!(
-        refused.status, 409,
-        "landing succeeded after the target branch moved: {}",
-        refused.body
-    );
-    assert_eq!(
-        run_state(&base, &move_run_id),
-        "running",
-        "a refused landing changed the run state"
-    );
-    git(&repo, &["reset", "--hard", &old_head]);
+    // The target keeps moving while a run is in flight, so landing adapts:
+    // it fast-forwards or creates a merge commit joining the two instead of
+    // refusing (see advance_target_branch and its unit tests).
     let landing = api(
         &base,
         "POST",
         &format!("/api/v1/runs/{move_run_id}/land"),
         None,
     );
-    expect_status(&landing, 200, "land after restoring the target branch");
+    expect_status(&landing, 200, "land after the target branch moved");
+    assert_eq!(
+        run_state(&base, &move_run_id),
+        "done",
+        "a successful landing must mark the run done"
+    );
+    // The landing merge joins the external commit and the run's work.
+    assert_eq!(
+        git(&repo, &["show", "smoke-base:external.txt"]),
+        "external",
+        "the external commit was lost by the landing merge"
+    );
     assert_eq!(
         git(&repo, &["show", "smoke-base:land/move.txt"]),
         "move",
-        "landed file missing after restore"
+        "the run's file was lost by the landing merge"
     );
-    println!("    moved target refused; restored target landed at {old_head}");
+    println!("    moved target landed via merge; both sides preserved");
 
     print_step(
         "G5",
@@ -2183,7 +2182,7 @@ fn e2e_gauntlet_dependencies_crash_archive_race() {
 
     print_step(
         "G7",
-        "no-change implementer blocks instead of retrying blindly",
+        "no-change implementer submits intact work without blind retry",
     );
     let noop_run = create_run(&base, &repo, "GAUNTLET-NOOP: no-change finish");
     let noop_run_id = noop_run
@@ -2214,19 +2213,23 @@ fn e2e_gauntlet_dependencies_crash_archive_race() {
         .to_owned();
     assert_eq!(fake.created_count(), created_before + 1);
     fake.release(&noop_session);
-    wait_task_state(&base, &noop_task_id, "blocked", Duration::from_secs(30));
+    // A no-change finish is a valid submission: the intact worktree becomes a
+    // changeset and the task enters verification (submit_work treats a clean
+    // worktree as a submission outcome, not a failure). It must not cycle
+    // back into a new agent session.
+    wait_task_state(&base, &noop_task_id, "submitted", Duration::from_secs(30));
     thread::sleep(Duration::from_secs(3));
     assert_eq!(
         task_state(&base, &noop_task_id),
-        "blocked",
-        "no-change task left the blocked state"
+        "submitted",
+        "no-change task left the submitted state"
     );
     assert_eq!(
         fake.created_count(),
         created_before + 1,
         "no-change task was retried with a new agent session"
     );
-    println!("    no-change finish blocked without a retry");
+    println!("    no-change finish submitted intact work without a retry");
 
     println!(
         "PASS: gauntlet completed; logs: {}",
