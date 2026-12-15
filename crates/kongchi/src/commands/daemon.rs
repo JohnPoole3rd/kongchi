@@ -7430,13 +7430,24 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     let build_timeout = build_cfg.timeout_secs.clamp(1, 7200);
     let nix_timeout = bounded_nix_timeout(state.config.load().scheduler.nix_timeout_secs);
     let limits = super::sandbox_limits(&state.config.load());
-    let sandbox_extras = match state.store.task_nix_env(&task.id) {
+    // The run's Nix environment doubles as the cache's toolchain identity:
+    // its hash (`pkg-...` for an operator-selected package env, `devshell-...`
+    // for an approved repo devshell) keys the build cache, so a toolchain
+    // change re-warms even when the repo's dependencies are unchanged. A run
+    // with no Nix environment falls back to the host toolchain.
+    let (sandbox_extras, toolchain) = match state.store.task_nix_env(&task.id) {
         Ok(Some(env)) if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() => {
-            SandboxExtras {
-                env_file: Some(std::path::PathBuf::from(env.env_file)),
-            }
+            (
+                SandboxExtras {
+                    env_file: Some(std::path::PathBuf::from(env.env_file)),
+                },
+                env.hash.clone(),
+            )
         }
-        _ => SandboxExtras::default(),
+        _ => (
+            SandboxExtras::default(),
+            crate::build_cache::HOST_TOOLCHAIN.to_string(),
+        ),
     };
     // The shared per-repo build cache: dependency directories plus build
     // output, warmed once and reused by every later check of this repo.
@@ -7446,7 +7457,12 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         .cache_dir
         .clone()
         .unwrap_or_else(|| state.paths.cache_dir.join("build"));
-    let cache = match crate::build_cache::RepoCache::prepare(&cache_root, &run.repo, &worktree) {
+    let cache = match crate::build_cache::RepoCache::prepare(
+        &cache_root,
+        &run.repo,
+        &worktree,
+        &toolchain,
+    ) {
         Ok(cache) => cache,
         Err(error) => {
             let detail = format!("could not prepare the shared build cache: {error}");
