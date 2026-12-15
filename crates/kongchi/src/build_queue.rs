@@ -191,4 +191,99 @@ mod tests {
         assert_eq!(queue.running_count(), 1);
         drop(next);
     }
+
+    #[tokio::test]
+    async fn mixed_repo_contention_never_deadlocks() {
+        // Eight builds over four repos (with duplicates) at the default
+        // concurrency of one: every task must eventually get a slot, and at
+        // most one build may run at any instant. The bounded timeout turns a
+        // lock-ordering regression into a test failure instead of a hang.
+        let queue = Arc::new(BuildQueue::new(1));
+        let repos = [
+            "repo-a",
+            "repo-b",
+            "repo-c",
+            "repo-a",
+            "repo-d",
+            "repo-b",
+            "repo-c",
+            "repo-a",
+        ];
+        let mut handles = Vec::new();
+        for (index, repo) in repos.iter().copied().enumerate() {
+            let queue = Arc::clone(&queue);
+            handles.push(tokio::spawn(async move {
+                let permit = tokio::time::timeout(
+                    short() * 20,
+                    queue.acquire(repo, &format!("task-{index}")),
+                )
+                .await
+                .expect("mixed-repo contention must not deadlock");
+                assert_eq!(
+                    queue.running_count(),
+                    1,
+                    "concurrency 1 admits exactly one build"
+                );
+                // Release the slot inside the task so the next queued build
+                // can proceed; the parent must not hold permits open.
+                drop(permit);
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("worker task must not panic");
+        }
+        assert_eq!(queue.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn panicked_build_releases_its_slot() {
+        // A build that panics mid-run must still give its slot and repo lock
+        // back: unwinding drops the permit, and the queue must not stall on
+        // the crashed task.
+        let queue = Arc::new(BuildQueue::new(1));
+        let crashed = Arc::clone(&queue);
+        let handle = tokio::spawn(async move {
+            let _permit = crashed.acquire("repo-a", "task-1").await;
+            panic!("build crashed mid-run");
+        });
+        assert!(
+            handle.await.is_err(),
+            "the panicking build must fail its join"
+        );
+        let permit = tokio::time::timeout(short(), queue.acquire("repo-a", "task-2"))
+            .await
+            .expect("a panicked build must still release its slot");
+        assert_eq!(queue.running_count(), 1);
+        drop(permit);
+        assert_eq!(queue.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_acquire_releases_the_repo_lock() {
+        // A queued build that is cancelled (task killed/aborted while waiting
+        // on the repo lock) must not wedge the lock for the next build of
+        // that repo.
+        let queue = Arc::new(BuildQueue::new(2));
+        let held = queue.acquire("repo-a", "task-1").await;
+        let waiter = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move { queue.acquire("repo-a", "task-2").await })
+        };
+        // Let the waiter queue behind the held repo lock.
+        tokio::time::sleep(short()).await;
+        waiter.abort();
+        match waiter.await {
+            Ok(_) => panic!("aborted acquire must report cancellation"),
+            Err(error) => assert!(
+                error.is_cancelled(),
+                "aborted acquire must report cancellation"
+            ),
+        }
+        drop(held);
+        let permit = tokio::time::timeout(short(), queue.acquire("repo-a", "task-3"))
+            .await
+            .expect("a cancelled waiter must not hold the repo lock");
+        assert_eq!(queue.running_count(), 1);
+        drop(permit);
+    }
 }
