@@ -6,3 +6,13 @@ result
 .kongchi/worktrees/
 .tmp-cargo-home/
 .tmp-target/
+# Secret-bearing state (S-03, from secrets_config::GITIGNORE_SECRET_PATTERNS);
+# repo-level files such as .kongchi/repo.toml stay committable.
+.kongchi/config/
+.kongchi/data/
+*.db
+*.pem
+*.key
+*.crt
+vapid.json
+control.token

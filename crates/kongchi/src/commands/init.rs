@@ -35,6 +35,12 @@ pub fn run(args: InitArgs) -> anyhow::Result<ExitCode> {
         .write_if_missing(&repo_config_path)
         .context("writing repository configuration")?;
 
+    // S-03: keep secret-bearing state out of version control; append the
+    // shared patterns (secrets_config::GITIGNORE_SECRET_PATTERNS) to the
+    // repo's .gitignore, missing ones only. `.kongchi/repo.toml` stays
+    // committable.
+    ensure_gitignore_secret_patterns(&root).context("ensuring .gitignore secret patterns")?;
+
     println!("repo:   {}", root.display());
     println!(
         "config: {}{}",
@@ -58,6 +64,49 @@ pub fn run(args: InitArgs) -> anyhow::Result<ExitCode> {
     println!("\nnext: kongchi doctor");
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// Ensure the repo's `.gitignore` carries the shared secret patterns
+/// (S-03). Missing patterns are appended under a managed header; existing
+/// entries are untouched, so a committable `.kongchi/repo.toml` is preserved.
+fn ensure_gitignore_secret_patterns(root: &Path) -> anyhow::Result<()> {
+    use crate::commands::daemon::secrets_config::GITIGNORE_SECRET_PATTERNS;
+
+    let gitignore = root.join(".gitignore");
+    let existing = std::fs::read_to_string(&gitignore).unwrap_or_default();
+    let present: Vec<&str> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let missing: Vec<&&str> = GITIGNORE_SECRET_PATTERNS
+        .iter()
+        .filter(|pattern| {
+            let pattern = pattern.trim_start_matches('/');
+            !present
+                .iter()
+                .any(|line| line.trim_start_matches('/') == pattern)
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let mut contents = existing;
+    if !contents.is_empty() && !contents.ends_with('\n') {
+        contents.push('\n');
+    }
+    if !contents.is_empty() {
+        contents.push('\n');
+    }
+    contents.push_str("# Kongchi secret state (managed; keep .kongchi/repo.toml committable)\n");
+    for pattern in missing {
+        contents.push_str(pattern);
+        contents.push('\n');
+    }
+    std::fs::write(&gitignore, contents)
+        .with_context(|| format!("writing {}", gitignore.display()))?;
+    Ok(())
 }
 
 fn git_root(repo: &Path) -> anyhow::Result<PathBuf> {

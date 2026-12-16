@@ -41,7 +41,14 @@ impl Paths {
     }
 
     pub fn ensure(&self) -> std::io::Result<()> {
-        for dir in [&self.config_dir, &self.data_dir, &self.cache_dir] {
+        // v1 C-03: runtime_dir (sockets, pid files) gets the same private
+        // treatment as the other state directories.
+        for dir in [
+            &self.config_dir,
+            &self.data_dir,
+            &self.cache_dir,
+            &self.runtime_dir,
+        ] {
             std::fs::create_dir_all(dir)?;
             #[cfg(unix)]
             {

@@ -146,8 +146,9 @@ const MAX_EVIDENCE_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_LIST_JSON_BYTES: usize = 64 * 1024;
 /// Days a soft-deleted note tombstone is kept before hard purge (SD-07).
 const NOTE_PURGE_AFTER_DAYS: i64 = 30;
-/// Days an archived run is kept before hard purge (SD-08).
-const ARCHIVE_PURGE_AFTER_DAYS: i64 = 90;
+/// Days an archived run is kept before hard purge (SD-08). Public so the
+/// daemon maintenance tick can call the purges with the same policy.
+pub const ARCHIVE_PURGE_AFTER_DAYS: i64 = 90;
 /// Days a push subscription that is never refreshed is kept (SD-11 / v1 D-03).
 const PUSH_SUBSCRIPTION_RETENTION_DAYS: i64 = 90;
 /// Hard cap on stored push subscriptions; stale endpoints accumulate when

@@ -41,6 +41,11 @@ pub struct ManagedHost {
     restart_lock: Mutex<()>,
     stale: AtomicBool,
     last_error: StdMutex<Option<String>>,
+    /// v1 C-04: the reserved loopback listener, kept alive for the host's
+    /// lifetime so the port cannot be hijacked between selection and use.
+    /// `None` when an explicit port was configured. `stop()` drops it to
+    /// release the reservation when the host shuts down for good.
+    port_listener: StdMutex<Option<TcpListener>>,
 }
 
 impl ManagedHost {
@@ -52,10 +57,16 @@ impl ManagedHost {
         mcp_token: String,
     ) -> anyhow::Result<Arc<Self>> {
         let dir = paths.data_dir.join("opencode-host");
-        let port = if config.opencode.port == 0 {
-            free_port()?
+        // v1 C-04: reserve the port by keeping the listener alive for the
+        // host's lifetime instead of the drop-listener `free_port()` race.
+        // The reserved listener uses SO_REUSEADDR (std default), so the
+        // child's real bind to the same loopback port still succeeds.
+        let (port, port_listener) = if config.opencode.port == 0 {
+            let (port, listener) =
+                crate::commands::daemon::secrets_config::reserve_loopback_port()?;
+            (port, Some(listener))
         } else {
-            config.opencode.port
+            (config.opencode.port, None)
         };
         let password = Uuid::new_v4().simple().to_string();
         let endpoint = Endpoint::new(
@@ -81,6 +92,7 @@ impl ManagedHost {
             restart_lock: Mutex::new(()),
             stale: AtomicBool::new(false),
             last_error: StdMutex::new(None),
+            port_listener: StdMutex::new(port_listener),
         });
         host.prepare(broker)?;
         host.spawn_and_wait().await?;
@@ -134,6 +146,13 @@ impl ManagedHost {
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
+        }
+        // v1 C-04: drop the reserved listener so the port reservation is
+        // released when the host stops for good, instead of being held for
+        // the process lifetime. (`restart()` does not call `stop()`; it
+        // re-spawns under `restart_lock`, keeping the reservation.)
+        if let Ok(mut guard) = self.port_listener.lock() {
+            let _released_reservation = guard.take();
         }
     }
 
@@ -289,11 +308,6 @@ fn open_private_append(path: &Path) -> anyhow::Result<std::fs::File> {
     options
         .open(path)
         .with_context(|| format!("opening {}", path.display()))
-}
-
-fn free_port() -> anyhow::Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("choosing a host port")?;
-    Ok(listener.local_addr()?.port())
 }
 
 fn set_private(path: &Path, mode: u32) -> anyhow::Result<()> {

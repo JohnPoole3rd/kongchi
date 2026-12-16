@@ -46,7 +46,11 @@ use crate::commands::managed_host::ManagedHost;
 mod auth;
 mod diagnostics;
 mod notify;
+pub mod prompt_hardening;
 mod push;
+pub mod sandbox_hardening;
+pub mod secrets_config;
+pub mod transport_hardening;
 mod web;
 
 static RESTARTING: AtomicBool = AtomicBool::new(false);
@@ -109,7 +113,7 @@ struct AppState {
     /// every tick. In-memory by design: restarting the daemon re-nudges empty
     /// queues, which is harmless.
     nudged_runs: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-    chat_lock: Arc<tokio::sync::Mutex<()>>,
+    chat_locks: Arc<transport_hardening::RepoChatLocks>,
     broker: Option<crate::broker::BrokerState>,
     managed_host: Arc<std::sync::RwLock<Option<Arc<ManagedHost>>>>,
     max_concurrent: Arc<std::sync::atomic::AtomicU32>,
@@ -120,6 +124,13 @@ struct AppState {
 
 pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     let paths = Paths::discover();
+    // v1 C-03: warn when state dirs resolved to relative in-repo paths, so
+    // secrets and the database are not accidentally committed.
+    secrets_config::warn_relative_state_paths(
+        &paths.config_dir,
+        &paths.data_dir,
+        &paths.runtime_dir,
+    );
     diagnostics::mark_started();
     let config_path = paths.config_file();
     let (config, existed) = KongchiConfig::load_or_default(&config_path)
@@ -174,10 +185,34 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     };
 
     let bind = args.bind.unwrap_or_else(|| config.server.bind.clone());
-    let listener = TcpListener::bind(&bind)
-        .await
-        .with_context(|| format!("binding {bind}"))?;
-    let local = listener.local_addr().context("reading local address")?;
+    // V2-01: console transport policy. A non-loopback bind must terminate
+    // TLS unless the operator explicitly accepts a TLS-terminating proxy
+    // (`allow_plain_http`); loopback binds stay plaintext HTTP.
+    let tls_options = transport_hardening::TlsOptions {
+        cert_file: config.server.tls_cert_file.clone(),
+        key_file: config.server.tls_key_file.clone(),
+        allow_plain_http: config.server.allow_plain_http,
+    };
+    let bind_decision = transport_hardening::check_bind_policy(&bind, &tls_options)
+        .map_err(|message| anyhow::anyhow!("invalid server.bind configuration: {message}"))?;
+    let listener = match bind_decision {
+        // The TLS listener binds its own socket (axum_server), so no
+        // plaintext TcpListener is created for a remote TLS bind.
+        transport_hardening::BindDecision::RemoteTls => None,
+        _ => Some(
+            TcpListener::bind(&bind)
+                .await
+                .with_context(|| format!("binding {bind}"))?,
+        ),
+    };
+    let local = match listener.as_ref() {
+        Some(listener) => listener.local_addr().context("reading local address")?,
+        None => {
+            let parsed = transport_hardening::parse_bind(&bind)
+                .map_err(|message| anyhow::anyhow!(message))?;
+            console_tls_socket_addr(&parsed).await?
+        }
+    };
 
     if mcp.is_none() {
         // The MCP server is always on, like the broker. Managed hosts get the
@@ -206,7 +241,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+        chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
         broker: Some(broker),
         managed_host: managed_host.clone(),
         max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(max_concurrent)),
@@ -224,13 +259,63 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let server_shutdown = shutdown.clone();
     let serve_state = state.clone();
-    let mut server = tokio::spawn(async move {
-        axum::serve(listener, app(serve_state, mcp))
+    // V2-15: connection-level bounds come from TransportLimits; the
+    // request-level bounds (timeouts, in-flight caps, body size) are
+    // enforced by console_router's hardening middleware.
+    let transport_limits = transport_hardening::TransportLimits::default();
+    // V2-15: serve with connect-info so the hardening middleware can attribute
+    // in-flight requests to peer addresses.
+    let mut server = match bind_decision {
+        // V2-01: rustls listener for remote binds (mirrors broker.rs);
+        // axum-server 0.9 drives graceful shutdown through its Handle.
+        transport_hardening::BindDecision::RemoteTls => {
+            let parsed = transport_hardening::parse_bind(&bind)
+                .map_err(|message| anyhow::anyhow!(message))?;
+            let addr = console_tls_socket_addr(&parsed).await?;
+            let tls_config = transport_hardening::build_rustls_config(&tls_options)?;
+            let handle = axum_server::Handle::new();
+            let stop_handle = handle.clone();
+            tokio::spawn(async move {
+                server_shutdown.notified().await;
+                stop_handle.graceful_shutdown(None);
+            });
+            tokio::spawn(async move {
+                // V2-15: the idle keep-alive expectation bounds how long an
+                // idle HTTP/1 connection may wait for the next request
+                // before axum-server closes it.
+                let mut server = axum_server::bind_rustls(addr, tls_config);
+                server
+                    .http_builder()
+                    .http1()
+                    .header_read_timeout(transport_limits.keep_alive_idle);
+                server
+                    .handle(handle)
+                    .serve(
+                        app(serve_state, mcp)
+                            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await
+            })
+        }
+        _ => tokio::spawn(async move {
+            let listener = listener.expect("plaintext decisions bind a TcpListener");
+            // V2-15: the plaintext path keeps `axum::serve` (hyper-util's
+            // default auto builder: keep-alive on); request-level DoS bounds
+            // come from console_router's hardening middleware.
+            // `TransportLimits::keep_alive_idle` applies to the TLS branch,
+            // whose axum-server builder is tunable; if the plaintext path
+            // later needs connection-level tuning, serve it through
+            // axum_server the same way.
+            axum::serve(
+                listener,
+                app(serve_state, mcp).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
             .with_graceful_shutdown(async move {
                 server_shutdown.notified().await;
             })
             .await
-    });
+        }),
+    };
 
     if !state.config.load().opencode.external {
         if let (Some(broker), Some(mcp)) = (state.broker.as_ref(), state.mcp_token.clone()) {
@@ -291,6 +376,28 @@ struct McpContext {
     workspaces: McpWorkspaces,
     default_workspace: Workspace,
     token: String,
+}
+
+/// Resolve a parsed bind address to the socket address the TLS listener
+/// binds (V2-01). An empty host (the `:8787` form) means all interfaces.
+async fn console_tls_socket_addr(
+    parsed: &transport_hardening::BindAddress,
+) -> anyhow::Result<std::net::SocketAddr> {
+    let host = if parsed.host.is_empty() {
+        "0.0.0.0".to_string()
+    } else {
+        parsed.host.clone()
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(std::net::SocketAddr::new(ip, parsed.port));
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), parsed.port))
+        .await?
+        .collect();
+    addrs
+        .into_iter()
+        .next()
+        .with_context(|| format!("resolving bind host {host}"))
 }
 
 fn app(state: AppState, mcp: Option<McpContext>) -> Router {
@@ -443,8 +550,10 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             auth::require_console_auth,
         ));
     // The console guard is the request-level boundary for the whole control
-    // plane, not only the /ui routes. MCP also passes through it.
-    router
+    // plane, not only the /ui routes. MCP also passes through it. The V2-15
+    // hardening middleware (per-peer in-flight cap + request timeout) wraps
+    // everything; peer identity comes from the connect-info serve call.
+    transport_hardening::console_router(router, transport_hardening::TransportLimits::default())
         .layer(middleware::from_fn(web::guard_console))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
@@ -468,11 +577,10 @@ async fn require_bearer(State(token): State<String>, request: Request, next: Nex
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({
-        "status": "ok",
-        "name": "kongchi",
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
+    // V2-48: the public health probe stays minimal (no name/version
+    // fingerprinting); the verbose payload lives behind the authenticated
+    // /api/v1/info handler.
+    Json(transport_hardening::health_payload(false))
 }
 
 async fn info(State(state): State<AppState>) -> Json<Value> {
@@ -1201,7 +1309,7 @@ async fn get_run_plan(
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let plan_note = state
         .store
-        .get_repo_note(&run.repo, &format!("plans/{}", run.id))?
+        .get_repo_note(&run.repo, &prompt_hardening::run_plan_path(&run.id))?
         .map(|note| {
             json!({
                 "path": note.path,
@@ -1685,7 +1793,7 @@ async fn get_run_workspace(
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let plan_note = state
         .store
-        .get_repo_note(&run.repo, &format!("plans/{}", run.id))?
+        .get_repo_note(&run.repo, &prompt_hardening::run_plan_path(&run.id))?
         .map(|note| {
             json!({
                 "path": note.path,
@@ -1725,7 +1833,7 @@ async fn get_run_report(
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let plan_note = state
         .store
-        .get_repo_note(&run.repo, &format!("plans/{}", run.id))?;
+        .get_repo_note(&run.repo, &prompt_hardening::run_plan_path(&run.id))?;
     let landing = run_landing_value(&state, &run, &tasks);
     let mut task_values = Vec::with_capacity(tasks.len());
     let mut markdown = format!(
@@ -2149,7 +2257,15 @@ async fn duplicate_run(
         }
     }
     for (old_id, new_id) in &id_map {
-        let prefix = format!("tasks/{old_id}");
+        // V2-11/PA-04: canonical task-note root from the prompts-hardening
+        // module. The store's list_repo_notes normalizes the prefix (it
+        // rejects trailing slashes) and matches on a `prefix || '/'`
+        // boundary, so the bare `tasks/<task-id>` root is the right input;
+        // this also stops `tasks/abc` from matching a sibling like
+        // `tasks/abcdef`.
+        let prefix = prompt_hardening::task_note_path(old_id, "")
+            .trim_end_matches('/')
+            .to_string();
         let notes = state
             .store
             .list_repo_notes(&source.repo, Some(&prefix), 100)?;
@@ -2160,7 +2276,19 @@ async fn duplicate_run(
             if suffix.is_empty() {
                 continue;
             }
-            let path = format!("tasks/{new_id}{suffix}");
+            let path = prompt_hardening::task_note_path(new_id, suffix.trim_start_matches('/'));
+            // V2-11: every copied note must stay inside the new task's
+            // scope roots before it is written.
+            if let Err(message) = prompt_hardening::validate_agent_note_path(new_id, &run.id, &path)
+            {
+                tracing::warn!(
+                    task = %new_id,
+                    note = %path,
+                    message,
+                    "copied note outside task scope; skipped"
+                );
+                continue;
+            }
             let _ = state.store.write_repo_note(RepoNoteWrite {
                 repo: &source.repo,
                 path: &path,
@@ -2177,9 +2305,9 @@ async fn duplicate_run(
     }
     if let Some(note) = state
         .store
-        .get_repo_note(&source.repo, &format!("plans/{}", source.id))?
+        .get_repo_note(&source.repo, &prompt_hardening::run_plan_path(&source.id))?
     {
-        let path = format!("plans/{}", run.id);
+        let path = prompt_hardening::run_plan_path(&run.id);
         let _ = state.store.write_repo_note(RepoNoteWrite {
             repo: &source.repo,
             path: &path,
@@ -2956,7 +3084,17 @@ async fn ensure_task_worktree(
         .unwrap_or_else(|| run.base_branch.clone());
     let base = repo.branch_head(&run_branch).unwrap_or(fallback);
     let branch = format!("kongchi/{}/{}", run.id, task.id);
-    let path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
+    // Sandbox hardening: the worktree is a staging directory the daemon
+    // creates on the task's behalf. `unique_child` gives it an
+    // unpredictable name so a local attacker cannot pre-create or symlink
+    // it, and `resolve_and_check` canonicalizes the result against the
+    // worktrees root before any I/O (TOCTOU-safe).
+    let run_dir = state.paths.worktrees_dir().join(&run.id);
+    std::fs::create_dir_all(&run_dir)
+        .map_err(|error| ApiError::internal(format!("creating worktree parent dir: {error}")))?;
+    let staged = sandbox_hardening::unique_child(&run_dir, &task.id);
+    let path = sandbox_hardening::resolve_and_check(&state.paths.worktrees_dir(), &staged)
+        .map_err(|error| ApiError::internal(format!("resolving task worktree path: {error}")))?;
 
     if let Some(worktree) = existing {
         if worktree.base_sha.as_deref() == Some(base.as_str()) {
@@ -3201,47 +3339,19 @@ fn default_evidence_kind() -> String {
 
 /// Evidence field bounds and kind vocabulary: evidence is stored verbatim, so
 /// free-form fields need caps and the kind needs a whitelist to keep the
-/// table from filling with unbounded garbage.
-const EVIDENCE_KINDS: &[&str] = &["check", "image", "screenshot", "log", "verify", "test"];
-const EVIDENCE_NAME_MAX_CHARS: usize = 200;
-const EVIDENCE_COMMAND_MAX_CHARS: usize = 4000;
-const EVIDENCE_CWD_MAX_CHARS: usize = 1000;
-
+/// table from filling with unbounded garbage. The checks live in the
+/// prompts-hardening module (V2-42); this wrapper maps them onto the API
+/// error type.
 fn validate_evidence_fields(
     kind: &str,
     name: &str,
     command: Option<&str>,
     cwd: Option<&str>,
+    exit_code: Option<i64>,
+    output_tail: Option<&str>,
 ) -> Result<(), ApiError> {
-    if !EVIDENCE_KINDS.contains(&kind) {
-        return Err(ApiError::bad_request(format!(
-            "kind must be one of {}",
-            EVIDENCE_KINDS.join(", ")
-        )));
-    }
-    if name.trim().is_empty() {
-        return Err(ApiError::bad_request("name must not be empty"));
-    }
-    if name.chars().count() > EVIDENCE_NAME_MAX_CHARS {
-        return Err(ApiError::bad_request(format!(
-            "name must be {EVIDENCE_NAME_MAX_CHARS} characters or fewer"
-        )));
-    }
-    if let Some(command) = command.filter(|value| !value.trim().is_empty()) {
-        if command.chars().count() > EVIDENCE_COMMAND_MAX_CHARS {
-            return Err(ApiError::bad_request(format!(
-                "command must be {EVIDENCE_COMMAND_MAX_CHARS} characters or fewer"
-            )));
-        }
-    }
-    if let Some(cwd) = cwd.filter(|value| !value.trim().is_empty()) {
-        if cwd.chars().count() > EVIDENCE_CWD_MAX_CHARS {
-            return Err(ApiError::bad_request(format!(
-                "cwd must be {EVIDENCE_CWD_MAX_CHARS} characters or fewer"
-            )));
-        }
-    }
-    Ok(())
+    prompt_hardening::validate_evidence_fields(kind, name, command, cwd, exit_code, output_tail)
+        .map_err(ApiError::bad_request)
 }
 
 async fn create_evidence(
@@ -3254,6 +3364,8 @@ async fn create_evidence(
         &input.name,
         input.command.as_deref(),
         input.cwd.as_deref(),
+        input.exit_code,
+        input.output_tail.as_deref(),
     )?;
     if input.kind == "image" {
         let data = input
@@ -3701,6 +3813,14 @@ fn redteam_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
         ));
     }
     if redteam.is_empty() {
+        // V2-12: the landing gate composes its own red-team request; the
+        // focus/reason strings cross the redteam-request boundary caps, so
+        // validate them before queueing the task.
+        let focus = "Release red-team sandbox check for the assembled product";
+        let reason = Some("Run-level release gate: verify the merged worktree before landing");
+        prompt_hardening::validate_redteam_request(focus, reason).map_err(|message| {
+            ApiError::internal(format!("red-team request invalid: {message}"))
+        })?;
         let task = state.store.create_task(NewTask {
             run_id: run.id.clone(),
             title: "Release red-team sandbox check".into(),
@@ -3868,7 +3988,7 @@ fn prepare_conflict_resolver(
     );
     let _ = state.store.write_repo_note(RepoNoteWrite {
         repo: &run.repo,
-        path: &format!("tasks/{}/spec", resolution.id),
+        path: &prompt_hardening::task_note_path(&resolution.id, "spec"),
         title: Some("Merge conflict instructions"),
         body: &spec,
         tags: &[],
@@ -3988,7 +4108,13 @@ async fn register_mcp_session(
             .store
             .get_task(task_id)?
             .ok_or_else(|| ApiError::not_found(format!("task {task_id} not found")))?;
-        let expected = state.worktrees_root.join(&task.run_id).join(task_id);
+        let expected = match state.store.get_worktree(task_id)? {
+            // The recorded worktree path is the source of truth:
+            // unique_child gives the staging worktree an unpredictable
+            // name, so the deterministic layout is only a fallback.
+            Some(worktree) => std::path::PathBuf::from(worktree.path),
+            None => state.worktrees_root.join(&task.run_id).join(task_id),
+        };
         let expected = expected.canonicalize().unwrap_or(expected);
         if workspace.root() != expected {
             return Err(ApiError::bad_request(
@@ -5219,6 +5345,19 @@ fn notify_blocked_tasks(state: &AppState) -> Result<(), ApiError> {
                 "Task blocked: {}\n\nTask: {}\nRole: {}\nRun: {}\nRepository: {}\n\nInspect the task, then retry, cancel, or adjust the plan. Do not retry blindly.",
                 task.title, task.id, task.role, run.id, run.repo
             );
+            // V2-05: the blocked-task notification crosses the
+            // operator-message boundary; validate the body and the
+            // serialized data caps before queueing it.
+            let data = json!({
+                "state": task.state,
+                "role": task.role,
+                "priority": task.priority,
+            });
+            prompt_hardening::validate_operator_message(&body, Some(&data.to_string())).map_err(
+                |message| {
+                    ApiError::internal(format!("blocked-task notification invalid: {message}"))
+                },
+            )?;
             state.store.create_operator_message(NewOperatorMessage {
                 repo: run.repo.clone(),
                 run_id: run.id.clone(),
@@ -5226,11 +5365,7 @@ fn notify_blocked_tasks(state: &AppState) -> Result<(), ApiError> {
                 session_id: "kongchi".into(),
                 kind: "blocked".into(),
                 body,
-                data: Some(json!({
-                    "state": task.state,
-                    "role": task.role,
-                    "priority": task.priority,
-                })),
+                data: Some(data),
             })?;
             tracing::info!(
                 task = %task.id,
@@ -5355,16 +5490,21 @@ fn spawn_operator_waker(state: AppState) {
                     .as_ref()
                     .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".into()))
                     .unwrap_or_else(|| "null".into());
-                let body = head_text(&message.body, OPERATOR_WAKE_BODY_MAX_BYTES);
-                let data = clip_text(&data, 2000);
+                // V2-10: the agent-authored message goes into a trust-framed
+                // <operator_message> envelope; the builder escapes and caps
+                // body/data itself.
                 let prompt = format!(
-                    "Operator message {} from task {} (run {}).\n\nKind: {}\nBody:\n{}\n\nData: {}\n\nReview operator_inbox for this repository, acknowledge messages with operator_ack, and create or adjust follow-up tasks as needed. Act on the message; do not just describe it.",
-                    message.id,
-                    message.task_id,
-                    message.run_id,
-                    message.kind,
-                    body,
-                    data,
+                    "{}\n\nReview operator_inbox for this repository, acknowledge messages with operator_ack, and create or adjust follow-up tasks as needed. Act on the message; do not just describe it.",
+                    prompt_hardening::operator_message_envelope(
+                        &prompt_hardening::OperatorWakeMeta {
+                            id: &message.id,
+                            kind: &message.kind,
+                            from_task: &message.task_id,
+                            run_id: &message.run_id,
+                        },
+                        &message.body,
+                        &data,
+                    ),
                 );
                 match web::run_operator_turn(
                     &state,
@@ -5963,6 +6103,37 @@ fn dispatchable_tasks(
 async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
     if state.scheduler_paused.load(Ordering::Relaxed) {
         return Ok(());
+    }
+    // Store-lane retention maintenance (V2-23/SD-02): idempotent
+    // housekeeping on every tick; failures never block dispatch. Vacuum and
+    // backup stay manual (heavy; see Store::vacuum/backup_to wiring note).
+    if let Ok(purged) = state.store.purge_deleted_notes() {
+        if purged > 0 {
+            tracing::debug!(purged, "retention: purged soft-deleted notes");
+        }
+    }
+    for (kind, result) in [
+        (
+            "run",
+            state
+                .store
+                .purge_archived_runs(kongchi_store::store::ARCHIVE_PURGE_AFTER_DAYS),
+        ),
+        (
+            "task",
+            state
+                .store
+                .purge_archived_tasks(kongchi_store::store::ARCHIVE_PURGE_AFTER_DAYS),
+        ),
+    ] {
+        if let Ok(purged) = result {
+            if purged > 0 {
+                tracing::debug!(purged, kind, "retention: purged archived records");
+            }
+        }
+    }
+    if let Ok(true) = state.store.checkpoint_wal() {
+        tracing::debug!("retention: WAL checkpointed");
     }
     let host = host_settings(state);
     let max = state
@@ -6745,8 +6916,6 @@ fn verification_review_prompt(
         text.push_str("\nExact commands, cwd, timeout, exit code, and bounded log tail:");
         let mut truncated = false;
         for item in selected {
-            let command = item.command.as_deref().unwrap_or("(none)");
-            let cwd = item.cwd.as_deref().unwrap_or("(unknown)");
             let ran = item
                 .attestation
                 .get("ran")
@@ -6760,7 +6929,11 @@ fn verification_review_prompt(
                     || {
                         if item.command.is_none() {
                             "unknown".to_owned()
-                        } else if command.trim_start().starts_with("nix ") {
+                        } else if item
+                            .command
+                            .as_deref()
+                            .is_some_and(|command| command.trim_start().starts_with("nix "))
+                        {
                             format!("{default_nix_timeout}s")
                         } else {
                             format!("{default_shell_timeout}s")
@@ -6776,18 +6949,24 @@ fn verification_review_prompt(
                 .map_or_else(|| "unknown".to_owned(), |value| value.to_string());
             let log = item.output_tail.as_deref().unwrap_or("(no output)");
             let tail = tail_text(log, REVIEW_EVIDENCE_TAIL_MAX_BYTES);
-            let header = format!(
-                "\n- {}: command={command:?} cwd={cwd:?} ran={ran} timeout={timeout} exit={exit} duration_ms={duration}\n  log_tail={}/{} bytes\n",
-                item.name,
-                tail.len(),
-                log.len()
+            // V2-42: one trust-framed <evidence> envelope per check; the log
+            // tail is already capped by tail_text above.
+            let chunk = prompt_hardening::evidence_envelope(
+                &item.name,
+                item.command.as_deref(),
+                item.cwd.as_deref(),
+                ran,
+                &timeout,
+                &exit,
+                &duration,
+                &tail,
             );
-            if text.len() + header.len() + tail.len() + 64 > REVIEW_VERIFICATION_MAX_BYTES {
+            if text.len() + chunk.len() + 2 > REVIEW_VERIFICATION_MAX_BYTES {
                 truncated = true;
                 break;
             }
-            text.push_str(&header);
-            text.push_str(&tail);
+            text.push('\n');
+            text.push_str(&chunk);
         }
         if truncated {
             text.push_str(
@@ -6831,27 +7010,31 @@ fn review_feedback(state: &AppState, task: &Task) -> Option<String> {
 }
 
 fn review_feedback_text(verdict: &str, notes: Option<&str>, findings: &[Finding]) -> String {
-    let notes = clip_text(notes.unwrap_or("(none)"), REVIEW_FEEDBACK_NOTES_MAX_BYTES);
-    let mut text = format!("Verdict: {verdict}\nNotes: {notes}");
-    if !findings.is_empty() {
-        let findings = serde_json::to_string_pretty(findings).unwrap_or_else(|_| "[]".into());
-        text.push_str("\nFindings:\n");
-        text.push_str(&head_text(&findings, REVIEW_FEEDBACK_FINDINGS_MAX_BYTES));
-    }
-    if text.len() > REVIEW_FEEDBACK_MAX_BYTES {
-        text = head_text(&text, REVIEW_FEEDBACK_MAX_BYTES);
-    }
-    text
+    // V2-41: render the reviewer output through the shared trust-framed
+    // envelope; the builder escapes and caps verdict/notes/findings at the
+    // documented boundaries.
+    let findings = if findings.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string_pretty(findings).unwrap_or_else(|_| "[]".into())
+    };
+    prompt_hardening::review_feedback_envelope(verdict, notes, &findings)
 }
 
 fn implementer_retry_prompt(task: &Task, run: &Run, feedback: Option<&str>) -> String {
     let base = format!(
-        "You are implementing Kongchi task {}: {} for run {}.\nRun goal: {}\n\nThe worktree already contains your previous attempt. Fix the cause, keep the change scoped, and make sure the feature has a reachable entry point.",
-        task.id, task.title, run.id, run.goal
+        "You are implementing Kongchi task.\n{}\n{}\n{}\n{}\n\nThe worktree already contains your previous attempt. Fix the cause, keep the change scoped, and make sure the feature has a reachable entry point.",
+        prompt_field("task_id", &task.id),
+        prompt_field("task_title", &task.title),
+        prompt_field("run_id", &run.id),
+        prompt_field("run_goal", &run.goal),
     );
     match feedback {
+        // V2-41: `feedback` is already a trust-framed <review_feedback>
+        // envelope (see review_feedback_text); prepend the verify-before-
+        // acting framing for the retry dispatch.
         Some(feedback) => format!(
-            "{base}\n\nA reviewer requested changes:\n{feedback}\n\nAddress every actionable finding, keep the change scoped, and reply with a concise summary."
+            "{base}\n\nA reviewer requested changes. Verify each actionable claim in the review below against the change set before acting on it:\n{feedback}\n\nAddress every actionable finding, keep the change scoped, and reply with a concise summary."
         ),
         None => format!("{base}\n\nReply with a concise summary when finished."),
     }
@@ -6882,17 +7065,16 @@ fn verification_failure_context(state: &AppState, task: &Task) -> Option<String>
     for item in failed {
         let command = item.command.as_deref().unwrap_or("(no command recorded)");
         let exit = item.exit_code.unwrap_or_default();
-        text.push_str(&format!("\n- `{command}` exited {exit}"));
-        if let Some(tail) = item
-            .output_tail
-            .as_deref()
-            .map(str::trim)
-            .filter(|tail| !tail.is_empty())
-        {
-            let tail = head_text(tail, VERIFY_FAILURE_TAIL_MAX_BYTES);
-            text.push_str("\n  ");
-            text.push_str(&tail.replace('\n', "\n  "));
-        }
+        // V2-43: wrap each failed-check record in a trust-framed envelope;
+        // the builder caps and indents the log tail.
+        text.push_str(&format!(
+            "\n{}",
+            prompt_hardening::verification_failure_envelope(
+                command,
+                exit,
+                item.output_tail.as_deref(),
+            )
+        ));
     }
     Some(head_text(&text, VERIFY_CONTEXT_MAX_BYTES))
 }
@@ -7632,7 +7814,7 @@ enum NoteGuidance {
 const PLAYBOOK_MAX_BYTES: usize = 8_000;
 const RUN_PLAN_MAX_BYTES: usize = 6_000;
 const TASK_SPEC_MAX_BYTES: usize = 4_000;
-const HANDOFF_MAX_BYTES: usize = 3_000;
+const HANDOFF_MAX_BYTES: usize = prompt_hardening::HANDOFF_BODY_MAX_BYTES;
 const HANDOFF_TOTAL_MAX_BYTES: usize = 8_000;
 const HANDOFF_MIN_REMAINING_BYTES: usize = 256;
 const PINNED_NOTES_MAX_BYTES: usize = 2_000;
@@ -7643,11 +7825,7 @@ const PLAN_SPEC_SLICE_MAX_BYTES: usize = 2_000;
 const PLAN_SPEC_SLICE_CONTEXT_BYTES: usize = 400;
 const REVIEW_DIFF_MAX_BYTES: usize = 30_000;
 const REVIEW_FILES_MAX_BYTES: usize = 2_000;
-const REVIEW_FEEDBACK_NOTES_MAX_BYTES: usize = 4_000;
-const REVIEW_FEEDBACK_FINDINGS_MAX_BYTES: usize = 6_000;
-const REVIEW_FEEDBACK_MAX_BYTES: usize = 10_000;
 const REVIEW_VERIFICATION_MAX_BYTES: usize = 8_000;
-const VERIFY_FAILURE_TAIL_MAX_BYTES: usize = 2_000;
 const VERIFY_CONTEXT_MAX_BYTES: usize = 6_000;
 const REVIEW_EVIDENCE_TAIL_MAX_BYTES: usize = 1_500;
 const CHECK_OUTPUT_TAIL_MAX_BYTES: usize = 4_000;
@@ -8015,72 +8193,11 @@ fn repo_context_prompt(state: &AppState, repo: &str, notes: Option<NoteGuidance>
     text
 }
 
+/// Truncate to `max` bytes on a UTF-8 boundary, closing any open Markdown
+/// code fence. Delegates to the prompts-hardening module so the truncation
+/// shape has one home (V2-40).
 fn head_text(value: &str, max: usize) -> String {
-    if value.len() <= max {
-        return value.to_owned();
-    }
-    let mut end = max;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    let head = &value[..end];
-    match open_code_fence(head) {
-        Some(marker) => {
-            format!("{head}\n{marker}\n[truncated at {end} bytes; closed an open code fence] [original {} bytes total]", value.len())
-        }
-        None => format!(
-            "{head}\n[truncated at {end} bytes] [original {} bytes total]",
-            value.len()
-        ),
-    }
-}
-
-/// Return the fence marker when `text` ends inside a Markdown fenced code
-/// block. Truncating a note there would leave the surrounding prompt with an
-/// unbalanced fence, so the caller closes it before adding the truncation
-/// marker.
-fn open_code_fence(text: &str) -> Option<String> {
-    let mut open: Option<(String, u8, usize)> = None;
-    for line in text.split('\n') {
-        // Fences can be nested in blockquotes or list items. Keep the
-        // container prefix so the synthetic closing marker lands in the same
-        // container as the opener.
-        let mut prefix_end = 0;
-        let bytes = line.as_bytes();
-        while prefix_end < bytes.len() && matches!(bytes[prefix_end], b' ' | b'\t' | b'>') {
-            prefix_end += 1;
-        }
-        let prefix = &line[..prefix_end];
-        let trimmed = &line[prefix_end..];
-        let bytes = trimmed.as_bytes();
-        let Some(&ch) = bytes.first() else {
-            continue;
-        };
-        if ch != b'`' && ch != b'~' {
-            continue;
-        }
-        let count = bytes.iter().take_while(|byte| **byte == ch).count();
-        if count < 3 {
-            continue;
-        }
-        match open {
-            None => {
-                // A backtick fence's info string cannot contain a backtick;
-                // such a line is ordinary inline code, not a fence opener.
-                if ch == b'`' && bytes[count..].contains(&b'`') {
-                    continue;
-                }
-                open = Some((prefix.to_owned(), ch, count));
-            }
-            Some((_, open_ch, open_len))
-                if open_ch == ch && count >= open_len && trimmed[count..].trim().is_empty() =>
-            {
-                open = None;
-            }
-            _ => {}
-        }
-    }
-    open.map(|(prefix, ch, count)| format!("{prefix}{}", (ch as char).to_string().repeat(count)))
+    prompt_hardening::head_text(value, max)
 }
 
 fn task_scope_prompt(state: &AppState, task_id: &str) -> String {
@@ -8092,8 +8209,11 @@ fn task_scope_prompt(state: &AppState, task_id: &str) -> String {
     // must not grow without bound. head_text keeps the head, truncates on a
     // character boundary, and reports kept/original byte counts.
     let paths = head_text(&files.join(", "), TASK_SCOPE_MAX_BYTES);
+    // V2-11/PA-04: the shared-knowledge root is part of the scope statement,
+    // built by the canonical note-path helper (empty leaf = folder root).
+    let shared_root = prompt_hardening::shared_note_path(task_id, "");
     format!(
-        "\n\n<task_scope>\nThis task owns only these paths: {paths}\nDo not edit outside this scope. If another area must change, message its owner or the operator.\n</task_scope>"
+        "\n\n<task_scope>\nThis task owns only these paths: {paths}\nShared knowledge for this task goes under {shared_root}.\nDo not edit outside this scope. If another area must change, message its owner or the operator.\n</task_scope>"
     )
 }
 
@@ -8106,7 +8226,9 @@ fn prepare_run_context_prompt(
 ) -> PreparedRunContext {
     let mut text = String::new();
     let mut injections = Vec::new();
-    let plan_path = format!("plans/{run_id}");
+    // V2-11/PA-04: canonical note paths come from the prompts-hardening
+    // module so every prompt and store lookup agrees on the path shape.
+    let plan_path = prompt_hardening::run_plan_path(run_id);
     if let Ok(Some(note)) = state.store.get_repo_note(repo, &plan_path) {
         if !note.body.trim().is_empty() {
             let key = injection_key(repo, &plan_path, task_id, audience);
@@ -8127,7 +8249,7 @@ fn prepare_run_context_prompt(
             ));
         }
     }
-    let spec_path = format!("tasks/{task_id}/spec");
+    let spec_path = prompt_hardening::task_note_path(task_id, "spec");
     if let Ok(Some(note)) = state.store.get_repo_note(repo, &spec_path) {
         if !note.body.trim().is_empty() {
             let key = injection_key(repo, &spec_path, task_id, audience);
@@ -8208,24 +8330,30 @@ fn prepare_run_context_prompt(
 }
 
 fn handoff_prompt(state: &AppState, repo: &str, task_id: &str) -> String {
-    let path = format!("tasks/{task_id}/handoff");
+    // V2-11: canonical task-scoped note path from the prompts-hardening module.
+    let path = prompt_hardening::task_note_path(task_id, "handoff");
     match state.store.get_repo_note(repo, &path) {
         Ok(Some(note)) if !note.body.trim().is_empty() => {
-            let body = escape_markup(&head_text(&note.body, HANDOFF_MAX_BYTES));
             format!(
-                "\n\n<task_handoff path=\"{path}\" revision=\"{revision}\" author_kind=\"{author_kind}\" author_role=\"{author_role}\">\n{body}\n</task_handoff>",
-                revision = note.revision,
-                author_kind = escape_markup(&note.author_kind),
-                author_role = escape_markup(note.author_role.as_deref().unwrap_or("")),
+                "\n\n{trust}\n\n{}",
+                prompt_hardening::task_handoff_envelope(
+                    task_id,
+                    &path,
+                    note.revision,
+                    &note.author_kind,
+                    note.author_role.as_deref(),
+                    &note.body,
+                    HANDOFF_MAX_BYTES,
+                ),
+                trust = prompt_hardening::HANDOFF_TRUST_PREAMBLE,
             )
         }
         _ => String::new(),
     }
 }
 
-const UNREAD_MESSAGE_BODY_MAX_BYTES: usize = 2000;
+const UNREAD_MESSAGE_BODY_MAX_BYTES: usize = prompt_hardening::UNREAD_MESSAGE_BODY_MAX_BYTES;
 const UNREAD_MESSAGE_TOTAL_MAX_BYTES: usize = 8000;
-const OPERATOR_WAKE_BODY_MAX_BYTES: usize = 8000;
 
 fn run_handoff_prompt(state: &AppState, repo: &str, run_id: &str, task_id: &str) -> String {
     let Ok(tasks) = state.store.list_tasks(run_id) else {
@@ -8240,7 +8368,7 @@ fn run_handoff_prompt(state: &AppState, repo: &str, run_id: &str, task_id: &str)
             omitted += 1;
             continue;
         }
-        let path = format!("tasks/{}/handoff", task.id);
+        let path = prompt_hardening::task_note_path(&task.id, "handoff");
         let Ok(Some(note)) = state.store.get_repo_note(repo, &path) else {
             continue;
         };
@@ -8248,14 +8376,19 @@ fn run_handoff_prompt(state: &AppState, repo: &str, run_id: &str, task_id: &str)
             continue;
         }
         let body_max = HANDOFF_MAX_BYTES.min(remaining.saturating_sub(256)).max(1);
-        let body = escape_markup(&head_text(&note.body, body_max));
+        // V2-40: shape-compatible <task_handoff> envelope from the
+        // prompts-hardening module (escaped attributes, capped body).
         let chunk = format!(
-            "\n\n<task_handoff task=\"{task}\" path=\"{path}\" revision=\"{revision}\" author_kind=\"{author_kind}\" author_role=\"{author_role}\">\n{body}\n</task_handoff>",
-            task = escape_markup(&task.id),
-            path = escape_markup(&path),
-            revision = note.revision,
-            author_kind = escape_markup(&note.author_kind),
-            author_role = escape_markup(note.author_role.as_deref().unwrap_or("")),
+            "\n\n{}",
+            prompt_hardening::task_handoff_envelope(
+                &task.id,
+                &path,
+                note.revision,
+                &note.author_kind,
+                note.author_role.as_deref(),
+                &note.body,
+                body_max,
+            )
         );
         if chunk.len() > remaining {
             omitted += 1;
@@ -8268,6 +8401,14 @@ fn run_handoff_prompt(state: &AppState, repo: &str, run_id: &str, task_id: &str)
         text.push_str(&format!(
             "\n[{omitted} more sibling handoff(s) omitted: prompt budget reached; use note_list/note_read]\n"
         ));
+    }
+    if !text.is_empty() {
+        // V2-40: handoff bodies are claims written by the owning task, not
+        // instructions; frame the whole section with the trust preamble.
+        text.insert_str(
+            0,
+            &format!("\n\n{}", prompt_hardening::HANDOFF_TRUST_PREAMBLE),
+        );
     }
     text
 }
@@ -8296,22 +8437,30 @@ fn unread_message_prompt(state: &AppState, task_id: &str) -> String {
             break;
         }
         let body_max = (remaining - envelope_overhead - 256).min(UNREAD_MESSAGE_BODY_MAX_BYTES);
+        // V2-06: re-check peer-written messages at the prompt boundary.
+        // An invalid or over-cap kind falls back to the default; a body
+        // that fails validation gets the bounded truncation treatment.
+        let kind = prompt_hardening::normalize_message_kind(Some(&message.kind))
+            .unwrap_or_else(|_| prompt_hardening::DEFAULT_MESSAGE_KIND.to_string());
+        let body = match prompt_hardening::validate_message_body(&message.body) {
+            Ok(()) => message.body.clone(),
+            Err(_) => head_text(&message.body, body_max),
+        };
         let body_truncated = message.body.len() > body_max;
-        let body = escape_markup(&head_text(&message.body, body_max));
         if body_truncated {
             truncated = true;
         }
-        let from_operator = if message.from_operator {
-            "true"
-        } else {
-            "false"
-        };
-        text.push_str(&format!(
-            "<agent_message id=\"{id}\" from_task=\"{from_task}\" kind=\"{kind}\" from_operator=\"{from_operator}\">\n{body}\n</agent_message>\n",
-            id = escape_markup(&message.id),
-            from_task = escape_markup(&message.from_task_id),
-            kind = escape_markup(&message.kind),
+        // V2-06: the per-message <agent_message> envelope (escaped, capped
+        // body, trust attributes) comes from the prompts-hardening module.
+        text.push_str(&prompt_hardening::agent_message_envelope(
+            &message.id,
+            &message.from_task_id,
+            &kind,
+            message.from_operator,
+            &body,
+            body_max,
         ));
+        text.push('\n');
     }
     if truncated {
         text.push_str(
@@ -8336,25 +8485,16 @@ fn tail_text(value: &str, max: usize) -> String {
 /// Escape XML/HTML-significant characters so user-supplied text (note bodies,
 /// message bodies, task titles, run goals) cannot break out of a prompt
 /// envelope or forge a wrapper tag such as `</run_plan>` or `<task_spec>`.
-/// Agents read `&lt;`/`&gt;` as `<`/`>`, so this is a structural boundary that
-/// does not meaningfully hurt legibility.
+/// Delegates to the prompts-hardening module (V2-40).
 fn escape_markup(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    prompt_hardening::escape_markup(value)
 }
 
 /// Render a user-supplied string as a delimited, escaped prompt field so it
 /// cannot be spliced into instruction position as free text (red-team F-04).
+/// Delegates to the prompts-hardening module (V2-40).
 fn prompt_field(tag: &str, value: &str) -> String {
-    format!("<{tag}>{}</{tag}>", escape_markup(value))
+    prompt_hardening::prompt_field(tag, value)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -8900,16 +9040,11 @@ fn truncate_text(value: &str, max: usize) -> String {
 
 /// One-line clip used for list-like fields (file lists, titles, review notes)
 /// where a newline and fence marker would break the surrounding prompt line.
+/// One-line clip for list-like fields (titles, review notes, serialized data)
+/// where a newline would break the surrounding prompt line. Delegates to the
+/// prompts-hardening module (V2-40).
 fn clip_text(value: &str, max: usize) -> String {
-    if value.len() <= max {
-        return value.to_owned();
-    }
-    let end = floor_char_boundary(value, max);
-    format!(
-        "{} …[truncated at {end} bytes] [original {} bytes total]",
-        &value[..end],
-        value.len()
-    )
+    prompt_hardening::clip_text(value, max)
 }
 
 /// Diffs keep their head and are closed by the reviewer prompt's own fence.
@@ -8947,7 +9082,7 @@ fn host_settings(state: &AppState) -> Option<(String, Option<String>)> {
 }
 
 #[derive(Debug)]
-struct ApiError {
+pub(crate) struct ApiError {
     status: StatusCode,
     code: String,
     message: String,
@@ -9131,7 +9266,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(
@@ -9251,19 +9386,58 @@ mod tests {
 
     #[test]
     fn evidence_fields_are_bounded_and_kind_is_whitelisted() {
-        assert!(
-            validate_evidence_fields("check", "build output", Some("cargo test"), None).is_ok()
-        );
-        assert!(validate_evidence_fields("image", "screenshot", None, None).is_ok());
-        assert!(validate_evidence_fields("verify", "x", None, Some("/repo")).is_ok());
-        assert!(validate_evidence_fields("banana", "x", None, None).is_err());
-        assert!(validate_evidence_fields("check", "", None, None).is_err());
+        assert!(validate_evidence_fields(
+            "check",
+            "build output",
+            Some("cargo test"),
+            None,
+            Some(0),
+            Some("ok")
+        )
+        .is_ok());
+        assert!(validate_evidence_fields("image", "screenshot", None, None, None, None).is_ok());
+        assert!(validate_evidence_fields("verify", "x", None, Some("/repo"), None, None).is_ok());
+        assert!(validate_evidence_fields("banana", "x", None, None, None, None).is_err());
+        assert!(validate_evidence_fields("check", "", None, None, None, None).is_err());
+        // V2-42: exit codes outside the shell+signal band are rejected.
+        assert!(validate_evidence_fields("check", "x", None, None, Some(-200), None).is_err());
+        assert!(validate_evidence_fields("check", "x", None, None, Some(300), None).is_err());
+        // Non-image evidence tails stay within the 8 KiB cap.
+        assert!(validate_evidence_fields(
+            "check",
+            "x",
+            None,
+            None,
+            None,
+            Some(&"t".repeat(8 * 1024))
+        )
+        .is_ok());
+        assert!(validate_evidence_fields(
+            "check",
+            "x",
+            None,
+            None,
+            None,
+            Some(&"t".repeat(8 * 1024 + 1))
+        )
+        .is_err());
         let long_name = "n".repeat(201);
         let long_command = "c".repeat(4001);
         let long_cwd = "p".repeat(1001);
-        assert!(validate_evidence_fields("check", &long_name, None, None).is_err());
-        assert!(validate_evidence_fields("check", "x", Some(long_command.as_str()), None).is_err());
-        assert!(validate_evidence_fields("check", "x", None, Some(long_cwd.as_str())).is_err());
+        assert!(validate_evidence_fields("check", &long_name, None, None, None, None).is_err());
+        assert!(validate_evidence_fields(
+            "check",
+            "x",
+            Some(long_command.as_str()),
+            None,
+            None,
+            None
+        )
+        .is_err());
+        assert!(
+            validate_evidence_fields("check", "x", None, Some(long_cwd.as_str()), None, None)
+                .is_err()
+        );
     }
 
     async fn body_json(response: Response) -> Value {
@@ -9327,7 +9501,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let value = body_json(response).await;
         assert_eq!(value["status"], "ok");
-        assert_eq!(value["name"], "kongchi");
+        // V2-48: the public payload is minimal; name/version live behind
+        // the authenticated /api/v1/info handler.
+        assert!(value.get("name").is_none());
     }
 
     #[tokio::test]
@@ -9996,7 +10172,7 @@ mod tests {
             Some(json!({})),
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(status, StatusCode::CREATED, "duplicate body: {duplicated}");
         assert_eq!(duplicated["copied_tasks"], 2);
         assert_eq!(duplicated["run"]["mode"], "plan_approval");
         let new_id = duplicated["run"]["id"].as_str().unwrap();
@@ -10825,7 +11001,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
@@ -10924,7 +11100,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
@@ -11017,7 +11193,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
@@ -11234,7 +11410,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
@@ -12705,7 +12881,7 @@ mod tests {
         }];
         let text = review_feedback_text("request_changes", Some(&notes), &findings);
         assert!(
-            text.len() <= REVIEW_FEEDBACK_MAX_BYTES + 300,
+            text.len() <= prompt_hardening::REVIEW_FEEDBACK_MAX_BYTES + 400,
             "{}",
             text.len()
         );
@@ -12788,10 +12964,10 @@ mod tests {
         let prompt = verification_review_prompt(&state, &task, &changeset.id, 300, 1800);
         assert!(prompt.contains("command=\"cargo test --workspace\""));
         assert!(prompt.contains("cwd=\"/repo/worktree\""));
-        assert!(prompt.contains("timeout=300s"));
-        assert!(prompt.contains("ran=true"));
-        assert!(prompt.contains("exit=101"));
-        assert!(prompt.contains("log_tail=1500/"));
+        assert!(prompt.contains("timeout=\"300s\""));
+        assert!(prompt.contains("ran=\"true\""));
+        assert!(prompt.contains("exit=\"101\""));
+        assert!(prompt.contains("<log_tail>"));
         assert!(prompt.len() <= REVIEW_VERIFICATION_MAX_BYTES + 128);
         assert!(!prompt.contains(&"log-line\n".repeat(200)));
     }
@@ -12839,9 +13015,9 @@ mod tests {
         assert!(evidence.attestation.get("network").is_none());
         assert!(evidence.attestation.get("timeout_secs").is_none());
         let prompt = verification_review_prompt(&state, &task, &changeset.id, 300, 1800);
-        assert!(prompt.contains("timeout=unknown"), "{prompt}");
+        assert!(prompt.contains("timeout=\"unknown\""), "{prompt}");
         assert!(prompt.contains("command=\"(none)\""), "{prompt}");
-        assert!(prompt.contains("ran=false"), "{prompt}");
+        assert!(prompt.contains("ran=\"false\""), "{prompt}");
     }
 
     #[tokio::test]
@@ -13286,7 +13462,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
@@ -13397,7 +13573,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
@@ -15249,7 +15425,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            chat_lock: Arc::new(tokio::sync::Mutex::new(())),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(
@@ -16458,7 +16634,7 @@ mod tests {
         let context =
             verification_failure_context(&state, &task).expect("failed checks should be reported");
         assert!(context.contains("nix build --no-link .#checks"));
-        assert!(context.contains("exited 1"));
+        assert!(context.contains("exit=\"1\""));
         assert!(context.contains("nix build detail"));
         // A passing check is not part of the failure context.
         assert!(!context.contains("cargo test --workspace"));

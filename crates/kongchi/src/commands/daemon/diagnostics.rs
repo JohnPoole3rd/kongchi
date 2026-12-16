@@ -101,13 +101,16 @@ pub(super) async fn doctor(
     checks.push(opencode_check(&state).await);
 
     let ok = !checks.iter().any(|check| check["status"] == "fail");
-    Ok(Json(json!({
-        "ok": ok,
-        "generated_at": Utc::now().to_rfc3339(),
-        "repo": repo,
-        "checks": checks,
-        "sandbox": probe,
-    })))
+    // S-04: route the diagnostics envelope through the shared redaction so
+    // URL credentials inside check details cannot leak; non-secret keys and
+    // values pass through unchanged.
+    Ok(Json(super::secrets_config::redacted_object([
+        ("ok", json!(ok)),
+        ("generated_at", json!(Utc::now().to_rfc3339())),
+        ("repo", json!(repo)),
+        ("checks", json!(checks)),
+        ("sandbox", json!(probe)),
+    ])))
 }
 
 /// Runtime identity and bounded counters (no config contents).
@@ -120,7 +123,9 @@ pub(super) async fn info(
     let counts = info_counts(&state, repo.as_deref())?;
     let config_path = state.paths.config_file();
     let managed_host = state.managed_host.read().ok().and_then(|slot| slot.clone());
-    Ok(Json(json!({
+    // S-04: the runtime-identity envelope goes through the shared redaction;
+    // non-secret values pass through unchanged.
+    Ok(Json(super::secrets_config::redacted_copy(&json!({
         "name": "kongchi",
         "version": env!("CARGO_PKG_VERSION"),
         "build": {
@@ -159,7 +164,7 @@ pub(super) async fn info(
             "enabled": state.broker.is_some(),
             "history_limit": MAX_REQUEST_HISTORY,
         },
-    })))
+    }))))
 }
 
 /// Effective runtime configuration with every secret-shaped key redacted.
@@ -747,11 +752,14 @@ async fn opencode_check(state: &AppState) -> Value {
     }
 }
 
+/// v2 S-04: redaction detection and URL/path masking come from the shared
+/// secrets module; this wrapper keeps the diagnostics report's shape (empty
+/// secret values stay null, everything else becomes `[redacted]`).
 fn redact_value(value: &mut Value) {
     match value {
         Value::Object(map) => {
             for (key, value) in map.iter_mut() {
-                if is_secret_key(key) {
+                if super::secrets_config::is_secret_key(key) {
                     let empty =
                         value.is_null() || value.as_str().is_some_and(|text| text.is_empty());
                     *value = if empty {
@@ -769,57 +777,8 @@ fn redact_value(value: &mut Value) {
                 redact_value(item);
             }
         }
-        Value::String(text) => redact_url_credentials(text),
+        Value::String(text) => super::secrets_config::redact_url_in_place(text),
         _ => {}
-    }
-}
-
-fn is_secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    [
-        "token",
-        "secret",
-        "password",
-        "credential",
-        "authorization",
-        "key",
-    ]
-    .iter()
-    .any(|needle| key.contains(needle))
-}
-
-/// Strip userinfo and redact secret-shaped URL query values. Non-secret query
-/// parameters are preserved so the report stays useful.
-fn redact_url_credentials(text: &mut String) {
-    let Ok(mut url) = url::Url::parse(text) else {
-        return;
-    };
-    let mut changed = false;
-    if !url.username().is_empty() || url.password().is_some() {
-        let _ = url.set_username("[redacted]");
-        let _ = url.set_password(Some("[redacted]"));
-        changed = true;
-    }
-    let pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    if pairs.iter().any(|(key, _)| is_secret_key(key)) {
-        {
-            let mut query = url.query_pairs_mut();
-            query.clear();
-            for (key, value) in pairs {
-                if is_secret_key(&key) {
-                    query.append_pair(&key, "redacted");
-                } else {
-                    query.append_pair(&key, &value);
-                }
-            }
-        }
-        changed = true;
-    }
-    if changed {
-        *text = url.to_string();
     }
 }
 

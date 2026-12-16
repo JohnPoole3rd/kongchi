@@ -119,6 +119,9 @@ fn uncompressed_point(point: &p256::Point) -> Vec<u8> {
 pub fn load_or_create_keypair(config_dir: &Path) -> Result<VapidKeyPair> {
     let path = config_dir.join(VAPID_KEY_FILE);
     if path.is_file() {
+        // v1 C-03: catch loose permissions on the existing private key even
+        // when the write path is not exercised.
+        super::secrets_config::ensure_private_file(&path, "VAPID key pair")?;
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("reading VAPID key pair {}", path.display()))?;
         let persisted: PersistedKeyPair = serde_json::from_str(&raw)
@@ -156,19 +159,17 @@ pub fn load_or_create_keypair(config_dir: &Path) -> Result<VapidKeyPair> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("creating config dir {}", parent.display()))?;
-    }
-    let persisted = PersistedKeyPair {
-        private_key: URL_SAFE_NO_PAD.encode(keys.private),
-        public_key: URL_SAFE_NO_PAD.encode(&keys.public),
-        created_at: chrono::Utc::now().to_rfc3339(),
-    };
-    let raw = serde_json::to_string_pretty(&persisted)?;
-    fs::write(&path, raw).with_context(|| format!("writing VAPID key pair {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting permissions on {}", path.display()))?;
+        // v1 C-03: the VAPID private key is written 0600 via the shared
+        // secrets helper (atomic replace + pre-create chmod).
+        super::secrets_config::write_private_json(
+            &path,
+            &PersistedKeyPair {
+                private_key: URL_SAFE_NO_PAD.encode(keys.private),
+                public_key: URL_SAFE_NO_PAD.encode(&keys.public),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            },
+        )
+        .with_context(|| format!("writing VAPID key pair {}", path.display()))?;
     }
     tracing::info!(
         path = %path.display(),
