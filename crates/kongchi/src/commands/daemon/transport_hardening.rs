@@ -55,9 +55,11 @@ pub struct TlsOptions {
     pub cert_file: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
     /// Opt out of the "non-loopback binds must use TLS" rule when a
-    /// TLS-terminating proxy sits in front of the daemon. When `true` and no
-    /// cert/key are configured, a plaintext non-loopback bind is accepted,
-    /// but [`session_cookie_secure`] still forces `Secure` cookies.
+    /// TLS-terminating proxy sits in front of the daemon, or when the console
+    /// is deliberately served over plain HTTP on a trusted network. When
+    /// `true` and no cert/key are configured, a plaintext non-loopback bind is
+    /// accepted; cookies then follow the transport that was actually used, so
+    /// they are only marked `Secure` behind TLS or a `https` proxy.
     pub allow_plain_http: bool,
 }
 
@@ -221,18 +223,14 @@ pub fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
 
 /// Decide the session-cookie `Secure` flag (v1 A6).
 ///
-/// The old logic trusted a client-sent `X-Forwarded-Proto` alone, so an
-/// attacker on a plaintext bind could suppress the flag by omitting the
-/// header. The flag is now set when **any** of:
-/// - the listener itself speaks TLS,
-/// - the bind is non-loopback (cookies may traverse the LAN), or
-/// - a proxy reports `https`.
-pub fn session_cookie_secure(
-    tls_enabled: bool,
-    bind_is_loopback: bool,
-    headers: &HeaderMap,
-) -> bool {
-    tls_enabled || !bind_is_loopback || forwarded_proto_is_https(headers)
+/// The flag follows the transport the browser actually used: the listener's
+/// own TLS, or a proxy reporting `https`. A non-loopback plaintext bind is an
+/// explicit [`TlsOptions::allow_plain_http`] choice, and marking those cookies
+/// `Secure` would make browsers drop them, so the login would silently fail.
+/// Deployments that want `Secure` without terminating TLS in the daemon put a
+/// TLS proxy in front and forward `X-Forwarded-Proto: https`.
+pub fn session_cookie_secure(tls_enabled: bool, headers: &HeaderMap) -> bool {
+    tls_enabled || forwarded_proto_is_https(headers)
 }
 
 /* ------------------------------------------------------------------ */
@@ -831,18 +829,27 @@ mod tests {
     }
 
     #[test]
-    fn secure_cookie_never_relies_on_client_header_alone() {
+    fn secure_cookie_follows_the_transport() {
+        // A plaintext LAN bind must keep logging in working: no TLS and no
+        // proxy header means no `Secure`, so browsers still store the cookie.
         let mut headers = HeaderMap::new();
-        assert!(!session_cookie_secure(false, true, &headers));
+        assert!(!session_cookie_secure(false, &headers));
+        // Behind a TLS-terminating proxy the browser's connection is https.
         headers.insert(
             X_FORWARDED_PROTO,
             axum::http::HeaderValue::from_static("https"),
         );
-        assert!(session_cookie_secure(false, true, &headers));
-        // Non-loopback binds force Secure even without any proxy header.
-        let empty = HeaderMap::new();
-        assert!(session_cookie_secure(false, false, &empty));
-        assert!(session_cookie_secure(true, true, &empty));
+        assert!(session_cookie_secure(false, &headers));
+        // A TLS listener needs no proxy header.
+        assert!(session_cookie_secure(true, &HeaderMap::new()));
+        // Only the first hop's value counts, so a chained header cannot
+        // upgrade the flag on its own.
+        let mut chained = HeaderMap::new();
+        chained.insert(
+            X_FORWARDED_PROTO,
+            axum::http::HeaderValue::from_static("http, https"),
+        );
+        assert!(!session_cookie_secure(false, &chained));
     }
 
     #[test]

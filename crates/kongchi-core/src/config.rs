@@ -32,7 +32,9 @@ pub struct ServerConfig {
     /// PEM private key for the console listener (V2-01).
     pub tls_key_file: Option<PathBuf>,
     /// Accept a plaintext non-loopback bind when no cert/key are configured
-    /// (TLS-terminating proxy in front; session cookies stay `Secure`).
+    /// (TLS-terminating proxy in front, or a trusted home/LAN network). The
+    /// session cookie then follows the transport actually used: `Secure` only
+    /// behind TLS or a proxy reporting `https`.
     pub allow_plain_http: bool,
 }
 

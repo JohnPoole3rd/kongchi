@@ -659,12 +659,12 @@ fn session_expiry() -> String {
         .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/* The `Secure` flag follows the transport policy (V2-01, see
-`transport_hardening::session_cookie_secure`): it is set when the bind is
-non-loopback (cookies may traverse the LAN) or a terminating proxy reports
-`https` via `X-Forwarded-Proto`. Loopback binds without TLS keep the cookie
-without `Secure`, which browsers would reject over plain HTTP. HttpOnly and
-SameSite=Strict always guard the token against XSS and cross-site use. */
+/* The `Secure` flag follows the transport actually used (V2-01, see
+`transport_hardening::session_cookie_secure`): the listener's own TLS, or a
+terminating proxy reporting `https` via `X-Forwarded-Proto`. A plaintext
+deployment keeps the cookie without `Secure`, because browsers would reject
+it and the login would silently fail. HttpOnly and SameSite=Strict always
+guard the token against XSS and cross-site use. */
 fn session_cookie_header(token: &str, secure: bool) -> String {
     let secure_flag = if secure { "; Secure" } else { "" };
     format!(
@@ -691,19 +691,6 @@ fn request_is_https(headers: &HeaderMap) -> bool {
                 .next()
                 .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
         })
-}
-
-/// True when the console bind stays on the local machine. A Unix-socket
-/// console never traverses the network; a parsed non-loopback bind means
-/// cookies may traverse the LAN and must carry `Secure`.
-fn bind_is_loopback(bind: &str) -> bool {
-    if bind.starts_with("unix:") {
-        return true;
-    }
-    match transport_hardening::parse_bind(bind) {
-        Ok(parsed) => transport_hardening::is_loopback_host(&parsed.host),
-        Err(_) => false,
-    }
 }
 
 /// Map an internal error to a generic client-facing message while recording the
@@ -802,10 +789,13 @@ async fn setup(
     headers: HeaderMap,
     Json(input): Json<Credentials>,
 ) -> Response {
-    // V2-01: the `Secure` flag follows the transport policy — a non-loopback
-    // bind (or a proxy reporting https) forces it on.
-    let secure =
-        transport_hardening::session_cookie_secure(false, bind_is_loopback(&state.bind), &headers);
+    // V2-01: `Secure` follows the transport — the listener's TLS or a proxy
+    // reporting https. A plaintext LAN bind must not set it, or browsers drop
+    // the cookie and the login silently fails.
+    let secure = transport_hardening::session_cookie_secure(
+        state.config.load().server.tls_cert_file.is_some(),
+        &headers,
+    );
     // Throttle setup attempts so the control-token setup code cannot be
     // brute-forced (red-team L5).
     if !state.auth.login_allowed(SETUP_ATTEMPT_KEY) {
@@ -860,10 +850,13 @@ async fn login(
     headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Response {
-    // V2-01: the `Secure` flag follows the transport policy — a non-loopback
-    // bind (or a proxy reporting https) forces it on.
-    let secure =
-        transport_hardening::session_cookie_secure(false, bind_is_loopback(&state.bind), &headers);
+    // V2-01: `Secure` follows the transport — the listener's TLS or a proxy
+    // reporting https. A plaintext LAN bind must not set it, or browsers drop
+    // the cookie and the login silently fails.
+    let secure = transport_hardening::session_cookie_secure(
+        state.config.load().server.tls_cert_file.is_some(),
+        &headers,
+    );
     let count = match state.store.console_user_count() {
         Ok(count) => count,
         Err(error) => return internal_error("console_user_count", error).into_response(),
