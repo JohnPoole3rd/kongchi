@@ -208,7 +208,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         0xc67178f2,
     ];
 
-    let mut state = [
+    // Annotated: the initial-state literals exceed `i32` range, so without
+    // this the compiler cannot infer the element type (E0689).
+    let mut state: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
