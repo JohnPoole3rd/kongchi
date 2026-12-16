@@ -439,7 +439,7 @@ mod tests {
         store
             .update_task_state(&third.task_id, "cancelled")
             .unwrap();
-        let fourth = messaging.request_redteam("ses_alpha", "one more");
+        let fourth = messaging.request_redteam("ses_alpha", "one more", None);
         assert!(fourth.is_err());
         assert!(fourth.unwrap_err().contains("rate limit"));
     }
