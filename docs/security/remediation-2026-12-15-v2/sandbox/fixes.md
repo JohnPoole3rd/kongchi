@@ -288,6 +288,25 @@ Test counts: `run.rs` 14 `#[test]` (incl. 4 `path_policy_tests`),
 this sandbox; verification is rustfmt + structural + the audit's live probes
 (`docs/security/audit-2026-12-15-v2/sandbox/findings.md` verification log).
 
+### Verification pass #2 (second workspace failure: `DefaultHasher::finish` not in scope)
+
+The harness re-reported one compile error: `run.rs:114` calls
+`.build_hasher().finish()`, but the previous pass had only imported
+`BuildHasher` — `finish` lives on the `Hasher` trait. Fix: the linux-module
+import is now `use std::hash::{BuildHasher, Hasher};`.
+
+This pass also found the agent sandbox CAN compile the crate: the nix devshell
+exposes a vendored crates dir (`/nix/store/…-cargo-vendor-dir`, versions match
+`Cargo.lock`). Verified out-of-repo in a `/tmp` copy with a
+`[source.crates-io] replace-with` config pointing at it:
+
+- `cargo test -p kongchi-sandbox --offline` → lib unittests
+  `test result: ok. 18 passed; 0 failed`, `tests/red_team.rs` 2 passed,
+  `tests/sandbox.rs` 1 passed, doctests 0. (Full-workspace build is not
+  runnable in the 256M /tmp: `aws-lc-sys` C compilation overflows it; the
+  harness has the registry cache and covers the full workspace.)
+- `rustfmt --edition 2021 --check crates/kongchi-sandbox/src/run.rs` → clean.
+
 ## Review pass (request_changes disposition)
 
 1. **Major — `run.rs` PDEATHSIG overclaim (V2-32)**: confirmed. Per prctl(2),

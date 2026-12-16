@@ -79,7 +79,7 @@ pub fn enter(rootfs: &Path, worktree: &Path, command: &[String]) -> io::Result<i
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::hash::BuildHasher;
+    use std::hash::{BuildHasher, Hasher};
 
     const MOUNT_ATTR_RDONLY: u64 = 0x1;
     const MOUNT_ATTR_NOSUID: u64 = 0x2;
