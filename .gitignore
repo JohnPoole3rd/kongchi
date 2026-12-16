@@ -1,5 +1,8 @@
 /target
 **/*.rs.bk
+# Compiled Rust library artifacts (e.g. the secrets-lane structural harness
+# rlibs under .secrets-harness/rlibs/); build outputs, not source.
+*.rlib
 .env
 .direnv/
 result
