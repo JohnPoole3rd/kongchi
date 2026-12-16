@@ -21,6 +21,7 @@ fn main() -> ExitCode {
         "__enter" => {
             let mut rootfs: Option<PathBuf> = None;
             let mut worktree: Option<PathBuf> = None;
+            let mut cache: Option<PathBuf> = None;
             let mut command: Vec<String> = Vec::new();
             while let Some(arg) = args.next() {
                 let Some(arg) = arg.to_str() else {
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
                 match arg {
                     "--root" => rootfs = args.next().map(PathBuf::from),
                     "--worktree" => worktree = args.next().map(PathBuf::from),
+                    "--cache" => cache = args.next().map(PathBuf::from),
                     "--" => {
                         for rest in args.by_ref() {
                             let Ok(rest) = rest.into_string() else {
@@ -50,7 +52,7 @@ fn main() -> ExitCode {
                 eprintln!("__enter needs --root and --worktree");
                 return ExitCode::FAILURE;
             };
-            match kongchi_sandbox::run::enter(&rootfs, &worktree, &command) {
+            match kongchi_sandbox::run::enter(&rootfs, &worktree, &command, cache.as_deref()) {
                 Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
                 Err(error) => {
                     eprintln!("kongchi-sandbox: {error}");
@@ -61,6 +63,7 @@ fn main() -> ExitCode {
         "run" => {
             let mut root: Option<PathBuf> = None;
             let mut timeout_secs = 300u64;
+            let mut cache: Option<PathBuf> = None;
             let mut limits = kongchi_sandbox::CgroupLimits::default();
             let mut command: Vec<String> = Vec::new();
             while let Some(arg) = args.next() {
@@ -76,6 +79,13 @@ fn main() -> ExitCode {
                         };
                         root = Some(PathBuf::from(value));
                     }
+                    "--cache" => {
+                        let Some(value) = args.next() else {
+                            eprintln!("--cache needs a path");
+                            return ExitCode::FAILURE;
+                        };
+                        cache = Some(PathBuf::from(value));
+                    }
                     "--timeout" => {
                         let Some(value) = args.next() else {
                             eprintln!("--timeout needs seconds");
@@ -86,7 +96,10 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         };
                         match value.parse::<u64>() {
-                            Ok(value) => timeout_secs = value.clamp(1, 900),
+                            // Cold builds of large workspaces can run for many
+                            // minutes, so the ceiling is generous; the build
+                            // queue keeps only a bounded number concurrent.
+                            Ok(value) => timeout_secs = value.clamp(1, 7200),
                             Err(_) => {
                                 eprintln!("--timeout must be an integer number of seconds");
                                 return ExitCode::FAILURE;
@@ -183,7 +196,7 @@ fn main() -> ExitCode {
                 eprintln!("run needs --root <task-worktree>");
                 return ExitCode::FAILURE;
             };
-            match run_command(&root, &command, timeout_secs, &limits) {
+            match run_command(&root, &command, timeout_secs, &limits, cache.as_deref()) {
                 Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
                 Err(error) => {
                     eprintln!("kongchi-sandbox: {error}");
@@ -202,8 +215,8 @@ fn usage() {
     eprintln!("usage: kongchi-sandbox probe");
     eprintln!(
         "       kongchi-sandbox run --root <task-worktree> [--timeout seconds] \\\n\
-         \x20           [--no-cgroup] [--cgroup-manager] [--memory-max bytes] \\\n\
-         \x20           [--pids-max count] [--cpu-max \"quota_us period_us\"] \\\n\
-         \x20           [--env-file path] -- <command...>"
+         \x20           [--cache <build-cache-dir>] [--no-cgroup] [--cgroup-manager] \\\n\
+         \x20           [--memory-max bytes] [--pids-max count] \\\n\
+         \x20           [--cpu-max \"quota_us period_us\"] [--env-file path] -- <command...>"
     );
 }

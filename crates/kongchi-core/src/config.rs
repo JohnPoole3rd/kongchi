@@ -18,6 +18,7 @@ pub struct KongchiConfig {
     pub limits: LimitsConfig,
     pub nix: NixConfig,
     pub notify: NotifyConfig,
+    pub build: BuildConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,6 +336,42 @@ impl Default for NixConfig {
     }
 }
 
+/// Shared build sandbox settings: a per-repo dependency/build cache plus a
+/// serialized build queue. Builds are the resource-contending part of a run,
+/// so they are queued (default: one at a time) while agents keep working in
+/// parallel. After the one-time dependency warm, checks run fully offline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildConfig {
+    /// Root of the per-repo build cache. When unset, the daemon data directory
+    /// (`~/.local/share/kongchi/cache`) is used. Each repo gets its own
+    /// subdirectory; caches are never shared across repos.
+    pub cache_dir: Option<PathBuf>,
+    /// Maximum number of builds running at once across the daemon. `1` is the
+    /// intended setting (one build at a time); higher values only help when
+    /// builds target different repos.
+    pub queue_concurrency: u32,
+    /// Strict offline posture after the dependency warm: inject per-ecosystem
+    /// offline environment variables (no registry/network access during a
+    /// check). Disable only to allow networked builds.
+    pub offline: bool,
+    /// Wall-clock timeout for one queued build (the sandboxed check command).
+    /// Cold builds of large workspaces can run for many minutes, so this is
+    /// deliberately generous and separate from `[sandbox] shell_timeout_secs`.
+    pub timeout_secs: u64,
+}
+
+impl Default for BuildConfig {
+    fn default() -> Self {
+        Self {
+            cache_dir: None,
+            queue_concurrency: 1,
+            offline: true,
+            timeout_secs: 3600,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LimitsConfig {
@@ -594,5 +631,32 @@ mod tests {
         let repo = RepoConfig::default();
         assert!(repo.deny_paths.iter().any(|p| p == ".git/**"));
         assert!(repo.deny_paths.iter().any(|p| p == ".kongchi/**"));
+    }
+
+    #[test]
+    fn build_section_defaults_when_missing() {
+        let parsed: KongchiConfig = toml::from_str("[limits]\nmax_agents = 8\n").unwrap();
+        assert_eq!(parsed.build.queue_concurrency, 1);
+        assert!(parsed.build.offline);
+        assert_eq!(parsed.build.timeout_secs, 3600);
+        assert!(parsed.build.cache_dir.is_none());
+    }
+
+    #[test]
+    fn build_section_overrides() {
+        let parsed: KongchiConfig = toml::from_str(
+            r#"
+            [build]
+            cache_dir = "/var/cache/kongchi"
+            queue_concurrency = 4
+            offline = false
+            timeout_secs = 600
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.build.cache_dir.as_deref(), Some(std::path::Path::new("/var/cache/kongchi")));
+        assert_eq!(parsed.build.queue_concurrency, 4);
+        assert!(!parsed.build.offline);
+        assert_eq!(parsed.build.timeout_secs, 600);
     }
 }

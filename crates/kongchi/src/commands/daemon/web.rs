@@ -1896,6 +1896,14 @@ fn task_items(
             "reviewer_active": reviewer_active,
             "merge_conflict": merge_conflict,
             "verification": verification,
+            // Whether a verification worker has picked this task up. Pending
+            // without a worker means it is queued for a verifier slot, not
+            // running.
+            "verification_started": super::is_verifying(state, &task.id),
+            // 1-based place in the serialized build queue, when this task is
+            // waiting for a slot. The console shows this instead of claiming
+            // a queued verification is already running.
+            "build_queue_position": state.build_queue.queue_position(&task.id),
             "attachments": attachments,
         }));
     }
@@ -2174,6 +2182,13 @@ async fn session_state(client: &OpencodeClient, session_id: &str) -> String {
     }
 }
 
+/// Runs whose agent sessions still belong in the live agents view. Landed,
+/// cancelled, and removed runs keep their rows for history, but their agents
+/// must not linger in the graph or the session list.
+fn run_has_live_agents(run: &kongchi_store::Run) -> bool {
+    !matches!(run.state.as_str(), "done" | "cancelled" | "deleting")
+}
+
 async fn agents(
     State(state): State<AppState>,
     Extension(user): Extension<AuthUser>,
@@ -2185,6 +2200,7 @@ async fn agents(
             .store
             .list_runs()?
             .into_iter()
+            .filter(run_has_live_agents)
             .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
             .collect(),
     )
@@ -2322,6 +2338,7 @@ async fn agents(
             .store
             .list_operator_messages(repo, false, 100)?
             .into_iter()
+            .filter(|message| runs.contains_key(&message.run_id))
             .map(|message| {
                 let task = tasks.get(&message.task_id);
                 json!({
@@ -3464,6 +3481,20 @@ pub(super) async fn run_operator_turn(
     let repo_key = repo.to_string_lossy().to_string();
     let repo_mutex = state.chat_locks.mutex_for(&repo_key).await;
     let _guard = repo_mutex.lock().await;
+    run_operator_turn_locked(state, repo, message, images).await
+}
+
+/// Body of [`run_operator_turn`] for callers that already hold the chat lock.
+/// The nudge path uses this to re-check the run's queue under the lock before
+/// prompting, so a nudge decided while another operator turn was still running
+/// cannot claim the queue is empty after that turn filled it.
+pub(super) async fn run_operator_turn_locked(
+    state: &AppState,
+    repo: &Path,
+    message: &str,
+    images: &[String],
+) -> Result<(String, String, Vec<Value>), ApiError> {
+    let repo_key = repo.to_string_lossy().to_string();
 
     let (server, password) = host_settings(state)
         .ok_or_else(|| ApiError::conflict("the managed OpenCode host is not ready"))?;
@@ -3987,6 +4018,7 @@ mod tests {
             verifying: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
             injected_notes: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             nudged_runs: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            build_queue: std::sync::Arc::new(crate::build_queue::BuildQueue::new(1)),
             chat_locks: std::sync::Arc::new(super::transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: std::sync::Arc::new(std::sync::RwLock::new(None)),
@@ -4215,5 +4247,77 @@ mod tests {
         assert!(needs_human("needs_rework"));
         assert!(needs_human("awaiting_human_merge"));
         assert!(!needs_human("running"));
+    }
+
+    #[test]
+    fn landed_and_removed_runs_keep_their_agents_out_of_the_live_view() {
+        // Landed (done), cancelled, and removed (deleting) runs keep their
+        // session rows for history, but their agents must not show up in the
+        // live graph after the run is no longer running.
+        let run = |state: &str| kongchi_store::Run {
+            id: format!("run_{state}"),
+            goal: "goal".into(),
+            repo: "/repo".into(),
+            base_branch: "main".into(),
+            base_sha: None,
+            state: state.into(),
+            mode: "standard".into(),
+            plan_approved_at: None,
+            ends_at: None,
+            risk: "low".into(),
+            budget_usd: 0.0,
+            spent_usd: 0.0,
+            created_at: "2026-12-15T00:00:00Z".into(),
+            updated_at: "2026-12-15T00:00:00Z".into(),
+        };
+        assert!(run_has_live_agents(&run("running")));
+        assert!(run_has_live_agents(&run("created")));
+        assert!(!run_has_live_agents(&run("done")));
+        assert!(!run_has_live_agents(&run("cancelled")));
+        assert!(!run_has_live_agents(&run("deleting")));
+    }
+
+    #[tokio::test]
+    async fn task_items_reports_a_queued_verification_position() {
+        // A submitted task with no verify evidence yet is "pending". The
+        // console must be able to tell a task waiting for a build slot from
+        // one whose checks are already running, so the queue position is part
+        // of the task item payload.
+        let state = web_test_state();
+        let run = state
+            .store
+            .create_run(kongchi_store::NewRun::new("verify", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(kongchi_store::NewTask {
+                run_id: run.id.clone(),
+                title: "queued verification".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "submitted").unwrap();
+
+        // Hold the only build slot, then queue this task behind it.
+        let held = state.build_queue.acquire("/repo", "task-holding-slot").await;
+        let queue = state.build_queue.clone();
+        let task_id = task.id.clone();
+        let waiter = tokio::spawn(async move { queue.acquire("/repo", &task_id).await });
+        for _ in 0..10_000 {
+            if state.build_queue.queue_position(&task.id) == Some(1) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.build_queue.queue_position(&task.id), Some(1));
+
+        let items = task_items(&state, None, None, 10).unwrap();
+        assert_eq!(items[0]["build_queue_position"].as_u64(), Some(1));
+
+        drop(held);
+        drop(waiter.await.expect("queued verification gets the slot"));
     }
 }

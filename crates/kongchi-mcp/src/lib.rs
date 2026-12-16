@@ -2171,6 +2171,38 @@ impl KongchiMcp {
     }
 
     #[tool(
+        description = "Read a run repository's dependency-approval revisions: which changeset dependency changes are pending, approved, or rejected. Operator bridge only."
+    )]
+    async fn dep_approval_status(
+        &self,
+        Parameters(args): Parameters<RunGetArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let (store, repo) = self.operator_scope(&ctx)?;
+        let run = store
+            .get_run(&args.run_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("run {} not found", args.run_id), None)
+            })?;
+        if run.repo != repo {
+            return Err(McpError::invalid_params(
+                "run belongs to a different repository",
+                None,
+            ));
+        }
+        let approvals = store
+            .list_repo_dep_approvals(&run.repo, 10)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        ok_json(&json!({
+            "run_id": run.id,
+            "repo": run.repo,
+            "dep_approvals": approvals,
+            "note": "Dependency changes detected from manifest edits require human approval in the console before the build cache fetches them.",
+        }))
+    }
+
+    #[tool(
         description = "Set the Nix packages available to a run's task sandboxes. Packages are nixpkgs attribute paths such as nodejs_22 or jq. Kongchi builds and injects the environment; no repository flake is required. Operator bridge only."
     )]
     async fn nix_packages_set(

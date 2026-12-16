@@ -4115,6 +4115,7 @@ function taskCard(item) {
   const review = item.latest_review;
   const changeset = item.changeset;
   const attachments = item.attachments || [];
+  const queuePosition = Number(item.build_queue_position) || 0;
   const reviewerActive = Boolean(item.reviewer_active);
   const mergeConflict = item.merge_conflict;
   const reviewMatchesHead = Boolean(review && changeset && review.head_sha === changeset.head_sha);
@@ -4140,7 +4141,11 @@ function taskCard(item) {
     : reviewerActive && task.state === "reviewing"
     ? { tone: "info", title: "Reviewer is reviewing the current change", hint: "No action needed." }
     : task.state === "submitted" && item.verification === "pending"
-      ? { tone: "info", title: "Verification is running", hint: "No action needed." }
+      ? queuePosition
+        ? { tone: "info", title: `Verification queued — position ${queuePosition}`, hint: "Waiting for a free build slot." }
+        : item.verification_started
+          ? { tone: "info", title: "Verification is running", hint: "No action needed." }
+          : { tone: "info", title: "Verification queued", hint: "Waiting for a free verifier slot." }
       : item.verification === "unverified" && ["submitted", "reviewing", "approved"].includes(task.state)
         ? { tone: "warn", title: "Unverified change set", hint: "No checks ran. Review may continue; merging requires a human decision." }
       : task.state === "submitted"
@@ -4207,7 +4212,14 @@ function taskCard(item) {
             : null,
           h("span", { text: task.role }),
           h("span", { text: fmtUSD(task.spent_usd) }),
-          changeset ? h("span", { class: "dim", text: `verify ${item.verification || "pending"}` }) : null,
+          changeset
+            ? h("span", {
+              class: "dim",
+              text: item.verification === "pending" && queuePosition
+                ? `verify queued #${queuePosition}`
+                : `verify ${item.verification || "pending"}`,
+            })
+            : null,
           h("span", { class: "mono", title: task.id, text: short(task.id, 18) }),
         ),
       ),

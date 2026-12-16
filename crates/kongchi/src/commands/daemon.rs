@@ -40,6 +40,7 @@ use tokio::net::TcpListener;
 use url::Url;
 use uuid::Uuid;
 
+use crate::build_queue::BuildQueue;
 use crate::cli::DaemonArgs;
 use crate::commands::managed_host::ManagedHost;
 
@@ -113,6 +114,10 @@ struct AppState {
     /// every tick. In-memory by design: restarting the daemon re-nudges empty
     /// queues, which is harmless.
     nudged_runs: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Serialized build queue over the shared per-repo build cache. Builds
+    /// (the resource-contending part of a run) acquire a slot here; agents
+    /// keep working in parallel. Sized by `[build] queue_concurrency`.
+    build_queue: Arc<BuildQueue>,
     chat_locks: Arc<transport_hardening::RepoChatLocks>,
     broker: Option<crate::broker::BrokerState>,
     managed_host: Arc<std::sync::RwLock<Option<Arc<ManagedHost>>>>,
@@ -230,6 +235,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
 
     let managed_host = Arc::new(std::sync::RwLock::new(None));
     let max_concurrent = config.scheduler.max_concurrent.max(1);
+    let build_concurrency = config.build.queue_concurrency;
     let state = AppState {
         config: Arc::new(ArcSwap::from_pointee(config)),
         paths: paths.clone(),
@@ -241,6 +247,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        build_queue: Arc::new(BuildQueue::new(build_concurrency)),
         chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
         broker: Some(broker),
         managed_host: managed_host.clone(),
@@ -428,6 +435,10 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route(
             "/api/v1/devshells",
             get(list_devshells).post(decide_devshell),
+        )
+        .route(
+            "/api/v1/dep-approvals",
+            get(list_dep_approvals).post(decide_dep_approval),
         )
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{id}", get(get_run).delete(delete_run))
@@ -2078,6 +2089,46 @@ async fn decide_devshell(
                 .decide_repo_devshell(&input.repo, &input.source_hash, false, "human")?;
         Ok(Json(json!({"devshell": row})))
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DepApprovalQuery {
+    repo: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_dep_approvals(
+    State(state): State<AppState>,
+    Query(query): Query<DepApprovalQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = state
+        .store
+        .list_repo_dep_approvals(&query.repo, query.limit.unwrap_or(20))?;
+    Ok(Json(json!({
+        "repo": query.repo,
+        "dep_approvals": rows,
+    })))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DecideDepApprovalRequest {
+    repo: String,
+    source_hash: String,
+    approve: bool,
+}
+
+async fn decide_dep_approval(
+    State(state): State<AppState>,
+    Json(input): Json<DecideDepApprovalRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let row = state.store.decide_repo_dep_approval(
+        &input.repo,
+        &input.source_hash,
+        input.approve,
+        "human",
+    )?;
+    Ok(Json(json!({"dep_approval": row})))
 }
 
 async fn get_run_nix(
@@ -5416,10 +5467,7 @@ fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
             continue;
         }
         let tasks = state.store.list_tasks(&run.id)?;
-        let in_flight = tasks
-            .iter()
-            .any(|task| IN_FLIGHT_TASK_STATES.contains(&task.state.as_str()));
-        if in_flight {
+        if tasks_in_flight(&tasks) {
             continue;
         }
         // Re-arm only after the operator acted on the last nudge: a task was
@@ -5437,6 +5485,25 @@ fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
         due.push(run);
     }
     Ok(due)
+}
+
+fn tasks_in_flight(tasks: &[Task]) -> bool {
+    tasks
+        .iter()
+        .any(|task| IN_FLIGHT_TASK_STATES.contains(&task.state.as_str()))
+}
+
+/// True when a run has no task in flight, so the operator should be asked to
+/// plan the next batch. Shared by the nudge decision and the re-check the
+/// nudge turn makes under the operator lock: the queue can fill between the
+/// two (another operator turn holds the lock in the meantime). A failed read
+/// fails open — send the nudge rather than leave the run stalled.
+fn queue_needs_nudge(state: &AppState, run: &Run) -> bool {
+    state
+        .store
+        .list_tasks(&run.id)
+        .map(|tasks| !tasks_in_flight(&tasks))
+        .unwrap_or(true)
 }
 
 /// The prompt that wakes the operator for a run whose queue is empty. Mode
@@ -5640,6 +5707,19 @@ fn sweep_attention(state: &AppState) -> Result<(), ApiError> {
             &format!(
                 "A repository devshell revision is waiting for approval.\n\nRepository: {}",
                 devshell.repo
+            ),
+            3,
+            &["package"],
+        );
+    }
+    for approval in state.store.list_pending_dep_approvals(None, 50)? {
+        notify::push_attention(
+            &config,
+            &format!("dep-approval:{}:{}", approval.repo, approval.source_hash),
+            "Dependency approval",
+            &format!(
+                "Dependency changes for a changeset are waiting for approval.\n\nRepository: {}",
+                approval.repo
             ),
             3,
             &["package"],
@@ -6150,9 +6230,28 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
     for run in mark_runs_for_nudge(state)? {
         let state = state.clone();
         tokio::spawn(async move {
+            // The nudge decision was made before this turn could take the
+            // chat lock; a console reply or operator turn that held the lock
+            // may have filled the queue in the meantime. Re-check under the
+            // lock so the prompt never claims an empty queue that is no
+            // longer empty.
+            let repo_mutex = state.chat_locks.mutex_for(&run.repo).await;
+            let _guard = repo_mutex.lock().await;
+            if !queue_needs_nudge(&state, &run) {
+                tracing::info!(
+                    run = %run.id,
+                    "nudge skipped; the queue filled while the nudge waited for the operator"
+                );
+                return;
+            }
             let prompt = nudge_prompt(&run);
-            match web::run_operator_turn(&state, std::path::Path::new(&run.repo), &prompt, &[])
-                .await
+            match web::run_operator_turn_locked(
+                &state,
+                std::path::Path::new(&run.repo),
+                &prompt,
+                &[],
+            )
+            .await
             {
                 Ok((_session_id, _reply, _messages)) => {
                     tracing::info!(run = %run.id, "operator woken to plan the next tasks");
@@ -7252,6 +7351,108 @@ async fn run_host_nix_check_with_program(
     }
 }
 
+/// One-time dependency warm: fetch the repo's dependencies into the shared
+/// cache using the pinned toolchain. This is the only networked step of a
+/// build; every later check runs offline from the cache. Fails closed: a warm
+/// that cannot complete blocks the task rather than verifying against an
+/// incomplete cache.
+async fn warm_build_cache(
+    cache: &crate::build_cache::RepoCache,
+    ecosystem: crate::check_commands::Ecosystem,
+    worktree: &std::path::Path,
+    base_env_file: Option<&std::path::Path>,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let Some(command) = crate::check_commands::warm_command(ecosystem) else {
+        return Ok(());
+    };
+    let mut parts = command.split_whitespace();
+    let Some(program) = parts.next() else {
+        return Ok(());
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(parts)
+        .current_dir(worktree)
+        // The warm is the networked step: keep the cache-path variables so
+        // dependencies land in the shared cache, but leave the offline knobs
+        // off so the fetch can actually reach the network.
+        .envs(cache.host_env(ecosystem, false))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // Prefer the pinned toolchain's PATH when the task has a captured Nix
+    // environment, so the warm uses the same compiler/runtime as the build.
+    if let Some(path) = base_env_file.and_then(env_path_from_file) {
+        cmd.env("PATH", path);
+    }
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => {
+            let tail = tail_text(
+                &String::from_utf8_lossy(&output.stderr),
+                CHECK_OUTPUT_TAIL_MAX_BYTES,
+            );
+            Err(format!(
+                "dependency warm `{command}` failed (exit {}): {tail}",
+                output.status.code().unwrap_or(1)
+            ))
+        }
+        Ok(Err(error)) => Err(format!(
+            "could not start dependency warm `{command}`: {error}"
+        )),
+        Err(_) => Err(format!(
+            "dependency warm `{command}` timed out after {timeout_secs}s"
+        )),
+    }
+}
+
+/// Extract the PATH from a captured Nix environment file (a JSON object).
+fn env_path_from_file(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("PATH")?.as_str().map(String::from)
+}
+
+/// Fail-closed dependency approval for a changeset's declared dependency
+/// delta. The delta is diffed from the base commit's manifests to the
+/// worktree, hashed by content, and recorded as an approval revision: an
+/// unchanged delta reuses its revision instead of re-requesting approval,
+/// mirroring the devshell flow. Returns `Err` with a human-readable reason
+/// when verification must block; an empty delta needs no decision and passes.
+fn dep_approval_gate(
+    state: &AppState,
+    repo: &str,
+    base_sha: &str,
+    worktree: &std::path::Path,
+) -> Result<(), String> {
+    let git = kongchi_git::Repo::discover(repo)
+        .map_err(|error| format!("could not inspect the repository for dependency approval: {error}"))?;
+    let diff = crate::dep_approvals::collect_diff(&git, worktree, base_sha)
+        .map_err(|error| format!("could not diff the changeset's dependencies: {error}"))?;
+    if diff.is_empty() {
+        return Ok(());
+    }
+    let source_hash = crate::dep_approvals::diff_hash(&diff);
+    let diff_json = serde_json::to_string(&diff).unwrap_or_else(|_| "{}".to_string());
+    let row = state
+        .store
+        .ensure_repo_dep_approval(repo, &source_hash, base_sha, &diff_json)
+        .map_err(|error| format!("could not record the dependency approval request: {error}"))?;
+    match row.status.as_str() {
+        "approved" => Ok(()),
+        "pending" => Err(format!(
+            "dependency changes are awaiting human approval (revision {source_hash}); approve them in the console, then retry the task"
+        )),
+        "rejected" => Err(format!(
+            "dependency changes were rejected (revision {source_hash}); revise the dependencies or approve the revision in the console, then retry the task"
+        )),
+        other => Err(format!(
+            "dependency approval revision {source_hash} is in unexpected status {other}"
+        )),
+    }
+}
+
 /// Configured checks win outside this helper. With no configuration, marker
 /// checks always run; a root `flake.nix` adds `nix flake check` instead of
 /// replacing them. A nested flake is ignored because a bare `nix flake check`
@@ -7574,18 +7775,95 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     }
 
     let launcher = sandbox_launcher(&state.config.load());
-    let timeout = state.config.load().sandbox.shell_timeout_secs.clamp(1, 900);
+    let build_cfg = state.config.load().build.clone();
+    let build_timeout = build_cfg.timeout_secs.clamp(1, 7200);
     let nix_timeout = bounded_nix_timeout(state.config.load().scheduler.nix_timeout_secs);
     let limits = super::sandbox_limits(&state.config.load());
-    let sandbox_extras = match state.store.task_nix_env(&task.id) {
+    // The run's Nix environment doubles as the cache's toolchain identity:
+    // its hash (`pkg-...` for an operator-selected package env, `devshell-...`
+    // for an approved repo devshell) keys the build cache, so a toolchain
+    // change re-warms even when the repo's dependencies are unchanged. A run
+    // with no Nix environment falls back to the host toolchain.
+    let (sandbox_extras, toolchain) = match state.store.task_nix_env(&task.id) {
         Ok(Some(env)) if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() => {
-            SandboxExtras {
-                env_file: Some(std::path::PathBuf::from(env.env_file)),
-            }
+            (
+                SandboxExtras {
+                    env_file: Some(std::path::PathBuf::from(env.env_file)),
+                },
+                env.hash.clone(),
+            )
         }
-        _ => SandboxExtras::default(),
+        _ => (
+            SandboxExtras::default(),
+            crate::build_cache::HOST_TOOLCHAIN.to_string(),
+        ),
     };
+    // Dependency approval gate: a changeset that adds, changes, or removes a
+    // declared dependency needs a human decision before verification fetches
+    // it. Fail-closed like cache preparation: an undetermined delta blocks
+    // the task with evidence instead of warming an unreviewed dependency set.
+    if let Err(detail) = dep_approval_gate(&state, &run.repo, &changeset.base_sha, &worktree) {
+        blocking_evidence(
+            &state,
+            &task,
+            &changeset.id,
+            0,
+            "dependency approval",
+            &detail,
+            std::time::Instant::now(),
+            &worktree_display,
+            build_timeout,
+            "kongchi-dep-approval",
+        );
+        let _ = state.store.update_task_state(&task.id, "blocked");
+        return;
+    }
+    // The shared per-repo build cache: dependency directories plus build
+    // output, warmed once and reused by every later check of this repo.
+    // Fail-closed: a cache that cannot be prepared blocks the task rather
+    // than verifying against an unknown environment.
+    let cache_root = build_cfg
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| state.paths.cache_dir.join("build"));
+    let cache = match crate::build_cache::RepoCache::prepare(
+        &cache_root,
+        &run.repo,
+        &worktree,
+        &toolchain,
+    ) {
+        Ok(cache) => cache,
+        Err(error) => {
+            let detail = format!("could not prepare the shared build cache: {error}");
+            blocking_evidence(
+                &state,
+                &task,
+                &changeset.id,
+                0,
+                "build cache preparation",
+                &detail,
+                std::time::Instant::now(),
+                &worktree_display,
+                build_timeout,
+                "kongchi-build-cache",
+            );
+            let _ = state.store.update_task_state(&task.id, "blocked");
+            return;
+        }
+    };
+    let base_env_file = sandbox_extras.env_file.clone();
+    tracing::debug!(
+        task = %task.id,
+        cache = %cache.root.display(),
+        cache_key = %cache.key,
+        needs_warm = cache.needs_warm,
+        running_builds = state.build_queue.running_count(),
+        "prepared shared build cache"
+    );
     let mut blocked = false;
+    // Set when a sandboxed check runs, so the cache key is committed only
+    // after the build cache has actually been exercised.
+    let mut sandbox_check_ran = false;
 
     for (index, check) in checks.iter().enumerate() {
         let started = std::time::Instant::now();
@@ -7611,16 +7889,65 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 }
             }
         } else {
+            // Serialize this build through the shared queue, warm the cache if
+            // it is cold/stale, then run the check offline against the shared
+            // cache mounted at /cache.
+            let _permit = state.build_queue.acquire(&run.repo, &task.id).await;
+            sandbox_check_ran = true;
+            let ecosystem = crate::check_commands::ecosystem_for_command(check);
+            if cache.needs_warm {
+                if let Some(ecosystem) = ecosystem {
+                    if let Err(detail) = warm_build_cache(
+                        &cache,
+                        ecosystem,
+                        &worktree,
+                        base_env_file.as_deref(),
+                        build_timeout,
+                    )
+                    .await
+                    {
+                        blocking_evidence(
+                            &state,
+                            &task,
+                            &changeset.id,
+                            index,
+                            check,
+                            &detail,
+                            started,
+                            &worktree_display,
+                            build_timeout,
+                            "kongchi-build-warm",
+                        );
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            // Merge the task's captured Nix environment with the cache and
+            // offline variables for this check's ecosystem. Fall back to the
+            // task environment alone if the merged file cannot be written.
+            let check_env = match cache.merged_env_file(
+                &task.id,
+                base_env_file.as_deref(),
+                &cache.sandbox_env(ecosystem, build_cfg.offline),
+            ) {
+                Ok(path) => SandboxExtras {
+                    env_file: Some(path),
+                },
+                Err(_) => sandbox_extras.clone(),
+            };
             let mut command = tokio::process::Command::new(&launcher);
             command
                 .arg("run")
                 .arg("--root")
                 .arg(&worktree)
+                .arg("--cache")
+                .arg(&cache.root)
                 .arg("--timeout")
-                .arg(timeout.to_string())
+                .arg(build_timeout.to_string())
                 .args(limits.args())
                 .envs(super::sandbox_sizes(&state.config.load()).env_pairs())
-                .envs(sandbox_extras.env_pairs())
+                .envs(check_env.env_pairs())
                 .arg("--")
                 .arg("/bin/sh")
                 .arg("-lc")
@@ -7645,7 +7972,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                         ),
                         started,
                         &worktree_display,
-                        timeout,
+                        build_timeout,
                         "kongchi-sandbox",
                     );
                     blocked = true;
@@ -7680,7 +8007,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 name: &name,
                 command: Some(check.clone()),
                 cwd: Some(&worktree_display),
-                timeout_secs: Some(if host_nix { nix_timeout } else { timeout }),
+                timeout_secs: Some(if host_nix { nix_timeout } else { build_timeout }),
                 executor: if host_nix {
                     "kongchi-host-nix"
                 } else {
@@ -7700,6 +8027,14 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             tracing::warn!(task = %task.id, check = %check, "verification command is unavailable; marking unverified");
         } else if code != 0 {
             tracing::info!(task = %task.id, check = %check, code, "verification check failed");
+        }
+    }
+
+    // Commit the cache key only after the checks ran without blocking, so a
+    // failed or aborted warm leaves the cache cold and retried.
+    if sandbox_check_ran && !blocked {
+        if let Err(error) = cache.mark_warmed() {
+            tracing::warn!(task = %task.id, "could not record the warmed cache key: {error}");
         }
     }
 
@@ -9302,6 +9637,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -9919,6 +10255,34 @@ mod tests {
         )
         .await;
         assert_eq!(value["paused"], false);
+    }
+
+    #[tokio::test]
+    async fn nudge_recheck_skips_a_queue_that_filled_while_waiting() {
+        // The nudge decision runs before the turn takes the chat lock, and
+        // another operator turn can fill the queue while it waits. The
+        // re-check under the lock must suppress the stale empty-queue prompt.
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("nudge", "/repo"))
+            .unwrap();
+        assert!(queue_needs_nudge(&state, &run));
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "planned work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+        assert!(!queue_needs_nudge(&state, &run));
+        state.store.update_task_state(&task.id, "merged").unwrap();
+        assert!(queue_needs_nudge(&state, &run));
     }
 
     #[tokio::test]
@@ -11037,6 +11401,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11136,6 +11501,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11229,6 +11595,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11446,6 +11813,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -12805,11 +13173,11 @@ mod tests {
         assert!(detect_checks_for_files(&["crates/app/flake.nix".to_owned()]).is_empty());
         assert_eq!(
             detect_checks_for_files(&["Cargo.toml".to_owned()]),
-            vec!["cargo test".to_owned()]
+            vec!["cargo test --workspace".to_owned()]
         );
         assert_eq!(
             detect_checks_for_files(&["Cargo.toml".to_owned(), "flake.nix".to_owned()]),
-            vec!["cargo test".to_owned(), "nix flake check".to_owned()]
+            vec!["cargo test --workspace".to_owned(), "nix flake check".to_owned()]
         );
         assert_eq!(
             detect_checks_for_files(&["flake.nix".to_owned(), "crates/app/flake.nix".to_owned()]),
@@ -13498,6 +13866,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -13609,6 +13978,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -15369,19 +15739,11 @@ mod tests {
 
     #[test]
     fn verification_touch_refreshes_sources_and_skips_git_metadata() {
-        let dir = std::env::temp_dir().join(format!(
-            "kongchi-touch-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("crates/demo/src/lib.rs");
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("crates/demo/src/lib.rs");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         std::fs::write(&source, "pub fn demo() {}\n").unwrap();
-        let object = dir.join(".git/objects/ab/cdef");
+        let object = dir.path().join(".git/objects/ab/cdef");
         std::fs::create_dir_all(object.parent().unwrap()).unwrap();
         std::fs::write(&object, "object\n").unwrap();
 
@@ -15400,11 +15762,10 @@ mod tests {
                 .unwrap();
         }
 
-        touch_worktree_sources(&dir).unwrap();
+        touch_worktree_sources(dir.path()).unwrap();
 
         assert!(std::fs::metadata(&source).unwrap().modified().unwrap() > old);
         assert_eq!(std::fs::metadata(&object).unwrap().modified().unwrap(), old);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[derive(Clone, Default)]
@@ -15501,6 +15862,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),

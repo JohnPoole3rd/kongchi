@@ -24,6 +24,7 @@ pub fn run(
     command: &[String],
     timeout_secs: u64,
     limits: &crate::CgroupLimits,
+    cache: Option<&Path>,
 ) -> io::Result<i32> {
     if command.is_empty() {
         return Err(io::Error::new(
@@ -33,7 +34,7 @@ pub fn run(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (root, timeout_secs, limits);
+        let _ = (root, timeout_secs, limits, cache);
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the Kongchi sandbox requires Linux",
@@ -41,7 +42,7 @@ pub fn run(
     }
     #[cfg(target_os = "linux")]
     {
-        linux::run(root, command, timeout_secs, limits)
+        linux::run(root, command, timeout_secs, limits, cache)
     }
 }
 
@@ -61,10 +62,10 @@ pub fn probe_cgroup_limits(limits: &crate::CgroupLimits) -> (bool, String) {
 }
 
 /// Internal mode: already inside `unshare -Ur -m -p -n -i -u`.
-pub fn enter(rootfs: &Path, worktree: &Path, command: &[String]) -> io::Result<i32> {
+pub fn enter(rootfs: &Path, worktree: &Path, command: &[String], cache: Option<&Path>) -> io::Result<i32> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (rootfs, worktree, command);
+        let _ = (rootfs, worktree, command, cache);
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the Kongchi sandbox requires Linux",
@@ -72,7 +73,7 @@ pub fn enter(rootfs: &Path, worktree: &Path, command: &[String]) -> io::Result<i
     }
     #[cfg(target_os = "linux")]
     {
-        linux::enter(rootfs, worktree, command)
+        linux::enter(rootfs, worktree, command, cache)
     }
 }
 
@@ -85,11 +86,27 @@ mod linux {
     const MOUNT_ATTR_NOSUID: u64 = 0x2;
     const MOUNT_ATTR_NODEV: u64 = 0x4;
 
+    /// Landlock path rules for the task after `pivot_root`: paths the task may
+    /// write, and paths it may only read and execute. The shared build cache
+    /// mount (`/cache`) is writable so dependency and target directories
+    /// survive the disposable rootfs and are reused by later builds.
+    pub(super) const LANDLOCK_WRITABLE_PATHS: [&str; 7] = [
+        "/work",
+        "/tmp",
+        "/home/agent",
+        "/dev",
+        "/dev/pts",
+        "/dev/shm",
+        "/cache",
+    ];
+    pub(super) const LANDLOCK_READONLY_PATHS: [&str; 2] = ["/", "/proc"];
+
     pub fn run(
         root: &Path,
         command: &[String],
         timeout_secs: u64,
         limits: &crate::CgroupLimits,
+        cache: Option<&Path>,
     ) -> io::Result<i32> {
         use std::os::unix::process::CommandExt;
 
@@ -129,14 +146,19 @@ mod linux {
             }
         };
         let self_exe = std::env::current_exe()?;
-        let mut child = std::process::Command::new("unshare")
+        let mut enter = std::process::Command::new("unshare");
+        enter
             .args(["-Ur", "-C", "-T", "-m", "-p", "-n", "-i", "-u", "-f"])
             .arg(self_exe)
             .arg("__enter")
             .arg("--root")
             .arg(&rootfs)
             .arg("--worktree")
-            .arg(&worktree)
+            .arg(&worktree);
+        if let Some(cache) = cache {
+            enter.arg("--cache").arg(cache);
+        }
+        let mut child = enter
             .arg("--")
             .args(command)
             .process_group(0)
@@ -439,10 +461,10 @@ mod linux {
         }
     }
 
-    pub fn enter(rootfs: &Path, worktree: &Path, command: &[String]) -> io::Result<i32> {
+    pub fn enter(rootfs: &Path, worktree: &Path, command: &[String], cache: Option<&Path>) -> io::Result<i32> {
         let extra_env = load_extra_env(worktree)?;
         mount_private().map_err(|error| with_step("make mounts private", error))?;
-        build_root(worktree, rootfs).map_err(|error| with_step("build rootfs", error))?;
+        build_root(worktree, rootfs, cache).map_err(|error| with_step("build rootfs", error))?;
         mount_fs(
             "proc",
             &rootfs.join("proc"),
@@ -535,15 +557,8 @@ mod linux {
 
         // Fail closed: without both confinement layers the command must not run.
         let landlock = crate::landlock::restrict(
-            &[
-                "/work",
-                "/tmp",
-                "/home/agent",
-                "/dev",
-                "/dev/pts",
-                "/dev/shm",
-            ],
-            &["/", "/proc"],
+            &LANDLOCK_WRITABLE_PATHS,
+            &LANDLOCK_READONLY_PATHS,
             Some(host_dev_fd),
         );
         libc::close(host_dev_fd);
@@ -737,6 +752,21 @@ mod linux {
             || key == "LOCALE_ARCHIVE"
             || key == "XDG_DATA_DIRS"
             || key == "MANPATH"
+            // Shared build-cache variables: dependency/target caches and the
+            // offline knobs that keep a warm check from touching the network.
+            || key == "CARGO_TARGET_DIR"
+            || key == "CARGO_HOME"
+            || key == "CARGO_NET_OFFLINE"
+            || key == "npm_config_cache"
+            || key == "npm_config_offline"
+            || key == "PIP_CACHE_DIR"
+            || key == "PIP_NO_INDEX"
+            || key == "GOMODCACHE"
+            || key == "GOCACHE"
+            || key == "GOPROXY"
+            || key == "BUNDLE_PATH"
+            || key == "BUNDLE_CACHE_PATH"
+            || key == "BUNDLE_FROZEN"
             || key.starts_with("NIX_")
     }
 
@@ -829,6 +859,34 @@ mod linux {
             if !trusted_extra_env_path(value) {
                 env.remove("LOCALE_ARCHIVE");
             }
+        }
+        // Build-cache path variables must be absolute, component-clean paths
+        // that do not point back into the task-writable worktree. This is a
+        // second layer: the daemon writes these, but an old or hand-written
+        // env file must not be able to redirect a build cache anywhere odd.
+        const BUILD_CACHE_PATH_KEYS: [&str; 8] = [
+            "CARGO_TARGET_DIR",
+            "CARGO_HOME",
+            "npm_config_cache",
+            "PIP_CACHE_DIR",
+            "GOMODCACHE",
+            "GOCACHE",
+            "BUNDLE_PATH",
+            "BUNDLE_CACHE_PATH",
+        ];
+        let drop_build_cache = env
+            .iter()
+            .filter(|(key, _)| BUILD_CACHE_PATH_KEYS.contains(&key.as_str()))
+            .filter(|(_, value)| {
+                !value.starts_with('/')
+                    || value.contains("..")
+                    || value.contains("./")
+                    || value.starts_with("/work")
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in drop_build_cache {
+            env.remove(&key);
         }
         // NIX_* values get the same treatment: a path-like token that is not
         // a trusted absolute system path drops the whole variable, so a
@@ -1035,7 +1093,7 @@ mod linux {
         Ok(())
     }
 
-    fn build_root(worktree: &Path, rootfs: &Path) -> io::Result<()> {
+    fn build_root(worktree: &Path, rootfs: &Path, cache: Option<&Path>) -> io::Result<()> {
         let sizes = crate::SandboxSizes::from_env();
         let rootfs_size = format!("size={}M", sizes.rootfs_mb);
         let tmp_size = format!("size={}M", sizes.tmp_mb);
@@ -1111,6 +1169,17 @@ mod linux {
 
         bind_rw(worktree, &rootfs.join("work"))?;
         let _ = set_mount_attrs(&rootfs.join("work"), MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV);
+        // The shared build cache is mounted read-write at a fixed in-sandbox
+        // path so dependency/target caches survive the disposable rootfs and
+        // are reused by later builds of the same repo.
+        if let Some(cache) = cache {
+            std::fs::create_dir_all(cache)?;
+            bind_rw(cache, &rootfs.join("cache"))?;
+            let _ = set_mount_attrs(
+                &rootfs.join("cache"),
+                MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+            );
+        }
         protect_git_metadata(rootfs)?;
         mask_worktree_config(rootfs)?;
         mount_fs(
@@ -2006,6 +2075,82 @@ mod env_tests {
         let worktree = worktree();
         let path = write_env(&" ".repeat(256 * 1024 + 1));
         assert!(load(&path, &worktree).is_err());
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn rejects_malformed_env_file_bodies() {
+        let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
+        // Non-JSON text, non-object JSON, and broken syntax all fail closed
+        // rather than falling back to an empty environment.
+        for body in [
+            "not json at all",
+            r#"["PATH"]"#,
+            r#""just a string""#,
+            "42",
+            r#"{"PATH": "#,
+        ] {
+            let path = write_env(body);
+            assert!(load(&path, &worktree).is_err(), "accepted {body}");
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn rejects_non_string_env_values() {
+        let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
+        // Values must be strings; numbers, arrays, and null are rejected even
+        // when the key itself is on the allowlist.
+        for body in [
+            r#"{"PATH": 5}"#,
+            r#"{"CARGO_TARGET_DIR": ["/cache/cargo"]}"#,
+            r#"{"GOPROXY": null}"#,
+            r#"{"npm_config_cache": {"path": "/cache/npm"}}"#,
+        ] {
+            let path = write_env(body);
+            assert!(load(&path, &worktree).is_err(), "accepted {body}");
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn accepts_build_cache_environment() {
+        let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
+        let path = write_env(
+            r#"{"CARGO_TARGET_DIR":"/cache/cargo","CARGO_HOME":"/cache/cargo-home","CARGO_NET_OFFLINE":"true","npm_config_cache":"/cache/npm","GOPROXY":"off","BUNDLE_PATH":"/cache/bundle"}"#,
+        );
+        let env = load(&path, &worktree).unwrap();
+        assert_eq!(
+            env.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("/cache/cargo")
+        );
+        assert_eq!(env.get("CARGO_NET_OFFLINE").map(String::as_str), Some("true"));
+        assert_eq!(env.get("npm_config_cache").map(String::as_str), Some("/cache/npm"));
+        assert_eq!(env.get("GOPROXY").map(String::as_str), Some("off"));
+        assert_eq!(env.get("BUNDLE_PATH").map(String::as_str), Some("/cache/bundle"));
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn drops_unsafe_build_cache_paths() {
+        let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
+        // A relative or worktree-pointing cache path is dropped; the build
+        // still runs (with default paths) rather than failing on the env file.
+        let path = write_env(
+            r#"{"CARGO_TARGET_DIR":"relative/target","CARGO_HOME":"/work/../etc","npm_config_cache":"/cache/npm"}"#,
+        );
+        let env = load(&path, &worktree).unwrap();
+        assert!(!env.contains_key("CARGO_TARGET_DIR"));
+        assert!(!env.contains_key("CARGO_HOME"));
+        assert_eq!(env.get("npm_config_cache").map(String::as_str), Some("/cache/npm"));
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir_all(worktree);
     }

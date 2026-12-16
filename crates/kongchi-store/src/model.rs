@@ -428,6 +428,26 @@ pub struct RepoDevshell {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoDepApproval {
+    pub repo: String,
+    pub source_hash: String,
+    /// The base commit the dependency diff was computed against, recorded as
+    /// metadata (like the devshell's `source_sha`); the identity is the diff
+    /// content hash, not the commit.
+    pub source_sha: String,
+    /// JSON of the changeset's dependency diff (added/changed/removed per
+    /// manifest), snapshotted when the request was created.
+    pub diff: Option<String>,
+    pub status: String,
+    pub requested_at: String,
+    pub approved_by: Option<String>,
+    pub approved_at: Option<String>,
+    pub rejected_by: Option<String>,
+    pub rejected_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAgentMessage {
     pub run_id: String,
     pub from_task_id: String,

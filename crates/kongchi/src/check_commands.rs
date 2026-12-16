@@ -7,13 +7,54 @@
 /// order. The order is part of the helper's contract because it fixes the
 /// output order independently of input order.
 const MARKERS: &[(&str, &str)] = &[
-    ("Cargo.toml", "cargo test"),
+    ("Cargo.toml", "cargo test --workspace"),
     ("package.json", "npm test"),
     ("pyproject.toml", "pytest"),
     ("setup.py", "pytest"),
     ("go.mod", "go test ./..."),
     ("Gemfile", "bundle exec rspec"),
 ];
+
+/// Build ecosystem a check command belongs to. The shared build cache keys
+/// its dependency directories and offline environment variables on this, so
+/// one uniform queue can serve every language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ecosystem {
+    Cargo,
+    Npm,
+    Pip,
+    Go,
+    Bundle,
+}
+
+/// Classify a check command by its leading program. Returns `None` for
+/// commands the build cache does not manage (e.g. a bare `make`), which then
+/// run without cache environment injection.
+pub fn ecosystem_for_command(command: &str) -> Option<Ecosystem> {
+    let program = command.split_whitespace().next()?;
+    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    match program {
+        "cargo" => Some(Ecosystem::Cargo),
+        "npm" | "yarn" | "pnpm" | "node" => Some(Ecosystem::Npm),
+        "pip" | "pytest" | "python" | "python3" => Some(Ecosystem::Pip),
+        "go" => Some(Ecosystem::Go),
+        "bundle" | "rspec" | "ruby" => Some(Ecosystem::Bundle),
+        _ => None,
+    }
+}
+
+/// The one-time, networked warm command that fetches a repo's dependencies
+/// into the shared cache. `None` when the ecosystem needs no explicit warm
+/// step (its offline environment still applies).
+pub fn warm_command(ecosystem: Ecosystem) -> Option<&'static str> {
+    match ecosystem {
+        Ecosystem::Cargo => Some("cargo fetch"),
+        Ecosystem::Npm => Some("npm install --ignore-scripts --no-audit --no-fund"),
+        Ecosystem::Pip => Some("pip install --dry-run ."),
+        Ecosystem::Go => Some("go mod download"),
+        Ecosystem::Bundle => Some("bundle install"),
+    }
+}
 
 /// Detect check commands from repository-relative or absolute `paths`.
 ///
@@ -67,7 +108,7 @@ mod tests {
     #[test]
     fn detects_each_marker() {
         let markers = [
-            ("Cargo.toml", "cargo test"),
+            ("Cargo.toml", "cargo test --workspace"),
             ("package.json", "npm test"),
             ("pyproject.toml", "pytest"),
             ("setup.py", "pytest"),
@@ -88,7 +129,7 @@ mod tests {
     fn detects_markers_at_any_depth() {
         assert_eq!(
             commands(&["Cargo.toml", "crates/app/Cargo.toml"]),
-            vec!["cargo test".to_string()]
+            vec!["cargo test --workspace".to_string()]
         );
         assert_eq!(
             commands(&["services/api/go.mod"]),
@@ -104,7 +145,7 @@ mod tests {
     fn duplicate_markers_are_deduplicated() {
         assert_eq!(
             commands(&["Cargo.toml", "nested/Cargo.toml", "Cargo.toml"]),
-            vec!["cargo test".to_string()]
+            vec!["cargo test --workspace".to_string()]
         );
         // `pyproject.toml` and `setup.py` both suggest pytest.
         assert_eq!(
@@ -116,7 +157,7 @@ mod tests {
     #[test]
     fn ordering_is_stable_and_independent_of_input_order() {
         let expected = vec![
-            "cargo test".to_string(),
+            "cargo test --workspace".to_string(),
             "npm test".to_string(),
             "pytest".to_string(),
             "go test ./...".to_string(),
@@ -179,7 +220,42 @@ mod tests {
     fn accepts_windows_style_separators() {
         assert_eq!(
             commands(&["nested\\Cargo.toml"]),
-            vec!["cargo test".to_string()]
+            vec!["cargo test --workspace".to_string()]
         );
+    }
+
+    #[test]
+    fn classifies_ecosystem_by_leading_program() {
+        use super::Ecosystem::*;
+        assert_eq!(
+            super::ecosystem_for_command("cargo test --workspace"),
+            Some(Cargo)
+        );
+        assert_eq!(super::ecosystem_for_command("npm test"), Some(Npm));
+        assert_eq!(super::ecosystem_for_command("yarn test"), Some(Npm));
+        assert_eq!(super::ecosystem_for_command("pytest"), Some(Pip));
+        assert_eq!(super::ecosystem_for_command("python3 -m pytest"), Some(Pip));
+        assert_eq!(super::ecosystem_for_command("go test ./..."), Some(Go));
+        assert_eq!(super::ecosystem_for_command("bundle exec rspec"), Some(Bundle));
+        assert_eq!(super::ecosystem_for_command("rspec"), Some(Bundle));
+        // Unknown programs get no cache management.
+        assert_eq!(super::ecosystem_for_command("make check"), None);
+        assert_eq!(super::ecosystem_for_command(""), None);
+    }
+
+    #[test]
+    fn every_ecosystem_has_a_warm_command() {
+        use super::Ecosystem::*;
+        for ecosystem in [Cargo, Npm, Pip, Go, Bundle] {
+            let command = super::warm_command(ecosystem).expect("warm command");
+            assert!(!command.is_empty(), "{ecosystem:?}");
+            // The warm command's leading program must classify back to the
+            // same ecosystem, so warm and build stay consistent.
+            assert_eq!(
+                super::ecosystem_for_command(command),
+                Some(ecosystem),
+                "warm command {command:?} for {ecosystem:?}"
+            );
+        }
     }
 }

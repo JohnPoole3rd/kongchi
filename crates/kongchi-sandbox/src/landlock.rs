@@ -2,8 +2,9 @@
 //!
 //! The ruleset is applied after `pivot_root`, so all paths are relative to the
 //! disposable root. Read and execute are granted for the system view; write is
-//! granted only below the task worktree, the isolated home, and temporary
-//! directories. Abstract Unix sockets and signals are scoped to the sandbox.
+//! granted only below the task worktree, the isolated home, the shared build
+//! cache mount, and temporary directories. Abstract Unix sockets and signals
+//! are scoped to the sandbox.
 
 use std::io;
 use std::path::Path;
@@ -183,6 +184,9 @@ pub fn restrict(writable: &[&str], readonly: &[&str], host_dev_fd: Option<i32>) 
     }
     if result.is_ok() {
         for path in writable {
+            if !Path::new(path).exists() {
+                continue;
+            }
             result = add_path_rule(ruleset_fd, path, fs_mask(abi));
             if result.is_err() {
                 break;
