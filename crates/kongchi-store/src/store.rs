@@ -3146,7 +3146,12 @@ impl Store {
         // SD-03: retention cap mirroring `agent_transcripts` — every dispatch
         // (and every retry) would otherwise store the full assembled prompt
         // forever.
-        self.prune_retention(&conn, "agent_contexts", AGENT_CONTEXT_RETENTION)?;
+        self.prune_retention(
+            &conn,
+            "agent_contexts",
+            "created_at",
+            AGENT_CONTEXT_RETENTION,
+        )?;
         drop(conn);
         self.agent_context(&input.agent_session_id)?
             .ok_or_else(|| StoreError::NotFound(id))
@@ -3219,7 +3224,12 @@ impl Store {
                 now,
             ],
         )?;
-        self.prune_retention(&conn, "agent_transcripts", AGENT_TRANSCRIPT_RETENTION)?;
+        self.prune_retention(
+            &conn,
+            "agent_transcripts",
+            "created_at",
+            AGENT_TRANSCRIPT_RETENTION,
+        )?;
         drop(conn);
         self.agent_transcript(&input.agent_session_id)?
             .ok_or_else(|| StoreError::NotFound(input.agent_session_id))
@@ -4698,11 +4708,22 @@ impl Store {
     /// Enforce a retention cap on one append-heavy table after an insert
     /// (red-team F3). Keeps the newest rows chronologically; older rows are
     /// deleted so message, evidence, and transcript tables stay bounded.
-    fn prune_retention(&self, conn: &Connection, table: &str, cap: i64) -> Result<()> {
+    /// `order_col` is the table's monotonic timestamp column (`created_at`,
+    /// or `issued_at` for broker-lease telemetry, which has no
+    /// `created_at`); `rowid` breaks timestamp ties so ordering never
+    /// depends on insertion luck. Both interpolations are static literals
+    /// at every call site — never caller data (SQLi-safe).
+    fn prune_retention(
+        &self,
+        conn: &Connection,
+        table: &str,
+        order_col: &str,
+        cap: i64,
+    ) -> Result<()> {
         conn.execute(
             &format!(
                 "DELETE FROM {table} WHERE rowid NOT IN (
-                     SELECT rowid FROM {table} ORDER BY created_at DESC, rowid DESC LIMIT ?1
+                     SELECT rowid FROM {table} ORDER BY {order_col} DESC, rowid DESC LIMIT ?1
                  )"
             ),
             params![cap],
@@ -4772,7 +4793,12 @@ impl Store {
                 now,
             ],
         )?;
-        self.prune_retention(&conn, "agent_messages", AGENT_MESSAGE_RETENTION)?;
+        self.prune_retention(
+            &conn,
+            "agent_messages",
+            "created_at",
+            AGENT_MESSAGE_RETENTION,
+        )?;
         drop(conn);
         self.get_agent_message(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
@@ -5135,7 +5161,12 @@ impl Store {
                  VALUES (?1, ?2, ?3, 'operator', ?4, ?5, ?6, ?7, 1)",
                 params![id, task.run_id, to_task_id, to_task_id, kind, body, now],
             )?;
-            self.prune_retention(&conn, "agent_messages", AGENT_MESSAGE_RETENTION)?;
+            self.prune_retention(
+                &conn,
+                "agent_messages",
+                "created_at",
+                AGENT_MESSAGE_RETENTION,
+            )?;
         }
         self.get_agent_message(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
@@ -5301,7 +5332,7 @@ impl Store {
              WHERE revoked_at IS NOT NULL AND expires_at <= ?1",
             params![now],
         )?;
-        self.prune_retention(&conn, "broker_leases", BROKER_LEASE_RETENTION)?;
+        self.prune_retention(&conn, "broker_leases", "issued_at", BROKER_LEASE_RETENTION)?;
         drop(conn);
         self.get_broker_lease(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("broker lease {id}")))
@@ -5359,7 +5390,12 @@ impl Store {
         )?;
         // SD-02: newest-N retention cap (like console_audit) so a busy broker
         // or a caller in a hot loop cannot grow the DB without bound.
-        self.prune_retention(&conn, "broker_requests", BROKER_REQUEST_RETENTION)?;
+        self.prune_retention(
+            &conn,
+            "broker_requests",
+            "created_at",
+            BROKER_REQUEST_RETENTION,
+        )?;
         drop(conn);
         self.get_broker_request(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("broker request {id}")))
@@ -6135,7 +6171,7 @@ impl Store {
                 now,
             ],
         )?;
-        self.prune_retention(&conn, "evidence", EVIDENCE_RETENTION)?;
+        self.prune_retention(&conn, "evidence", "created_at", EVIDENCE_RETENTION)?;
         drop(conn);
         self.list_evidence(&input.task_id)?
             .into_iter()
@@ -10975,6 +11011,9 @@ mod tests {
         let run_b = store
             .create_run(NewRun::new("search b", "/repo-b"))
             .unwrap();
+        // SD-05 convention (matches the daemon and the other store tests):
+        // task roles come from the TASK_ROLES whitelist; agent sessions carry
+        // the `kongchi-<role>` persona name, which transcripts inherit.
         let record = |run: &Run, role: &str, session_id: &str, messages: serde_json::Value| {
             let task = store
                 .create_task(NewTask {
@@ -10987,7 +11026,7 @@ mod tests {
                 })
                 .unwrap();
             let session = store
-                .create_agent_session(&task.id, role, session_id, None)
+                .create_agent_session(&task.id, &format!("kongchi-{role}"), session_id, None)
                 .unwrap();
             let bytes = serde_json::to_string(&messages).unwrap().len() as u64;
             store
@@ -11001,7 +11040,7 @@ mod tests {
         };
         record(
             &run_a,
-            "kongchi-implementer",
+            "implementer",
             "ses_cache",
             serde_json::json!([
                 {"agent": "kongchi-implementer", "content": [
@@ -11012,7 +11051,7 @@ mod tests {
         );
         record(
             &run_a,
-            "kongchi-implementer",
+            "implementer",
             "ses_flake",
             serde_json::json!([
                 {"id": "msg_1", "text": "we chose nix because the flake cache is fast and reproducible"}
@@ -11020,7 +11059,7 @@ mod tests {
         );
         record(
             &run_b,
-            "kongchi-reviewer",
+            "reviewer",
             "ses_upstream",
             serde_json::json!([
                 {"agent": "kongchi-reviewer", "content": [

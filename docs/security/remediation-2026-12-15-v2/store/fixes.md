@@ -321,3 +321,48 @@ Verification (round 2): `rustfmt --edition 2021 --check` on all four crate files
 (no diff); marker sweeps for `VACUUM INTO`, `-> Result<String>`, and `let mut conn` in
 `initialize`; no remaining `DatabaseName`/`.backup(` references in the crate.
 `cargo test --workspace` remains for the reviewer/CI environment with dependency access.
+
+## Follow-up (2026-12-16, round 3): runtime test failures from workspace verification
+
+The previous change set was verified with `cargo test --workspace` in a dependency-capable
+environment: 51 passed, 2 failed. Both failures were runtime (not type) issues in the new
+code/test fixtures, now fixed in `store.rs`:
+
+1. **`agent_messages_stay_in_run_and_are_acknowledged`** — `Sqlite(SqlInputError … "no such
+   column: created_at")` on the broker-lease prune. Root cause: the generic `prune_retention`
+   helper hard-coded `ORDER BY created_at`, but `broker_leases` carries its creation timestamp
+   as `issued_at` (SD-02 telemetry columns), so the retention DELETE failed on every
+   `create_broker_lease`. Fix: `prune_retention` now takes the table's order column
+   (`order_col: &str`), and each of the 7 call sites passes the column its table actually has —
+   `created_at` for `agent_contexts`, `agent_transcripts`, `agent_messages` (both call sites),
+   `broker_requests`, `evidence`; `issued_at` for `broker_leases`. `rowid` still breaks ties, so
+   ordering stays monotonic (run-plan rule); both interpolations remain static literals
+   (SQLi-safe, same pattern as V2-03). No schema change → no migration needed (additive-only
+   rule untouched).
+2. **`transcript_search_is_run_scoped_ranks_and_excerpts`** — `Invalid("task role must be one
+   of: implementer, architect, reviewer, redteam, red-team, integrator, conflict")`. Root
+   cause: the test created tasks with persona-style roles (`kongchi-implementer`), but the
+   SD-05 whitelist (V2-24) expects bare role names; the daemon's convention is bare task roles
+   + `kongchi-<role>` agent-session personas. Fix: the test's `record` helper now creates tasks
+   with whitelisted roles (`implementer`/`reviewer`) and sessions with the derived persona
+   (`format!("kongchi-{role}")`); transcripts inherit the persona role, so the existing
+   assertions (`role.contains("implementer")`, `role == "kongchi-reviewer"`) still hold. No
+   production-code change — `create_agent_session` intentionally does not whitelist-validate
+   persona strings (the daemon passes `kongchi-*` names).
+
+Verification (round 3, exact commands + outcomes):
+
+- `timeout 180 rustfmt --edition 2021 crates/kongchi-store/src/{store,model,lib,error}.rs` —
+  exit 0 (in-place format pass), then `--check` on the same four files — exit 0 (no diff).
+- `timeout 150 cargo test -p kongchi-store --lib` in this sandbox — blocked as before: cargo
+  1.99.0 runs but cannot fetch deps (repeated `Could not resolve hostname (index.crates.io)`;
+  loopback-only network, empty registry cache). Recorded, not claimed as test success.
+- Structural DDL/call-site sweep (perl heredoc; no sqlite3/python3/jq in this devshell): every
+  pruned table's `CREATE TABLE` block contains its order column (`agent_contexts`,
+  `agent_transcripts`, `agent_messages`, `broker_requests`, `evidence` → `created_at`;
+  `broker_leases` → `issued_at`; scoped-variant tables `user_messages`/`operator_messages` →
+  `repo` + `created_at`), and all 7 `prune_retention` call sites pass a column present in their
+  table's DDL — sweep exit 0.
+- Test-module role sweep (grep): every `role:` literal in tests is inside `TASK_ROLES`
+  (implementer/architect/reviewer/redteam/integrator/conflict); agent-session role literals are
+  persona names accepted by the non-validating `create_agent_session`.

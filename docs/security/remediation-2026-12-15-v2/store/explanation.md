@@ -226,6 +226,21 @@ surfaces as a clear store error instead of a silent empty default.
 - **v1 A1** (push subscriptions lack a per-user `user_id`) is a daemon/console-surface finding
   owned by lanes 2/6; the store-side retention piece is covered by V2-53.
 
+## Round 3 — caught by the workspace test run (2026-12-16)
+
+The automated `cargo test --workspace` verification caught two real bugs in the fixes above —
+exactly what the test suite is for — both now fixed:
+
+1. The new retention-prune SQL (V2-23) assumed every table keeps its creation timestamp in a
+   column called `created_at`, but the broker-lease table calls that column `issued_at` — so
+   the "trim the oldest leases" step would have failed every time a lease was created. The
+   prune now takes the table's own timestamp column as a parameter; the behaviour (keep the
+   newest N, oldest deleted) is unchanged, and no schema migration was needed.
+2. One store test created tasks with persona-style role names (`kongchi-implementer`), which
+   the new role whitelist (V2-24) rejects — it expects bare role names (`implementer`). The
+   test now follows the product convention: bare task roles on tasks, `kongchi-<role>` persona
+   names on agent sessions.
+
 ## What a reviewer should check
 
 - `cargo test -p kongchi-store` in a non-seccomp environment (the sandbox blocks cargo;
