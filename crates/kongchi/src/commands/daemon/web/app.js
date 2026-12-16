@@ -3854,18 +3854,19 @@ async function renderInbox(seq) {
   const proposals = data.playbook_proposals || [];
   const devshells = data.devshells || [];
   const messages = data.user_messages || [];
-  const unreadMessages = messages.filter((message) => !message.read_at);
+  const readMessages = data.read_user_messages || [];
   const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "needs_rework", "approved", "awaiting_human_merge", "review_error"].includes(item.task.state));
   const groups = new Map();
   const groupFor = (repo) => {
     const key = repo || "unknown repo";
-    if (!groups.has(key)) groups.set(key, { tasks: [], proposals: [], devshells: [], messages: [] });
+    if (!groups.has(key)) groups.set(key, { tasks: [], proposals: [], devshells: [], messages: [], read: [] });
     return groups.get(key);
   };
   for (const item of items) groupFor(item.repo).tasks.push(item);
   for (const proposal of proposals) groupFor(proposal.repo).proposals.push(proposal);
   for (const devshell of devshells) groupFor(devshell.repo).devshells.push(devshell);
   for (const message of messages) groupFor(message.repo).messages.push(message);
+  for (const message of readMessages) groupFor(message.repo).read.push(message);
   const priority = {
     draft: 0,
     changes_requested: 1,
@@ -3892,10 +3893,13 @@ async function renderInbox(seq) {
       group.messages.sort((a, b) =>
         String(b.created_at || "").localeCompare(String(a.created_at || "")),
       ),
+      group.read.sort((a, b) =>
+        String(b.created_at || "").localeCompare(String(a.created_at || "")),
+      ),
     ]);
   const body = h("div", { class: "view" },
     h("div", { class: "grid cols-4" },
-      card("Needs action", waiting.length + decisions.length + proposals.length + devshells.length + unreadMessages.length, "human decision required", waiting.length + decisions.length + proposals.length + devshells.length + unreadMessages.length > 0),
+      card("Needs action", waiting.length + decisions.length + proposals.length + devshells.length + messages.length, "human decision required", waiting.length + decisions.length + proposals.length + devshells.length + messages.length > 0),
       card("Changes requested", items.filter((item) => item.task.state === "changes_requested").length, "retry to continue"),
       card("Blocked", items.filter((item) => item.task.state === "blocked").length, "fix, retry, or cancel"),
       card("In review pipeline", items.filter((item) => ["submitted", "reviewing"].includes(item.task.state)).length, "automatic"),
@@ -3915,8 +3919,8 @@ async function renderInbox(seq) {
         ]),
       ), null, "Plan-approval runs waiting to start")
       : null,
-    items.length || proposals.length || devshells.length || messages.length
-      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, tasks, repoProposals, repoDevshells, repoMessages]) => {
+    items.length || proposals.length || devshells.length || messages.length || readMessages.length
+      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, tasks, repoProposals, repoDevshells, repoMessages, repoRead]) => {
         const parts = [];
         if (repoMessages.length) {
           parts.push(`${repoMessages.length} message${repoMessages.length === 1 ? "" : "s"}`);
@@ -3937,6 +3941,11 @@ async function renderInbox(seq) {
           ),
           h("div", { class: "repo-group-body" },
             ...repoMessages.map(userMessageCard),
+            ...(repoRead.length
+              ? [h("details", { class: "read-notes" },
+                h("summary", { text: `Read notes (${repoRead.length})` }),
+                ...repoRead.map(userMessageCard))]
+              : []),
             ...repoDevshells.map(devshellApprovalCard),
             ...repoProposals.map(playbookProposalCard),
             ...tasks.map(taskCard),
@@ -3970,7 +3979,7 @@ function userMessageCard(message) {
       h("div", { class: "task-when dim", text: fmtTime(message.created_at) }),
     ),
     h("div", { class: "task-body" },
-      h("p", { text: message.body }),
+      h("div", { class: "markdown note-body" }, renderMarkdown(message.body)),
       unread
         ? h("div", { class: "actions" },
           button("Mark read", () => markUserMessageRead(message), "btn small", state.actionBusy),
