@@ -58,8 +58,12 @@ pub fn validate_operator_body(body: &str) -> Result<(), String> {
 }
 
 /// MC-01: the structured `data` payload must be bounded and contain no
-/// non-finite numbers (serde_json parses overflow literals like `1e400`
-/// as infinity, which would otherwise be stored verbatim).
+/// non-finite numbers. serde_json 1.0.154 rejects overflow float
+/// literals (e.g. `1e400`) at parse time with `NumberOutOfRange`, and
+/// programmatic non-finite floats collapse to `Value::Null` via
+/// `Number::from_f64`; `check_finite_numbers` additionally guards
+/// programmatically-built values (nested included) so a non-finite
+/// number can never be stored verbatim.
 pub fn validate_operator_data(data: &Value) -> Result<(), String> {
     let serialized = serde_json::to_string(data)
         .map_err(|error| format!("data could not be serialized: {error}"))?;
@@ -142,11 +146,16 @@ pub fn validate_note_path_namespace(
 }
 
 /// MC-05: evidence display names are rendered in human/reviewer views, so
-/// keep them short, trim whitespace, and strip control characters. Falls
-/// back to `image` when nothing usable remains.
+/// keep them short, map whitespace control characters (\t, \n, \r, \u{000C})
+/// to spaces to preserve word separation, strip any other control
+/// characters, and trim. Falls back to `image` when nothing usable remains.
 pub fn sanitize_evidence_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
+        .map(|character| match character {
+            '\t' | '\n' | '\r' | '\u{000C}' => ' ',
+            other => other,
+        })
         .filter(|character| !character.is_control())
         .take(MAX_EVIDENCE_NAME_CHARS)
         .collect();
@@ -370,12 +379,26 @@ mod tests {
         let huge = json!({ "blob": "x".repeat(MAX_OPERATOR_DATA_BYTES) });
         assert!(validate_operator_data(&huge).is_err());
 
-        // serde_json parses overflow literals as infinity; nested values
-        // must be checked too.
-        let overflowed: Value = serde_json::from_str(r#"{"cost": 1e400}"#).unwrap();
-        assert!(validate_operator_data(&overflowed).is_err());
-        let nested: Value = serde_json::from_str(r#"{"deep": {"list": [1, 2e999]}}"#).unwrap();
-        assert!(validate_operator_data(&nested).is_err());
+        // serde_json 1.0.154 rejects overflow float literals at parse
+        // time (ErrorCode::NumberOutOfRange: "number out of range"), so
+        // `1e400` never reaches the store; in-range exponents parse
+        // fine, and the finite-number recursion traverses nested values
+        // without false positives. Underflow collapses to 0.0 rather
+        // than erroring.
+        assert!(serde_json::from_str::<Value>(r#"{"cost": 1e400}"#).is_err());
+        let overflowed: Value = serde_json::from_str(r#"{"cost": 1e300}"#).unwrap();
+        assert!(validate_operator_data(&overflowed).is_ok());
+        let nested: Value = serde_json::from_str(r#"{"deep": {"list": [1, 2.5e99, -3]}}"#).unwrap();
+        assert!(validate_operator_data(&nested).is_ok());
+        let underflowed: Value = serde_json::from_str(r#"{"tiny": 1e-400}"#).unwrap();
+        assert_eq!(underflowed, json!({ "tiny": 0.0 }));
+        assert!(validate_operator_data(&underflowed).is_ok());
+        // Programmatic non-finite floats (overflowing f64 math) collapse
+        // to Value::Null via Number::from_f64, staying within the
+        // validator's bounded/finite contract.
+        let programmatic: Value = json!({ "cost": 1e308_f64 * 1e10_f64 });
+        assert_eq!(programmatic, json!({ "cost": null }));
+        assert!(validate_operator_data(&programmatic).is_ok());
     }
 
     #[test]
