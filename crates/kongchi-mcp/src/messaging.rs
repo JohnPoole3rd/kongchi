@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn message_kind_must_be_in_vocabulary() {
-        let (store, alpha, beta, _, _) = fixtures();
+        let (store, _alpha, beta, _, _) = fixtures();
         let messaging = Messaging::new(store);
         // MC-07: free-form kinds are rejected; the documented vocabulary is
         // enforced, with "note" as the default.
@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn redteam_requests_dedup_against_open_task_and_rate_limit() {
-        let (store, alpha, _, _, _) = fixtures();
+        let (store, _alpha, _, _, _) = fixtures();
         let messaging = Messaging::new(store.clone());
 
         let first = messaging
@@ -439,14 +439,14 @@ mod tests {
         store
             .update_task_state(&third.task_id, "cancelled")
             .unwrap();
-        let fourth = messaging.request_redteam("ses_alpha", "one more");
+        let fourth = messaging.request_redteam("ses_alpha", "one more", None);
         assert!(fourth.is_err());
         assert!(fourth.unwrap_err().contains("rate limit"));
     }
 
     #[test]
     fn redteam_reason_is_capped() {
-        let (store, alpha, _, _, _) = fixtures();
+        let (store, _alpha, _, _, _) = fixtures();
         let messaging = Messaging::new(store.clone());
         let long_reason = "x".repeat(5_000);
         let request = messaging

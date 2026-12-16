@@ -435,8 +435,9 @@ nix build --no-link .#checks.x86_64-linux.kongchi
 Details: [`docs/SANDBOX.md`](docs/SANDBOX.md), [`docs/BROKER.md`](docs/BROKER.md),
 and the security-audit rollups in
 [`docs/security/audit-2026-12-15-v2/SUMMARY.md`](docs/security/audit-2026-12-15-v2/SUMMARY.md)
-(64 deduped findings across 8 lanes; v1:
-[`docs/security/2026-12-15/SUMMARY.md`](docs/security/2026-12-15/SUMMARY.md)).
+(64 deduped findings across 8 lanes; plain-English explanation of all 64 findings:
+[`docs/security/audit-2026-12-15-v2/EXPLANATIONS.md`](docs/security/audit-2026-12-15-v2/EXPLANATIONS.md);
+v1: [`docs/security/2026-12-15/SUMMARY.md`](docs/security/2026-12-15/SUMMARY.md)).
 
 ---
 
