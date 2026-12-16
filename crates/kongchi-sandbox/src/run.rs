@@ -509,12 +509,16 @@ mod linux {
         libc::setrlimit(libc::RLIMIT_AS, &address_space);
 
         libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-        // If the launcher dies without reaping the sandbox (for example an
-        // MCP-side cancel that kills only the launcher process), the kernel
-        // sends SIGKILL to this process instead of leaving an orphaned task
-        // tree running. This is the fallback for hosts where cgroup
-        // delegation is unavailable and `cgroup.kill` cannot be used. The
-        // signal survives exec and is inherited by forked children.
+        // If this process's direct parent dies (for example the `unshare -f`
+        // wrapper being torn down together with the launcher tree), the
+        // kernel sends SIGKILL to this process instead of leaving the task
+        // command running. Per prctl(2) the setting is cleared for children
+        // of a forked process: it survives the exec into the task command,
+        // but it does NOT propagate to the command's own descendants. Those
+        // are covered by the child subreaper and the orphan watchdog below,
+        // plus the process-group kill for descendants that stay in the group
+        // (the launcher spawns `unshare` with `process_group(0)`, and a
+        // timeout kills the whole group).
         libc::prctl(
             libc::PR_SET_PDEATHSIG,
             libc::SIGKILL as libc::c_ulong,
@@ -522,8 +526,12 @@ mod linux {
             0,
             0,
         );
-        // Stay in the launcher's process group so a timeout can kill the whole
-        // sandbox, including descendants.
+        // Make this process a child subreaper so daemonized descendants
+        // (setsid + double-fork) reparent into the sandbox tree instead of
+        // init, keeping them visible to the orphan watchdog. Per prctl(2)
+        // the subreaper setting is also cleared across fork, so only this
+        // process — the one that execs the task command — carries it.
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 
         // Fail closed: without both confinement layers the command must not run.
         let landlock = crate::landlock::restrict(
@@ -543,11 +551,98 @@ mod linux {
         crate::seccomp::install().map_err(|error| with_step("install seccomp filter", error))?;
         drop_capabilities().map_err(|error| with_step("drop capabilities", error))?;
 
+        // Orphan watchdog (v2 V2-32): PR_SET_PDEATHSIG covers only this
+        // process, not the descendants it forks. Fork a watchdog — inheriting
+        // every confinement layer above — that outlives the exec and kills
+        // the whole sandbox tree when this process dies. This is the
+        // PID-namespace equivalent of `cgroup.kill` for hosts without cgroup
+        // delegation, including setsid'd daemonized descendants that escape
+        // the launcher's process-group kill.
+        spawn_orphan_watchdog().map_err(|error| with_step("spawn orphan watchdog", error))?;
+
         let work = cstring("/work")?;
         if libc::chdir(work.as_ptr()) != 0 {
             return Err(with_step("chdir /work", io::Error::last_os_error()));
         }
         exec(command, extra_env).map_err(|error| with_step("exec", error))
+    }
+
+    /// Fork the orphan watchdog (v2 V2-32). The watchdog inherits every
+    /// confinement layer installed so far (rlimits, no_new_privs, Landlock,
+    /// seccomp, dropped capabilities) and outlives the exec of the task
+    /// command. `PR_SET_PDEATHSIG` is cleared across fork, so the watchdog
+    /// re-arms it on itself: when its parent — the process that execs the
+    /// task command — dies for any reason (timeout, cancel, crash, normal
+    /// exit), the kernel delivers SIGUSR1, which is blocked here so
+    /// `sigwaitinfo` consumes it. Everything in the sandbox PID namespace
+    /// belongs to the task tree (the namespace is dedicated to this one
+    /// command), so the watchdog SIGKILLs every other process in it and
+    /// exits. Fail closed: a fork failure aborts the launch, matching the
+    /// Landlock/seccomp posture.
+    fn spawn_orphan_watchdog() -> io::Result<()> {
+        match unsafe { libc::fork() } {
+            -1 => Err(with_step("fork", io::Error::last_os_error())),
+            0 => {
+                // Watchdog child: block SIGUSR1 so the parent-death signal
+                // waits for `sigwaitinfo`, then re-arm PDEATHSIG on itself
+                // (the fork cleared the inherited setting).
+                let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+                unsafe {
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGUSR1);
+                    libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGUSR1 as libc::c_ulong,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // Wait for the sandbox process's death. Transient errors
+                // (e.g. EINTR) simply resume the wait; the watchdog is a
+                // leaf, so nothing else can retire it.
+                loop {
+                    if unsafe { libc::sigwaitinfo(&set, &mut info) } >= 0 {
+                        break;
+                    }
+                }
+                // The sandbox process is dead: every other process in this
+                // PID namespace is an orphaned task descendant (possibly in
+                // its own session after setsid). Kill them all, then exit.
+                match std::fs::read_dir("/proc") {
+                    Ok(entries) => {
+                        let watchdog_pid = unsafe { libc::getpid() };
+                        for entry in entries.flatten() {
+                            if let Some(pid) = proc_entry_pid(&entry.file_name()) {
+                                if pid != watchdog_pid {
+                                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // /proc could not be enumerated for any reason: fall
+                        // back to killing the sandbox process group (the
+                        // watchdog is in it).
+                        let _ = unsafe { libc::kill(0, libc::SIGKILL) };
+                    }
+                }
+                unsafe { libc::_exit(0) };
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Parse a `/proc` entry name as a process id for the watchdog's kill
+    /// sweep (v2 V2-32). Non-numeric entries (`mounts`, `self`, ...) are
+    /// skipped, as is pid 0 (the scheduler, which never appears in /proc).
+    fn proc_entry_pid(name: &std::ffi::OsStr) -> Option<i32> {
+        name.to_string_lossy()
+            .parse::<i32>()
+            .ok()
+            .filter(|pid| *pid > 0)
     }
 
     /// The sandbox uses root inside its user namespace for setup only. Drop
@@ -1759,6 +1854,17 @@ mod linux {
             assert_eq!(unescape_mountinfo_field("/mnt\\0z9"), "/mnt\\0z9");
             // Plain fields are unchanged.
             assert_eq!(unescape_mountinfo_field("/nix/store"), "/nix/store");
+        }
+
+        #[test]
+        fn proc_entry_pid_parses_numeric_process_entries() {
+            // Watchdog kill sweep (v2 V2-32): /proc entries are pids or
+            // regular files; only numeric names are processes.
+            assert_eq!(proc_entry_pid(std::ffi::OsStr::new("42")), Some(42));
+            assert_eq!(proc_entry_pid(std::ffi::OsStr::new("1")), Some(1));
+            assert_eq!(proc_entry_pid(std::ffi::OsStr::new("mounts")), None);
+            assert_eq!(proc_entry_pid(std::ffi::OsStr::new("self")), None);
+            assert_eq!(proc_entry_pid(std::ffi::OsStr::new("0")), None);
         }
     }
 }

@@ -79,11 +79,28 @@ which is the common case for unprivileged deployments.
 Run enough tasks and the host slowly fills with zombie sandboxes — a
 resource-exhaustion denial of service that accumulates silently.
 
-**How it was fixed.** Before a sandboxed process starts, it's now told
-"when your parent dies, kill yourself" (`PR_SET_PDEATHSIG` = SIGKILL). This
-survives program startup and is inherited by children, so detached
-descendants die with the launcher even when cgroups aren't available. The
-existing group-kill and cgroup-kill paths still apply.
+**How it was fixed.** Three layers, because Linux's "kill yourself when your
+parent dies" setting (`PR_SET_PDEATHSIG`) only covers the process it is set
+on — it survives that process's own startup, but it is *not* passed on to
+the children it later forks:
+
+1. The sandboxed process is told "when your parent dies, kill yourself" —
+   this covers the sandboxed process itself.
+2. The sandboxed process is made a "child subreaper", so programs the task
+   spawns that outlive their parents (daemonized ones) get collected into the
+   sandbox's process tree instead of being adopted by the system init — they
+   stay visible to the cleanup layer below.
+3. A small watchdog process (built with the same sandbox restrictions) is
+   forked before the task command starts and outlives it. When the sandboxed
+   process dies for any reason — timeout, cancel, crash, or normal exit — the
+   watchdog kills every remaining process in the sandbox's isolated process
+   namespace. This is the layer that catches detached/daemonized descendants
+   escaping the normal "kill the whole process group" cleanup, on hosts
+   without cgroup support.
+
+The existing group-kill and cgroup-kill paths still apply; the watchdog is
+the fallback that makes the cleanup guarantee hold on hosts without
+cgroups.
 
 ## V2-33 — The sandbox claimed a security level it didn't enforce (low)
 
@@ -180,12 +197,13 @@ where task-supplied paths arrive as strings.
 **How it was fixed.** A new std-only module
 `crates/kongchi/src/commands/daemon/sandbox_hardening.rs` provides:
 `normalize_under` (lexical cleanup *before* use — joins relative paths onto
-the workspace root, collapses `.`/`..`, fails closed on escape),
+the workspace root, resolves a relative root against the working directory
+first, collapses `.`/`..`, fails closed on escape),
 `resolve_and_check` (the TOCTOU-safe check — canonicalizes, following
 symlinks, then re-verifies the result is still under the workspace; callers
 re-check after destructive operations), and `unique_child` (unpredictable
 names for daemon-created files, so a local attacker can't pre-create or
-symlink the path). Six unit tests included. Wiring into `daemon.rs` and the
+symlink the path). Seven unit tests included. Wiring into `daemon.rs` and the
 tool handlers is left to the auto-integrator and documented in `fixes.md`
 §Wiring points, per the run plan.
 

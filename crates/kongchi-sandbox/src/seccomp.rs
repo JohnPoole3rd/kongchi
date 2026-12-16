@@ -111,12 +111,18 @@ fn install_denylist() -> io::Result<()> {
     let blocked: &[libc::c_long] = &[
         libc::SYS_mount,
         libc::SYS_umount2,
-        // Legacy umount(2) (x86_64 syscall 160). aarch64 has no separate
-        // umount syscall, so the entry is architecture-gated. Without it a
-        // task can re-acquire capabilities via capset and dismantle its own
-        // sandbox mounts through the legacy syscall. The literal is used
-        // because recent libc releases no longer export a SYS_umount const
-        // (x86_64 moved to umount2; the legacy number stays valid).
+        // Legacy umount(2) (x86_64 syscall 160). The rest of the deny list
+        // uses portable `libc::SYS_*` constants; this raw literal is the
+        // one exception, gated to the sandbox's target architectures
+        // (x86_64 and aarch64 — the same set `AUDIT_ARCH` above covers).
+        // aarch64 has no separate umount syscall, so it needs no entry. If
+        // another architecture is ever enabled, add its umount-family
+        // numbers here alongside an `AUDIT_ARCH` definition. Without the
+        // legacy entry a task can re-acquire capabilities via capset and
+        // dismantle its own sandbox mounts through the legacy syscall.
+        // (The literal is used because recent libc releases no longer
+        // export a SYS_umount const — x86_64 moved to umount2; the legacy
+        // number stays valid.)
         #[cfg(target_arch = "x86_64")]
         160,
         libc::SYS_pivot_root,

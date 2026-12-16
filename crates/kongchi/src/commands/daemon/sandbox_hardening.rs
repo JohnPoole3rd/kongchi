@@ -41,7 +41,20 @@ use std::path::{Component, Path, PathBuf};
 /// under `root`. `.` components collapse and `..` components pop, failing
 /// closed when the candidate would escape the root. The result is the
 /// cleaned absolute path `root.join(cleaned)`.
+///
+/// `root` may be relative or absolute: a relative root is resolved against
+/// the current working directory first, so the containment check and the
+/// result are always absolute. (Comparing a relative root literally against
+/// absolute candidates would fail the containment check even for paths that
+/// are genuinely under the workspace.)
 pub fn normalize_under(root: &Path, candidate: &Path) -> io::Result<PathBuf> {
+    // Resolve the root to an absolute path first: a relative root would
+    // otherwise fail the containment check for absolute candidates.
+    let root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(root)
+    };
     // Relative candidates (including the empty candidate, which means "the
     // workspace itself") join onto root; absolute candidates are taken as-is
     // and must still live under root.
@@ -61,7 +74,10 @@ pub fn normalize_under(root: &Path, candidate: &Path) -> io::Result<PathBuf> {
             }
             Component::Normal(part) => cleaned.push(part),
             Component::RootDir | Component::Prefix(_) => {
-                // The separator itself carries no state.
+                // Keep the absolute shape of the candidate: the root
+                // separator (and, on Windows, a drive prefix) is part of
+                // the path, so push it through instead of skipping it.
+                cleaned.push(component.as_os_str());
             }
         }
     }
@@ -154,7 +170,7 @@ mod tests {
     use super::*;
 
     fn root() -> PathBuf {
-        Path::new("/work/task-1")
+        Path::new("/work/task-1").to_path_buf()
     }
 
     #[test]
@@ -190,6 +206,18 @@ mod tests {
         assert!(normalize_under(&root(), Path::new("../escape")).is_err());
         assert!(normalize_under(&root(), Path::new("a/../../escape")).is_err());
         assert!(normalize_under(&root(), Path::new("/elsewhere/x")).is_err());
+    }
+
+    #[test]
+    fn relative_root_is_resolved_against_cwd() {
+        // A relative workspace root is absolutized against the current
+        // working directory, so absolute candidates are checked against a
+        // real absolute root instead of failing `starts_with` outright.
+        let normalized = normalize_under(Path::new("task-root"), Path::new("src/main.rs")).unwrap();
+        assert!(normalized.is_absolute());
+        assert!(normalized.ends_with("task-root/src/main.rs"));
+        // An absolute candidate from a different tree still fails closed.
+        assert!(normalize_under(Path::new("task-root"), Path::new("/elsewhere/x")).is_err());
     }
 
     #[test]
