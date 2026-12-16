@@ -1504,8 +1504,16 @@ impl KongchiMcp {
                 .to_string()
         });
         let links = note_links_payload(&scope.store, &scope.repo, &note.body);
+        // V2-63: surface the authoring session so callers can attribute note
+        // provenance (which session wrote it); reads NoteScope.session_id,
+        // which was previously set but never consumed.
         ok_json_with_hint(
-            &json!({ "note": note, "links": links, "reference_only": true }),
+            &json!({
+                "note": note,
+                "author_session": scope.session_id,
+                "links": links,
+                "reference_only": true,
+            }),
             hint,
         )
     }
