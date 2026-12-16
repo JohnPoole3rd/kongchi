@@ -102,11 +102,6 @@ pub struct SchedulerConfig {
     /// How often to measure the worktree while an implementer runs. The
     /// monitor polls every 2 seconds, so this is rounded up to that cadence.
     pub worktree_check_secs: u64,
-    /// How often to re-capture an in-flight agent session's transcript so it
-    /// becomes searchable before the session ends. The capture is a
-    /// best-effort upsert run off the monitor loop, so it never blocks the
-    /// session; the value is clamped to at least 1 second.
-    pub transcript_capture_secs: u64,
     /// Timeout for host-side Nix verification builds. Cold Nix builds can
     /// exceed the sandbox shell timeout, so this is separate.
     pub nix_timeout_secs: u64,
@@ -127,7 +122,6 @@ impl Default for SchedulerConfig {
             require_integration_for_landing: true,
             max_worktree_bytes: 0,
             worktree_check_secs: 5,
-            transcript_capture_secs: 10,
             nix_timeout_secs: 1800,
             implementer_timeout_secs: 3600,
         }

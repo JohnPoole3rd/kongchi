@@ -3203,8 +3203,12 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    /// Persist the raw OpenCode message stream for one agent session. A later
-    /// capture for the same session replaces the stored stream.
+    /// Persist the raw OpenCode message stream for one agent session.
+    /// Captures are append-only: a later capture keeps the messages already
+    /// stored and appends only the ones beyond that index, refreshing the
+    /// newest message (it may have grown in place while streaming). A
+    /// capture with nothing new skips the write entirely, so the per-poll
+    /// incremental capture stays cheap.
     pub fn create_agent_transcript(&self, input: NewAgentTranscript) -> Result<AgentTranscript> {
         let conn = self.lock()?;
         let (task_id, role, run_id): (String, String, Option<String>) = conn
@@ -3220,36 +3224,63 @@ impl Store {
             .ok_or_else(|| {
                 StoreError::NotFound(format!("agent session {}", input.agent_session_id))
             })?;
-        let id = format!("trn_{}", Uuid::new_v4().simple());
-        let now = now();
-        // SD-13: propagate serialization failures instead of defaulting to
-        // an empty message list (mirrors create_agent_context).
-        let messages_json = serde_json::to_string(&input.messages)?;
-        conn.execute(
-            "INSERT INTO agent_transcripts
-             (id, agent_session_id, task_id, run_id, role, messages_json, bytes, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(agent_session_id) DO UPDATE SET
-                 messages_json = excluded.messages_json,
-                 bytes = excluded.bytes,
-                 created_at = excluded.created_at",
-            params![
-                id,
-                input.agent_session_id,
-                task_id,
-                input.run_id.or(run_id),
-                role,
-                messages_json,
-                input.bytes.min(i64::MAX as u64) as i64,
-                now,
-            ],
-        )?;
-        self.prune_retention(
-            &conn,
-            "agent_transcripts",
-            "created_at",
-            AGENT_TRANSCRIPT_RETENTION,
-        )?;
+        // Append-only capture: keep the stored entries and append only the
+        // incoming messages beyond that index. A capture with nothing new
+        // (same message count, unchanged newest message) skips the write.
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT messages_json FROM agent_transcripts WHERE agent_session_id = ?1",
+                params![input.agent_session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let capture = match existing.as_deref() {
+            Some(stored_json) => match serde_json::from_str::<serde_json::Value>(stored_json) {
+                Ok(stored) => merge_transcript_stream(&stored, &input.messages),
+                // An unparseable stored stream cannot be merged; fall back
+                // to replacing it with the incoming capture.
+                Err(_) => Some(input.messages),
+            },
+            None => Some(input.messages),
+        };
+        if let Some(messages) = capture {
+            // SD-13: propagate serialization failures instead of defaulting
+            // to an empty message list (mirrors create_agent_context).
+            let messages_json = serde_json::to_string(&messages)?;
+            // Stored bytes describe what lands in the row: the caller's
+            // count applies to a fresh insert; a merge recomputes.
+            let bytes = if existing.is_none() {
+                input.bytes.min(i64::MAX as u64) as i64
+            } else {
+                messages_json.len().min(i64::MAX as usize) as i64
+            };
+            let id = format!("trn_{}", Uuid::new_v4().simple());
+            conn.execute(
+                "INSERT INTO agent_transcripts
+                 (id, agent_session_id, task_id, run_id, role, messages_json, bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(agent_session_id) DO UPDATE SET
+                     messages_json = excluded.messages_json,
+                     bytes = excluded.bytes,
+                     created_at = excluded.created_at",
+                params![
+                    id,
+                    input.agent_session_id,
+                    task_id,
+                    input.run_id.or(run_id),
+                    role,
+                    messages_json,
+                    bytes,
+                    now(),
+                ],
+            )?;
+            self.prune_retention(
+                &conn,
+                "agent_transcripts",
+                "created_at",
+                AGENT_TRANSCRIPT_RETENTION,
+            )?;
+        }
         drop(conn);
         self.agent_transcript(&input.agent_session_id)?
             .ok_or_else(|| StoreError::NotFound(input.agent_session_id))
@@ -8049,6 +8080,59 @@ fn map_agent_transcript(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTransc
     })
 }
 
+/// Message-list shape shared by transcript search and incremental capture:
+/// either a bare array, or an object wrapping the list under `data` (the
+/// shape the OpenCode message endpoint returns).
+fn transcript_entries(value: &serde_json::Value) -> &[serde_json::Value] {
+    match value {
+        serde_json::Value::Array(entries) => entries,
+        serde_json::Value::Object(_) => value
+            .get("data")
+            .and_then(|data| data.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        _ => &[],
+    }
+}
+
+/// Append-only merge for incremental transcript captures. Keeps the entries
+/// already stored and appends the incoming messages beyond that index,
+/// refreshing the newest entry (an in-flight message can grow in place while
+/// streaming without changing the message count). Returns `None` when the
+/// capture adds nothing — same message count and an unchanged newest entry —
+/// so the caller can skip the write. The merged stream keeps the stored
+/// envelope: a bare array stays an array; an object keeps its other keys and
+/// carries the list under `data`.
+fn merge_transcript_stream(
+    stored: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let stored_entries = transcript_entries(stored);
+    let incoming_entries = transcript_entries(incoming);
+    let new_entries = if incoming_entries.len() > stored_entries.len() {
+        &incoming_entries[stored_entries.len()..]
+    } else {
+        &[]
+    };
+    if new_entries.is_empty() && incoming_entries.last() == stored_entries.last() {
+        return None;
+    }
+    let mut merged: Vec<serde_json::Value> = stored_entries.to_vec();
+    merged.extend_from_slice(new_entries);
+    if let (Some(last), Some(newest)) = (merged.last_mut(), incoming_entries.last()) {
+        *last = newest.clone();
+    }
+    let merged = serde_json::Value::Array(merged);
+    Some(match stored {
+        serde_json::Value::Object(map) => {
+            let mut object = map.clone();
+            object.insert("data".to_string(), merged);
+            serde_json::Value::Object(object)
+        }
+        _ => merged,
+    })
+}
+
 /// Flatten an OpenCode message stream into one searchable string. Handles a
 /// bare array of entries and the `{cursor, data}` wrapper; each entry
 /// contributes its `content` part texts plus any direct `text` field. Events
@@ -8065,15 +8149,7 @@ fn transcript_text(messages: &serde_json::Value) -> String {
         }
         out.push_str(text);
     };
-    let entries: &[serde_json::Value] = match messages {
-        serde_json::Value::Array(arr) => arr,
-        serde_json::Value::Object(_) => messages
-            .get("data")
-            .and_then(|data| data.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-        _ => &[],
-    };
+    let entries = transcript_entries(messages);
     for entry in entries {
         if let Some(parts) = entry.get("content").and_then(|content| content.as_array()) {
             for part in parts {
@@ -11127,7 +11203,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_transcript_round_trips_and_replaces_the_stream() {
+    fn agent_transcript_round_trips_and_appends_new_messages() {
         let store = Store::open_in_memory().unwrap();
         let run = store
             .create_run(NewRun::new("transcript", "/repo"))
@@ -11151,24 +11227,109 @@ mod tests {
         assert_eq!(first.run_id.as_deref(), Some(run.id.as_str()));
         assert_eq!(first.messages["data"][0]["content"][0]["text"], "first");
 
+        // A later capture appends only the messages beyond the stored index
+        // and keeps the stored row (same id); the bytes describe the merged
+        // stream, not just the incoming slice.
         let second = store
             .create_agent_transcript(NewAgentTranscript {
                 agent_session_id: session.id.clone(),
                 run_id: Some(run.id.clone()),
-                messages: serde_json::json!({"data": [{"type": "assistant", "content": "second"}]}),
+                messages: serde_json::json!({
+                    "data": [
+                        {"type": "assistant", "content": [{"type": "text", "text": "first"}]},
+                        {"type": "assistant", "content": [{"type": "text", "text": "second"}]}
+                    ]
+                }),
                 bytes: 20,
             })
             .unwrap();
         assert_eq!(second.id, first.id);
-        assert_eq!(second.messages["data"][0]["content"], "second");
+        assert_eq!(second.messages["data"].as_array().unwrap().len(), 2);
         assert_eq!(
-            store
-                .agent_transcript(&session.id)
-                .unwrap()
-                .unwrap()
-                .messages["data"][0]["content"],
+            second.messages["data"][1]["content"][0]["text"],
             "second"
         );
+        let stored = store.agent_transcript(&session.id).unwrap().unwrap();
+        assert_eq!(stored.messages["data"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            stored.bytes,
+            serde_json::to_string(&second.messages).unwrap().len() as u64
+        );
+    }
+
+    #[test]
+    fn agent_transcript_capture_skips_noop_captures_and_refreshes_the_tail() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("transcript lifecycle", "/repo"))
+            .unwrap();
+        let task = create_scoped_task(&store, &run.id, "lifecycle task", &["src/a.js"]);
+        let session = store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_lifecycle", None)
+            .unwrap();
+        let message = |text: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "content": [{"type": "text", "text": text}]
+            })
+        };
+        store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id.clone(),
+                run_id: None,
+                messages: serde_json::json!({"data": [message("one"), message("two")]}),
+                bytes: 0,
+            })
+            .unwrap();
+        let stored = store.agent_transcript(&session.id).unwrap().unwrap();
+
+        // A capture with nothing new (same count, unchanged tail) keeps the
+        // row untouched — no rewrite, created_at pinned.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id.clone(),
+                run_id: None,
+                messages: serde_json::json!({"data": [message("one"), message("two")]}),
+                bytes: 0,
+            })
+            .unwrap();
+        let untouched = store.agent_transcript(&session.id).unwrap().unwrap();
+        assert_eq!(untouched.created_at, stored.created_at);
+        assert_eq!(untouched.bytes, stored.bytes);
+
+        // An in-flight tail that grew in place (same count, changed newest
+        // message) is refreshed even though the index count did not change.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id.clone(),
+                run_id: None,
+                messages: serde_json::json!({"data": [message("one"), message("two, refined")]}),
+                bytes: 0,
+            })
+            .unwrap();
+        let refreshed = store.agent_transcript(&session.id).unwrap().unwrap();
+        assert_eq!(
+            refreshed.messages["data"][1]["content"][0]["text"],
+            "two, refined"
+        );
+        assert_ne!(refreshed.created_at, stored.created_at);
+        assert_eq!(refreshed.id, stored.id);
+
+        // Appending beyond the stored index still works after a refresh.
+        store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id.clone(),
+                run_id: None,
+                messages: serde_json::json!({
+                    "data": [message("one"), message("two, refined"), message("three")]
+                }),
+                bytes: 0,
+            })
+            .unwrap();
+        let appended = store.agent_transcript(&session.id).unwrap().unwrap();
+        assert_eq!(appended.messages["data"].as_array().unwrap().len(), 3);
     }
 
     #[test]
