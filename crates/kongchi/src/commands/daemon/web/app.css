@@ -1076,6 +1076,11 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
 .repo-group-head h3 { font-size: 12px; color: var(--orange-soft); overflow-wrap: anywhere; }
 .repo-group-body { padding: 10px 12px; }
 
+/* Acknowledged operator notes stay reachable but out of the way. */
+.read-notes { margin: 10px 0; border-top: 1px solid var(--line); padding-top: 8px; }
+.read-notes summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.read-notes .task-card { opacity: 0.75; }
+
 .task-card { margin-bottom: 10px; }
 .task-card:last-child { margin-bottom: 0; }
 .task-head { align-items: flex-start; }

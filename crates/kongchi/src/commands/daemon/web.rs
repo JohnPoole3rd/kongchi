@@ -1716,16 +1716,22 @@ async fn inbox(
         .into_iter()
         .map(|devshell| devshell_with_diff(&state.store, devshell))
         .collect::<Vec<_>>();
-    let user_messages = state
+    let mut user_messages = state
         .store
         .list_user_messages(query.repo.as_deref(), false, 50)?
         .into_iter()
         .filter(|message| user.is_admin || user.can_access_repo(&message.repo))
         .collect::<Vec<_>>();
-    let unread_user_messages = user_messages
+    // An acknowledged note leaves the inbox so it stops asking for attention;
+    // the console still renders a bounded tail of read notes for reference.
+    let read_user_messages = user_messages
         .iter()
-        .filter(|message| message.read_at.is_none())
-        .count();
+        .filter(|message| message.read_at.is_some())
+        .take(20)
+        .cloned()
+        .collect::<Vec<_>>();
+    user_messages.retain(|message| message.read_at.is_none());
+    let unread_user_messages = user_messages.len();
     Ok(Json(json!({
         "count": items.len() + runs.len() + proposals.len() + devshells.len()
             + unread_user_messages,
@@ -1734,6 +1740,7 @@ async fn inbox(
         "playbook_proposals": proposals,
         "devshells": devshells,
         "user_messages": user_messages,
+        "read_user_messages": read_user_messages,
     })))
 }
 
@@ -4034,6 +4041,58 @@ mod tests {
         assert_eq!(error.code, "repo_forbidden");
 
         std::fs::remove_dir_all(&repo_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn inbox_lists_operator_notes_only_until_they_are_read() {
+        let state = web_test_state();
+        let message = state
+            .store
+            .create_user_message(kongchi_store::NewUserMessage {
+                repo: "/repo".into(),
+                run_id: None,
+                task_id: None,
+                title: "Heads up".into(),
+                body: "**bold** guidance".into(),
+            })
+            .unwrap();
+
+        let list = |state: AppState| async move {
+            inbox(
+                State(state),
+                Extension(AuthUser::local_admin()),
+                Query(TaskQuery {
+                    repo: Some("/repo".into()),
+                    state: None,
+                    limit: None,
+                }),
+            )
+            .await
+            .expect("inbox")
+            .0
+        };
+
+        let before = list(state.clone()).await;
+        assert_eq!(before["user_messages"].as_array().unwrap().len(), 1);
+        assert!(before["read_user_messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(before["count"], 1);
+
+        read_user_message(
+            State(state.clone()),
+            Extension(AuthUser::local_admin()),
+            AxumPath(message.id.clone()),
+        )
+        .await
+        .expect("mark read");
+
+        let after = list(state.clone()).await;
+        assert!(after["user_messages"].as_array().unwrap().is_empty());
+        assert_eq!(after["read_user_messages"].as_array().unwrap().len(), 1);
+        assert_eq!(after["read_user_messages"][0]["id"], message.id);
+        assert_eq!(after["count"], 0);
     }
 
     #[tokio::test]
