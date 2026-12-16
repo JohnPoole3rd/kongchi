@@ -272,3 +272,25 @@ No sqlite3 binary in the devshell (`which sqlite3` → not found), so no runtime
 - Test-module audit: all fixture values in `store.rs` tests (roles, risks, modes, priorities,
   budgets, timestamps, message kinds, evidence fields) were checked against the new
   validation rules; all pass.
+
+## Follow-up (post-verification): type-error fixes (2026-12-16)
+
+The first submission's `cargo test --workspace` verification surfaced four **type** errors
+(rustfmt only gates parse, not types). All fixed; the sandbox cannot resolve crates.io deps
+(`cargo check --offline` → "no matching package named `aes-gcm`", empty registry cache), so
+these were fixed and re-reviewed statically:
+
+1. `redact_secrets_in_line` provider-prefix match: `rest[..prefix.len()] == **prefix`
+   (`str == &str`, no impl) → `rest.starts_with(*prefix)`.
+2. Same helper, secret-key branch: `out.push_str("=***")` on a `Vec<char>` (no such method)
+   → `out.extend("=***".chars())`.
+3. `create_operator_message`: `prune_retention_scoped(..., input.repo, ...)` passed a `String`
+   where `repo: &str` is expected → `&input.repo`.
+4. `create_user_message`: same `String`-vs-`&str` mismatch at the same call site → `&input.repo`.
+
+Verification this round: `rustfmt --edition 2021 --check` on all four crate files — exit 0;
+static review of every added region (helpers, migration ledger, `initialize` transaction,
+create/purge/checkpoint/backup paths, `append_event` call sites, test fixtures) against
+`model.rs` field types, `error.rs` `From` impls, imports, and rusqlite 0.32 API shapes — no
+remaining mismatches found. `cargo test --workspace` remains for the reviewer/CI environment
+with dependency access.

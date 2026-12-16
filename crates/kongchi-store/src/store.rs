@@ -537,11 +537,7 @@ fn redact_secrets_in_line(line: &str) -> String {
         // Provider token prefixes: keep the prefix, mask the value run.
         let prefix = TOKEN_PREFIXES
             .iter()
-            .find(|prefix| {
-                rest.len() >= prefix.len()
-                    && rest[..prefix.len()] == **prefix
-                    && (i == 0 || !chars[i - 1].is_alphanumeric())
-            })
+            .find(|prefix| rest.starts_with(*prefix) && (i == 0 || !chars[i - 1].is_alphanumeric()))
             .map(|prefix| (*prefix).to_owned());
         if let Some(prefix) = prefix {
             out.extend(prefix.chars());
@@ -586,7 +582,7 @@ fn redact_secrets_in_line(line: &str) -> String {
             }
             if j > value_start {
                 out.extend(key.chars());
-                out.push_str("=***");
+                out.extend("=***".chars());
                 if let Some(quote) = quote {
                     out.push(quote);
                 }
@@ -4869,7 +4865,7 @@ impl Store {
                 &conn,
                 "operator_messages",
                 OPERATOR_MESSAGE_RETENTION,
-                input.repo,
+                &input.repo,
             )?;
         }
         self.get_operator_message(&id)?
@@ -5007,7 +5003,7 @@ impl Store {
                 &conn,
                 "user_messages",
                 USER_MESSAGE_RETENTION,
-                input.repo,
+                &input.repo,
             )?;
         }
         self.get_user_message(&id)?
