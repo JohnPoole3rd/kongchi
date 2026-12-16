@@ -1839,6 +1839,14 @@ fn task_items(
             "reviewer_active": reviewer_active,
             "merge_conflict": merge_conflict,
             "verification": verification,
+            // Whether a verification worker has picked this task up. Pending
+            // without a worker means it is queued for a verifier slot, not
+            // running.
+            "verification_started": super::is_verifying(state, &task.id),
+            // 1-based place in the serialized build queue, when this task is
+            // waiting for a slot. The console shows this instead of claiming
+            // a queued verification is already running.
+            "build_queue_position": state.build_queue.queue_position(&task.id),
             "attachments": attachments,
         }));
     }
@@ -4133,5 +4141,49 @@ mod tests {
         assert!(!run_has_live_agents(&run("done")));
         assert!(!run_has_live_agents(&run("cancelled")));
         assert!(!run_has_live_agents(&run("deleting")));
+    }
+
+    #[tokio::test]
+    async fn task_items_reports_a_queued_verification_position() {
+        // A submitted task with no verify evidence yet is "pending". The
+        // console must be able to tell a task waiting for a build slot from
+        // one whose checks are already running, so the queue position is part
+        // of the task item payload.
+        let state = web_test_state();
+        let run = state
+            .store
+            .create_run(kongchi_store::NewRun::new("verify", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(kongchi_store::NewTask {
+                run_id: run.id.clone(),
+                title: "queued verification".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "submitted").unwrap();
+
+        // Hold the only build slot, then queue this task behind it.
+        let held = state.build_queue.acquire("/repo", "task-holding-slot").await;
+        let queue = state.build_queue.clone();
+        let task_id = task.id.clone();
+        let waiter = tokio::spawn(async move { queue.acquire("/repo", &task_id).await });
+        for _ in 0..10_000 {
+            if state.build_queue.queue_position(&task.id) == Some(1) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.build_queue.queue_position(&task.id), Some(1));
+
+        let items = task_items(&state, None, None, 10).unwrap();
+        assert_eq!(items[0]["build_queue_position"].as_u64(), Some(1));
+
+        drop(held);
+        drop(waiter.await.expect("queued verification gets the slot"));
     }
 }

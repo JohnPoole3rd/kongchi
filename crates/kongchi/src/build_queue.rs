@@ -37,6 +37,10 @@ pub struct BuildQueue {
     /// repo identity the caller passes (the repo path).
     per_repo: Mutex<HashMap<String, Arc<Semaphore>>>,
     running: AtomicUsize,
+    /// Task IDs waiting for a slot, in arrival order. The first entry is next
+    /// to start. The console reads this to show a queue position instead of
+    /// claiming a queued verification is already running.
+    waiting: Mutex<Vec<String>>,
 }
 
 impl BuildQueue {
@@ -48,6 +52,7 @@ impl BuildQueue {
             global: Arc::new(Semaphore::new(concurrency.max(1) as usize)),
             per_repo: Mutex::new(HashMap::new()),
             running: AtomicUsize::new(0),
+            waiting: Mutex::new(Vec::new()),
         }
     }
 
@@ -55,6 +60,10 @@ impl BuildQueue {
     /// the per-repo lock and a global permit are free. The slot is held until
     /// the returned [`BuildPermit`] drops.
     pub async fn acquire(self: &Arc<Self>, repo: &str, task_id: &str) -> BuildPermit {
+        // Record the wait before blocking so the console can report this
+        // task's place in line. The guard removes it if the future is dropped
+        // while waiting (a task cancelled between checks).
+        let mut waiter = self.register_waiter(task_id);
         let repo_lock = {
             let mut repos = self.per_repo.lock().unwrap_or_else(|e| e.into_inner());
             repos
@@ -75,8 +84,9 @@ impl BuildQueue {
             .acquire_owned()
             .await
             .expect("global semaphore is never closed");
+        waiter.armed = false;
+        self.clear_waiter(task_id);
         self.running.fetch_add(1, Ordering::SeqCst);
-        let _ = task_id;
         BuildPermit {
             queue: self.clone(),
             _global: global_permit,
@@ -88,6 +98,54 @@ impl BuildQueue {
     /// observability: contention is visible before it becomes a death spiral.
     pub fn running_count(&self) -> usize {
         self.running.load(Ordering::SeqCst)
+    }
+
+    /// 1-based position of `task_id` among builds waiting for a slot, or
+    /// `None` when it is not waiting (it is either running or not queued).
+    /// Position 1 is next to start.
+    pub fn queue_position(&self, task_id: &str) -> Option<usize> {
+        let waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        waiting
+            .iter()
+            .position(|id| id == task_id)
+            .map(|index| index + 1)
+    }
+
+    fn register_waiter(self: &Arc<Self>, task_id: &str) -> WaiterGuard {
+        {
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            if !waiting.iter().any(|id| id == task_id) {
+                waiting.push(task_id.to_string());
+            }
+        }
+        WaiterGuard {
+            queue: self.clone(),
+            task_id: task_id.to_string(),
+            armed: true,
+        }
+    }
+
+    fn clear_waiter(&self, task_id: &str) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = waiting.iter().position(|id| id == task_id) {
+            waiting.remove(index);
+        }
+    }
+}
+
+/// Removes a waiting task from the queue when its acquire future is dropped
+/// before it gets a slot (for example, a task cancelled while queued).
+struct WaiterGuard {
+    queue: Arc<BuildQueue>,
+    task_id: String,
+    armed: bool,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.queue.clear_waiter(&self.task_id);
+        }
     }
 }
 
@@ -255,6 +313,53 @@ mod tests {
             .expect("a panicked build must still release its slot");
         assert_eq!(queue.running_count(), 1);
         drop(permit);
+        assert_eq!(queue.running_count(), 0);
+    }
+
+    async fn wait_for_position(queue: &BuildQueue, task: &str, position: usize) {
+        for _ in 0..10_000 {
+            if queue.queue_position(task) == Some(position) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!(
+            "task {task} never reached position {position}; saw {:?}",
+            queue.queue_position(task)
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_position_reports_waiting_order_and_clears_on_cancel() {
+        // The console shows "queued, position N" instead of "running", so the
+        // position must follow arrival order and disappear when the task is
+        // either admitted or cancelled while waiting.
+        let queue = Arc::new(BuildQueue::new(1));
+        let running = queue.acquire("repo-a", "task-running").await;
+        assert_eq!(queue.queue_position("task-running"), None);
+
+        let first = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move { queue.acquire("repo-a", "task-first").await })
+        };
+        wait_for_position(&queue, "task-first", 1).await;
+
+        let second = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move { queue.acquire("repo-a", "task-second").await })
+        };
+        wait_for_position(&queue, "task-second", 2).await;
+
+        // A cancelled waiter must not leave a stale place in line.
+        second.abort();
+        assert!(second.await.is_err());
+        wait_for_position(&queue, "task-first", 1).await;
+        assert_eq!(queue.queue_position("task-second"), None);
+
+        drop(running);
+        let first_permit = first.await.expect("first waiter gets the slot");
+        assert_eq!(queue.queue_position("task-first"), None);
+        drop(first_permit);
         assert_eq!(queue.running_count(), 0);
     }
 
