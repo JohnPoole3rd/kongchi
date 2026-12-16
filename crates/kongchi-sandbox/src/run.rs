@@ -79,6 +79,7 @@ pub fn enter(rootfs: &Path, worktree: &Path, command: &[String]) -> io::Result<i
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use std::hash::{BuildHasher, Hasher};
 
     const MOUNT_ATTR_RDONLY: u64 = 0x1;
     const MOUNT_ATTR_NOSUID: u64 = 0x2;
@@ -105,7 +106,14 @@ mod linux {
                 "the sandbox launcher currently requires a NixOS-style /nix/store system view",
             ));
         }
-        let rootfs = std::env::temp_dir().join(format!("kongchi-sandbox-{}", std::process::id()));
+        // The rootfs name includes a random component: a fixed, predictable
+        // name in the shared temp dir would let a local attacker pre-create
+        // or symlink it before the launcher does (v1 D-08 TOCTOU).
+        let suffix = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let rootfs =
+            std::env::temp_dir().join(format!("kongchi-sandbox-{}-{suffix:x}", std::process::id()));
         if rootfs.exists() {
             std::fs::remove_dir_all(&rootfs)?;
         }
@@ -172,6 +180,17 @@ mod linux {
                         cleanup_cgroup(path);
                     }
                     let _ = std::fs::remove_dir_all(&rootfs);
+                    // Report the timeout out-of-band so callers can tell it
+                    // apart from a task command that legitimately exits 124.
+                    // The 124 exit code stays for backward compatibility.
+                    if let Ok(report) = std::env::var(crate::TIMEOUT_REPORT_ENV) {
+                        if !report.is_empty() {
+                            let _ = std::fs::write(
+                                &report,
+                                format!("timed_out after {}s\n", timeout_secs.max(1)),
+                            );
+                        }
+                    }
                     return Ok(124);
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
@@ -378,47 +397,45 @@ mod linux {
     /// Best-effort host-side cleanup: strip file capabilities and setuid/
     /// setgid bits from worktree artifacts. Capability dropping inside the
     /// sandbox prevents new ones; this protects against pre-existing or
-    /// imported files.
+    /// imported files. The traversal is an explicit stack, so arbitrarily
+    /// deep trees are sanitized without a depth cap.
     fn sanitize_worktree(root: &Path) {
-        sanitize_entry(root, 0);
-    }
-
-    fn sanitize_entry(path: &Path, depth: usize) {
-        if depth > 64 {
-            return;
-        }
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
-            return;
-        };
-        if metadata.file_type().is_symlink() {
-            return;
-        }
-        if metadata.is_dir() {
-            let Ok(entries) = std::fs::read_dir(path) else {
-                return;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
             };
-            for entry in entries.flatten() {
-                sanitize_entry(&entry.path(), depth + 1);
+            if metadata.file_type().is_symlink() {
+                // Links carry no permission bits or xattrs to sanitize; skip
+                // them so symlink loops cannot arise.
+                continue;
             }
-            return;
-        }
-        if !metadata.is_file() {
-            return;
-        }
-        if let (Ok(cpath), Ok(name)) = (
-            cstring(path.as_os_str().as_bytes()),
-            cstring(b"security.capability"),
-        ) {
-            unsafe {
-                libc::lremovexattr(cpath.as_ptr(), name.as_ptr());
+            if metadata.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&path) {
+                    for entry in entries.flatten() {
+                        stack.push(entry.path());
+                    }
+                }
+                continue;
             }
-        }
-        use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode();
-        if mode & 0o6000 != 0 {
-            let mut permissions = metadata.permissions();
-            permissions.set_mode(mode & !0o6000);
-            let _ = std::fs::set_permissions(path, permissions);
+            if !metadata.is_file() {
+                continue;
+            }
+            if let (Ok(cpath), Ok(name)) = (
+                cstring(path.as_os_str().as_bytes()),
+                cstring(b"security.capability"),
+            ) {
+                unsafe {
+                    libc::lremovexattr(cpath.as_ptr(), name.as_ptr());
+                }
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode();
+            if mode & 0o6000 != 0 {
+                let mut permissions = metadata.permissions();
+                permissions.set_mode(mode & !0o6000);
+                let _ = std::fs::set_permissions(&path, permissions);
+            }
         }
     }
 
@@ -492,8 +509,29 @@ mod linux {
         libc::setrlimit(libc::RLIMIT_AS, &address_space);
 
         libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-        // Stay in the launcher's process group so a timeout can kill the whole
-        // sandbox, including descendants.
+        // If this process's direct parent dies (for example the `unshare -f`
+        // wrapper being torn down together with the launcher tree), the
+        // kernel sends SIGKILL to this process instead of leaving the task
+        // command running. Per prctl(2) the setting is cleared for children
+        // of a forked process: it survives the exec into the task command,
+        // but it does NOT propagate to the command's own descendants. Those
+        // are covered by the child subreaper and the orphan watchdog below,
+        // plus the process-group kill for descendants that stay in the group
+        // (the launcher spawns `unshare` with `process_group(0)`, and a
+        // timeout kills the whole group).
+        libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0,
+            0,
+            0,
+        );
+        // Make this process a child subreaper so daemonized descendants
+        // (setsid + double-fork) reparent into the sandbox tree instead of
+        // init, keeping them visible to the orphan watchdog. Per prctl(2)
+        // the subreaper setting is also cleared across fork, so only this
+        // process — the one that execs the task command — carries it.
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 
         // Fail closed: without both confinement layers the command must not run.
         let landlock = crate::landlock::restrict(
@@ -513,11 +551,98 @@ mod linux {
         crate::seccomp::install().map_err(|error| with_step("install seccomp filter", error))?;
         drop_capabilities().map_err(|error| with_step("drop capabilities", error))?;
 
+        // Orphan watchdog (v2 V2-32): PR_SET_PDEATHSIG covers only this
+        // process, not the descendants it forks. Fork a watchdog — inheriting
+        // every confinement layer above — that outlives the exec and kills
+        // the whole sandbox tree when this process dies. This is the
+        // PID-namespace equivalent of `cgroup.kill` for hosts without cgroup
+        // delegation, including setsid'd daemonized descendants that escape
+        // the launcher's process-group kill.
+        spawn_orphan_watchdog().map_err(|error| with_step("spawn orphan watchdog", error))?;
+
         let work = cstring("/work")?;
         if libc::chdir(work.as_ptr()) != 0 {
             return Err(with_step("chdir /work", io::Error::last_os_error()));
         }
         exec(command, extra_env).map_err(|error| with_step("exec", error))
+    }
+
+    /// Fork the orphan watchdog (v2 V2-32). The watchdog inherits every
+    /// confinement layer installed so far (rlimits, no_new_privs, Landlock,
+    /// seccomp, dropped capabilities) and outlives the exec of the task
+    /// command. `PR_SET_PDEATHSIG` is cleared across fork, so the watchdog
+    /// re-arms it on itself: when its parent — the process that execs the
+    /// task command — dies for any reason (timeout, cancel, crash, normal
+    /// exit), the kernel delivers SIGUSR1, which is blocked here so
+    /// `sigwaitinfo` consumes it. Everything in the sandbox PID namespace
+    /// belongs to the task tree (the namespace is dedicated to this one
+    /// command), so the watchdog SIGKILLs every other process in it and
+    /// exits. Fail closed: a fork failure aborts the launch, matching the
+    /// Landlock/seccomp posture.
+    fn spawn_orphan_watchdog() -> io::Result<()> {
+        match unsafe { libc::fork() } {
+            -1 => Err(with_step("fork", io::Error::last_os_error())),
+            0 => {
+                // Watchdog child: block SIGUSR1 so the parent-death signal
+                // waits for `sigwaitinfo`, then re-arm PDEATHSIG on itself
+                // (the fork cleared the inherited setting).
+                let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+                unsafe {
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGUSR1);
+                    libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGUSR1 as libc::c_ulong,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // Wait for the sandbox process's death. Transient errors
+                // (e.g. EINTR) simply resume the wait; the watchdog is a
+                // leaf, so nothing else can retire it.
+                loop {
+                    if unsafe { libc::sigwaitinfo(&set, &mut info) } >= 0 {
+                        break;
+                    }
+                }
+                // The sandbox process is dead: every other process in this
+                // PID namespace is an orphaned task descendant (possibly in
+                // its own session after setsid). Kill them all, then exit.
+                match std::fs::read_dir("/proc") {
+                    Ok(entries) => {
+                        let watchdog_pid = unsafe { libc::getpid() };
+                        for entry in entries.flatten() {
+                            if let Some(pid) = proc_entry_pid(&entry.file_name()) {
+                                if pid != watchdog_pid {
+                                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // /proc could not be enumerated for any reason: fall
+                        // back to killing the sandbox process group (the
+                        // watchdog is in it).
+                        let _ = unsafe { libc::kill(0, libc::SIGKILL) };
+                    }
+                }
+                unsafe { libc::_exit(0) };
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Parse a `/proc` entry name as a process id for the watchdog's kill
+    /// sweep (v2 V2-32). Non-numeric entries (`mounts`, `self`, ...) are
+    /// skipped, as is pid 0 (the scheduler, which never appears in /proc).
+    fn proc_entry_pid(name: &std::ffi::OsStr) -> Option<i32> {
+        name.to_string_lossy()
+            .parse::<i32>()
+            .ok()
+            .filter(|pid| *pid > 0)
     }
 
     /// The sandbox uses root inside its user namespace for setup only. Drop
@@ -627,6 +752,36 @@ mod linux {
     /// Apply the same path policy as the Nix writer. This is a second layer so
     /// an old or hand-written env file cannot point verification tooling at a
     /// path the task can replace.
+    /// Whether a single whitespace-separated token of a `NIX_*` value is
+    /// acceptable. Flag-only tokens (`-O2`, `-static`, `-DNAME=value` with a
+    /// non-path value) pass. Any path-like fragment must be a trusted absolute
+    /// system path; relative or host-specific paths (e.g. a launcher home
+    /// directory) would disclose the host account name and deployment layout,
+    /// so they fail closed and drop the whole variable.
+    fn nix_env_token_ok(token: &str) -> bool {
+        // Check both the bare token and the value half of `FLAG=value`.
+        let halves = [token, token.split('=').next_back().unwrap_or(token)];
+        halves.iter().all(|half| {
+            let half = half.trim_start_matches('-');
+            if half.is_empty() {
+                return true;
+            }
+            match half.find(['/', '.']) {
+                Some(index) => {
+                    let path = &half[index..];
+                    path.starts_with('/') && trusted_extra_env_path(path)
+                }
+                // No path characters at all: a plain flag or word.
+                None => true,
+            }
+        })
+    }
+
+    /// Whether an entire `NIX_*` value passes: every token must be acceptable.
+    fn nix_env_value_ok(value: &str) -> bool {
+        value.split_whitespace().all(nix_env_token_ok)
+    }
+
     fn sanitize_extra_env(env: &mut BTreeMap<String, String>) {
         const PATH_KEYS: [&str; 14] = [
             "PATH",
@@ -675,18 +830,13 @@ mod linux {
                 env.remove("LOCALE_ARCHIVE");
             }
         }
+        // NIX_* values get the same treatment: a path-like token that is not
+        // a trusted absolute system path drops the whole variable, so a
+        // relative or host-specific value (e.g. `-rpath /home/<user>/...`)
+        // cannot leak the host deployment layout into the task environment.
         let remove = env
             .iter()
-            .filter(|(key, value)| {
-                key.starts_with("NIX_")
-                    && (value.contains("/work")
-                        || value.contains("/tmp")
-                        || value.contains("/home/agent")
-                        || value.contains("/dev/shm")
-                        || value.contains("../")
-                        || value.contains("./")
-                        || value.starts_with('/') && !trusted_extra_env_path(value))
-            })
+            .filter(|(key, value)| key.starts_with("NIX_") && !nix_env_value_ok(value))
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         for key in remove {
@@ -1104,6 +1254,21 @@ mod linux {
             "kcore",
             "mountinfo",
             "mounts",
+            // Kernel-info files that would otherwise let a task fingerprint
+            // host memory, CPU, PCI/IO layout, or slab/vmalloc internals.
+            // `sysrq-trigger` and `kmsg` are also host-DoS / log-disclosure
+            // levers if the /proc Landlock write rule is ever widened.
+            "sysrq-trigger",
+            "kmsg",
+            "slabinfo",
+            "vmallocinfo",
+            "allocinfo",
+            "iomem",
+            "ioports",
+            "zoneinfo",
+            "buddyinfo",
+            "meminfo",
+            "interrupts",
             "self/mountinfo",
             "self/mounts",
             "thread-self/mountinfo",
@@ -1231,26 +1396,66 @@ mod linux {
     }
 
     /// The unprivileged remount-to-read-only path is unreliable, so only bind
-    /// sources that the host already mounted read-only.
+    /// sources that the host already mounted read-only. Mount points are
+    /// unescaped (the kernel writes `\040`, `\011`, `\012`, `\134` for space,
+    /// tab, newline, backslash) and compared component-wise with `Path`, so a
+    /// mount point like `/nix/store-x` can never match source `/nix/store`,
+    /// and a source whose covering mount is missing from the parsed set is
+    /// treated as writable (fail closed).
     fn source_is_read_only(source: &Path) -> bool {
         let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
             return false;
         };
         let canonical = std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-        let mut best_length = 0usize;
-        let mut best_read_only = false;
+        let mut valid_lines = 0usize;
+        let mut best: Option<(usize, bool)> = None;
         for line in mountinfo.lines() {
             let fields: Vec<&str> = line.split(' ').collect();
             if fields.len() < 6 {
                 continue;
             }
-            let mount_point = fields[4];
-            if canonical.starts_with(mount_point) && mount_point.len() >= best_length {
-                best_length = mount_point.len();
-                best_read_only = fields[5].split(',').any(|option| option == "ro");
+            valid_lines += 1;
+            let mount_point_field = unescape_mountinfo_field(fields[4]);
+            let mount_point = Path::new(&mount_point_field);
+            if !canonical.starts_with(mount_point) {
+                continue;
+            }
+            let depth = mount_point.components().count();
+            let read_only = fields[5].split(',').any(|option| option == "ro");
+            let better = match &best {
+                Some((best_depth, _)) => depth >= *best_depth,
+                None => true,
+            };
+            if better {
+                best = Some((depth, read_only));
             }
         }
-        best_length > 0 && best_read_only
+        // No parsable mountinfo line: fail closed rather than assume ro.
+        valid_lines > 0 && matches!(best, Some((_, true)))
+    }
+
+    /// Undo the kernel's octal escaping in `/proc/self/mountinfo` fields.
+    /// Only the four characters the kernel escapes appear; unknown escapes are
+    /// passed through literally.
+    fn unescape_mountinfo_field(field: &str) -> String {
+        let bytes = field.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'\\' && index + 3 < bytes.len() {
+                let digits = &bytes[index + 1..index + 4];
+                if digits.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
+                    let value =
+                        (digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + (digits[2] - b'0');
+                    out.push(value);
+                    index += 4;
+                    continue;
+                }
+            }
+            out.push(bytes[index]);
+            index += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     fn bind_rw(source: &Path, target: &Path) -> io::Result<()> {
@@ -1267,11 +1472,11 @@ mod linux {
         let Ok(metadata) = std::fs::symlink_metadata(&target) else {
             return Ok(());
         };
+        use std::os::unix::fs::PermissionsExt;
         if metadata.file_type().is_file() {
             let content = std::fs::read(&target)?;
             let guard = rootfs.join(".git-pointer-guard");
             std::fs::write(&guard, content)?;
-            use std::os::unix::fs::PermissionsExt;
             let mut permissions = std::fs::metadata(&guard)?.permissions();
             // The guard is only a bind source. Keep the original pointer
             // content unreadable so it cannot disclose the host gitdir path.
@@ -1287,6 +1492,22 @@ mod linux {
                 libc::MS_NOSUID | libc::MS_NODEV,
                 Some("size=1M"),
             )?;
+        } else if metadata.file_type().is_symlink() {
+            // Some worktree managers materialize `.git` as a symlink; its
+            // target string can be an absolute host gitdir path. Replace it
+            // with the same read-only guard as the file case so the target is
+            // never exposed and writes cannot follow the link out of the
+            // sandbox view.
+            std::fs::remove_file(&target)?;
+            let guard = rootfs.join(".git-pointer-guard");
+            std::fs::write(&guard, [])?;
+            let mut permissions = std::fs::metadata(&guard)?.permissions();
+            permissions.set_mode(0o000);
+            std::fs::set_permissions(&guard, permissions)?;
+            // Recreate the mount point for the bind.
+            std::fs::write(&target, [])?;
+            bind(&guard, &target)?;
+            let _ = set_mount_attrs(&target, MOUNT_ATTR_RDONLY);
         }
         Ok(())
     }
@@ -1586,6 +1807,64 @@ mod linux {
                 assert_eq!(moved.trim(), "1234");
                 let _ = std::fs::remove_dir_all(base);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod path_policy_tests {
+        use super::*;
+
+        #[test]
+        fn nix_env_tokens_accept_trusted_and_plain_flags() {
+            // Plain flags and word tokens pass.
+            assert!(nix_env_token_ok("-O2"));
+            assert!(nix_env_token_ok("-static"));
+            assert!(nix_env_token_ok("-DNAME=value"));
+            // Trusted absolute system paths pass.
+            assert!(nix_env_token_ok("-L/nix/store/abc123/lib"));
+            assert!(nix_env_token_ok("-isystem/usr/include"));
+            assert!(nix_env_value_ok(
+                "-rpath/nix/store/abc/lib -L/run/current-system/lib"
+            ));
+        }
+
+        #[test]
+        fn nix_env_tokens_reject_host_specific_paths() {
+            // Relative paths would disclose the deployment layout.
+            assert!(!nix_env_token_ok("-L./lib"));
+            assert!(!nix_env_token_ok("-rpath/home/john/work/lib"));
+            // A host home directory mixed with flags fails the whole value.
+            assert!(!nix_env_value_ok(
+                "-rpath /home/john/.local/share/kongchi/nix/devshell-worktrees/x/outputs/out/lib"
+            ));
+            // A single untrusted token drops the variable.
+            assert!(!nix_env_value_ok("-O2 -L/work/lib"));
+        }
+
+        #[test]
+        fn mountinfo_fields_unescape_octal_sequences() {
+            assert_eq!(
+                unescape_mountinfo_field("/run/user/1000\\040x"),
+                "/run/user/1000 x"
+            );
+            assert_eq!(unescape_mountinfo_field("/mnt\\011tab"), "/mnt\ttab");
+            assert_eq!(unescape_mountinfo_field("/mnt\\012line"), "/mnt\nline");
+            assert_eq!(unescape_mountinfo_field("/mnt\\134slash"), "/mnt\\slash");
+            // Unknown escapes pass through literally.
+            assert_eq!(unescape_mountinfo_field("/mnt\\0z9"), "/mnt\\0z9");
+            // Plain fields are unchanged.
+            assert_eq!(unescape_mountinfo_field("/nix/store"), "/nix/store");
+        }
+
+        #[test]
+        fn proc_entry_pid_parses_numeric_process_entries() {
+            // Watchdog kill sweep (v2 V2-32): /proc entries are pids or
+            // regular files; only numeric names are processes.
+            assert_eq!(proc_entry_pid(std::ffi::OsStr::new("42")), Some(42));
+            assert_eq!(proc_entry_pid(std::ffi::OsStr::new("1")), Some(1));
+            assert_eq!(proc_entry_pid(std::ffi::OsStr::new("mounts")), None);
+            assert_eq!(proc_entry_pid(std::ffi::OsStr::new("self")), None);
+            assert_eq!(proc_entry_pid(std::ffi::OsStr::new("0")), None);
         }
     }
 }
