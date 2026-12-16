@@ -5,13 +5,15 @@
     <!-- Defense-in-depth CSP (PWA-5 / V2-18): mirrors the Content-Security-Policy
          response header sent by guard_console (web.rs), so the policy still holds
          when the console is served through a proxy that strips response headers.
-         Adds the explicit worker-src / manifest-src and upgrade-insecure-requests
-         directives the v2 audit noted as missing. HTTP-only directives
-         (frame-ancestors, COOP/CORP/HSTS) stay on the header path — see
-         docs/security/remediation-2026-12-15-v2/console/fixes.md §Wiring. -->
+         Adds the explicit worker-src / manifest-src directives the v2 audit noted
+         as missing. upgrade-insecure-requests is deliberately omitted: the console
+         is served over plain HTTP as well as TLS (server.allow_plain_http), and
+         forcing https subresources would leave the plain-HTTP login page unstyled.
+         HTTP-only directives (frame-ancestors, COOP/CORP/HSTS) stay on the header
+         path — see docs/security/remediation-2026-12-15-v2/console/fixes.md §Wiring. -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; worker-src 'self'; manifest-src 'self'; upgrade-insecure-requests"
+      content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; worker-src 'self'; manifest-src 'self'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Kongchi Console</title>
