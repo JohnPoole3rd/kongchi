@@ -196,12 +196,13 @@ No sqlite3 binary in the devshell (`which sqlite3` → not found), so no runtime
 - **Change:** three new public methods: `Store::checkpoint_wal` (runs
   `PRAGMA wal_checkpoint(TRUNCATE)`, returns whether it completed or a reader blocked it),
   `Store::vacuum` (reclaim pages/defragment; maintenance-tick scale, not per-operation), and
-  `Store::backup_to(dest)` (SQLite online-backup API via `Connection::backup(DatabaseName::Main,
-  …)` — crash-consistent, self-contained destination file; destination also gets 0600 perms).
-- **Verification:** `grep -n "pub fn checkpoint_wal\|pub fn vacuum\|pub fn backup_to" store.rs`;
-  API shapes checked against the vendored rusqlite 0.32.1 source in the nix store
-  (`Connection::backup(&self, name, dst_path, progress)`; `Transaction` derefs to `Connection`);
-  `rustfmt --check` exit 0.
+  `Store::backup_to(dest)` (SQLite `VACUUM INTO '<dest>'` via `execute_batch` — an atomic,
+  self-contained, defragmented copy of the live database including committed WAL content; a
+  stale destination is removed first because `VACUUM INTO` refuses to overwrite, and the path
+  is single-quote-escaped for the SQL literal; destination also gets 0600 perms).
+- **Verification:** `grep -n "pub fn checkpoint_wal\|pub fn vacuum\|pub fn backup_to\|VACUUM INTO" store.rs`;
+  `VACUUM INTO` is core SQLite (≥ 3.27; rusqlite 0.32 bundles ≥ 3.44), so no rusqlite API
+  surface beyond `execute_batch` is assumed; `rustfmt --check` exit 0.
 
 ## V2-55 (SD-13) — JSON serialization failures propagate
 
@@ -294,3 +295,29 @@ create/purge/checkpoint/backup paths, `append_event` call sites, test fixtures) 
 `model.rs` field types, `error.rs` `From` impls, imports, and rusqlite 0.32 API shapes — no
 remaining mismatches found. `cargo test --workspace` remains for the reviewer/CI environment
 with dependency access.
+
+## Follow-up (2026-12-16, round 2): compile-error fixes from re-verification
+
+Re-verification of the previous change set (`cargo test --workspace`) still failed with three
+type errors — rustfmt gates parse, not types, and the sandbox cannot fetch crates.io deps to
+run cargo itself. All fixed in `store.rs`:
+
+1. `initialize` (E0596): `let conn = self.lock()?;` → `let mut conn = self.lock()?;` — the
+   guard is used mutably via `conn.transaction()`; all 18 other transaction sites already
+   declared `mut`.
+2. `create_evidence` (E0282): the `output_tail` redaction closure now carries an explicit
+   return type (`-> Result<String>`) so `.transpose()?` can infer the error type.
+3. `backup_to` (E0599): `Connection::backup(DatabaseName::Main, …)` does not exist in
+   rusqlite 0.32.1 (the previous round's verification claim was wrong — corrected in V2-54
+   above); replaced with `VACUUM INTO '<dest>'` via `execute_batch`, with best-effort removal
+   of a stale destination and single-quote escaping of the path.
+
+Also hardened (runtime, not compile): `redact_secrets_in_line` sliced `rest[..7]` /
+`rest[..key.len()]` by byte index, which panics when a line starts with a multi-byte
+character; switched to `rest.get(..n).is_some_and(...)` so a non-boundary offset degrades to
+"no match" instead of panicking.
+
+Verification (round 2): `rustfmt --edition 2021 --check` on all four crate files — exit 0
+(no diff); marker sweeps for `VACUUM INTO`, `-> Result<String>`, and `let mut conn` in
+`initialize`; no remaining `DatabaseName`/`.backup(` references in the crate.
+`cargo test --workspace` remains for the reviewer/CI environment with dependency access.

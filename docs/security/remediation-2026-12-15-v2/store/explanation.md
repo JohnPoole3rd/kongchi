@@ -193,9 +193,10 @@ and there was no recovery/audit export path for the most sensitive database in t
 
 **How it was fixed:** three new store methods: `checkpoint_wal` (truncates the WAL; tells you
 if a reader blocked it so you can retry), `vacuum` (reclaims free pages — for maintenance
-ticks, not per-operation), and `backup_to(path)` (SQLite's online-backup API: a consistent,
-self-contained copy of the whole database, also written owner-only). Intended wiring: the
-daemon's idle scheduler tick.
+ticks, not per-operation), and `backup_to(path)` (SQLite's `VACUUM INTO`: a consistent,
+self-contained, defragmented copy of the whole database — including anything committed to the
+write-ahead log — also written owner-only; an existing file at the destination is replaced).
+Intended wiring: the daemon's idle scheduler tick.
 
 ## V2-55 — JSON errors were swallowed silently
 

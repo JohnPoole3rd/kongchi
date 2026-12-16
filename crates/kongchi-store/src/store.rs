@@ -525,7 +525,10 @@ fn redact_secrets_in_line(line: &str) -> String {
     while i < chars.len() {
         let rest: String = chars[i..].iter().collect();
         // Bearer <token> -> Bearer ***
-        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("bearer ") {
+        if rest
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case("bearer "))
+        {
             out.extend("Bearer ***".chars());
             let mut j = i + 7;
             while j < chars.len() && is_token_char(chars[j]) {
@@ -556,7 +559,9 @@ fn redact_secrets_in_line(line: &str) -> String {
             .iter()
             .find(|key| {
                 rest.len() >= key.len()
-                    && rest[..key.len()].eq_ignore_ascii_case(key)
+                    && rest
+                        .get(..key.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(key))
                     && (i == 0 || !chars[i - 1].is_alphanumeric())
             })
             .map(|key| (*key).to_owned());
@@ -1275,7 +1280,7 @@ impl Store {
     }
 
     fn initialize(&self) -> Result<()> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
@@ -6094,7 +6099,7 @@ impl Store {
         let output_tail = input
             .output_tail
             .as_deref()
-            .map(|tail| {
+            .map(|tail| -> Result<String> {
                 check_byte_cap(tail, MAX_EVIDENCE_OUTPUT_BYTES, "evidence output_tail")?;
                 Ok(redact_secret_like(tail))
             })
@@ -7672,10 +7677,11 @@ impl Store {
     }
 
     /// SD-12: consistent backup export. Copies the live database (including
-    /// anything committed to the WAL) to `dest` via SQLite's online backup
-    /// API, so the destination is a self-contained, crash-consistent store
-    /// file. The only DB containing password hashes, session hashes, push
-    /// secrets, and all agent history — back it up before migrating hosts.
+    /// anything committed to the WAL) to `dest` via SQLite's `VACUUM INTO` —
+    /// an atomic, self-contained, defragmented copy — so the destination is
+    /// a crash-consistent store file. The only DB containing password hashes,
+    /// session hashes, push secrets, and all agent history — back it up
+    /// before migrating hosts.
     /// Wiring note for the auto-integrator: call on a maintenance tick or
     /// before host migration; pair with [`Store::vacuum`] after bulk purges.
     pub fn backup_to(&self, dest: &Path) -> Result<()> {
@@ -7683,7 +7689,12 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let conn = self.lock()?;
-        conn.backup(rusqlite::DatabaseName::Main, dest, None)?;
+        // `VACUUM INTO` writes a consistent copy of the live database
+        // (committed WAL content included) and refuses to overwrite an
+        // existing file, so clear a stale destination first.
+        let _ = std::fs::remove_file(dest);
+        let dest_sql = dest.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!("VACUUM INTO '{dest_sql}';"))?;
         // SD-11 / v1 D-02: the backup holds the same secrets; owner-only.
         #[cfg(unix)]
         set_store_file_perms(dest);
