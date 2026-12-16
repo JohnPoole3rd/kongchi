@@ -94,6 +94,19 @@ const view = $("view");
 
 /* ------------------------------------------------------------------ helpers */
 
+/* Build a DOM element. Attribute contract (PWA-6):
+ *  - text   → textContent; the safe default for untrusted/API strings.
+ *  - class  → className; prefer allowlisted tokens for API-derived values
+ *             (see safeClassToken below).
+ *  - html   → innerHTML — the RAW MARKUP sink. Only use when the markup is
+ *             trusted and sanitized; this is the one key that can
+ *             reintroduce XSS if unsanitized content is passed.
+ *  - on*    → event listeners (function values only).
+ *  - checked/value → DOM properties.
+ *  - anything else → setAttribute.
+ * Children are appended as nodes or plain text. Default to text/children;
+ * require a sanitize step before using the `html` key.
+ */
 function h(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs || {})) {
@@ -112,6 +125,36 @@ function h(tag, attrs = {}, ...children) {
     node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
   return node;
+}
+
+/* Client-side guards for API-provided strings interpolated into style/class
+ * attributes (PWA-4). The server validates colors and enum-like fields too;
+ * these guards are defense in depth so a future endpoint — or a
+ * response-modifying proxy — cannot inject CSS or class syntax even if the
+ * server-side validation regresses. Keep server validation as the first
+ * line of defense. */
+const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const CLASS_TOKEN_RE = /^[a-z0-9][a-z0-9 _-]{0,47}$/;
+
+function safeColor(value, fallback) {
+  const color = String(value ?? "").trim();
+  return COLOR_RE.test(color) ? color : fallback;
+}
+
+/* Lowercase class-name text: alphanumerics, space, underscore, hyphen.
+ * Rejects anything that could carry CSS or markup syntax (quotes, braces,
+ * semicolons, angle brackets, colons); multi-word chip labels such as
+ * "0 unread" stay valid class strings. */
+function safeClassToken(value, fallback) {
+  const token = String(value ?? "").trim().toLowerCase();
+  return CLASS_TOKEN_RE.test(token) ? token : fallback;
+}
+
+/* True for data:image/* URLs — the only shape attachment/image payloads may
+ * take (server contract + PWA-7). Anything else must not be rendered as an
+ * href/src without a fallback. */
+function isDataImageUrl(value) {
+  return /^data:image\//.test(String(value ?? ""));
 }
 
 async function api(path, options = {}) {
@@ -179,7 +222,7 @@ function runHasOpenIntegrator(tasks) {
 }
 
 function chip(value) {
-  return h("span", { class: `chip ${String(value).toLowerCase()}`, text: value });
+  return h("span", { class: `chip ${safeClassToken(value, "info")}`, text: value });
 }
 
 function card(label, value, sub, hot = false) {
@@ -655,7 +698,7 @@ function toggleAccountPopover() {
   const popover = openRailPopover($("user-badge"), "Account");
   popover.replaceChildren(
     railPopoverHead(
-      h("span", { class: "user-dot", style: `background:${account.color || "#e8792f"}` }),
+      h("span", { class: "user-dot", style: `background:${safeColor(account.color, "#e8792f")}` }),
       account.name || "Signed in", "console account",
     ),
     railPopoverRow("Role", h("span", { text: account.is_admin ? "Administrator" : "User" })),
@@ -985,7 +1028,7 @@ function renderRunCard(item) {
     children.push(h("div", { class: "run-blockers" },
       h("div", { class: "label", text: "Blocking tasks" }),
       ...blockers.map((task) => h("div", { class: "run-blocker" },
-        h("span", { class: `chip ${task.state}`, text: task.state }),
+        h("span", { class: `chip ${safeClassToken(task.state, "info")}`, text: task.state }),
         h("span", { class: "run-blocker-role", text: task.role }),
         h("span", { class: "run-blocker-title", title: task.title, text: task.title }),
         task.scope_wait_on
@@ -1004,7 +1047,7 @@ function preflightView(data) {
       h("strong", { text: data.ok ? "Repository is ready" : "Repository has blocking issues" }),
       data.config?.base_branch ? h("span", { class: "dim", text: `base ${data.config.base_branch}` }) : null,
     ),
-    ...(data.checks || []).map((check) => h("div", { class: `preflight-row ${check.status}` },
+    ...(data.checks || []).map((check) => h("div", { class: `preflight-row ${safeClassToken(check.status, "info")}` },
       h("span", { class: "preflight-status", text: check.status }),
       h("span", { class: "preflight-name", text: check.name }),
       h("span", { class: "dim preflight-detail", text: check.detail }),
@@ -2636,7 +2679,13 @@ function vapidKeyToUint8Array(base64Url) {
 /* Register the root-scope service worker and wait until it is active, with a
    timeout so a stuck install cannot hang the enable flow. */
 async function registerPushServiceWorker() {
-  const registration = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+  /* updateViaCache: "no-cache" makes the browser re-fetch /sw.js on every
+     update check, so a deployed service-worker fix is not held back by the
+     HTTP cache (PWA-1; the daemon also sends Cache-Control: no-store). */
+  const registration = await navigator.serviceWorker.register("/sw.js", {
+    scope: "/",
+    updateViaCache: "no-cache",
+  });
   await Promise.race([
     navigator.serviceWorker.ready,
     new Promise((resolve) => setTimeout(resolve, 8000)),
@@ -3031,7 +3080,7 @@ function gitChangesView() {
     },
       h("span", { class: "git-change-title", text: short(task.title, 54) }),
       h("span", { class: "git-change-meta" },
-        h("span", { class: `chip ${task.state}`, text: task.state }),
+        h("span", { class: `chip ${safeClassToken(task.state, "info")}`, text: task.state }),
         h("span", { class: "dim", text: `${(task.files || []).length} file${(task.files || []).length === 1 ? "" : "s"}` }),
       ),
     )),
@@ -3044,7 +3093,7 @@ function gitChangesView() {
 function diffRowNode(row) {
   if (row.kind === "hunk") return h("div", { class: "diff-hunk", text: row.text });
   const sign = row.kind === "add" ? "+" : row.kind === "del" ? "-" : " ";
-  return h("div", { class: `diff-row diff-${row.kind}` },
+  return h("div", { class: `diff-row diff-${safeClassToken(row.kind, "same")}` },
     h("span", { class: "diff-no", text: row.oldNo ?? "" }),
     h("span", { class: "diff-no", text: row.newNo ?? "" }),
     h("span", { class: "diff-sign", text: sign }),
@@ -3349,7 +3398,7 @@ function renderNoteDetail(note) {
       h("span", { class: "mono dim", text: note.path }),
     ),
     h("div", { class: "note-meta" },
-      h("span", { class: `chip ${note.author_kind}`, text: note.author_kind }),
+      h("span", { class: `chip ${safeClassToken(note.author_kind, "info")}`, text: note.author_kind }),
       note.pinned ? h("span", { class: "chip ready", text: "pinned" }) : null,
       h("span", { class: "dim", text: `r${note.revision}` }),
       h("span", { class: "dim", text: fmtTime(note.updated_at) }),
@@ -4182,9 +4231,11 @@ function taskCard(item) {
         : null,
       attachments.length
         ? h("div", { class: "task-images" },
-          ...attachments.map((attachment) => h("a", { href: attachment.data, target: "_blank", rel: "noreferrer" },
-            h("img", { src: attachment.data, alt: attachment.name, title: attachment.name }),
-          )),
+          ...attachments.map((attachment) => isDataImageUrl(attachment.data)
+            ? h("a", { href: attachment.data, target: "_blank", rel: "noreferrer" },
+                h("img", { src: attachment.data, alt: attachment.name, title: attachment.name }),
+              )
+            : h("span", { class: "chip", text: attachment.name || "attachment" })),
         )
         : null,
       h("div", { class: "actions" },
@@ -5973,7 +6024,7 @@ function usersPanel(data, audit) {
     ),
     h("div", { class: "settings-group-body" },
       h("div", { class: "account-row" },
-        h("span", { class: "user-row-color", style: `background:${account.color || "#e8792f"}` }),
+        h("span", { class: "user-row-color", style: `background:${safeColor(account.color, "#e8792f")}` }),
         h("span", { text: account.name || "Signed in" }),
         account.is_admin
           ? h("span", { class: "user-admin-tag", text: "admin" })
@@ -5990,7 +6041,7 @@ function usersPanel(data, audit) {
   const repos = data.repos || [];
   const userRows = users.map((user) => [
     h("span", {},
-      h("span", { class: "user-row-color", style: `background:${user.color}` }),
+      h("span", { class: "user-row-color", style: `background:${safeColor(user.color, "#e8792f")}` }),
       user.name,
     ),
     user.is_admin
@@ -6016,7 +6067,7 @@ function usersPanel(data, audit) {
   const entries = audit?.entries || [];
   const auditRows = entries.map((entry) => [
     h("span", {},
-      h("span", { class: "user-row-color", style: `background:${entry.user_color}` }),
+      h("span", { class: "user-row-color", style: `background:${safeColor(entry.user_color, "#e8792f")}` }),
       entry.user_name,
     ),
     fmtTime(entry.created_at),
@@ -6932,7 +6983,9 @@ function renderChatPreviews() {
   if (!host) return;
   host.replaceChildren(...state.chatImages.map((src, index) =>
     h("div", { class: "attach-preview" },
-      h("img", { src, alt: "Pending image attachment" }),
+      isDataImageUrl(src)
+        ? h("img", { src, alt: "Pending image attachment" })
+        : h("span", { class: "dim", text: "Pending image unavailable" }),
       button("Remove", () => {
         state.chatImages.splice(index, 1);
         renderChatPreviews();
@@ -7051,7 +7104,7 @@ function renderOperatorActivity(data) {
     const actions = data.actions || [];
     host.replaceChildren(...actions.slice(-5).map((action) =>
       h("span", {
-        class: `operator-action ${action.status || ""}`,
+        class: `operator-action ${safeClassToken(action.status, "")}`,
         title: action.detail || "",
         text: operatorToolLabel(action.name),
       }),
@@ -7297,11 +7350,13 @@ function appendChat(role, text, images = []) {
   else body.append(renderMarkdown(text));
   if (images.length) {
     body.append(h("div", { class: "msg-images" },
-      ...images.map((src) => h("img", { src, alt: "Attached image", loading: "lazy" })),
+      ...images.map((src) => isDataImageUrl(src)
+        ? h("img", { src, alt: "Attached image", loading: "lazy" })
+        : h("span", { class: "chip", text: "Image unavailable" })),
     ));
   }
   const label = { user: "Request", assistant: "Operator", system: "Notice", handoff: "Agent handoff" }[role] || role;
-  log.append(h("div", { class: `msg ${role}` },
+  log.append(h("div", { class: `msg ${safeClassToken(role, "")}` },
     h("span", { class: "role", text: label }),
     body,
   ));
@@ -7397,7 +7452,7 @@ function applyUserUi() {
   if (!state.user) return;
   const badge = $("user-badge");
   badge.replaceChildren(
-    h("span", { class: "user-dot", style: `background:${state.user.color}` }),
+    h("span", { class: "user-dot", style: `background:${safeColor(state.user.color, "#e8792f")}` }),
     h("span", { class: "user-name", text: state.user.name }),
   );
   badge.title = state.user.is_admin ? `${state.user.name} (admin)` : state.user.name;
