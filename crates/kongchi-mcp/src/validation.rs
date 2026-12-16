@@ -58,8 +58,10 @@ pub fn validate_operator_body(body: &str) -> Result<(), String> {
 }
 
 /// MC-01: the structured `data` payload must be bounded and contain no
-/// non-finite numbers (serde_json parses overflow literals like `1e400`
-/// as infinity, which would otherwise be stored verbatim).
+/// non-finite numbers. serde_json 1.0.x rejects overflow float literals
+/// (e.g. `1e400`) at parse time, and `check_finite_numbers` guards
+/// programmatically-built values (nested included) so a non-finite number
+/// can never be stored verbatim.
 pub fn validate_operator_data(data: &Value) -> Result<(), String> {
     let serialized = serde_json::to_string(data)
         .map_err(|error| format!("data could not be serialized: {error}"))?;
@@ -142,12 +144,18 @@ pub fn validate_note_path_namespace(
 }
 
 /// MC-05: evidence display names are rendered in human/reviewer views, so
-/// keep them short, trim whitespace, and strip control characters. Falls
-/// back to `image` when nothing usable remains.
+/// keep them short, normalize control characters to spaces (preserving word
+/// separation), and trim. Falls back to `image` when nothing usable remains.
 pub fn sanitize_evidence_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .filter(|character| !character.is_control())
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
         .take(MAX_EVIDENCE_NAME_CHARS)
         .collect();
     let cleaned = cleaned.trim();
@@ -208,7 +216,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         0xc67178f2,
     ];
 
-    let mut state = [
+    // Explicit u32 annotation: the compression loop's rotate/wrapping_add
+    // chain otherwise leaves the destructured words as ambiguous integers.
+    let mut state: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
@@ -296,7 +306,10 @@ mod tests {
         assert!(validate_budget_usd(f64::INFINITY).is_err());
         assert!(validate_budget_usd(f64::NAN).is_err());
         assert!(validate_budget_usd(-1.0).is_err());
-        assert!(validate_budget_usd(1e400).is_err());
+        // `1e400` is out of f64 literal range; overflow via in-range
+        // operands still exercises the infinity-rejection path.
+        let absurd = 1e308_f64 * 1e10_f64;
+        assert!(validate_budget_usd(absurd).is_err());
         assert!(validate_budget_usd(MAX_BUDGET_USD + 1.0).is_err());
         assert!(validate_budget_usd(0.0).is_ok());
         assert!(validate_budget_usd(0.45).is_ok());
@@ -365,12 +378,15 @@ mod tests {
         let huge = json!({ "blob": "x".repeat(MAX_OPERATOR_DATA_BYTES) });
         assert!(validate_operator_data(&huge).is_err());
 
-        // serde_json parses overflow literals as infinity; nested values
-        // must be checked too.
-        let overflowed: Value = serde_json::from_str(r#"{"cost": 1e400}"#).unwrap();
-        assert!(validate_operator_data(&overflowed).is_err());
-        let nested: Value = serde_json::from_str(r#"{"deep": {"list": [1, 2e999]}}"#).unwrap();
-        assert!(validate_operator_data(&nested).is_err());
+        // serde_json 1.0.x rejects overflow float literals at parse time
+        // (ErrorCode::NumberOutOfRange), so `1e400` never reaches the
+        // store; in-range exponents parse fine, and the finite-number
+        // recursion traverses nested values without false positives.
+        assert!(serde_json::from_str::<Value>(r#"{"cost": 1e400}"#).is_err());
+        let overflowed: Value = serde_json::from_str(r#"{"cost": 1e300}"#).unwrap();
+        assert!(validate_operator_data(&overflowed).is_ok());
+        let nested: Value = serde_json::from_str(r#"{"deep": {"list": [1, 2.5e99, -3]}}"#).unwrap();
+        assert!(validate_operator_data(&nested).is_ok());
     }
 
     #[test]
