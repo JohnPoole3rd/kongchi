@@ -41,10 +41,10 @@ pub struct ManagedHost {
     restart_lock: Mutex<()>,
     stale: AtomicBool,
     last_error: StdMutex<Option<String>>,
-    /// v1 C-04: the reserved loopback listener, kept alive for the host's
-    /// lifetime so the port cannot be hijacked between selection and use.
-    /// `None` when an explicit port was configured. `stop()` drops it to
-    /// release the reservation when the host shuts down for good.
+    /// v1 C-04: the reserved loopback listener, held only until the child
+    /// process is spawned so the port cannot be hijacked between selection
+    /// and use. It is dropped right after the spawn so the child can bind
+    /// the same port; `None` when an explicit port was configured.
     port_listener: StdMutex<Option<TcpListener>>,
 }
 
@@ -57,10 +57,9 @@ impl ManagedHost {
         mcp_token: String,
     ) -> anyhow::Result<Arc<Self>> {
         let dir = paths.data_dir.join("opencode-host");
-        // v1 C-04: reserve the port by keeping the listener alive for the
-        // host's lifetime instead of the drop-listener `free_port()` race.
-        // The reserved listener uses SO_REUSEADDR (std default), so the
-        // child's real bind to the same loopback port still succeeds.
+        // v1 C-04: reserve the port by binding a listener, then release it
+        // right after the child is spawned so the child can bind the same
+        // port. Holding the listener any longer would block the child's bind.
         let (port, port_listener) = if config.opencode.port == 0 {
             let (port, listener) =
                 crate::commands::daemon::secrets_config::reserve_loopback_port()?;
@@ -147,10 +146,10 @@ impl ManagedHost {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
-        // v1 C-04: drop the reserved listener so the port reservation is
-        // released when the host stops for good, instead of being held for
-        // the process lifetime. (`restart()` does not call `stop()`; it
-        // re-spawns under `restart_lock`, keeping the reservation.)
+        // v1 C-04: defensively release any still-held port reservation. In
+        // the normal flow the listener is already dropped when the child is
+        // spawned, so this is a no-op; it only matters if `stop()` runs
+        // before a successful spawn.
         if let Ok(mut guard) = self.port_listener.lock() {
             let _released_reservation = guard.take();
         }
@@ -234,6 +233,12 @@ impl ManagedHost {
                     return Err(error);
                 }
             }
+        }
+        // v1 C-04: release the port reservation once the child is spawned.
+        // The reserved listener must not still be bound when the child tries
+        // to bind the same loopback port, or the child's bind fails.
+        if let Ok(mut guard) = self.port_listener.lock() {
+            let _released_reservation = guard.take();
         }
         if let Err(error) = self.wait_ready().await {
             self.set_error(Some(error.to_string()));

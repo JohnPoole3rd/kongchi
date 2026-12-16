@@ -770,4 +770,16 @@ mod tests {
         // The listener is still bound: a second bind on the same port fails.
         assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
     }
+
+    #[test]
+    fn reserved_port_is_free_for_the_child_once_the_reservation_is_released() {
+        // The managed host reserves a port, then drops the reservation
+        // listener right after spawning the child so the child can bind the
+        // same port. While the listener is held the port is occupied; once it
+        // is released the port must be bindable again.
+        let (port, listener) = reserve_loopback_port().unwrap();
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+        drop(listener);
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+    }
 }
