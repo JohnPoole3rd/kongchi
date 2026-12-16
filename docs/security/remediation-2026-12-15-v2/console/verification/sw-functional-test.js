@@ -150,10 +150,11 @@ listeners.install({ waitUntil: (p) => p });
 setTimeout(() => {
   const shellCached = [
     '/manifest.webmanifest', '/assets/app.css', '/assets/app.js', '/assets/logo.svg',
-    '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png',
+    '/icons/icon-192.png', '/icons/icon-512.png', '/icons/icon-512-maskable.png',
+    '/icons/apple-touch-icon.png',
   ];
   const rootCached = cachePuts.includes('/');
-  check('install precaches app shell (root + 7 assets)', rootCached && shellCached.every((a) => cachePuts.includes(a)),
+  check('install precaches app shell (root + 8 assets)', rootCached && shellCached.every((a) => cachePuts.includes(a)),
     `cached: ${JSON.stringify(cachePuts)}`);
   check('install used the versioned cache name', openedCaches.includes('kongchi-console-v2'),
     `opened: ${JSON.stringify(openedCaches)}`);
@@ -211,6 +212,9 @@ setTimeout(() => {
             ['javascript:alert(1)', '/'],
             ['data:text/html,<script>alert(1)</script>', '/'],
             ['/tasks/tsk_1', '/tasks/tsk_1'],
+            ['/\\evil.com/x', '/'],
+            ['\\evil.com', '/'],
+            ['/', '/'],
             ['http://localhost:8787/run/run_1?x=1#y', '/run/run_1?x=1#y'],
             ['task/detail', '/task/detail'],
           ];

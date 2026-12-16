@@ -36,6 +36,7 @@ var APP_SHELL = [
   '/assets/logo.svg',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
+  '/icons/icon-512-maskable.png',
   '/icons/apple-touch-icon.png',
 ];
 
@@ -72,6 +73,11 @@ function safeNotificationUrl(raw) {
   if (typeof raw !== 'string') return '/';
   var trimmed = raw.trim();
   if (!trimmed || trimmed.length > 1024) return '/';
+  // Reject backslashes outright: the WHATWG URL parser normalizes "\" to
+  // "/" for special schemes, so a root-relative path like "/\evil.com"
+  // would otherwise navigate as the protocol-relative "//evil.com" and
+  // slip past the single-leading-slash check below (PWA-3).
+  if (trimmed.indexOf('\\') !== -1) return '/';
   if (trimmed.charAt(0) === '/' && trimmed.charAt(1) !== '/') return trimmed;
   try {
     var parsed = new URL(trimmed, self.location.origin);

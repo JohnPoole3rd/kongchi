@@ -110,11 +110,15 @@ notification target. This is the v1 re-report (lane B B-03, lane A A5, lane C
 C-06): the fix was still absent in base.
 
 **Change.**
-- `sw.js:64-80` — `safeNotificationUrl()`: accepts root-relative paths (single
+- `sw.js:64-84` — `safeNotificationUrl()`: accepts root-relative paths (single
   leading slash) or absolute same-origin http(s) URLs (parsed with
   `new URL(raw, self.location.origin)`, origin + protocol checked);
   foreign origin, custom protocol, protocol-relative `//host`, `javascript:`/
-  `data:` URIs, empty, or >1024 chars all fall back to `/`.
+  `data:` URIs, empty, or >1024 chars all fall back to `/`. Strings
+  containing a backslash are rejected up front: the WHATWG URL parser
+  normalizes `\` to `/` for special schemes, so `/\<host>` would otherwise
+  navigate as protocol-relative `//<host>` and slip past the
+  single-leading-slash check (review fix, 2026-12-16).
 - `sw.js:203-245` — `push` handler validates `payload.url` through
   `safeNotificationUrl` **and** caps `title` at 120 / `body` at 400 chars
   (oversized or hostile push text cannot bloat the notification UI; the
@@ -124,10 +128,11 @@ C-06): the fix was still absent in base.
   through the same function before `navigate`/`openWindow` (defense in depth:
   notification data is never trusted blindly).
 
-**Verification.** `sw-functional-test.js`: 7 url cases (foreign origin,
-protocol-relative, `javascript:`, `data:`, root-relative, same-origin absolute,
-relative-no-slash) + title/body caps + raw-text fallback + click re-validation
-— all PASS.
+**Verification.** `sw-functional-test.js`: 10 url cases (foreign origin,
+protocol-relative, `javascript:`, `data:`, root-relative, backslash-led
+`/\evil.com/x` and `\evil.com`, bare `/`, same-origin absolute,
+relative-no-slash) + title/body caps + raw-text fallback + click
+re-validation — all PASS.
 
 ## V2-21 (low) — API strings interpolated into `style`/`class` without client-side validation (PWA-4)
 
@@ -224,6 +229,12 @@ here), icon route allowlist (no traversal).
 
 ## §Wiring points
 
+- **Meta-CSP parity caveat (frame-ancestors):** a `frame-ancestors` directive
+  inside the `index.html` `<meta http-equiv>` tag is silently ignored by
+  browsers — meta CSP supports only a subset of the directive set. So the
+  header path (`web.rs` `guard_console`) must own `frame-ancestors` (and
+  `report-to`); duplicating them in the meta tag buys no protection and the
+  two lists need not be kept at parity for those directives.
 - **web/ files: none needed** — `app.js`, `sw.js`, `index.html`,
   `manifest.webmanifest` are served via `include_str!` in
   `crates/kongchi/src/commands/daemon/web.rs` (`asset()` routes); no
@@ -266,7 +277,7 @@ OK: manifest.webmanifest is valid JSON
 
 $ $NODE docs/security/remediation-2026-12-15-v2/console/verification/sw-functional-test.js
 PASS listener registered: install / activate / fetch / push / notificationclick
-PASS install precaches app shell (root + 7 assets)
+PASS install precaches app shell (root + 8 assets)
 PASS install used the versioned cache name
 PASS install skips bodies whose content-type does not match the asset
 PASS asset fetch caches same-origin 200 with expected content-type
@@ -277,6 +288,9 @@ PASS push url "//evil.example/x" -> "/"
 PASS push url "javascript:alert(1)" -> "/"
 PASS push url "data:text/html,<script>alert(1)</script>" -> "/"
 PASS push url "/tasks/tsk_1" -> "/tasks/tsk_1"
+PASS push url "/\evil.com/x" -> "/"
+PASS push url "\evil.com" -> "/"
+PASS push url "/" -> "/"
 PASS push url "http://localhost:8787/run/run_1?x=1#y" -> "/run/run_1?x=1#y"
 PASS push url "task/detail" -> "/task/detail"
 PASS push title capped at 120 chars
