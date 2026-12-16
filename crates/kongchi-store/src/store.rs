@@ -110,6 +110,70 @@ const MAX_FAILURE_CLASS_CHARS: usize = 64;
 const MAX_BASE_SHA_CHARS: usize = 128;
 const MAX_FAILURE_FINGERPRINT_CHARS: usize = 128;
 
+/* ------------------------------------------- v2 store remediation (2026-12-15)
+ * Size caps, retention windows, and normalization rules enforced at the store
+ * write boundary so no caller (daemon API, MCP tools, tests) can grow the
+ * database or store malformed values without bound. Mapping: fixes.md.
+ */
+
+/// Retention cap for lifecycle `events` rows (append-only telemetry).
+const EVENT_RETENTION: i64 = 5_000;
+/// Byte cap for one `events` payload; mirrors the telemetry cap. Oversized
+/// payloads are truncated on a char boundary instead of failing the state
+/// transition that emitted them.
+const MAX_EVENT_PAYLOAD_BYTES: usize = 4096;
+/// Retention cap for broker leases; expired leases are also dropped on insert.
+const BROKER_LEASE_RETENTION: i64 = 1_000;
+/// Retention cap for broker request telemetry (newest-N, like console_audit).
+const BROKER_REQUEST_RETENTION: i64 = 10_000;
+/// Retention cap for captured agent contexts (same lifecycle as transcripts).
+const AGENT_CONTEXT_RETENTION: i64 = 2_000;
+/// Byte cap for a stored agent-context prompt or one context section.
+const MAX_AGENT_CONTEXT_FIELD_BYTES: usize = 256 * 1024;
+/// Byte cap for agent/operator/user message bodies; mirrors `Messaging::send`.
+const MAX_MESSAGE_BODY_BYTES: usize = 16 * 1024;
+/// Byte cap for the operator-message `data` JSON payload.
+const MAX_MESSAGE_DATA_BYTES: usize = 16 * 1024;
+/// Character cap for message/evidence kind tags.
+const MAX_KIND_CHARS: usize = 32;
+/// Byte cap for short free-form fields: changeset summary, evidence
+/// name/command/cwd, review reviewer.
+const MAX_SHORT_FIELD_BYTES: usize = 4 * 1024;
+/// Byte cap for evidence `output_tail` (raw command output).
+const MAX_EVIDENCE_OUTPUT_BYTES: usize = 64 * 1024;
+/// Byte cap for serialized list-shaped JSON columns (changeset files,
+/// review findings).
+const MAX_LIST_JSON_BYTES: usize = 64 * 1024;
+/// Days a soft-deleted note tombstone is kept before hard purge (SD-07).
+const NOTE_PURGE_AFTER_DAYS: i64 = 30;
+/// Days an archived run is kept before hard purge (SD-08).
+const ARCHIVE_PURGE_AFTER_DAYS: i64 = 90;
+/// Days a push subscription that is never refreshed is kept (SD-11 / v1 D-03).
+const PUSH_SUBSCRIPTION_RETENTION_DAYS: i64 = 90;
+/// Hard cap on stored push subscriptions; stale endpoints accumulate when
+/// devices rotate keys without unsubscribing.
+const PUSH_SUBSCRIPTION_MAX: i64 = 500;
+/// Sanity cap for run-level budgets; the daemon enforces finite + >= 0, the
+/// store adds an upper bound so an absurd value cannot disable the spend gate.
+pub const MAX_RUN_BUDGET_USD: f64 = 1_000_000.0;
+/// Valid create-time run modes (SD-05). Unknown modes are rejected at the
+/// store boundary instead of silently mapping to a fallback state.
+pub const RUN_MODES: &[&str] = &["auto", "plan_approval", "persistent"];
+/// Valid create-time risk levels (SD-05).
+pub const RISK_LEVELS: &[&str] = &["low", "medium", "high"];
+/// Valid task roles (SD-05). Roles are normalized (trim + lowercase) at the
+/// store boundary so case/whitespace variants cannot defeat the
+/// integrator-uniqueness index or the read-only-role scope rules.
+pub const TASK_ROLES: &[&str] = &[
+    "implementer",
+    "architect",
+    "reviewer",
+    "redteam",
+    "red-team",
+    "integrator",
+    "conflict",
+];
+
 pub fn normalize_note_path(raw: &str) -> Result<String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -274,6 +338,375 @@ fn validate_playbook_body(body: &str) -> Result<()> {
     Ok(())
 }
 
+/* ------------------------- v2 store remediation: boundary helpers ---------- */
+
+/// Canonical timestamp form: RFC3339 UTC with milliseconds and `Z`, the same
+/// shape `now()` writes. Expiry columns are compared lexicographically, so
+/// every caller-supplied timestamp is parsed and re-emitted here; a
+/// second-precision (`…T21:00:00Z`) or offset-form (`…T21:00:00+00:00`) value
+/// would otherwise sort wrongly against millis-`Z` values (SD-06).
+fn normalize_timestamp(raw: &str, field: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::Invalid(format!("{field} must not be empty")));
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .map(|at| {
+            at.with_timezone(&Utc)
+                .to_rfc3339_opts(SecondsFormat::Millis, true)
+        })
+        .map_err(|_| StoreError::Invalid(format!("{field} must be an RFC3339 timestamp")))
+}
+
+/// Kind tags (`note`, `question`, `handoff`, evidence kinds, …) are stored
+/// verbatim and echoed into prompts; keep them short and prompt-safe.
+fn validate_kind(value: &str, field: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(StoreError::Invalid(format!("{field} must not be empty")));
+    }
+    if value.chars().count() > MAX_KIND_CHARS {
+        return Err(StoreError::Invalid(format!(
+            "{field} must be {MAX_KIND_CHARS} characters or fewer"
+        )));
+    }
+    if !value
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+    {
+        return Err(StoreError::Invalid(format!(
+            "{field} may only contain lowercase letters, digits, '-' and '_'"
+        )));
+    }
+    Ok(())
+}
+
+fn check_byte_cap(value: &str, max: usize, field: &str) -> Result<()> {
+    if value.len() > max {
+        return Err(StoreError::Invalid(format!("{field} exceeds {max} bytes")));
+    }
+    Ok(())
+}
+
+/// Git-object-id-ish columns (`base_sha`, `head_sha`, `diff_sha256`,
+/// `output_sha256`): non-empty, bounded, and free of whitespace/control noise.
+/// Format is deliberately permissive (short ids, branch-pinned SHAs) to match
+/// the existing `create_run` base_sha rule.
+fn validate_sha_like(value: &str, field: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::Invalid(format!("{field} must not be empty")));
+    }
+    if trimmed.chars().count() > MAX_BASE_SHA_CHARS {
+        return Err(StoreError::Invalid(format!(
+            "{field} must be {MAX_BASE_SHA_CHARS} characters or fewer"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(StoreError::Invalid(format!(
+            "{field} must not contain whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_enum(value: &str, allowed: &[&str], field: &str) -> Result<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if allowed.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(StoreError::Invalid(format!(
+            "{field} must be one of: {}",
+            allowed.join(", ")
+        )))
+    }
+}
+
+fn normalize_role(role: &str) -> Result<String> {
+    normalize_enum(role, TASK_ROLES, "task role")
+}
+
+fn normalize_risk(risk: &str) -> Result<String> {
+    normalize_enum(risk, RISK_LEVELS, "risk level")
+}
+
+fn normalize_run_mode(mode: &str) -> Result<String> {
+    normalize_enum(mode, RUN_MODES, "run mode")
+}
+
+/// Budgets must be finite and inside the sane range: NaN/Inf defeat the
+/// spend gate (`spent_usd >= budget_usd` is false for NaN, so the gate never
+/// trips), and unbounded values silently disable budget enforcement (SD-05).
+fn validate_budget(value: f64, max: f64, field: &str) -> Result<()> {
+    if !value.is_finite() || !(0.0..=max).contains(&value) {
+        return Err(StoreError::Invalid(format!(
+            "{field} must be a finite number between 0 and {max}"
+        )));
+    }
+    Ok(())
+}
+
+/// Lexicographic-comparison-safe cutoff: canonical RFC3339 millis-`Z` for
+/// "now minus `days`", matching the format `now()` writes into
+/// `deleted_at`/`archived_at`/`updated_at`.
+fn retention_cutoff(days: i64) -> String {
+    (Utc::now() - chrono::Duration::days(days.max(0))).to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn is_token_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | '=' | '+' | '/')
+}
+
+/// Best-effort secret masking for free-form text persisted at rest (SD-11 /
+/// v1 D-02..D-06). Covers the shapes the daemon log redactors cover plus the
+/// common provider token prefixes and PEM private-key blocks. This is a
+/// defense-in-depth pass at the store boundary; the secrets lane (lane 6)
+/// owns the shared redaction list and may extend it.
+fn redact_secret_like(text: &str) -> String {
+    // Per-line masking (provider prefixes, `key = value` shapes, PEM blocks)
+    // is delegated to `redact_secrets_in_line`; this wrapper adds the
+    // multi-line PEM private-key block handling.
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_pem = false;
+    for line in text.split('\n') {
+        let trimmed = line.trim();
+        if in_pem {
+            if trimmed.contains("-----END") && trimmed.contains("PRIVATE KEY") {
+                in_pem = false;
+                // Keep the original END line (e.g. "-----END RSA PRIVATE
+                // KEY-----"): it names the key type and carries no secret.
+                lines.push(trimmed.to_owned());
+            } else {
+                lines.push("[redacted]".to_owned());
+            }
+            continue;
+        }
+        if trimmed.contains("-----BEGIN") && trimmed.contains("PRIVATE KEY") {
+            in_pem = true;
+            lines.push(trimmed.to_owned());
+            continue;
+        }
+        lines.push(redact_secrets_in_line(line));
+    }
+    lines.join("\n")
+}
+
+fn redact_secrets_in_line(line: &str) -> String {
+    const TOKEN_PREFIXES: [&str; 12] = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "AKIA",
+        "AIza",
+        "ya29.",
+    ];
+    const SECRET_KEYS: [&str; 9] = [
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "key",
+    ];
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().collect();
+        // Bearer <token> -> Bearer ***
+        if rest
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case("bearer "))
+        {
+            out.extend("Bearer ***".chars());
+            let mut j = i + 7;
+            while j < chars.len() && is_token_char(chars[j]) {
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        // Provider token prefixes: keep the prefix, mask the value run.
+        let prefix = TOKEN_PREFIXES
+            .iter()
+            .find(|prefix| rest.starts_with(*prefix) && (i == 0 || !chars[i - 1].is_alphanumeric()))
+            .map(|prefix| (*prefix).to_owned());
+        if let Some(prefix) = prefix {
+            out.extend(prefix.chars());
+            out.push('*');
+            out.push('*');
+            out.push('*');
+            let mut j = i + prefix.chars().count();
+            while j < chars.len() && is_token_char(chars[j]) {
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        // key = value / key: value / "key": "value" for secret-ish keys.
+        let key = SECRET_KEYS
+            .iter()
+            .find(|key| {
+                rest.len() >= key.len()
+                    && rest
+                        .get(..key.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(key))
+                    && (i == 0 || !chars[i - 1].is_alphanumeric())
+            })
+            .map(|key| (*key).to_owned());
+        if let Some(key) = key {
+            let mut j = i + key.chars().count();
+            // Skip up to three separator chars: quotes, ':', '=', spaces.
+            let mut separators = 0;
+            while j < chars.len()
+                && separators < 3
+                && matches!(chars[j], '"' | '\'' | ':' | '=' | ' ')
+            {
+                j += 1;
+                separators += 1;
+            }
+            let quoted = j < chars.len() && (chars[j] == '"' || chars[j] == '\'');
+            let quote = if quoted { Some(chars[j]) } else { None };
+            if quoted {
+                j += 1;
+            }
+            let value_start = j;
+            while j < chars.len() && is_token_char(chars[j]) {
+                j += 1;
+            }
+            if j > value_start {
+                out.extend(key.chars());
+                out.extend("=***".chars());
+                if let Some(quote) = quote {
+                    out.push(quote);
+                }
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+/* --------------------------- v2 SD-10: migration ledger -------------------- */
+
+/// Schema migration ledger. `SCHEMA_BASELINE_VERSION` is the version stamped
+/// once the additive baseline (`CREATE TABLE IF NOT EXISTS` + `ensure_column`
+/// + backfills) has been applied. Future schema changes go in
+/// `SCHEMA_MIGRATIONS` as ordered, idempotent entries: a migration that
+/// rewrites tables (renames, type or constraint changes) belongs here rather
+/// than in ad-hoc SQL, and records its reverse operation in `down` for
+/// operators (`down` is documentation, not run automatically).
+const SCHEMA_BASELINE_VERSION: i64 = 1;
+
+struct SchemaMigration {
+    version: i64,
+    #[allow(dead_code)]
+    name: &'static str,
+    apply: fn(&Connection) -> Result<()>,
+    #[allow(dead_code)]
+    down: &'static str,
+}
+
+/// SD-09 (migration v2): `operator_sessions.session_id` had no uniqueness
+/// constraint, while `operator_repo_for_session` resolves sessions with
+/// `LIMIT 1` — duplicate ids across repos would resolve arbitrarily. Dedupe
+/// (keeping the newest row per session_id), then add a unique index.
+/// Idempotent.
+fn migrate_operator_session_unique(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM operator_sessions
+         WHERE id NOT IN (
+             SELECT id FROM operator_sessions o2
+             WHERE o2.session_id = operator_sessions.session_id
+             ORDER BY created_at DESC, id DESC LIMIT 1
+         )",
+        [],
+    )?;
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS operator_sessions_session_unique
+         ON operator_sessions(session_id)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// SD-09 (migration v3): rebuild `events` to add the `run_id` FK for
+/// databases created before the FK existed. Guarded so a fresh database
+/// (whose baseline schema already carries the FK) skips the rewrite.
+/// Idempotent: the rebuild recreates the same table; dangling legacy
+/// run_ids are nulled rather than rejected.
+fn migrate_events_run_fk(conn: &Connection) -> Result<()> {
+    let sql: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'",
+        [],
+        |row| row.get(0),
+    )?;
+    if sql.contains("REFERENCES runs") {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TABLE events_v3 (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+             event_type TEXT NOT NULL,
+             payload TEXT NOT NULL,
+             created_at TEXT NOT NULL
+         );
+         INSERT INTO events_v3 (id, run_id, event_type, payload, created_at)
+         SELECT id,
+                CASE
+                    WHEN run_id IS NULL OR run_id NOT IN (SELECT id FROM runs) THEN NULL
+                    ELSE run_id
+                END,
+                event_type, payload, created_at
+         FROM events;
+         DROP TABLE events;
+         ALTER TABLE events_v3 RENAME TO events;
+         CREATE INDEX IF NOT EXISTS events_run_idx ON events(run_id, id);",
+    )?;
+    Ok(())
+}
+
+const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
+    SchemaMigration {
+        version: 2,
+        name: "operator_session_unique",
+        apply: migrate_operator_session_unique,
+        down: "DROP INDEX IF EXISTS operator_sessions_session_unique (deduped rows cannot be restored)",
+    },
+    SchemaMigration {
+        version: 3,
+        name: "events_run_fk",
+        apply: migrate_events_run_fk,
+        down: "rebuild events without the run_id FK (data-preserving reverse of migrate_events_run_fk)",
+    },
+];
+
+fn run_migrations(conn: &Connection, from: i64) -> Result<()> {
+    for migration in SCHEMA_MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version > from.max(SCHEMA_BASELINE_VERSION))
+    {
+        (migration.apply)(conn)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {}", migration.version))?;
+    }
+    Ok(())
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
@@ -309,8 +742,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     role TEXT NOT NULL,
     risk TEXT NOT NULL,
     state TEXT NOT NULL,
-    priority INTEGER NOT NULL DEFAULT 50,
-    budget_usd REAL NOT NULL DEFAULT 0,
+    -- SD-05: schema-level bounds mirroring the store-boundary checks
+    -- (`TASK_PRIORITY_MIN`/`TASK_PRIORITY_MAX`, finite non-negative budget).
+    priority INTEGER NOT NULL DEFAULT 50 CHECK (priority BETWEEN 0 AND 100),
+    budget_usd REAL NOT NULL DEFAULT 0 CHECK (budget_usd >= 0 AND budget_usd < 1e12),
     spent_usd REAL NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -536,7 +971,9 @@ CREATE INDEX IF NOT EXISTS agent_messages_inbox_idx
 CREATE TABLE IF NOT EXISTS operator_messages (
     id TEXT PRIMARY KEY,
     repo TEXT NOT NULL,
-    run_id TEXT NOT NULL,
+    -- SD-09: FK so operator messages cannot outlive their run once a
+    -- hard-delete path exists; CASCADE removes them with the run.
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -553,8 +990,10 @@ CREATE INDEX IF NOT EXISTS operator_messages_repo_idx
 CREATE TABLE IF NOT EXISTS user_messages (
     id TEXT PRIMARY KEY,
     repo TEXT NOT NULL,
-    run_id TEXT,
-    task_id TEXT,
+    -- SD-09: FK links so a future hard-delete path cannot orphan messages;
+    -- SET NULL keeps repo-scoped messages when a run/task is purged.
+    run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
     title TEXT NOT NULL,
     body TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -599,6 +1038,8 @@ CREATE INDEX IF NOT EXISTS console_repo_grants_repo_idx
 
 CREATE TABLE IF NOT EXISTS console_audit (
     id TEXT PRIMARY KEY,
+    -- SD-09: deliberately no FK on `user_id` — audit rows must survive user
+    -- deletion (forensic trail), so a dangling user_id is acceptable here.
     user_id TEXT,
     user_name TEXT NOT NULL,
     user_color TEXT NOT NULL,
@@ -615,9 +1056,12 @@ CREATE INDEX IF NOT EXISTS console_audit_created_idx
 
 CREATE TABLE IF NOT EXISTS merge_conflicts (
     id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL,
+    -- SD-09: FK links; a conflict belongs to its run and, when resolved, to
+    -- the resolution task (SET NULL keeps the conflict record if the task
+    -- is purged).
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    resolution_task_id TEXT,
+    resolution_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
     run_head TEXT NOT NULL,
     task_head TEXT NOT NULL,
     files TEXT NOT NULL,
@@ -816,6 +1260,13 @@ impl Store {
             conn: Mutex::new(conn),
         };
         store.initialize()?;
+        // SD-11 / v1 D-02: the store holds password hashes, session hashes,
+        // push secrets, and all agent history; tighten the DB file (and its
+        // WAL/SHM companions) from the default umask perms to owner-only.
+        // Best-effort: a failure here must not block opening an existing
+        // database whose metadata the caller may not own.
+        #[cfg(unix)]
+        set_store_file_perms(path);
         Ok(store)
     }
 
@@ -829,46 +1280,50 @@ impl Store {
     }
 
     fn initialize(&self) -> Result<()> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        conn.execute_batch(SCHEMA)?;
-        ensure_column(&conn, "runs", "base_sha", "TEXT")?;
-        ensure_column(&conn, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
-        ensure_column(&conn, "runs", "plan_approved_at", "TEXT")?;
-        ensure_column(&conn, "runs", "ends_at", "TEXT")?;
-        ensure_column(&conn, "repo_devshells", "rejected_by", "TEXT")?;
-        ensure_column(&conn, "repo_devshells", "rejected_at", "TEXT")?;
-        ensure_column(&conn, "repo_devshells", "files_json", "TEXT")?;
+        // SD-10: the whole additive baseline (tables, columns, backfills) and
+        // the versioned migration ledger run inside one transaction, so a
+        // partial failure can never leave mixed-format state behind.
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA)?;
+        ensure_column(&tx, "runs", "base_sha", "TEXT")?;
+        ensure_column(&tx, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
+        ensure_column(&tx, "runs", "plan_approved_at", "TEXT")?;
+        ensure_column(&tx, "runs", "ends_at", "TEXT")?;
+        ensure_column(&tx, "repo_devshells", "rejected_by", "TEXT")?;
+        ensure_column(&tx, "repo_devshells", "rejected_at", "TEXT")?;
+        ensure_column(&tx, "repo_devshells", "files_json", "TEXT")?;
         ensure_column(
-            &conn,
+            &tx,
             "runs",
             "nix_packages_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
         ensure_column(
-            &conn,
+            &tx,
             "agent_messages",
             "from_operator",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         // Archive columns are additive so databases created before archive
         // support stay readable without a destructive table rewrite.
-        ensure_column(&conn, "usage_events", "archived_at", "TEXT")?;
-        ensure_column(&conn, "usage_events", "archived_by", "TEXT")?;
-        conn.execute_batch(
+        ensure_column(&tx, "usage_events", "archived_at", "TEXT")?;
+        ensure_column(&tx, "usage_events", "archived_by", "TEXT")?;
+        tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS usage_events_archived_idx
                  ON usage_events(archived_at, id);",
         )?;
         // One canonical scope form. Rewrites only rows whose stored JSON is not
         // already canonical, so running initialize twice is a no-op.
-        backfill_task_files(&conn)?;
+        backfill_task_files(&tx)?;
         // Additive, idempotent backfill for runs created before reviewer spend
         // was tracked. A missing row means zero reviewer budget/spend.
-        conn.execute(
+        tx.execute(
             "INSERT INTO run_reviewer_spend (run_id, budget_usd, spent_usd, updated_at)
              SELECT id, 0, 0, updated_at FROM runs
              WHERE NOT EXISTS (
@@ -876,6 +1331,12 @@ impl Store {
              )",
             [],
         )?;
+        // SD-10: apply the versioned migration ledger (idempotent) and stamp
+        // `PRAGMA user_version` so future non-additive changes have a tracked
+        // path. A database at the current version skips them entirely.
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        run_migrations(&tx, version)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -900,7 +1361,31 @@ impl Store {
         }
         let id = format!("run_{}", Uuid::new_v4().simple());
         let now = now();
-        let state = if matches!(input.mode.as_str(), "auto" | "persistent") {
+        // SD-05: normalize/whitelist the create-path enums and range-check
+        // the budget at the store boundary (single source of truth), so a
+        // caller that bypasses the daemon API cannot store case/whitespace
+        // variants ("REVIEWER ") or NaN/Inf budgets that make the spend gate
+        // (`spent_usd >= budget_usd`) fail open.
+        let mode = normalize_run_mode(&input.mode)?;
+        let risk = normalize_risk(&input.risk)?;
+        validate_budget(input.budget_usd, MAX_RUN_BUDGET_USD, "run budget_usd")?;
+        let repo = input.repo.trim();
+        if repo.is_empty() || repo.len() > 4096 || has_unwanted_control_chars(repo) {
+            return Err(StoreError::Invalid(
+                "run repo must be a non-empty path of at most 4096 bytes without control characters"
+                    .into(),
+            ));
+        }
+        let base_branch = input.base_branch.trim();
+        if base_branch.is_empty()
+            || base_branch.chars().count() > MAX_TASK_FILE_CHARS
+            || has_unwanted_control_chars(base_branch)
+        {
+            return Err(StoreError::Invalid(
+                "run base_branch must be a non-empty branch name of at most 256 characters".into(),
+            ));
+        }
+        let state = if matches!(mode.as_str(), "auto" | "persistent") {
             "running"
         } else {
             "plan_review"
@@ -926,12 +1411,15 @@ impl Store {
         };
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        // SD-06: normalize caller-supplied timestamps to canonical RFC3339
+        // millis-`Z` so lexicographic expiry comparisons stay correct.
         let ends_at = input
             .ends_at
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+            .map(|value| normalize_timestamp(value, "run ends_at"))
+            .transpose()?;
         tx.execute(
             "INSERT INTO runs
              (id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
@@ -940,13 +1428,13 @@ impl Store {
             params![
                 id,
                 input.goal,
-                input.repo,
-                input.base_branch,
+                repo,
+                base_branch,
                 base_sha,
                 state,
-                input.mode,
+                mode,
                 ends_at,
-                input.risk,
+                risk,
                 input.budget_usd,
                 now,
             ],
@@ -959,6 +1447,11 @@ impl Store {
         )?;
         tx.commit()?;
         drop(conn);
+        // SD-08: opportunistic hard purge of stale archived runs and tasks
+        // so the DB cannot grow monotonically; best-effort housekeeping, a
+        // purge failure must not fail run creation.
+        let _ = self.purge_archived_runs(ARCHIVE_PURGE_AFTER_DAYS);
+        let _ = self.purge_archived_tasks(ARCHIVE_PURGE_AFTER_DAYS);
         self.get_run(&id)?
             .ok_or_else(|| StoreError::NotFound(id.clone()))
     }
@@ -1375,6 +1868,50 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// SD-08: hard purge of archived runs whose `archived_at` is at least
+    /// `older_than_days` old. Deleting the run row cascades (with
+    /// `PRAGMA foreign_keys = ON`) to its tasks, task files, worktrees,
+    /// changesets, evidence, reviews, agent sessions/contexts/transcripts,
+    /// dependency, dispatch, and failure rows, plus the archive/bookkeeping
+    /// rows themselves; repo-scoped rows (`user_messages`) keep their body
+    /// via `ON DELETE SET NULL`. Returns the number of runs removed.
+    ///
+    /// Wiring note for the daemon (auto-integrator): worktree *directories*
+    /// on disk are not tracked by SQL; call the existing worktree removal
+    /// path for the purged runs' tasks before (or after) this purge, or
+    /// accept orphaned directories. Intended call sites: the run-delete/
+    /// archive housekeeping path and an idle scheduler tick.
+    pub fn purge_archived_runs(&self, older_than_days: i64) -> Result<usize> {
+        let cutoff = retention_cutoff(older_than_days);
+        let conn = self.lock()?;
+        let removed = conn.execute(
+            "DELETE FROM runs
+             WHERE id IN (
+                 SELECT run_id FROM archived_runs WHERE archived_at <= ?1
+             )",
+            params![cutoff],
+        )?;
+        Ok(removed)
+    }
+
+    /// SD-08: hard purge of individually archived tasks (not merely tasks of
+    /// archived runs) whose `archived_at` is at least `older_than_days` old.
+    /// Cascades remove the task's files, worktrees, changesets, evidence,
+    /// reviews, sessions, and bookkeeping rows. Returns the number of tasks
+    /// removed. Idempotent; safe to call on an idle scheduler tick.
+    pub fn purge_archived_tasks(&self, older_than_days: i64) -> Result<usize> {
+        let cutoff = retention_cutoff(older_than_days);
+        let conn = self.lock()?;
+        let removed = conn.execute(
+            "DELETE FROM tasks
+             WHERE id IN (
+                 SELECT task_id FROM archived_tasks WHERE archived_at <= ?1
+             )",
+            params![cutoff],
+        )?;
+        Ok(removed)
+    }
+
     /// Task ids with an explicit task-archive row, not merely an archived
     /// parent run. Used by the console to avoid impossible restore actions.
     pub fn directly_archived_task_ids(&self) -> Result<HashSet<String>> {
@@ -1491,6 +2028,19 @@ impl Store {
                 "task title must not contain control characters".into(),
             ));
         }
+        // SD-05: normalize/whitelist the create-path enums and range-check
+        // priority/budget at the store boundary, matching `edit_task`. Case
+        // or whitespace variants ("Integrator ", "REVIEWER") would otherwise
+        // silently defeat the integrator-uniqueness index and the
+        // read-only-role scope rules below.
+        let role = normalize_role(&input.role)?;
+        let risk = normalize_risk(&input.risk)?;
+        if !(TASK_PRIORITY_MIN..=TASK_PRIORITY_MAX).contains(&input.priority) {
+            return Err(StoreError::Invalid(format!(
+                "task priority must be between {TASK_PRIORITY_MIN} and {TASK_PRIORITY_MAX}"
+            )));
+        }
+        validate_budget(input.budget_usd, MAX_TASK_BUDGET_USD, "task budget_usd")?;
         let Some(run) = self.get_run(&input.run_id)? else {
             return Err(StoreError::NotFound(format!("run {}", input.run_id)));
         };
@@ -1504,16 +2054,14 @@ impl Store {
             .list_tasks(&run.id)?
             .iter()
             .any(|task| task.role == "integrator" && task.state != "cancelled");
-        if integration_started
-            && !matches!(input.role.as_str(), "conflict" | "redteam" | "red-team")
-        {
+        if integration_started && !matches!(role.as_str(), "conflict" | "redteam" | "red-team") {
             return Err(StoreError::Conflict(format!(
                 "run {} is closed for new tasks: final integration has started",
                 run.id
             )));
         }
         let files = if matches!(
-            input.role.as_str(),
+            role.as_str(),
             "architect" | "reviewer" | "redteam" | "red-team"
         ) {
             Vec::new()
@@ -1532,8 +2080,8 @@ impl Store {
                 id,
                 input.run_id,
                 input.title,
-                input.role,
-                input.risk,
+                role,
+                risk,
                 input.priority,
                 input.budget_usd,
                 now,
@@ -1544,7 +2092,10 @@ impl Store {
                 "INSERT INTO task_files (task_id, files_json, created_at) VALUES (?1, ?2, ?3)",
                 params![
                     id,
-                    serde_json::to_string(&files).unwrap_or_else(|_| "[]".into()),
+                    // SD-13: propagate serialization failures instead of
+                    // defaulting to an empty scope (a scope-loss integrity
+                    // bug would otherwise hide in the write path).
+                    serde_json::to_string(&files)?,
                     now
                 ],
             )?;
@@ -1827,6 +2378,11 @@ impl Store {
         next_attempt_at: Option<&str>,
         retryable: bool,
     ) -> Result<TaskDispatchState> {
+        // SD-06: normalize the caller-supplied retry time so lexicographic
+        // due-checks (`next <= at`) stay correct.
+        let next_attempt_at = next_attempt_at
+            .map(|value| normalize_timestamp(value, "next_attempt_at"))
+            .transpose()?;
         let now = now();
         let conn = self.lock()?;
         let changed = conn.execute(
@@ -2549,7 +3105,26 @@ impl Store {
             })?;
         let id = format!("ctx_{}", Uuid::new_v4().simple());
         let now = now();
-        let sections_json = serde_json::to_string(&input.sections).unwrap_or_else(|_| "[]".into());
+        // SD-03: cap the largest text columns at the store boundary and
+        // SD-11: mask secret-like values in the assembled prompt (prompts
+        // embed repo content, notes, and task specs, so anything an agent
+        // has seen can otherwise persist in plaintext forever).
+        check_byte_cap(
+            &input.prompt,
+            MAX_AGENT_CONTEXT_FIELD_BYTES,
+            "agent context prompt",
+        )?;
+        for section in &input.sections {
+            check_byte_cap(
+                &section.text,
+                MAX_AGENT_CONTEXT_FIELD_BYTES,
+                "agent context section",
+            )?;
+        }
+        let prompt = redact_secret_like(&input.prompt);
+        // SD-13: propagate serialization failures instead of defaulting to
+        // an empty section list (a silent scope-loss bug otherwise).
+        let sections_json = serde_json::to_string(&input.sections)?;
         conn.execute(
             "INSERT INTO agent_contexts
              (id, agent_session_id, task_id, run_id, role, prompt, sections_json,
@@ -2561,12 +3136,21 @@ impl Store {
                 task_id,
                 input.run_id.or(run_id),
                 role,
-                input.prompt,
+                prompt,
                 sections_json,
                 input.bytes.min(i64::MAX as u64) as i64,
                 input.estimated_tokens.min(i64::MAX as u64) as i64,
                 now,
             ],
+        )?;
+        // SD-03: retention cap mirroring `agent_transcripts` — every dispatch
+        // (and every retry) would otherwise store the full assembled prompt
+        // forever.
+        self.prune_retention(
+            &conn,
+            "agent_contexts",
+            "created_at",
+            AGENT_CONTEXT_RETENTION,
         )?;
         drop(conn);
         self.agent_context(&input.agent_session_id)?
@@ -2618,7 +3202,9 @@ impl Store {
             })?;
         let id = format!("trn_{}", Uuid::new_v4().simple());
         let now = now();
-        let messages_json = serde_json::to_string(&input.messages).unwrap_or_else(|_| "[]".into());
+        // SD-13: propagate serialization failures instead of defaulting to
+        // an empty message list (mirrors create_agent_context).
+        let messages_json = serde_json::to_string(&input.messages)?;
         conn.execute(
             "INSERT INTO agent_transcripts
              (id, agent_session_id, task_id, run_id, role, messages_json, bytes, created_at)
@@ -2638,7 +3224,12 @@ impl Store {
                 now,
             ],
         )?;
-        self.prune_retention(&conn, "agent_transcripts", AGENT_TRANSCRIPT_RETENTION)?;
+        self.prune_retention(
+            &conn,
+            "agent_transcripts",
+            "created_at",
+            AGENT_TRANSCRIPT_RETENTION,
+        )?;
         drop(conn);
         self.agent_transcript(&input.agent_session_id)?
             .ok_or_else(|| StoreError::NotFound(input.agent_session_id))
@@ -3850,6 +4441,9 @@ impl Store {
         token_hash: &str,
         expires_at: &str,
     ) -> Result<()> {
+        // SD-06: normalize the caller-supplied expiry so lexicographic
+        // expiry checks stay correct.
+        let expires_at = normalize_timestamp(expires_at, "console session expires_at")?;
         let conn = self.lock()?;
         let now = now();
         conn.execute(
@@ -4114,11 +4708,22 @@ impl Store {
     /// Enforce a retention cap on one append-heavy table after an insert
     /// (red-team F3). Keeps the newest rows chronologically; older rows are
     /// deleted so message, evidence, and transcript tables stay bounded.
-    fn prune_retention(&self, conn: &Connection, table: &str, cap: i64) -> Result<()> {
+    /// `order_col` is the table's monotonic timestamp column (`created_at`,
+    /// or `issued_at` for broker-lease telemetry, which has no
+    /// `created_at`); `rowid` breaks timestamp ties so ordering never
+    /// depends on insertion luck. Both interpolations are static literals
+    /// at every call site — never caller data (SQLi-safe).
+    fn prune_retention(
+        &self,
+        conn: &Connection,
+        table: &str,
+        order_col: &str,
+        cap: i64,
+    ) -> Result<()> {
         conn.execute(
             &format!(
                 "DELETE FROM {table} WHERE rowid NOT IN (
-                     SELECT rowid FROM {table} ORDER BY created_at DESC, rowid DESC LIMIT ?1
+                     SELECT rowid FROM {table} ORDER BY {order_col} DESC, rowid DESC LIMIT ?1
                  )"
             ),
             params![cap],
@@ -4126,7 +4731,39 @@ impl Store {
         Ok(())
     }
 
+    /// Repo-scoped variant of [`Store::prune_retention`] (v1 D-10): keep the
+    /// newest `cap` rows *per repo*, so one busy repository cannot evict
+    /// another repository's history. Only for append-heavy tables that carry
+    /// a `repo` column; the rest keep the global newest-N cap (they are
+    /// scoped by run/task/host instead).
+    fn prune_retention_scoped(
+        &self,
+        conn: &Connection,
+        table: &str,
+        cap: i64,
+        repo: &str,
+    ) -> Result<()> {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table}
+                 WHERE repo = ?1
+                   AND rowid NOT IN (
+                       SELECT rowid FROM {table}
+                       WHERE repo = ?1
+                       ORDER BY created_at DESC, rowid DESC
+                       LIMIT ?2
+                   )"
+            ),
+            params![repo, cap],
+        )?;
+        Ok(())
+    }
+
     pub fn create_agent_message(&self, input: NewAgentMessage) -> Result<AgentMessage> {
+        // SD-04: cap kind and body at the store write boundary (last line of
+        // defense for every caller: daemon API, MCP, tests).
+        validate_kind(&input.kind, "agent message kind")?;
+        check_byte_cap(&input.body, MAX_MESSAGE_BODY_BYTES, "agent message body")?;
         let from = self
             .get_task(&input.from_task_id)?
             .ok_or_else(|| StoreError::NotFound(format!("task {}", input.from_task_id)))?;
@@ -4156,7 +4793,12 @@ impl Store {
                 now,
             ],
         )?;
-        self.prune_retention(&conn, "agent_messages", AGENT_MESSAGE_RETENTION)?;
+        self.prune_retention(
+            &conn,
+            "agent_messages",
+            "created_at",
+            AGENT_MESSAGE_RETENTION,
+        )?;
         drop(conn);
         self.get_agent_message(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
@@ -4218,8 +4860,17 @@ impl Store {
     }
 
     pub fn create_operator_message(&self, input: NewOperatorMessage) -> Result<OperatorMessage> {
+        // SD-04: cap kind, body, and the structured `data` payload at the
+        // store write boundary — the MCP `operator_message` tool passes
+        // arbitrary JSON through, so an unbounded body/data would otherwise
+        // bloat the store and the operator context read-back path.
+        validate_kind(&input.kind, "operator message kind")?;
+        check_byte_cap(&input.body, MAX_MESSAGE_BODY_BYTES, "operator message body")?;
         let id = format!("op_{}", Uuid::new_v4().simple());
         let data = input.data.as_ref().map(serde_json::to_string).transpose()?;
+        if let Some(data) = data.as_deref() {
+            check_byte_cap(data, MAX_MESSAGE_DATA_BYTES, "operator message data")?;
+        }
         let now = now();
         {
             let conn = self.lock()?;
@@ -4239,7 +4890,14 @@ impl Store {
                     now,
                 ],
             )?;
-            self.prune_retention(&conn, "operator_messages", OPERATOR_MESSAGE_RETENTION)?;
+            // v1 D-10: per-repo retention cap (newest `OPERATOR_MESSAGE_RETENTION`
+            // per repo) so one busy repo cannot evict another's history.
+            self.prune_retention_scoped(
+                &conn,
+                "operator_messages",
+                OPERATOR_MESSAGE_RETENTION,
+                &input.repo,
+            )?;
         }
         self.get_operator_message(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("operator message {id}")))
@@ -4349,6 +5007,9 @@ impl Store {
     }
 
     pub fn create_user_message(&self, input: NewUserMessage) -> Result<UserMessage> {
+        // SD-04: cap title and body at the store write boundary.
+        check_byte_cap(&input.title, MAX_SHORT_FIELD_BYTES, "user message title")?;
+        check_byte_cap(&input.body, MAX_MESSAGE_BODY_BYTES, "user message body")?;
         let id = format!("umsg_{}", Uuid::new_v4().simple());
         let now = now();
         {
@@ -4367,7 +5028,14 @@ impl Store {
                     now,
                 ],
             )?;
-            self.prune_retention(&conn, "user_messages", USER_MESSAGE_RETENTION)?;
+            // v1 D-10: per-repo retention cap (newest `USER_MESSAGE_RETENTION`
+            // per repo) so one busy repo cannot evict another's history.
+            self.prune_retention_scoped(
+                &conn,
+                "user_messages",
+                USER_MESSAGE_RETENTION,
+                &input.repo,
+            )?;
         }
         self.get_user_message(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("user message {id}")))
@@ -4493,7 +5161,12 @@ impl Store {
                  VALUES (?1, ?2, ?3, 'operator', ?4, ?5, ?6, ?7, 1)",
                 params![id, task.run_id, to_task_id, to_task_id, kind, body, now],
             )?;
-            self.prune_retention(&conn, "agent_messages", AGENT_MESSAGE_RETENTION)?;
+            self.prune_retention(
+                &conn,
+                "agent_messages",
+                "created_at",
+                AGENT_MESSAGE_RETENTION,
+            )?;
         }
         self.get_agent_message(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
@@ -4640,6 +5313,9 @@ impl Store {
         task_id: Option<&str>,
         expires_at: &str,
     ) -> Result<BrokerLease> {
+        // SD-06: normalize the caller-supplied expiry so lexicographic
+        // expiry checks (`expires_at <= now`) stay correct.
+        let expires_at = normalize_timestamp(expires_at, "broker lease expires_at")?;
         let id = format!("lease_{}", Uuid::new_v4().simple());
         let issued_at = now();
         let conn = self.lock()?;
@@ -4649,6 +5325,14 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, host, run_id, task_id, issued_at, expires_at],
         )?;
+        // SD-02: drop revoked-and-expired leases, then cap total rows.
+        let now = now();
+        conn.execute(
+            "DELETE FROM broker_leases
+             WHERE revoked_at IS NOT NULL AND expires_at <= ?1",
+            params![now],
+        )?;
+        self.prune_retention(&conn, "broker_leases", "issued_at", BROKER_LEASE_RETENTION)?;
         drop(conn);
         self.get_broker_lease(&id)?
             .ok_or_else(|| StoreError::NotFound(format!("broker lease {id}")))
@@ -4703,6 +5387,14 @@ impl Store {
              (id, host, provider, model, status, latency_ms, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![id, host, provider, model, status, latency_ms, created_at],
+        )?;
+        // SD-02: newest-N retention cap (like console_audit) so a busy broker
+        // or a caller in a hot loop cannot grow the DB without bound.
+        self.prune_retention(
+            &conn,
+            "broker_requests",
+            "created_at",
+            BROKER_REQUEST_RETENTION,
         )?;
         drop(conn);
         self.get_broker_request(&id)?
@@ -5306,9 +5998,17 @@ impl Store {
         diff_sha256: &str,
         files: &[String],
     ) -> Result<ChangeSet> {
+        // SD-04: validate/cap changeset fields at the store boundary.
+        validate_sha_like(base_sha, "changeset base_sha")?;
+        validate_sha_like(head_sha, "changeset head_sha")?;
+        validate_sha_like(diff_sha256, "changeset diff_sha256")?;
+        check_byte_cap(summary, MAX_SHORT_FIELD_BYTES, "changeset summary")?;
         let id = format!("chg_{}", Uuid::new_v4().simple());
         let now = now();
-        let files_json = serde_json::to_string(files).unwrap_or_else(|_| "[]".into());
+        // SD-13: propagate serialization failures instead of defaulting to
+        // an empty file list (a silent scope-loss bug otherwise).
+        let files_json = serde_json::to_string(files)?;
+        check_byte_cap(&files_json, MAX_LIST_JSON_BYTES, "changeset files_json")?;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let state: Option<String> = tx
@@ -5417,6 +6117,29 @@ impl Store {
         if self.get_task(&input.task_id)?.is_none() {
             return Err(StoreError::NotFound(format!("task {}", input.task_id)));
         }
+        // SD-04: validate/cap evidence fields at the store boundary.
+        validate_kind(&input.kind, "evidence kind")?;
+        check_byte_cap(&input.name, MAX_SHORT_FIELD_BYTES, "evidence name")?;
+        if let Some(command) = input.command.as_deref() {
+            check_byte_cap(command, MAX_SHORT_FIELD_BYTES, "evidence command")?;
+        }
+        if let Some(cwd) = input.cwd.as_deref() {
+            check_byte_cap(cwd, MAX_SHORT_FIELD_BYTES, "evidence cwd")?;
+        }
+        if let Some(sha) = input.output_sha256.as_deref() {
+            validate_sha_like(sha, "evidence output_sha256")?;
+        }
+        // SD-11: raw command output often prints tokens; mask secret-like
+        // values before persisting. `output_sha256` still identifies the raw
+        // output the daemon hashed.
+        let output_tail = input
+            .output_tail
+            .as_deref()
+            .map(|tail| -> Result<String> {
+                check_byte_cap(tail, MAX_EVIDENCE_OUTPUT_BYTES, "evidence output_tail")?;
+                Ok(redact_secret_like(tail))
+            })
+            .transpose()?;
         let changeset_id = match input.changeset_id.clone() {
             Some(id) => Some(id),
             None => self
@@ -5425,7 +6148,7 @@ impl Store {
         };
         let id = format!("evd_{}", Uuid::new_v4().simple());
         let now = now();
-        let attestation = serde_json::to_string(&input.attestation).unwrap_or_else(|_| "{}".into());
+        let attestation = serde_json::to_string(&input.attestation)?;
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO evidence
@@ -5443,12 +6166,12 @@ impl Store {
                 input.exit_code,
                 input.duration_ms,
                 input.output_sha256,
-                input.output_tail,
+                output_tail,
                 attestation,
                 now,
             ],
         )?;
-        self.prune_retention(&conn, "evidence", EVIDENCE_RETENTION)?;
+        self.prune_retention(&conn, "evidence", "created_at", EVIDENCE_RETENTION)?;
         drop(conn);
         self.list_evidence(&input.task_id)?
             .into_iter()
@@ -5496,10 +6219,17 @@ impl Store {
         // A change request only earns an implementer retry when it points at
         // a concrete file the task owns. Severity labels are deliberately not
         // consulted: reviewers classify the same issue inconsistently.
+        // SD-04: validate/cap review fields at the store boundary.
+        validate_sha_like(&input.head_sha, "review head_sha")?;
+        check_byte_cap(&input.reviewer, MAX_SHORT_FIELD_BYTES, "review reviewer")?;
+        if let Some(notes) = input.notes.as_deref() {
+            check_byte_cap(notes, MAX_LIST_JSON_BYTES, "review notes")?;
+        }
         let scope = self.task_files(&task.id)?;
         let actionable = input.verdict == review_verdicts::REQUEST_CHANGES
             && review_has_actionable_finding(&scope, &input.findings);
-        let findings_json = serde_json::to_string(&input.findings).unwrap_or_else(|_| "[]".into());
+        let findings_json = serde_json::to_string(&input.findings)?;
+        check_byte_cap(&findings_json, MAX_LIST_JSON_BYTES, "review findings_json")?;
         let id = format!("rev_{}", Uuid::new_v4().simple());
         let now = now();
         let conn = self.lock()?;
@@ -5873,10 +6603,10 @@ impl Store {
     /// Set a run's end of working window (RFC3339). Wrap-up actions move it to
     /// the present to stop new dispatch; persistent runs set it at creation.
     pub fn set_run_ends_at(&self, run_id: &str, ends_at: &str) -> Result<Run> {
-        let ends_at = ends_at.trim();
-        if ends_at.is_empty() {
-            return Err(StoreError::Invalid("ends_at must not be empty".into()));
-        }
+        // SD-06: normalize the caller-supplied deadline to the canonical
+        // RFC3339 millis-`Z` form so lexicographic expiry comparisons stay
+        // correct (same rule as `create_run`).
+        let ends_at = normalize_timestamp(ends_at, "run ends_at")?;
         let conn = self.lock()?;
         ensure_run_mutable(&conn, run_id)?;
         conn.execute(
@@ -6393,7 +7123,35 @@ impl Store {
              WHERE id = ?2",
             params![now(), note.id],
         )?;
+        // SD-07: hard-purge tombstones older than the retention window so
+        // deleted notes (a known secret-carrier surface) do not persist in
+        // the DB file indefinitely, and so the UNIQUE(repo, path) slot is
+        // freed for a later note at the same path. Inlined on the held
+        // connection (the mutex is not reentrant; `purge_deleted_notes`
+        // below covers scheduler-tick callers).
+        let cutoff = retention_cutoff(NOTE_PURGE_AFTER_DAYS);
+        conn.execute(
+            "DELETE FROM repo_notes
+             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+            params![cutoff],
+        )?;
         Ok(true)
+    }
+
+    /// SD-07: hard-delete soft-deleted notes whose `deleted_at` is at least
+    /// [`NOTE_PURGE_AFTER_DAYS`] old. Idempotent; safe to call on an idle
+    /// scheduler tick (wiring point for the auto-integrator) in addition to
+    /// the on-write purge inside [`Store::delete_repo_note`]. Returns the
+    /// number of tombstones removed.
+    pub fn purge_deleted_notes(&self) -> Result<usize> {
+        let cutoff = retention_cutoff(NOTE_PURGE_AFTER_DAYS);
+        let conn = self.lock()?;
+        let removed = conn.execute(
+            "DELETE FROM repo_notes
+             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+            params![cutoff],
+        )?;
+        Ok(removed)
     }
 
     pub fn set_repo_note_pinned(
@@ -6855,6 +7613,23 @@ impl Store {
                  updated_at = excluded.updated_at",
             params![endpoint, input.p256dh.trim(), input.auth.trim(), now],
         )?;
+        // SD-11 / v1 D-03: prune stale subscriptions on write — devices
+        // rotate keys without unsubscribing, so endpoints (and their
+        // plaintext push secrets) would otherwise accumulate forever. Drop
+        // rows never refreshed within the retention window, then cap the
+        // total, keeping the most recently updated.
+        conn.execute(
+            "DELETE FROM push_subscriptions WHERE updated_at <= ?1",
+            params![retention_cutoff(PUSH_SUBSCRIPTION_RETENTION_DAYS)],
+        )?;
+        conn.execute(
+            "DELETE FROM push_subscriptions
+             WHERE endpoint NOT IN (
+                 SELECT endpoint FROM push_subscriptions
+                 ORDER BY updated_at DESC, created_at DESC LIMIT ?1
+             )",
+            params![PUSH_SUBSCRIPTION_MAX],
+        )?;
         conn.query_row(
             "SELECT endpoint, p256dh, auth, created_at, updated_at
              FROM push_subscriptions WHERE endpoint = ?1",
@@ -6910,6 +7685,75 @@ impl Store {
         let conn = self.lock()?;
         let removed = conn.execute("DELETE FROM push_subscriptions", params![])?;
         Ok(removed)
+    }
+
+    /// SD-12: truncate the WAL after a checkpoint so sustained write load
+    /// cannot leave the `-wal` companion growing without bound. Best-effort:
+    /// returns `Ok(false)` when a reader blocks the checkpoint (call again on
+    /// a later idle tick). Intended call site: the daemon's idle scheduler
+    /// tick (wiring point for the auto-integrator).
+    pub fn checkpoint_wal(&self) -> Result<bool> {
+        let conn = self.lock()?;
+        let (busy, _log, _checkpointed): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        Ok(busy == 0)
+    }
+
+    /// SD-12: reclaim free pages and defragment the store file. Expensive;
+    /// intended for an idle/maintenance tick or after bulk purges, not per
+    /// operation. Cannot run inside a transaction (hence the plain conn).
+    /// Wiring note for the auto-integrator: pair with [`Store::backup_to`]
+    /// (or the documented file-copy procedure) in the maintenance path.
+    pub fn vacuum(&self) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute_batch("VACUUM;")?;
+        Ok(())
+    }
+
+    /// SD-12: consistent backup export. Copies the live database (including
+    /// anything committed to the WAL) to `dest` via SQLite's `VACUUM INTO` —
+    /// an atomic, self-contained, defragmented copy — so the destination is
+    /// a crash-consistent store file. The only DB containing password hashes,
+    /// session hashes, push secrets, and all agent history — back it up
+    /// before migrating hosts.
+    /// Wiring note for the auto-integrator: call on a maintenance tick or
+    /// before host migration; pair with [`Store::vacuum`] after bulk purges.
+    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = self.lock()?;
+        // `VACUUM INTO` writes a consistent copy of the live database
+        // (committed WAL content included) and refuses to overwrite an
+        // existing file, so clear a stale destination first.
+        let _ = std::fs::remove_file(dest);
+        let dest_sql = dest.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!("VACUUM INTO '{dest_sql}';"))?;
+        // SD-11 / v1 D-02: the backup holds the same secrets; owner-only.
+        #[cfg(unix)]
+        set_store_file_perms(dest);
+        Ok(())
+    }
+}
+
+/// SD-11 / v1 D-02: owner-only perms for the store DB and its WAL/SHM
+/// companions. Called best-effort from [`Store::open`]; missing companions
+/// (e.g. in-memory or checkpointed databases) are skipped silently.
+#[cfg(unix)]
+fn set_store_file_perms(db_path: &Path) {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["", "-wal", "-shm"] {
+        let name = if suffix.is_empty() {
+            db_path.to_path_buf()
+        } else {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            std::path::PathBuf::from(os)
+        };
+        let _ = std::fs::set_permissions(&name, Permissions::from_mode(0o600));
     }
 }
 
@@ -7410,11 +8254,30 @@ fn append_event(
     payload: &serde_json::Value,
     created_at: &str,
 ) -> Result<()> {
-    let payload = serde_json::to_string(payload)?;
+    let mut payload = serde_json::to_string(payload)?;
+    // SD-01: cap one payload's size. Oversized payloads are truncated on a
+    // char boundary instead of failing the state transition that emitted
+    // them: the lifecycle event stays recorded, only verbose detail is lost.
+    if payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+        let mut end = MAX_EVENT_PAYLOAD_BYTES;
+        while !payload.is_char_boundary(end) {
+            end -= 1;
+        }
+        payload.truncate(end);
+    }
     tx.execute(
         "INSERT INTO events (run_id, event_type, payload, created_at)
          VALUES (?1, ?2, ?3, ?4)",
         params![run_id, event_type, payload, created_at],
+    )?;
+    // SD-01: retention cap on insert, ordered by the AUTOINCREMENT id (a
+    // monotonic sequence, not a wall-clock string) so a long-lived database
+    // cannot grow without bound on task churn.
+    tx.execute(
+        "DELETE FROM events WHERE id NOT IN (
+             SELECT id FROM events ORDER BY id DESC LIMIT ?1
+         )",
+        params![EVENT_RETENTION],
     )?;
     Ok(())
 }
@@ -10148,6 +11011,9 @@ mod tests {
         let run_b = store
             .create_run(NewRun::new("search b", "/repo-b"))
             .unwrap();
+        // SD-05 convention (matches the daemon and the other store tests):
+        // task roles come from the TASK_ROLES whitelist; agent sessions carry
+        // the `kongchi-<role>` persona name, which transcripts inherit.
         let record = |run: &Run, role: &str, session_id: &str, messages: serde_json::Value| {
             let task = store
                 .create_task(NewTask {
@@ -10160,7 +11026,7 @@ mod tests {
                 })
                 .unwrap();
             let session = store
-                .create_agent_session(&task.id, role, session_id, None)
+                .create_agent_session(&task.id, &format!("kongchi-{role}"), session_id, None)
                 .unwrap();
             let bytes = serde_json::to_string(&messages).unwrap().len() as u64;
             store
@@ -10174,7 +11040,7 @@ mod tests {
         };
         record(
             &run_a,
-            "kongchi-implementer",
+            "implementer",
             "ses_cache",
             serde_json::json!([
                 {"agent": "kongchi-implementer", "content": [
@@ -10185,7 +11051,7 @@ mod tests {
         );
         record(
             &run_a,
-            "kongchi-implementer",
+            "implementer",
             "ses_flake",
             serde_json::json!([
                 {"id": "msg_1", "text": "we chose nix because the flake cache is fast and reproducible"}
@@ -10193,7 +11059,7 @@ mod tests {
         );
         record(
             &run_b,
-            "kongchi-reviewer",
+            "reviewer",
             "ses_upstream",
             serde_json::json!([
                 {"agent": "kongchi-reviewer", "content": [
