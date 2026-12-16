@@ -4926,6 +4926,14 @@ async fn wait_with_budget(
     let mut next_size_check = Duration::ZERO;
     let size_check_interval =
         Duration::from_secs(state.config.load().scheduler.worktree_check_secs.max(1));
+    // Re-capture the in-flight transcript on this cadence so the session is
+    // searchable before it finishes. Clamped to at least one poll so a zero
+    // or tiny value still behaves (capture roughly every poll).
+    let transcript_interval =
+        Duration::from_secs(state.config.load().scheduler.transcript_capture_secs.max(1));
+    // Capture on the first healthy poll (immediate baseline), then on the
+    // cadence above.
+    let mut next_transcript = std::time::Instant::now();
     let mut errors = 0u32;
     loop {
         if started.elapsed() >= timeout {
@@ -4997,6 +5005,25 @@ async fn wait_with_budget(
                     .unwrap_or(0);
                 if idle.is_some_and(|idle| idle >= updated) {
                     return WaitOutcome::Completed;
+                }
+                // Keep the in-flight session searchable: re-capture its
+                // transcript on the cadence above. The capture is a
+                // best-effort upsert spawned off the loop, so it never
+                // delays the budget or cancellation checks below, and the
+                // end-of-session capture still writes the final stream.
+                if std::time::Instant::now() >= next_transcript {
+                    next_transcript = std::time::Instant::now() + transcript_interval;
+                    let capture_state = state.clone();
+                    let capture_client = client.clone();
+                    let capture_session = session_id.to_string();
+                    tokio::spawn(async move {
+                        capture_agent_transcript(
+                            &capture_state,
+                            &capture_client,
+                            &capture_session,
+                        )
+                        .await;
+                    });
                 }
             }
             Err(error) => {
@@ -15773,6 +15800,7 @@ mod tests {
         session: Arc<std::sync::Mutex<Option<Value>>>,
         deletes: Arc<std::sync::Mutex<u32>>,
         sessions: Arc<std::sync::Mutex<u32>>,
+        message_fetches: Arc<std::sync::Mutex<u32>>,
     }
 
     async fn mock_create_session(
@@ -15790,7 +15818,11 @@ mod tests {
         Json(json!({}))
     }
 
-    async fn mock_messages(AxumPath(_id): AxumPath<String>) -> Json<Value> {
+    async fn mock_messages(
+        axum::extract::State(mock): axum::extract::State<MockHost>,
+        AxumPath(_id): AxumPath<String>,
+    ) -> Json<Value> {
+        *mock.message_fetches.lock().unwrap() += 1;
         Json(json!({
             "data": [{
                 "type": "assistant",
@@ -15822,6 +15854,7 @@ mod tests {
             session: Arc::new(std::sync::Mutex::new(session)),
             deletes: Arc::new(std::sync::Mutex::new(0)),
             sessions: Arc::new(std::sync::Mutex::new(0)),
+            message_fetches: Arc::new(std::sync::Mutex::new(0)),
         };
         let router = Router::new()
             .route("/api/session", post(mock_create_session))
@@ -16162,6 +16195,129 @@ mod tests {
         )
         .await;
         assert_eq!(wrong_state, WaitOutcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn wait_captures_transcript_incrementally_while_session_runs() {
+        // A session that stays busy (idle < updated) keeps the monitor
+        // polling, so the incremental capture fires before any end-of-session
+        // capture would.
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (_mock, host) = start_mock_host(Some(busy)).await;
+        let mut state = test_state_with_host(&host);
+        // A short capture cadence so captures land repeatedly within the test.
+        let mut config = state.config.load_full().as_ref().clone();
+        config.scheduler.transcript_capture_secs = 1;
+        state.config = Arc::new(ArcSwap::from_pointee(config));
+        let (run, task) = setup_recovery_task(&state, "running");
+        state
+            .store
+            .create_agent_session(
+                &task.id,
+                "kongchi-implementer",
+                "ses_incremental",
+                Some(&host),
+            )
+            .unwrap();
+        let client =
+            OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
+        let outcome = wait_with_budget(
+            &state,
+            &client,
+            "ses_incremental",
+            &task,
+            &run,
+            WaitSpec {
+                timeout: Duration::from_secs(3),
+                initial_cost: 0.0,
+                worktree: None,
+                max_worktree_bytes: 0,
+                active_state: "running",
+                reviewer: false,
+            },
+        )
+        .await;
+        // The busy session never goes idle inside the test window.
+        assert_eq!(outcome, WaitOutcome::TimedOut);
+        // Give the spawned (non-blocking) captures a moment to land.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Transcripts key off the internal agent-session id, not the OpenCode
+        // session id, so resolve the record before looking up the capture.
+        let session = state
+            .store
+            .find_agent_session("ses_incremental")
+            .unwrap()
+            .expect("agent session record");
+        assert!(
+            state
+                .store
+                .agent_transcript(&session.id)
+                .unwrap()
+                .is_some(),
+            "an in-flight session's transcript must be captured before the session ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn incremental_transcript_capture_is_throttled_and_cheap() {
+        // A busy session keeps the monitor polling roughly every two seconds.
+        // With a four-second capture interval the incremental capture must stay
+        // well below the poll rate, so it cannot slow the session down.
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let mut state = test_state_with_host(&host);
+        let mut config = state.config.load_full().as_ref().clone();
+        config.scheduler.transcript_capture_secs = 4;
+        state.config = Arc::new(ArcSwap::from_pointee(config));
+        let (run, task) = setup_recovery_task(&state, "running");
+        state
+            .store
+            .create_agent_session(
+                &task.id,
+                "kongchi-implementer",
+                "ses_throttled",
+                Some(&host),
+            )
+            .unwrap();
+        let client =
+            OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
+        let outcome = wait_with_budget(
+            &state,
+            &client,
+            "ses_throttled",
+            &task,
+            &run,
+            WaitSpec {
+                timeout: Duration::from_secs(9),
+                initial_cost: 0.0,
+                worktree: None,
+                max_worktree_bytes: 0,
+                active_state: "running",
+                reviewer: false,
+            },
+        )
+        .await;
+        assert_eq!(outcome, WaitOutcome::TimedOut);
+        // The ~9s window polls about five times; a four-second cadence must
+        // keep the capture count well below the poll rate (throttled, not
+        // per-poll), so the added work stays bounded.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let fetches = *mock.message_fetches.lock().unwrap();
+        assert!(
+            (1..=4).contains(&fetches),
+            "throttled capture fired {fetches} times over a ~9s window; \
+             it must stay well below the ~2s poll rate"
+        );
+        // A single capture must complete far below the capture interval, so
+        // the background capture never becomes the session's bottleneck.
+        let start = std::time::Instant::now();
+        capture_agent_transcript(&state, &client, "ses_throttled").await;
+        let capture_latency = start.elapsed();
+        assert!(
+            capture_latency < Duration::from_millis(500),
+            "a single incremental capture took {capture_latency:?}; \
+             it must stay well under the capture cadence"
+        );
     }
 
     #[tokio::test]
