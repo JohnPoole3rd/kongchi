@@ -208,7 +208,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         0xc67178f2,
     ];
 
-    let mut state = [
+    // Explicit u32 annotation: the compression loop's rotate/wrapping_add
+    // chain otherwise leaves the destructured words as ambiguous integers.
+    let mut state: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
@@ -296,7 +298,10 @@ mod tests {
         assert!(validate_budget_usd(f64::INFINITY).is_err());
         assert!(validate_budget_usd(f64::NAN).is_err());
         assert!(validate_budget_usd(-1.0).is_err());
-        assert!(validate_budget_usd(1e400).is_err());
+        // `1e400` is out of f64 literal range; overflow via in-range
+        // operands still exercises the infinity-rejection path.
+        let absurd = 1e308_f64 * 1e10_f64;
+        assert!(validate_budget_usd(absurd).is_err());
         assert!(validate_budget_usd(MAX_BUDGET_USD + 1.0).is_err());
         assert!(validate_budget_usd(0.0).is_ok());
         assert!(validate_budget_usd(0.45).is_ok());
