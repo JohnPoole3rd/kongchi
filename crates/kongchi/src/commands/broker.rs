@@ -8,6 +8,16 @@ use crate::cli::{BrokerCli, BrokerCommand, BrokerHttpArgs};
 
 pub async fn run(cli: BrokerCli) -> anyhow::Result<ExitCode> {
     let (http, method, path, body) = match cli.command {
+        BrokerCommand::Keygen { file } => {
+            // S-01: user-facing entry point for broker encryption keys;
+            // generates a high-entropy 0600 key file when missing.
+            let paths = Paths::discover();
+            let path = file.unwrap_or_else(|| paths.config_dir.join("broker.key"));
+            crate::commands::daemon::secrets_config::load_or_generate_key_file(&path)
+                .with_context(|| format!("preparing broker key file {}", path.display()))?;
+            println!("broker key file ready: {}", path.display());
+            return Ok(ExitCode::SUCCESS);
+        }
         BrokerCommand::Encrypt {
             file,
             key_file,

@@ -498,9 +498,9 @@ pub async fn spawn(
             let state = BrokerState::load(config, paths, store)?;
             let listener = tokio::net::UnixListener::bind(&path)
                 .with_context(|| format!("binding broker Unix socket {}", path.display()))?;
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("setting permissions on {}", path.display()))?;
+            // S-07: private parent dir + 0600 socket via the shared helper.
+            crate::commands::daemon::secrets_config::harden_socket_path(&path)
+                .with_context(|| format!("hardening broker socket {}", path.display()))?;
             tracing::info!(path = %path.display(), "credential broker listening (Unix socket)");
             let serve_state = state.clone();
             tokio::spawn(async move {
@@ -637,6 +637,11 @@ impl BrokerState {
             .hosts_file
             .clone()
             .unwrap_or_else(|| paths.config_dir.join("broker-hosts.json"));
+        // S-01: warn once when no encryption key is configured so plaintext
+        // storage at rest is a deliberate choice, not a silent default.
+        crate::commands::daemon::secrets_config::warn_plaintext_if_unencrypted(
+            config.encryption_key_file.as_deref(),
+        );
         let key = config
             .encryption_key_file
             .as_ref()
@@ -2680,25 +2685,11 @@ fn persist_oauth_cache(state: &BrokerState) -> Result<(), BrokerError> {
 
 fn load_key(path: &Path) -> anyhow::Result<SecretKey> {
     ensure_private_file(path, "broker encryption key")?;
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?
-        .trim()
-        .to_owned();
-    let bytes = if text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        (0..64)
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&text[index..index + 2], 16))
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        use base64::Engine;
-        base64::engine::general_purpose::STANDARD
-            .decode(&text)
-            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&text))
-            .context("broker encryption key must be hex or base64")?
-    };
-    bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("broker encryption key must be 32 bytes"))
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    // S-01: shared parse + entropy validation (hex or base64, 32 bytes).
+    crate::commands::daemon::secrets_config::parse_secret_key(&text)
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
 }
 
 fn read_secret_json(path: &Path, key: Option<&SecretKey>) -> anyhow::Result<Value> {
@@ -3228,7 +3219,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kongchi-broker-enc-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create dir");
         let key_path = dir.join("key");
-        std::fs::write(&key_path, "11".repeat(32)).expect("key");
+        // High-entropy 64-char hex key (32 bytes); the shared parse/entropy
+        // validation (secrets_config::parse_secret_key) rejects low-entropy
+        // keys such as a single repeated byte.
+        std::fs::write(
+            &key_path,
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        )
+        .expect("key");
         set_private(&key_path).expect("chmod key");
         let source = dir.join("providers.json");
         let output = dir.join("providers.json.enc");

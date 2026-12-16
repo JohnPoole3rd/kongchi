@@ -78,11 +78,14 @@ fn redact_entry(entry: &mut ConfigEntry) {
     }
 }
 
+/// v2 S-04: secret-key detection comes from the shared secrets module; this
+/// wrapper keeps the config report's shape (secret-shaped keys become
+/// `[redacted]`).
 fn redact_value(value: &mut Value) {
     match value {
         Value::Object(map) => {
             for (key, value) in map {
-                if is_secret_key(key) {
+                if crate::commands::daemon::secrets_config::is_secret_key(key) {
                     *value = Value::String("[redacted]".into());
                 } else {
                     redact_value(value);
@@ -96,11 +99,4 @@ fn redact_value(value: &mut Value) {
         }
         _ => {}
     }
-}
-
-fn is_secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    ["key", "token", "secret", "password", "authorization"]
-        .iter()
-        .any(|needle| key.contains(needle))
 }

@@ -25,6 +25,7 @@ use url::Url;
 
 use super::auth::AuthUser;
 use super::{host_settings, last_assistant_text, parse_model, ApiError, AppState};
+use super::{prompt_hardening, sandbox_hardening, transport_hardening};
 
 mod git;
 
@@ -119,6 +120,10 @@ pub(super) async fn guard_console(request: Request, next: Next) -> Response {
             .into_response();
     }
     let api_request = request.uri().path().starts_with("/api/");
+    // V2-18: HSTS is only meaningful when the response is served over TLS
+    // (or by a TLS-terminating proxy); without configured certs the console
+    // detects termination via X-Forwarded-Proto.
+    let tls_terminated = transport_hardening::forwarded_proto_is_https(request.headers());
     let mut response = next.run(request).await;
     if api_request {
         response.headers_mut().insert(
@@ -134,14 +139,17 @@ pub(super) async fn guard_console(request: Request, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         axum::http::HeaderValue::from_static("nosniff"),
     );
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; \
-             script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
-             form-action 'self'; frame-ancestors 'none'",
-        ),
-    );
+    // V2-18: CSP + COOP/CORP (+ HSTS when TLS-terminated) come from the
+    // transport-hardening module; the console currently keeps inline
+    // styles (StylePolicy::InlineUnsafe).
+    for (name, value) in transport_hardening::hardening_headers(
+        tls_terminated,
+        &transport_hardening::StylePolicy::InlineUnsafe,
+    ) {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&value) {
+            response.headers_mut().insert(name, value);
+        }
+    }
     response.headers_mut().insert(
         header::REFERRER_POLICY,
         axum::http::HeaderValue::from_static("same-origin"),
@@ -339,6 +347,10 @@ struct PushSubscribeInput {
 struct PushEndpointQuery {
     #[serde(default)]
     endpoint: Option<String>,
+    /// v1 A1: `scope=all` explicitly removes every stored subscription;
+    /// without it an `endpoint` is required.
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 /// Load the VAPID key pair, reporting push as disabled when it is unavailable
@@ -375,6 +387,9 @@ async fn push_subscribe(
     State(state): State<AppState>,
     Json(input): Json<PushSubscribeInput>,
 ) -> Result<Json<Value>, ApiError> {
+    // v1 C-01/B-02: the push endpoint URL is validated at the write
+    // boundary (scheme/host/credential rules).
+    transport_hardening::validate_push_endpoint(&input.endpoint).map_err(ApiError::bad_request)?;
     let subscription =
         state
             .store
@@ -401,15 +416,21 @@ async fn push_unsubscribe(
         .or(query.endpoint)
         .map(|endpoint| endpoint.trim().to_owned())
         .filter(|endpoint| !endpoint.is_empty());
-    let removed = match endpoint {
-        Some(endpoint) => {
+    // v1 A1: an endpoint selects a single device; removing every stored
+    // subscription now requires the explicit `scope=all` signal.
+    let scope = transport_hardening::parse_push_scope(endpoint, query.scope.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let removed = match scope {
+        transport_hardening::PushScope::Device(endpoint) => {
             if state.store.delete_push_subscription(&endpoint)? {
                 1
             } else {
                 0
             }
         }
-        None => state.store.delete_all_push_subscriptions()?,
+        transport_hardening::PushScope::AllDevices => {
+            state.store.delete_all_push_subscriptions()?
+        }
     };
     Ok(Json(json!({ "ok": true, "removed": removed })))
 }
@@ -434,7 +455,10 @@ async fn push_test(State(state): State<AppState>) -> Result<Json<Value>, ApiErro
     let title = "Kongchi console";
     let body = "Test notification from the Kongchi console.";
     let payload = json!({ "title": title, "body": body, "url": "/" });
-    let client = reqwest::Client::new();
+    // v1 C-02: the push HTTP client carries timeouts and a bounded redirect
+    // policy instead of reqwest defaults.
+    let client = transport_hardening::push_http_client()
+        .map_err(|error| transport_hardening::internal_error("push test client", error))?;
     let mut sent = 0usize;
     let mut failed = 0usize;
     for subscription in &subscriptions {
@@ -794,6 +818,10 @@ async fn file_history(
     if path.is_empty() {
         return Err(ApiError::bad_request("path must not be empty"));
     }
+    // v1 D-02: reject `..` traversal escapes at the boundary. The query
+    // keeps the caller's relative shape; normalization is validation only.
+    sandbox_hardening::normalize_under(Path::new("."), Path::new(path))
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let hits = state
         .store
         .file_history(&repo, path, query.limit.unwrap_or(50))?;
@@ -1136,7 +1164,7 @@ async fn add_repo(
     let entry = state
         .store
         .add_repo(&repo.to_string_lossy(), &name)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+        .map_err(|error| transport_hardening::internal_error("adding repo", error))?;
     Ok(Json(json!({ "repo": entry })))
 }
 
@@ -1147,7 +1175,7 @@ async fn remove_repo(
     let removed = state
         .store
         .remove_repo(&args.path)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+        .map_err(|error| transport_hardening::internal_error("removing repo", error))?;
     Ok(Json(json!({ "removed": removed, "path": args.path })))
 }
 
@@ -1284,6 +1312,22 @@ async fn put_note(
 ) -> Result<Json<Value>, ApiError> {
     let repo = validate_repo(&input.repo)?.to_string_lossy().to_string();
     user.require_repo(&repo)?;
+    // Note boundaries come from the prompts-hardening module: title length
+    // and body size are capped before the write.
+    if let Some(title) = input.title.as_deref() {
+        if title.chars().count() > prompt_hardening::MAX_NOTE_TITLE_CHARS {
+            return Err(ApiError::bad_request(format!(
+                "note title must be {} characters or fewer",
+                prompt_hardening::MAX_NOTE_TITLE_CHARS
+            )));
+        }
+    }
+    if input.body.len() > prompt_hardening::MAX_NOTE_BODY_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "note body must be {} bytes or fewer",
+            prompt_hardening::MAX_NOTE_BODY_BYTES
+        )));
+    }
     let tags = input.tags.unwrap_or_default();
     let note = state.store.write_repo_note(RepoNoteWrite {
         repo: &repo,
@@ -1503,7 +1547,7 @@ async fn repo_settings(Query(args): Query<RepoPathArgs>) -> Result<Json<Value>, 
     let repo = validate_repo(&args.path)?;
     let path = kongchi_core::Paths::repo_config(&repo);
     let (config, exists) = RepoConfig::load_or_default(&path)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+        .map_err(|error| transport_hardening::internal_error("loading repo settings", error))?;
     Ok(Json(json!({
         "path": repo,
         "settings_path": path,
@@ -1529,9 +1573,15 @@ async fn save_repo(
     Json(args): Json<RepoSettingsInput>,
 ) -> Result<Json<Value>, ApiError> {
     let repo = validate_repo(&args.path)?;
-    if args.base_branch.trim().is_empty() {
-        return Err(ApiError::bad_request("base branch must not be empty"));
-    }
+    // v1 B-04: bounded, control-char-free branch name and traversal-free
+    // relative path lists at the write boundary.
+    transport_hardening::validate_repo_settings(
+        &args.base_branch,
+        &args.checks,
+        &args.paths,
+        &args.deny_paths,
+    )
+    .map_err(ApiError::bad_request)?;
     let config = RepoConfig {
         base_branch: args.base_branch,
         checks: args.checks,
@@ -1541,7 +1591,7 @@ async fn save_repo(
     let path = kongchi_core::Paths::repo_config(&repo);
     config
         .write(&path)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+        .map_err(|error| transport_hardening::internal_error("writing repo settings", error))?;
     let _ = state.store.add_repo(
         &repo.to_string_lossy(),
         repo.file_name().and_then(|n| n.to_str()).unwrap_or("repo"),
@@ -2667,7 +2717,7 @@ async fn put_settings(
     // to the running daemon immediately.
     let broker_updated = update.broker.is_some();
     let mut config = KongchiConfig::load_or_default(&config_path)
-        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|error| transport_hardening::internal_error("loading settings", error))?
         .0;
     let previous_operator = config.models.operator.clone();
     if let Some(scheduler) = update.scheduler {
@@ -2787,6 +2837,11 @@ async fn put_settings(
         }
         if let Some(server) = notify.ntfy_server {
             let server = server.trim();
+            // v1 B-05: the notify server URL is validated at write time
+            // (bounded, https-or-loopback-http, no embedded credentials).
+            if !server.is_empty() {
+                transport_hardening::validate_notify_url(server).map_err(ApiError::bad_request)?;
+            }
             config.notify.ntfy_server = if server.is_empty() {
                 None
             } else {
@@ -2829,7 +2884,7 @@ async fn put_settings(
     }
     config
         .write(&config_path)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+        .map_err(|error| transport_hardening::internal_error("writing settings", error))?;
     let operator_changed = config.models.operator != previous_operator;
     state.config.store(std::sync::Arc::new(config));
     if operator_changed {
@@ -2913,7 +2968,8 @@ fn opencode_status(state: &AppState) -> Value {
 
 async fn reload_managed_host(state: &AppState) -> Option<String> {
     let host = managed_host(state)?;
-    let Ok(_chat_guard) = state.chat_lock.try_lock() else {
+    let global_mutex = state.chat_locks.mutex_for("__global__").await;
+    let Ok(_chat_guard) = global_mutex.try_lock() else {
         host.mark_stale();
         return Some(
             "provider or client changes are saved; restart OpenCode after the operator turn finishes"
@@ -2944,7 +3000,9 @@ async fn list_providers(State(state): State<AppState>) -> Result<Json<Value>, Ap
     Ok(Json(json!({
         "file": broker.providers_file(),
         "encrypted": broker.providers_encrypted(),
-        "providers": broker.public_providers().map_err(|error| ApiError::internal(error.to_string()))?,
+        "providers": broker
+            .public_providers()
+            .map_err(|error| transport_hardening::internal_error("listing providers", error))?,
         "restart_required": false,
     })))
 }
@@ -3036,7 +3094,7 @@ async fn put_provider(
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let entry = broker
         .public_providers()
-        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|error| transport_hardening::internal_error("refreshing provider list", error))?
         .into_iter()
         .find(|provider| provider["id"] == name)
         .unwrap_or(Value::Null);
@@ -3056,7 +3114,7 @@ async fn delete_provider(
     let broker = broker(&state)?;
     let removed = broker
         .remove_provider(&name)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+        .map_err(|error| transport_hardening::internal_error("removing provider", error))?;
     if !removed {
         return Err(ApiError::not_found(format!("provider {name} not found")));
     }
@@ -3108,8 +3166,12 @@ struct HostProvidersArgs {
 async fn list_hosts_ui(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let broker = broker(&state)?;
     Ok(Json(json!({
-        "hosts": broker.public_hosts().map_err(|error| ApiError::internal(error.to_string()))?,
-        "providers": broker.public_providers().map_err(|error| ApiError::internal(error.to_string()))?,
+        "hosts": broker
+            .public_hosts()
+            .map_err(|error| transport_hardening::internal_error("listing hosts", error))?,
+        "providers": broker
+            .public_providers()
+            .map_err(|error| transport_hardening::internal_error("listing providers", error))?,
     })))
 }
 
@@ -3141,7 +3203,12 @@ async fn host_action_ui(
     if affected
         && action != "enable"
         && (state.store.count_active_agents().unwrap_or(0) > 0
-            || state.chat_lock.try_lock().is_err())
+            || state
+                .chat_locks
+                .mutex_for("__global__")
+                .await
+                .try_lock()
+                .is_err())
     {
         return Err(ApiError::conflict(
             "the managed client is in use; wait for agents and the operator to finish",
@@ -3188,7 +3255,12 @@ async fn set_host_providers_ui(
     let broker = broker(&state)?;
     if managed_host(&state).is_some_and(|host| host.host_name == name)
         && (state.store.count_active_agents().unwrap_or(0) > 0
-            || state.chat_lock.try_lock().is_err())
+            || state
+                .chat_locks
+                .mutex_for("__global__")
+                .await
+                .try_lock()
+                .is_err())
     {
         return Err(ApiError::conflict(
             "the managed client is in use; wait for agents and the operator to finish",
@@ -3219,7 +3291,8 @@ async fn restart_daemon(State(state): State<AppState>) -> Result<Json<Value>, Ap
             "agents are running; restart Kongchi after they finish",
         ));
     }
-    let _chat_guard = state.chat_lock.try_lock().map_err(|_| {
+    let global_mutex = state.chat_locks.mutex_for("__global__").await;
+    let _chat_guard = global_mutex.try_lock().map_err(|_| {
         ApiError::conflict("an operator turn is running; restart Kongchi after it finishes")
     })?;
     super::schedule_daemon_restart().map_err(ApiError::internal)?;
@@ -3232,7 +3305,8 @@ async fn restart_opencode(State(state): State<AppState>) -> Result<Json<Value>, 
             "this daemon is using an external OpenCode process",
         ));
     };
-    let _chat_guard = state.chat_lock.try_lock().map_err(|_| {
+    let global_mutex = state.chat_locks.mutex_for("__global__").await;
+    let _chat_guard = global_mutex.try_lock().map_err(|_| {
         ApiError::conflict("an operator turn is running; restart OpenCode after it finishes")
     })?;
     if state.store.count_active_agents().unwrap_or(0) > 0 {
@@ -3350,24 +3424,14 @@ async fn chat(
     Json(request): Json<ChatRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let message = request.message.trim();
-    if message.is_empty() {
-        return Err(ApiError::bad_request("message must not be empty"));
-    }
+    // V2-17: boundary validation (message cap, image count, data-URL shape,
+    // per-image size) lives in the transport-hardening module.
+    transport_hardening::validate_chat_request(message, &request.images)
+        .map_err(ApiError::bad_request)?;
     let raw_repo = request
         .repo
         .as_deref()
         .ok_or_else(|| ApiError::bad_request("select a repository for this operator"))?;
-    if request.images.len() > 4 {
-        return Err(ApiError::bad_request("at most four images per message"));
-    }
-    for image in &request.images {
-        if !image.starts_with("data:image/") {
-            return Err(ApiError::bad_request("images must be data URLs"));
-        }
-        if image.len() > 8 * 1024 * 1024 {
-            return Err(ApiError::bad_request("each image must be under 8 MiB"));
-        }
-    }
     let repo = validate_repo(raw_repo)?;
     let repo_key = repo.to_string_lossy().to_string();
     user.require_repo(&repo_key)?;
@@ -3391,7 +3455,8 @@ pub(super) async fn run_operator_turn(
     images: &[String],
 ) -> Result<(String, String, Vec<Value>), ApiError> {
     let repo_key = repo.to_string_lossy().to_string();
-    let _guard = state.chat_lock.lock().await;
+    let repo_mutex = state.chat_locks.mutex_for(&repo_key).await;
+    let _guard = repo_mutex.lock().await;
 
     let (server, password) = host_settings(state)
         .ok_or_else(|| ApiError::conflict("the managed OpenCode host is not ready"))?;
@@ -3406,6 +3471,13 @@ pub(super) async fn run_operator_turn(
     }
 
     let operator_dir = operator_workspace(state, repo);
+    // Sandbox hardening: resolve the workspace against the data root before
+    // creating it, so a pre-created symlink cannot redirect the operator
+    // workspace outside the Kongchi data directory (TOCTOU-safe).
+    let operator_dir = sandbox_hardening::resolve_and_check(&state.paths.data_dir, &operator_dir)
+        .map_err(|error| {
+        transport_hardening::internal_error("resolving operator workspace", error)
+    })?;
     std::fs::create_dir_all(&operator_dir)
         .map_err(|error| ApiError::internal(format!("creating operator workspace: {error}")))?;
     #[cfg(unix)]
@@ -3453,7 +3525,9 @@ pub(super) async fn run_operator_turn(
         state
             .store
             .set_operator_session(&repo_key, &id)
-            .map_err(|error| ApiError::internal(error.to_string()))?;
+            .map_err(|error| {
+                transport_hardening::internal_error("persisting operator session", error)
+            })?;
         session_id = Some(id);
     }
     let session_id = session_id.expect("session id set above");
@@ -3906,7 +3980,7 @@ mod tests {
             verifying: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
             injected_notes: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             nudged_runs: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            chat_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            chat_locks: std::sync::Arc::new(super::transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: std::sync::Arc::new(std::sync::RwLock::new(None)),
             max_concurrent: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(

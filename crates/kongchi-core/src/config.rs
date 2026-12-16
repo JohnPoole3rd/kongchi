@@ -25,6 +25,15 @@ pub struct KongchiConfig {
 pub struct ServerConfig {
     pub bind: String,
     pub socket: String,
+    /// PEM certificate for the console listener (V2-01). Set together with
+    /// `tls_key_file`; a non-loopback bind requires TLS unless
+    /// `allow_plain_http` opts into a TLS-terminating-proxy deployment.
+    pub tls_cert_file: Option<PathBuf>,
+    /// PEM private key for the console listener (V2-01).
+    pub tls_key_file: Option<PathBuf>,
+    /// Accept a plaintext non-loopback bind when no cert/key are configured
+    /// (TLS-terminating proxy in front; session cookies stay `Secure`).
+    pub allow_plain_http: bool,
 }
 
 impl Default for ServerConfig {
@@ -32,6 +41,9 @@ impl Default for ServerConfig {
         Self {
             bind: "127.0.0.1:8787".into(),
             socket: "control.sock".into(),
+            tls_cert_file: None,
+            tls_key_file: None,
+            allow_plain_http: false,
         }
     }
 }
@@ -500,7 +512,42 @@ impl RepoConfig {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self).map_err(Error::ConfigSerialize)?;
-        std::fs::write(path, text)?;
+        // v1 C-03: atomic replace with a 0600 temp file so a repo config can
+        // never be observed half-written or left world-readable.
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("repo.toml");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let temp = path.with_file_name(format!(".{file_name}.{nanos}.tmp"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let write_result = (|| -> Result<()> {
+            use std::io::Write;
+            let mut file = options.open(&temp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temp, path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        write_result?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 }

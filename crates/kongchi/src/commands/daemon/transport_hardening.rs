@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{self, HeaderName};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
@@ -246,8 +246,11 @@ pub struct TransportLimits {
     /// Upper bound on handler processing time per request. Operator chat
     /// turns can legitimately run for minutes; the default leaves headroom.
     pub request_timeout: Duration,
-    /// Idle keep-alive expectation (documented for connection-level tuning;
-    /// request-level bounds are enforced by [`hardening_middleware`]).
+    /// Idle keep-alive expectation: wired on the TLS branch as the HTTP/1
+    /// `header_read_timeout` (how long an idle connection may wait for the
+    /// next request before the server closes it); request-level bounds are
+    /// enforced by [`hardening_middleware`]. The plaintext branch keeps
+    /// hyper-util's defaults (see the `daemon.rs` serve wiring note).
     pub keep_alive_idle: Duration,
     /// Max concurrent in-flight requests per peer address.
     pub max_inflight_per_peer: usize,
@@ -341,12 +344,24 @@ pub async fn hardening_middleware(
 }
 
 /// Wrap a console router with the V2-15 hardening middleware. The integrator
-/// calls this instead of using the bare `app(...)` result.
-pub fn console_router(router: Router, limits: TransportLimits) -> Router {
-    router.layer(axum::middleware::from_fn_with_state(
-        limits,
-        hardening_middleware,
-    ))
+/// calls this instead of using the bare `app(...)` result. Generic over the
+/// router state so it composes before `.with_state(...)`.
+pub fn console_router<S>(router: Router<S>, limits: TransportLimits) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    // V2-15: the body ceiling is read from TransportLimits before the limits
+    // move into the middleware state, so all DoS bounds (timeouts, in-flight
+    // caps, body size) live in one place. `daemon.rs`'s outer
+    // `DefaultBodyLimit::max(16 MiB)` layer stays as the documented
+    // belt-and-braces guard; both bounds are the same 16 MiB default.
+    let max_body_bytes = limits.max_body_bytes;
+    router
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(axum::middleware::from_fn_with_state(
+            limits,
+            hardening_middleware,
+        ))
 }
 
 /* ------------------------------------------------------------------ */
@@ -435,15 +450,22 @@ pub fn validate_chat_request(message: &str, images: &[String]) -> Result<(), Str
 /// Inline-style strategy for the console CSP (V2-18). The console lane owns
 /// moving `web/app.js` / `index.html` to a nonce or hash; until then
 /// [`StylePolicy::InlineUnsafe`] preserves current behavior.
+///
+/// Wiring status: `guard_console` (web.rs) currently constructs
+/// `InlineUnsafe`. `Nonce`/`Hash` are reserved extension points for the
+/// console lane to adopt nonced/hashed inline styles (coordinate with
+/// V2-02); they are intentionally not constructed yet.
 #[derive(Debug, Clone)]
 pub enum StylePolicy {
     /// Keep `style-src 'self' 'unsafe-inline'` (current CSP).
     InlineUnsafe,
     /// `style-src 'self' 'nonce-<value>'` — requires the console to emit
-    /// nonced `<style>` blocks.
+    /// nonced `<style>` blocks. Reserved extension point (see wiring note).
+    #[allow(dead_code)]
     Nonce(String),
     /// `style-src 'self' '<hash>'` — requires the console to pin a sha256
-    /// hash of its single inline style block.
+    /// hash of its single inline style block. Reserved extension point.
+    #[allow(dead_code)]
     Hash(&'static str),
 }
 
@@ -503,6 +525,11 @@ pub fn hardening_headers(tls_terminated: bool, style: &StylePolicy) -> Vec<(Head
 /// and mutations are CSRF-checked via Origin/Sec-Fetch-Site, so no CORS
 /// headers are currently required. If the API is ever consumed from another
 /// origin, echo the request origin only when it matches the allowlist.
+///
+/// Wiring status: intentionally not called by `guard_console` yet (the
+/// same-origin console needs no CORS headers); reserved extension point for
+/// a future cross-origin API consumer.
+#[allow(dead_code)]
 pub fn cors_allow_origin(origin: &str, allowed_origins: &[String]) -> Option<String> {
     let origin = origin.trim();
     if origin.is_empty() {
@@ -542,8 +569,15 @@ pub fn health_payload(verbose: bool) -> Value {
 /// recording the detail server-side (v1 A2: raw internal error strings must
 /// not leak in HTTP responses). Wiring: replace
 /// `ApiError::internal(error.to_string())` in `web.rs` handlers with this.
+/// The logged detail passes through the shared secrets redactor (S-04) so a
+/// credential-shaped fragment in an error string cannot reach the daemon log.
 pub fn internal_error(context: &str, error: impl std::fmt::Display) -> ApiError {
-    tracing::warn!(context, error = %error, "console request failed");
+    let detail = error.to_string();
+    tracing::warn!(
+        context,
+        error = %super::secrets_config::redact_text_for_logs(&detail),
+        "console request failed"
+    );
     ApiError::internal("internal error; see the daemon log for details")
 }
 

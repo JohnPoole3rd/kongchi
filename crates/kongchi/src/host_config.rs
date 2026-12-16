@@ -921,90 +921,21 @@ fn is_authorization_reference(text: &str) -> bool {
     }
 }
 
+/// v2 S-04: key-sensitivity detection comes from the shared secrets module
+/// (one policy for every redaction output); the host config keeps its own
+/// call sites. The shared needles cover the local set (`apikey`, `api_key`,
+/// `private_key`, `encryption_key`, `signing_key` all match via `key`) and
+/// widen it (`topic`, `cookie`, `passwd`, `passphrase`).
 fn is_sensitive_key(key: &str) -> bool {
-    // Normalize case and separators so "apiKey", "api-key", "API_KEY", and
-    // "api key" all match (red-team F4). Substring matching catches variants
-    // such as client_secret, secret_access_key, and refresh_token that an
-    // exact-match list misses; over-redaction is the safer failure mode for
-    // display output.
-    let normalized = key
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|ch| match ch {
-            '-' | '.' | ' ' | '/' => '_',
-            other => other,
-        })
-        .collect::<String>();
-    const NEEDLES: &[&str] = &[
-        "apikey",
-        "api_key",
-        "authorization",
-        "password",
-        "passwd",
-        "passphrase",
-        "secret",
-        "token",
-        "credential",
-        "private_key",
-        "encryption_key",
-        "signing_key",
-    ];
-    // Substring needles above, plus a bare "auth" key matched exactly so
-    // compound names like "oauth" stay non-sensitive.
-    normalized == "auth" || NEEDLES.iter().any(|needle| normalized.contains(needle))
+    crate::commands::daemon::secrets_config::is_secret_key(key)
 }
 
+/// v2 S-04: credential-shape detection comes from the shared secrets module;
+/// it mirrors (and slightly widens) the host config's original
+/// prefix/JWT/PEM/Bearer set, including placeholder exclusion, so one policy
+/// serves every redaction output.
 fn looks_like_secret(text: &str) -> bool {
-    let text = text.trim();
-    if text.is_empty() || is_placeholder(text) || text.starts_with("${") {
-        return false;
-    }
-    // Well-known token prefixes (red-team F4: widened beyond the original
-    // OpenAI/GitHub/Slack/AWS/JWT set). Each entry is (prefix, min length).
-    const PREFIXES: &[(&str, usize)] = &[
-        ("sk-", 10),  // OpenAI-style secret keys (sk-, sk-proj-, sk-ant-)
-        ("sk_", 12),  // Stripe secret keys (sk_live_, sk_test_)
-        ("ghp_", 12), // GitHub classic PATs
-        ("gho_", 12), // GitHub OAuth tokens
-        ("ghu_", 12), // GitHub user-to-server tokens
-        ("ghs_", 12), // GitHub server-to-server tokens
-        ("ghr_", 12), // GitHub refresh tokens
-        ("github_pat_", 12),
-        ("xoxb-", 12),  // Slack bot tokens
-        ("xoxp-", 12),  // Slack user tokens
-        ("xoxa-", 12),  // Slack legacy tokens
-        ("xapp-", 12),  // Slack app-level tokens
-        ("AKIA", 20),   // AWS access key IDs
-        ("AIza", 20),   // Google API keys
-        ("ya29.", 20),  // Google OAuth access tokens
-        ("glpat-", 20), // GitLab personal access tokens
-        ("npm_", 20),   // npm tokens
-        ("hf_", 12),    // HuggingFace tokens
-        ("dop_", 12),   // DigitalOcean tokens
-    ];
-    if PREFIXES
-        .iter()
-        .any(|(prefix, min_len)| text.len() >= *min_len && text.starts_with(prefix))
-    {
-        return true;
-    }
-    if text.starts_with("eyJ") && text.len() > 40 && text.matches('.').count() == 2 {
-        return true;
-    }
-    // PEM private key blocks.
-    if text.starts_with("-----BEGIN") && text.contains("PRIVATE KEY") {
-        return true;
-    }
-    if text.len() > 19 {
-        if let Some(prefix) = text.get(..7) {
-            if prefix.eq_ignore_ascii_case("bearer ") {
-                let token = text.get(7..).unwrap_or("").trim();
-                return !token.is_empty() && !is_credential_reference(token);
-            }
-        }
-    }
-    false
+    crate::commands::daemon::secrets_config::looks_like_secret(text)
 }
 
 #[cfg(test)]

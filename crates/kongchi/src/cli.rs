@@ -364,6 +364,12 @@ pub enum BrokerCommand {
         #[arg(long = "provider")]
         providers: Vec<String>,
     },
+    /// Generate (or validate) a high-entropy broker encryption key file.
+    Keygen {
+        /// Key file path; defaults to `<config dir>/broker.key`.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
     /// Encrypt a broker JSON file with a 32-byte key file.
     Encrypt {
         /// Plaintext or previously encrypted broker JSON.

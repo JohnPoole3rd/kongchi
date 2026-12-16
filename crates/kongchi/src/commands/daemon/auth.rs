@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use url::form_urlencoded;
 use uuid::Uuid;
 
+use super::transport_hardening;
 use super::{ApiError, AppState};
 
 pub(super) const SESSION_COOKIE: &str = "kongchi_session";
@@ -347,6 +348,12 @@ fn is_public_path(path: &str) -> bool {
     path == "/"
         || path == "/health"
         || path.starts_with("/assets/")
+        // PWA statics must load pre-login (v1 A4): the manifest, the
+        // service worker, and icons are referenced by the unauthenticated
+        // console shell.
+        || path == "/sw.js"
+        || path == "/manifest.webmanifest"
+        || path.starts_with("/icons/")
         || path.starts_with("/api/v1/auth/")
         || path == "/mcp"
         || path.starts_with("/mcp/")
@@ -652,12 +659,12 @@ fn session_expiry() -> String {
         .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/* The `Secure` flag is scheme-aware: requests that arrived over TLS (see
-`request_is_https`) get it, so the session token is never sent in clear
-text behind a terminating proxy. Plain HTTP deployments (LAN/phone
-clients) keep the cookie without `Secure`, which browsers would reject
-over HTTP outside localhost. HttpOnly and SameSite=Strict always guard
-the token against XSS and cross-site use. */
+/* The `Secure` flag follows the transport policy (V2-01, see
+`transport_hardening::session_cookie_secure`): it is set when the bind is
+non-loopback (cookies may traverse the LAN) or a terminating proxy reports
+`https` via `X-Forwarded-Proto`. Loopback binds without TLS keep the cookie
+without `Secure`, which browsers would reject over plain HTTP. HttpOnly and
+SameSite=Strict always guard the token against XSS and cross-site use. */
 fn session_cookie_header(token: &str, secure: bool) -> String {
     let secure_flag = if secure { "; Secure" } else { "" };
     format!(
@@ -684,6 +691,19 @@ fn request_is_https(headers: &HeaderMap) -> bool {
                 .next()
                 .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
         })
+}
+
+/// True when the console bind stays on the local machine. A Unix-socket
+/// console never traverses the network; a parsed non-loopback bind means
+/// cookies may traverse the LAN and must carry `Secure`.
+fn bind_is_loopback(bind: &str) -> bool {
+    if bind.starts_with("unix:") {
+        return true;
+    }
+    match transport_hardening::parse_bind(bind) {
+        Ok(parsed) => transport_hardening::is_loopback_host(&parsed.host),
+        Err(_) => false,
+    }
 }
 
 /// Map an internal error to a generic client-facing message while recording the
@@ -782,7 +802,10 @@ async fn setup(
     headers: HeaderMap,
     Json(input): Json<Credentials>,
 ) -> Response {
-    let secure = request_is_https(&headers);
+    // V2-01: the `Secure` flag follows the transport policy — a non-loopback
+    // bind (or a proxy reporting https) forces it on.
+    let secure =
+        transport_hardening::session_cookie_secure(false, bind_is_loopback(&state.bind), &headers);
     // Throttle setup attempts so the control-token setup code cannot be
     // brute-forced (red-team L5).
     if !state.auth.login_allowed(SETUP_ATTEMPT_KEY) {
@@ -837,7 +860,10 @@ async fn login(
     headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Response {
-    let secure = request_is_https(&headers);
+    // V2-01: the `Secure` flag follows the transport policy — a non-loopback
+    // bind (or a proxy reporting https) forces it on.
+    let secure =
+        transport_hardening::session_cookie_secure(false, bind_is_loopback(&state.bind), &headers);
     let count = match state.store.console_user_count() {
         Ok(count) => count,
         Err(error) => return internal_error("console_user_count", error).into_response(),
