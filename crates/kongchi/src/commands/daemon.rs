@@ -7469,6 +7469,35 @@ fn drop_vacuous_flake_check(worktree: &std::path::Path, checks: &mut Vec<String>
     false
 }
 
+/// Cargo treats a workspace crate as fresh when its sources are no newer than
+/// the fingerprints in the shared target directory. Every task's worktree is
+/// mounted at the same in-sandbox path and shares one target directory per
+/// repo, so a worktree whose files predate another task's build would be
+/// checked against that other tree's artifacts. Bump the checkout's mtimes
+/// before checking so the build always reflects this worktree; dependency
+/// artifacts live outside the worktree and stay cached.
+fn touch_worktree_sources(worktree: &std::path::Path) -> std::io::Result<()> {
+    let now = std::time::SystemTime::now();
+    let mut dirs = vec![worktree.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                dirs.push(entry.path());
+            } else if file_type.is_file() {
+                if let Ok(file) = std::fs::File::open(entry.path()) {
+                    let _ = file.set_modified(now);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet) {
     let _guard = VerifyGuard {
         state: state.clone(),
@@ -7535,6 +7564,13 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         }
         tracing::info!(task = %task.id, checks = ?detected, "using autodetected repository checks");
         checks = detected;
+    }
+
+    // The shared build cache is only reused safely when this worktree's
+    // sources look newer than the cached fingerprints; see
+    // `touch_worktree_sources`.
+    if let Err(error) = touch_worktree_sources(&worktree) {
+        tracing::warn!(task = %task.id, error = %error, "could not refresh worktree mtimes before checks");
     }
 
     let launcher = sandbox_launcher(&state.config.load());
@@ -15329,6 +15365,46 @@ mod tests {
             verification_state(&[sample_evidence("check", Some("chg"), Some(1))], "chg"),
             VerifyState::Pending
         );
+    }
+
+    #[test]
+    fn verification_touch_refreshes_sources_and_skips_git_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "kongchi-touch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("crates/demo/src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "pub fn demo() {}\n").unwrap();
+        let object = dir.join(".git/objects/ab/cdef");
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(&object, "object\n").unwrap();
+
+        // Whole seconds keep the comparison stable on coarse filesystems.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - 60);
+        for path in [&source, &object] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        touch_worktree_sources(&dir).unwrap();
+
+        assert!(std::fs::metadata(&source).unwrap().modified().unwrap() > old);
+        assert_eq!(std::fs::metadata(&object).unwrap().modified().unwrap(), old);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[derive(Clone, Default)]
