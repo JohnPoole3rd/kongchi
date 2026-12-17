@@ -14,17 +14,23 @@ pub async fn run(cli: HostCli) -> anyhow::Result<ExitCode> {
     }
 }
 
-pub(crate) fn base_config(mcp_url: &str, mcp_token: &str) -> Value {
+pub(crate) fn base_config(mcp_url: &str, mcp_token: &str, web_search: bool) -> Value {
+    let mut permissions = vec![
+        json!({ "action": "*", "resource": "*", "effect": "deny" }),
+        json!({ "action": "kongchi_*", "resource": "*", "effect": "allow" }),
+    ];
+    if web_search {
+        // The built-in web search tool is allowed on top of the deny-all
+        // floor so agents can look up up-to-date package and release info.
+        permissions.push(json!({ "action": "websearch", "resource": "*", "effect": "allow" }));
+    }
     json!({
         "$schema": "https://opencode.ai/config.json",
         "shell": "/bin/false",
         "plugins": [],
         "formatter": false,
         "snapshots": false,
-        "permissions": [
-            { "action": "*", "resource": "*", "effect": "deny" },
-            { "action": "kongchi_*", "resource": "*", "effect": "allow" }
-        ],
+        "permissions": permissions,
         "mcp": {
             "servers": {
                 "kongchi": {
@@ -49,8 +55,18 @@ const UNTRUSTED_CONTENT_RULE: &str =
 const SECRET_HANDLING_RULE: &str = "When writing notes, messages, reports, or reviews, paste only \
     redacted excerpts of secrets: never include full API keys, tokens, passwords, or connection \
     strings; reference them by name or mask the value.";
+/// Standing rule appended to each system prompt in `write_agents` when the
+/// `agents.web_search` toggle is on: reach for OpenCode's built-in web search
+/// tool when current information matters.
+const WEB_SEARCH_RULE: &str = "When up-to-date information matters — package versions, \
+    releases, documentation — use OpenCode's built-in web search tool instead of \
+    relying on memory.";
 
-pub(crate) fn write_agents(agents_dir: &Path, models: &Models) -> anyhow::Result<()> {
+pub(crate) fn write_agents(
+    agents_dir: &Path,
+    models: &Models,
+    web_search: bool,
+) -> anyhow::Result<()> {
     for (name, description, prompt) in agents() {
         let path = agents_dir.join(format!("{name}.md"));
         let model = match name {
@@ -66,9 +82,14 @@ pub(crate) fn write_agents(agents_dir: &Path, models: &Models) -> anyhow::Result
         let model_line = model
             .map(|model| format!("model: {model}\n"))
             .unwrap_or_default();
+        let web_search_rule = if web_search {
+            format!("\n\n{WEB_SEARCH_RULE}")
+        } else {
+            String::new()
+        };
         let body = format!(
             "---\ndescription: {description}\nmode: primary\nhidden: true\n{model_line}---\n{prompt}\n\n\
-             {UNTRUSTED_CONTENT_RULE}\n\n{SECRET_HANDLING_RULE}\n"
+             {UNTRUSTED_CONTENT_RULE}\n\n{SECRET_HANDLING_RULE}{web_search_rule}\n"
         );
         std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
         set_mode(&path, 0o600)?;
@@ -139,7 +160,8 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     }
 
     let password = Uuid::new_v4().simple().to_string();
-    let mut config = base_config(&args.mcp_url, &args.mcp_token);
+    let web_search = !args.no_web_search;
+    let mut config = base_config(&args.mcp_url, &args.mcp_token, web_search);
 
     let models = Models {
         implementer: args.model_implementer,
@@ -148,7 +170,7 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
         redteam: args.model_redteam,
         operator: args.model_operator,
     };
-    write_agents(&agents_dir, &models)?;
+    write_agents(&agents_dir, &models, web_search)?;
 
     if args.broker_url.is_some() && args.auth_from_default {
         bail!("choose either --broker-url or --auth-from-default, not both");
@@ -378,5 +400,45 @@ mod tests {
             prompt.contains("Kongchi commits and submits the worktree automatically"),
             "automatic submission not stated: {prompt}"
         );
+    }
+
+    #[test]
+    fn base_config_allows_websearch_only_when_enabled() {
+        let enabled = super::base_config("http://127.0.0.1:8787/mcp", "tok", true);
+        let permissions = enabled["permissions"].as_array().unwrap();
+        // The deny-all floor and the Kongchi MCP allowance come first...
+        assert_eq!(permissions[0]["action"], "*");
+        assert_eq!(permissions[1]["action"], "kongchi_*");
+        // ...followed by the built-in web search allowance.
+        assert!(
+            permissions
+                .iter()
+                .any(|rule| rule["action"] == "websearch" && rule["effect"] == "allow"),
+            "{permissions:?}"
+        );
+
+        let disabled = super::base_config("http://127.0.0.1:8787/mcp", "tok", false);
+        let permissions = disabled["permissions"].as_array().unwrap();
+        assert!(
+            !permissions.iter().any(|rule| rule["action"] == "websearch"),
+            "{permissions:?}"
+        );
+    }
+
+    #[test]
+    fn write_agents_appends_the_web_search_rule_only_when_enabled() {
+        let root = std::env::temp_dir().join(format!("kongchi-host-test-{}", std::process::id()));
+        let on = root.join("on");
+        let off = root.join("off");
+        std::fs::create_dir_all(&on).unwrap();
+        std::fs::create_dir_all(&off).unwrap();
+        let models = super::Models::default();
+        super::write_agents(&on, &models, true).unwrap();
+        super::write_agents(&off, &models, false).unwrap();
+        let body = std::fs::read_to_string(on.join("kongchi-implementer.md")).unwrap();
+        assert!(body.contains("built-in web search tool"), "{body}");
+        let body = std::fs::read_to_string(off.join("kongchi-implementer.md")).unwrap();
+        assert!(!body.contains("built-in web search tool"), "{body}");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

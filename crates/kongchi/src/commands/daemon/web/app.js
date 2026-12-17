@@ -6253,6 +6253,13 @@ function generalPanel(settings) {
           fieldText("scheduler-integration", "Require final integration before landing", scheduler.require_integration_for_landing, "checkbox"),
           fieldText("scheduler-implementer-timeout", "Implementer session timeout (seconds)", scheduler.implementer_timeout_secs, "number"),
         ]),
+        settingsSection("Agents", [
+          fieldText("agents-web-search", "Web search for agents", (settings.agents || {}).web_search !== false, "checkbox"),
+          h("p", {
+            class: "hint",
+            text: "Agents can use OpenCode's built-in web search tool to look up up-to-date package and release information. Takes effect the next time the OpenCode host starts.",
+          }),
+        ]),
         settingsSection("Notifications", [
           h("p", {
             class: "hint",
@@ -6622,13 +6629,16 @@ async function saveGeneralSettings() {
       require_integration_for_landing: checked("scheduler-integration"),
       implementer_timeout_secs: num("scheduler-implementer-timeout"),
     },
+    agents: {
+      web_search: checked("agents-web-search"),
+    },
     notify: {
       ntfy_topic: val("notify-ntfy-topic"),
       ntfy_server: val("notify-ntfy-server"),
       ntfy_token: val("notify-ntfy-token"),
       ntfy_reminder_secs: num("notify-reminder-secs"),
     },
-  }, "General settings saved. Changes apply immediately.");
+  }, "General settings saved. Scheduler changes apply immediately; agent settings apply at the next OpenCode host start.");
 }
 
 async function saveModelSettings() {

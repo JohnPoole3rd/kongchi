@@ -2632,6 +2632,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
         "settings": {
             "scheduler": config.scheduler,
             "models": config.models,
+            "agents": config.agents,
             "sandbox": sandbox,
             "nix": config.nix,
             "notify": config.notify,
@@ -2660,6 +2661,8 @@ struct SettingsUpdate {
     #[serde(default)]
     models: Option<ModelSettings>,
     #[serde(default)]
+    agents: Option<AgentSettings>,
+    #[serde(default)]
     sandbox: Option<SandboxSettings>,
     #[serde(default)]
     broker: Option<BrokerSettings>,
@@ -2667,6 +2670,11 @@ struct SettingsUpdate {
     opencode: Option<OpenCodeSettings>,
     #[serde(default)]
     notify: Option<NotifySettings>,
+}
+
+#[derive(Deserialize, Default)]
+struct AgentSettings {
+    web_search: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2796,6 +2804,13 @@ async fn put_settings(
         }
         if let Some(value) = models.operator.filter(|v| !v.trim().is_empty()) {
             config.models.operator = value;
+        }
+    }
+    if let Some(agents) = update.agents {
+        if let Some(value) = agents.web_search {
+            // The toggle shapes the generated host config and persona files;
+            // it takes effect the next time the OpenCode host starts.
+            config.agents.web_search = value;
         }
     }
     if let Some(sandbox) = update.sandbox {

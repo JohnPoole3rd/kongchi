@@ -12,6 +12,7 @@ pub struct KongchiConfig {
     pub opencode: OpenCodeConfig,
     pub scheduler: SchedulerConfig,
     pub models: ModelsConfig,
+    pub agents: AgentsConfig,
     pub workspace: WorkspaceConfig,
     pub sandbox: SandboxConfig,
     pub broker: BrokerConfig,
@@ -136,6 +137,22 @@ pub struct ModelsConfig {
     pub architect: String,
     pub redteam: String,
     pub operator: String,
+}
+
+/// Agent capability toggles. These shape the generated OpenCode host config
+/// and persona prompts; changes apply the next time the host starts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentsConfig {
+    /// Give agents OpenCode's built-in web search tool so they can look up
+    /// up-to-date information (package versions, releases, documentation).
+    pub web_search: bool,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self { web_search: true }
+    }
 }
 
 impl Default for ModelsConfig {
