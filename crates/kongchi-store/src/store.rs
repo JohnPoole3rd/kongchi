@@ -3307,6 +3307,9 @@ impl Store {
     /// empty query returns the newest transcripts in scope. Scope is `"run"`
     /// (default — the caller's run) or `"repo"` (every run in the caller's
     /// repository); transcripts are never searched across repositories.
+    /// Visibility follows `input.caller_role`: operators see every
+    /// transcript, reviewers see only reviewer-authored transcripts, and
+    /// other agent roles see only agent-authored transcripts.
     pub fn search_transcripts(&self, input: TranscriptSearch<'_>) -> Result<Vec<TranscriptMatch>> {
         let scope: &str = match input.scope.unwrap_or("run") {
             found @ ("run" | "repo") => found,
@@ -3328,6 +3331,12 @@ impl Store {
             input.limit.clamp(1, 50)
         };
         let conn = self.lock()?;
+        // Visibility: the caller's role class decides which authors'
+        // transcripts are visible. Author roles carry the `kongchi-`
+        // persona prefix (e.g. `kongchi-reviewer`), so normalize before
+        // classifying. `None`/`"operator"` callers see everything; a
+        // `"reviewer"` caller sees only reviewer transcripts; any other
+        // (agent) caller sees only agent transcripts.
         let mut statement = conn.prepare(
             "SELECT agent_transcripts.id, agent_transcripts.agent_session_id,
                     agent_transcripts.task_id, agent_transcripts.run_id,
@@ -3337,12 +3346,25 @@ impl Store {
              LEFT JOIN runs ON runs.id = agent_transcripts.run_id
              WHERE (?1 IS NULL OR agent_transcripts.run_id = ?1)
                AND (?2 IS NULL OR runs.repo = ?2)
+               AND (?4 IS NULL
+                    OR ?4 = 'operator'
+                    OR (CASE
+                          WHEN LOWER(REPLACE(agent_transcripts.role, 'kongchi-', ''))
+                               IN ('operator', 'reviewer')
+                            THEN LOWER(REPLACE(agent_transcripts.role, 'kongchi-', ''))
+                          ELSE 'agent'
+                        END)
+                        =
+                        (CASE
+                           WHEN ?4 IN ('operator', 'reviewer') THEN ?4
+                           ELSE 'agent'
+                         END))
              ORDER BY agent_transcripts.created_at DESC
              LIMIT ?3",
         )?;
         let candidates = statement
             .query_map(
-                params![run_id, repo, TRANSCRIPT_SEARCH_CANDIDATES],
+                params![run_id, repo, TRANSCRIPT_SEARCH_CANDIDATES, input.caller_role],
                 map_agent_transcript,
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -11452,6 +11474,72 @@ mod tests {
             })
             .unwrap();
         assert_eq!(recent.len(), 1);
+    }
+
+    #[test]
+    fn transcript_visibility_is_class_based_for_operator_reviewer_and_agents() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("visibility", "/repo-vis")).unwrap();
+        // One transcript per author class: two agent roles (so peers stay
+        // visible to each other), a reviewer, and an operator.
+        let record = |role: &str, persona: &str, session_id: &str| {
+            let task = store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: format!("task {session_id}"),
+                    role: role.into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 0.5,
+                })
+                .unwrap();
+            let session = store
+                .create_agent_session(&task.id, persona, session_id, None)
+                .unwrap();
+            let messages =
+                serde_json::json!([{"text": format!("{persona} thoughts on the rule")}]);
+            let bytes = serde_json::to_string(&messages).unwrap().len() as u64;
+            store
+                .create_agent_transcript(NewAgentTranscript {
+                    agent_session_id: session.id,
+                    run_id: Some(run.id.clone()),
+                    messages,
+                    bytes,
+                })
+                .unwrap();
+        };
+        record("implementer", "kongchi-implementer", "ses_vis_impl");
+        record("architect", "kongchi-architect", "ses_vis_arch");
+        record("reviewer", "kongchi-reviewer", "ses_vis_rev");
+        record("implementer", "kongchi-operator", "ses_vis_op");
+
+        let search = |caller_role: Option<&str>| {
+            store
+                .search_transcripts(TranscriptSearch {
+                    run_id: Some(&run.id),
+                    query: "",
+                    limit: 50,
+                    caller_role,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+
+        // An unfiltered caller sees all four transcripts.
+        assert_eq!(search(None).len(), 4);
+        // The operator reads everyone's transcripts.
+        assert_eq!(search(Some("operator")).len(), 4);
+        // An agent caller sees agent-authored transcripts only: both agent
+        // roles (peers), but not the reviewer's or the operator's.
+        let mut agent_hits = search(Some("implementer"));
+        agent_hits.sort_by(|a, b| a.role.cmp(&b.role));
+        assert_eq!(agent_hits.len(), 2);
+        assert_eq!(agent_hits[0].role, "kongchi-architect");
+        assert_eq!(agent_hits[1].role, "kongchi-implementer");
+        // A reviewer caller sees only reviewer transcripts.
+        let reviewer_hits = search(Some("reviewer"));
+        assert_eq!(reviewer_hits.len(), 1);
+        assert_eq!(reviewer_hits[0].role, "kongchi-reviewer");
     }
 
     #[test]

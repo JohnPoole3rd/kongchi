@@ -1626,7 +1626,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Search the captured transcripts of agent sessions for this run or repository. Transcripts are the raw message streams; each result carries the producing role, task, timestamp, and a bounded excerpt around the first match. Use it to see how peers approached similar work before re-deriving it."
+        description = "Search the captured transcripts of agent sessions for this run or repository. Transcripts are the raw message streams; each result carries the producing role, task, timestamp, and a bounded excerpt around the first match. Use it to see how peers approached similar work before re-deriving it. Results respect role visibility: operators see every transcript, reviewers see other reviewers' transcripts, and other agents see agent-authored transcripts."
     )]
     async fn search_transcripts(
         &self,
@@ -1642,6 +1642,7 @@ impl KongchiMcp {
                 scope: args.scope.as_deref(),
                 query: args.query.as_deref().unwrap_or(""),
                 limit: args.limit.unwrap_or(10),
+                caller_role: scope.role.as_deref(),
             })
             .map_err(store_failure)?;
         ok_json(&json!({
