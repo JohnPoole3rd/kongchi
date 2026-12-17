@@ -88,6 +88,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/ui/usage", get(usage))
         .route("/api/v1/ui/archive", get(archive).post(restore_archive))
         .route("/api/v1/ui/settings", get(get_settings).put(put_settings))
+        .route("/api/v1/ui/settings/git/key", post(generate_git_key))
         .route("/api/v1/ui/providers", get(list_providers))
         .route(
             "/api/v1/ui/providers/{name}",
@@ -2785,6 +2786,19 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "sandbox": sandbox,
             "nix": config.nix,
             "notify": config.notify,
+            "git": {
+                "ssh_key_path": config.git.ssh_key_path,
+                "registered": config
+                    .git
+                    .ssh_key_path
+                    .as_ref()
+                    .is_some_and(|path| path.is_file()),
+                "public_key": config.git.ssh_key_path.as_ref().and_then(|path| {
+                    std::fs::read_to_string(format!("{}.pub", path.display()))
+                        .ok()
+                        .map(|text| text.trim().to_owned())
+                }),
+            },
             "broker": {
                 "always_on": true,
                 "bind": config.broker.bind,
@@ -2819,11 +2833,20 @@ struct SettingsUpdate {
     opencode: Option<OpenCodeSettings>,
     #[serde(default)]
     notify: Option<NotifySettings>,
+    #[serde(default)]
+    git: Option<GitSettings>,
 }
 
 #[derive(Deserialize, Default)]
 struct AgentSettings {
     web_search: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct GitSettings {
+    /// An empty value clears the registered key; a path must name an
+    /// existing readable SSH private key.
+    ssh_key_path: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -3048,6 +3071,31 @@ async fn put_settings(
             config.notify.ntfy_reminder_secs = reminder;
         }
     }
+    if let Some(git) = update.git {
+        if let Some(path) = git.ssh_key_path {
+            let path = path.trim();
+            if path.is_empty() {
+                // Clearing the field unregisters the key; pushes stay blocked.
+                config.git.ssh_key_path = None;
+            } else {
+                let expanded = match path.strip_prefix('~') {
+                    Some(rest) => {
+                        let home = std::env::var_os("HOME")
+                            .map(PathBuf::from)
+                            .ok_or_else(|| ApiError::bad_request("cannot expand ~ without HOME"))?;
+                        home.join(rest.trim_start_matches('/'))
+                    }
+                    None => PathBuf::from(path),
+                };
+                if !expanded.is_file() {
+                    return Err(ApiError::bad_request(format!(
+                        "ssh key {path} does not exist"
+                    )));
+                }
+                config.git.ssh_key_path = Some(expanded);
+            }
+        }
+    }
     if !config.broker.bind.starts_with("unix:") {
         let address = config
             .broker
@@ -3085,6 +3133,86 @@ async fn put_settings(
         "restart_required": broker_updated,
         "config_path": config_path,
     })))
+}
+
+#[derive(Deserialize, Default)]
+struct GitKeyInput {
+    /// When true, replace an existing key pair instead of reusing it.
+    #[serde(default)]
+    regenerate: Option<bool>,
+}
+
+/// The git push key status as JSON: where the key lives, whether it is
+/// registered, and the public half to paste into your git host.
+fn git_key_json(key_path: &Path, generated: bool) -> Json<Value> {
+    Json(json!({
+        "ssh_key_path": key_path,
+        "registered": key_path.is_file(),
+        "public_key": std::fs::read_to_string(format!("{}.pub", key_path.display()))
+            .ok()
+            .map(|text| text.trim().to_owned()),
+        "generated": generated,
+    }))
+}
+
+/// Generate (or re-report) the SSH key pair Kongchi uses to push runs to
+/// any git host. The pair lives in the Kongchi config directory; the private
+/// half never leaves it, and the public half is returned for pasting into
+/// the host's SSH keys.
+async fn generate_git_key(
+    State(state): State<AppState>,
+    Json(input): Json<GitKeyInput>,
+) -> Result<Json<Value>, ApiError> {
+    let ssh_dir = state.paths.config_dir.join("ssh");
+    std::fs::create_dir_all(&ssh_dir)
+        .map_err(|error| transport_hardening::internal_error("creating ssh dir", error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let key_path = ssh_dir.join("kongchi_git");
+    if key_path.is_file() && !input.regenerate.unwrap_or(false) {
+        // A key already exists: report it instead of replacing a key that may
+        // be the one authorized on GitHub.
+        return Ok(git_key_json(&key_path, false));
+    }
+    if key_path.is_file() {
+        // ssh-keygen prompts before overwriting, so remove the old pair first.
+        let _ = std::fs::remove_file(&key_path);
+        let _ = std::fs::remove_file(format!("{}.pub", key_path.display()));
+    }
+    let output = std::process::Command::new("ssh-keygen")
+        .args([
+            "-t",
+            "ed25519",
+            "-C",
+            "kongchi-console",
+            "-N",
+            "",
+            "-f",
+            &key_path.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|error| transport_hardening::internal_error("running ssh-keygen", error))?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        return Err(ApiError::internal(format!(
+            "ssh-keygen failed: {}",
+            message.trim()
+        )));
+    }
+    // Remember the key so run pushes pick it up.
+    let config_path = state.paths.config_file();
+    let mut config = KongchiConfig::load_or_default(&config_path)
+        .map_err(|error| transport_hardening::internal_error("loading settings", error))?
+        .0;
+    config.git.ssh_key_path = Some(key_path.clone());
+    config
+        .write(&config_path)
+        .map_err(|error| transport_hardening::internal_error("writing settings", error))?;
+    state.config.store(std::sync::Arc::new(config));
+    Ok(git_key_json(&key_path, true))
 }
 
 /* ---------------------------------------------------------------- providers */
@@ -4023,6 +4151,60 @@ mod tests {
             "git@github.com:example/new-project.git"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn git_key_endpoint_generates_and_registers() {
+        let mut state = web_test_state();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kongchi-git-key-{nanos}"));
+        state.paths.config_dir = dir.clone();
+
+        let value = generate_git_key(
+            State(state.clone()),
+            Json(GitKeyInput::default()),
+        )
+        .await
+        .expect("generate key")
+        .0;
+        assert_eq!(value["generated"], true);
+        assert_eq!(value["registered"], true);
+        let public = value["public_key"].as_str().expect("public key");
+        assert!(public.starts_with("ssh-ed25519 "), "public key: {public}");
+
+        // The key pair lands in the config dir; the private half stays 0600.
+        let key_path = dir.join("ssh").join("kongchi_git");
+        assert!(key_path.is_file());
+        assert!(std::path::Path::new(&format!("{}.pub", key_path.display())).is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // The setting is remembered in the live config and persisted to
+        // kongchi.toml so pushes keep the key after a restart.
+        assert_eq!(
+            state.config.load().git.ssh_key_path.as_deref(),
+            Some(key_path.as_path())
+        );
+        let text = std::fs::read_to_string(dir.join("kongchi.toml")).unwrap();
+        assert!(text.contains("[git]"));
+
+        // Calling again without regenerating reuses the existing key.
+        let again = generate_git_key(
+            State(state.clone()),
+            Json(GitKeyInput { regenerate: Some(false) }),
+        )
+        .await
+        .expect("reuse key")
+        .0;
+        assert_eq!(again["generated"], false);
+        assert_eq!(again["public_key"], value["public_key"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

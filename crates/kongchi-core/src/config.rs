@@ -20,6 +20,7 @@ pub struct KongchiConfig {
     pub nix: NixConfig,
     pub notify: NotifyConfig,
     pub build: BuildConfig,
+    pub git: GitConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -435,6 +436,17 @@ impl Default for NotifyConfig {
     }
 }
 
+/// Git push settings: the SSH key pair Kongchi uses to push run branches
+/// to any git host (GitHub, GitLab, self-hosted). The key is generated (or
+/// registered) from the console's settings and stored outside the repository.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GitConfig {
+    /// Path to the private SSH key used for `git push` over SSH. When unset,
+    /// push requests are rejected until a key is registered.
+    pub ssh_key_path: Option<PathBuf>,
+}
+
 impl KongchiConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)?;
@@ -675,5 +687,24 @@ mod tests {
         assert_eq!(parsed.build.queue_concurrency, 4);
         assert!(!parsed.build.offline);
         assert_eq!(parsed.build.timeout_secs, 600);
+    }
+
+    #[test]
+    fn git_section_defaults_and_overrides() {
+        // Missing section: no key registered, pushes stay blocked.
+        let parsed: KongchiConfig = toml::from_str("[limits]\nmax_agents = 8\n").unwrap();
+        assert!(parsed.git.ssh_key_path.is_none());
+        // A registered key path round-trips through TOML.
+        let parsed: KongchiConfig = toml::from_str(
+            r#"
+            [git]
+            ssh_key_path = "/home/dev/.config/kongchi/ssh/kongchi_git"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.git.ssh_key_path.as_deref(),
+            Some(std::path::Path::new("/home/dev/.config/kongchi/ssh/kongchi_git"))
+        );
     }
 }

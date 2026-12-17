@@ -573,6 +573,20 @@ tr:hover td { background: #111315; }
   background: var(--panel-3);
   color: var(--orange-soft);
 }
+
+/* The GitHub push public key, shown for copying into GitHub's SSH keys.
+   Clicking selects the whole key. */
+.git-public-key {
+  background: #0b0c0d;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 7px 8px;
+  word-break: break-all;
+  user-select: all;
+  cursor: text;
+}
 .check { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 .check input { width: auto; }
 .form-actions { display: flex; gap: 8px; margin-top: 12px; }

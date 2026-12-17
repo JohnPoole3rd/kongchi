@@ -454,6 +454,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/runs/{id}/report", get(get_run_report))
         .route("/api/v1/runs/{id}/duplicate", post(duplicate_run))
         .route("/api/v1/runs/{id}/land", post(land_run))
+        .route("/api/v1/runs/{id}/push", post(push_run))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route("/api/v1/runs/{id}/wrap-up", post(wrap_up_run))
         .route("/api/v1/runs/{id}/cleanup", post(cleanup_run))
@@ -1212,6 +1213,96 @@ async fn land_run(
         .get_run(&id)?
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
     Ok(Json(land_run_inner(&state, &run)?))
+}
+
+/// Quote a value for inclusion in the shell-parsed `GIT_SSH_COMMAND` string.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Push a run's branches to the repository's `origin` remote over SSH with
+/// the key registered in settings. Usable mid-run (run + task branches) and
+/// after landing (the base branch now carries the merged state).
+async fn push_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    let key_path = {
+        let config = state.config.load();
+        config.git.ssh_key_path.clone()
+    };
+    let Some(key_path) = key_path else {
+        return Err(ApiError::conflict(
+            "no SSH key registered for git pushes; generate one in Settings → General",
+        ));
+    };
+    if !key_path.is_file() {
+        return Err(ApiError::conflict(format!(
+            "registered SSH key {} is missing; re-register it in Settings → General",
+            key_path.display()
+        )));
+    }
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    repo.remote_url("origin").map_err(|_| ApiError::conflict(
+        "the repository has no origin remote; add one from the repository menu",
+    ))?;
+    // The run's branches: the run branch and every task branch. Once the run
+    // has landed and cleanup removed those, the base branch carries the
+    // merged state instead.
+    let mut branches = Vec::new();
+    let run_branch = format!("kongchi/run/{}", run.id);
+    if repo.branch_exists(&run_branch).unwrap_or(false) {
+        branches.push(run_branch);
+    }
+    for branch in repo
+        .branches_with_prefix(&format!("kongchi/{}/", run.id))
+        .unwrap_or_default()
+    {
+        if !branches.contains(&branch) {
+            branches.push(branch);
+        }
+    }
+    if run.state == "done" && repo.branch_exists(&run.base_branch).unwrap_or(false) {
+        if !branches.contains(&run.base_branch) {
+            branches.push(run.base_branch.clone());
+        }
+    }
+    if branches.is_empty() {
+        return Err(ApiError::conflict(
+            "the run has no branches to push yet; start the run or land it first",
+        ));
+    }
+    // A Kongchi-managed known_hosts keeps first-contact host keys out
+    // of the user's own file while still accepting them on first push.
+    let ssh_dir = state.paths.config_dir.join("ssh");
+    std::fs::create_dir_all(&ssh_dir)
+        .map_err(|error| ApiError::internal(format!("creating ssh dir: {error}")))?;
+    let known_hosts = ssh_dir.join("known_hosts");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&known_hosts)
+        .map_err(|error| ApiError::internal(format!("opening known_hosts: {error}")))?;
+    let ssh_command = format!(
+        "ssh -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={}",
+        shell_quote(&key_path.to_string_lossy()),
+        shell_quote(&known_hosts.to_string_lossy()),
+    );
+    let output = repo
+        .push("origin", &branches, Some(&ssh_command))
+        .map_err(|error| ApiError::conflict(format!("push to origin failed: {error}")))?;
+    Ok(Json(json!({
+        "pushed": branches,
+        "remote": "origin",
+        "output": clip_text(&output, 2_000),
+    })))
 }
 
 /// Land a run: check the landing gates, advance the target branch, write the
@@ -11043,6 +11134,88 @@ mod tests {
         assert_eq!(value["saved"], true);
         assert_eq!(state.config.load().scheduler.implementer_timeout_secs, 60);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn push_endpoint_requires_a_key_then_pushes_run_branches() {
+        let state = test_state();
+        let repo_dir = test_git_repo("push");
+        let origin = std::env::temp_dir().join(format!("kongchi-push-origin-{}", Uuid::new_v4()));
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&origin)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = Repo::discover(&repo_dir).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        let run = state
+            .store
+            .create_run(NewRun::new("push test", repo_dir.display().to_string()))
+            .unwrap();
+
+        // No key registered yet: the endpoint refuses with a conflict.
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/push", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SSH key"),
+            "unexpected error: {value}"
+        );
+
+        // Register a key: the file:// remote ignores SSH auth, so a dummy
+        // file is enough to exercise the push plumbing end to end.
+        let key_path = std::env::temp_dir().join(format!("kongchi-push-key-{}", Uuid::new_v4()));
+        std::fs::write(&key_path, "dummy key").unwrap();
+        let mut config = KongchiConfig::default();
+        config.git.ssh_key_path = Some(key_path.clone());
+        state.config.store(Arc::new(config));
+
+        // Give the run a branch, then push it to origin.
+        let status = std::process::Command::new("git")
+            .args(["branch", &format!("kongchi/run/{}", run.id)])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/push", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pushed = value["pushed"].as_array().expect("pushed branches");
+        assert!(pushed
+            .iter()
+            .any(|branch| branch.as_str() == Some(&format!("kongchi/run/{}", run.id))));
+        // The origin remote now carries the run branch.
+        let remote_branches = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["branch", "--format=%(refname:short)"])
+                .current_dir(&origin)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned();
+        assert!(
+            remote_branches.contains(&format!("kongchi/run/{}", run.id)),
+            "origin branches: {remote_branches}"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&origin);
+        let _ = std::fs::remove_file(&key_path);
     }
 
     #[tokio::test]

@@ -104,6 +104,42 @@ impl Repo {
         Ok(self.run(&["remote", "get-url", name])?.trim().to_owned())
     }
 
+    /// Push the given branches to `remote`. `ssh_command` optionally sets
+    /// `GIT_SSH_COMMAND` so the push authenticates with a specific SSH key;
+    /// it is ignored by transports that do not use SSH. Returns the combined
+    /// git output (git reports push progress on stderr, not stdout).
+    pub fn push(
+        &self,
+        remote: &str,
+        branches: &[String],
+        ssh_command: Option<&str>,
+    ) -> Result<String> {
+        let remote = require_simple_token("remote", remote)?;
+        if branches.is_empty() {
+            return Err(GitError::Command("no branches to push".into()));
+        }
+        let mut args = vec!["push".to_string(), remote.to_string()];
+        args.extend(branches.iter().cloned());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut command = git_command(&self.root, &refs);
+        if let Some(ssh_command) = ssh_command {
+            command.env("GIT_SSH_COMMAND", ssh_command);
+        }
+        let output = command.output().map_err(GitError::Io)?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if output.status.success() {
+            Ok(format!("{stdout}{stderr}").trim().to_owned())
+        } else {
+            let message = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            Err(GitError::Command(message.to_owned()))
+        }
+    }
+
     pub fn current_branch(&self) -> Result<String> {
         match self.run(&["rev-parse", "--abbrev-ref", "HEAD"]) {
             Ok(name) => Ok(name.trim().to_owned()),
@@ -885,6 +921,77 @@ mod tests {
         );
         // Whitespace-laden values are rejected before they reach git.
         assert!(repo.set_remote("or ign", "url").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn push_sends_named_branches_to_the_remote() {
+        let dir = std::env::temp_dir().join(format!("kongchi-git-push-{}", Uuid::new_v4()));
+        let origin = dir.join("origin.git");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        // A bare repository stands in for the GitHub remote; a file:// URL
+        // exercises the same push plumbing without network or SSH.
+        let status = Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&origin)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = Repo::init(&work, "main").unwrap();
+        std::fs::write(work.join("README.md"), "# push test\n").unwrap();
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "add",
+                "README.md",
+            ])
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ])
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        repo.run(&["branch", "kongchi/run/test1"]).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        assert_eq!(
+            repo.remote_url("origin").unwrap(),
+            origin.to_string_lossy().to_string()
+        );
+
+        // The SSH command env is accepted even when the transport ignores it.
+        let output = repo
+            .push(
+                "origin",
+                &["main".to_string(), "kongchi/run/test1".to_string()],
+                Some("true"),
+            )
+            .unwrap();
+        assert!(output.contains("main") || output.contains("test1"), "push output: {output}");
+        let remote_branches = repo
+            .run_in(&origin, &["branch", "--format=%(refname:short)"])
+            .unwrap();
+        assert!(remote_branches.contains("kongchi/run/test1"), "origin branches: {remote_branches}");
+        assert!(remote_branches.contains("main"), "origin branches: {remote_branches}");
+
+        // An empty branch list is rejected before git runs.
+        assert!(repo.push("origin", &[], None).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

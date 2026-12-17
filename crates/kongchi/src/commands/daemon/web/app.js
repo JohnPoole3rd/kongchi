@@ -907,6 +907,28 @@ async function runAction(runId, action) {
   if (ok) await refresh({ silent: true });
 }
 
+/* Push a run's branches to the repository's origin remote with the SSH key
+ * registered in settings. Works mid-run and after landing. */
+async function pushRun(run) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  state.actionBusy = true;
+  try {
+    const data = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/push${repoQuery()}`, {
+      method: "POST",
+    });
+    const count = (data.pushed || []).length;
+    toast(`Pushed ${count} branch${count === 1 ? "" : "es"} to origin`);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  await refresh({ silent: true });
+}
+
 async function deleteRun(run) {
   if (state.actionBusy) {
     toast("Another action is still running");
@@ -1011,6 +1033,7 @@ function renderRunCard(item) {
       button("Open run", () => openRunWorkspace(run.id), "btn small"),
       button("Health", () => openRunHealth(run), "btn small ghost"),
       button("Report", () => openRunReport(run.id), "btn small ghost"),
+      button("Push", () => pushRun(run), "btn small ghost", state.actionBusy),
       button("Details", () => openRunDetails(run), "btn small ghost", state.actionBusy),
       !landed ? button("Diff", () => openGitDiff("run", run.id, null, run.goal), "btn small ghost") : null,
       addTaskButton,
@@ -6193,6 +6216,7 @@ function generalPanel(settings) {
   const scheduler = settings.scheduler || {};
   const opencode = settings.opencode || {};
   const notify = settings.notify || {};
+  const git = settings.git || {};
   const push = state.pushStatus || {};
   const pushAvailable = pushSupported();
   const pushSubscribed = Boolean(push.subscribed);
@@ -6259,6 +6283,40 @@ function generalPanel(settings) {
             class: "hint",
             text: "Agents can use OpenCode's built-in web search tool to look up up-to-date package and release information. Takes effect the next time the OpenCode host starts.",
           }),
+        ]),
+        settingsSection("Git push", [
+          h("p", {
+            class: "hint",
+            text: "Push a run's branches to its repository's remote (GitHub, GitLab, self-hosted — anything with an origin) from its runs card. SSH-based remotes authenticate with a key registered here.",
+          }),
+          h("div", { class: "settings-action-row" },
+            h("span", { class: "settings-action-name", text: "SSH key" }),
+            h("span", { class: `pill ${git.registered ? "ok" : "warn"}`, text: git.registered ? "registered" : "not registered" }),
+            git.ssh_key_path
+              ? h("span", { class: "settings-action-note mono", title: git.ssh_key_path, text: short(git.ssh_key_path, 40) })
+              : null,
+          ),
+          git.registered && git.public_key
+            ? h("div", { class: "field" },
+              h("label", { text: "Public key — add it to your git host's SSH keys (e.g. GitHub → Settings → SSH keys)" }),
+              h("div", { class: "git-public-key", text: git.public_key }),
+            )
+            : null,
+          h("div", { class: "settings-action-row" },
+            button(
+              git.registered ? "Regenerate key" : "Generate SSH key",
+              () => generateGitKey(Boolean(git.registered)),
+              "btn small",
+              state.actionBusy,
+            ),
+            h("span", {
+              class: "settings-action-note",
+              text: git.registered
+                ? "Regenerating replaces the key; re-add the new public key to your git host."
+                : "Generates an ed25519 key pair and registers the private half.",
+            }),
+          ),
+          fieldText("git-ssh-key-path", "Or register an existing SSH key path", git.ssh_key_path || ""),
         ]),
         settingsSection("Notifications", [
           h("p", {
@@ -6613,6 +6671,30 @@ async function persistSettings(payload, message) {
   }
 }
 
+async function generateGitKey(regenerate) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  if (regenerate && !confirm("Regenerate the SSH key? The old key stops working for pushes.")) return;
+  state.actionBusy = true;
+  try {
+    const data = await api("/api/v1/ui/settings/git/key", {
+      method: "POST",
+      body: JSON.stringify({ regenerate }),
+    });
+    toast(data.generated
+      ? "SSH key generated — add the public key to your git host"
+      : "SSH key already registered");
+    state.renderedTab = "";
+    await renderSettings();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+}
+
 async function saveGeneralSettings() {
   if (!requireNumbers([
     ["scheduler-max", "Parallel agents"],
@@ -6637,6 +6719,9 @@ async function saveGeneralSettings() {
       ntfy_server: val("notify-ntfy-server"),
       ntfy_token: val("notify-ntfy-token"),
       ntfy_reminder_secs: num("notify-reminder-secs"),
+    },
+    git: {
+      ssh_key_path: val("git-ssh-key-path").trim(),
     },
   }, "General settings saved. Scheduler changes apply immediately; agent settings apply at the next OpenCode host start.");
 }
@@ -6945,7 +7030,7 @@ function openAddRepo() {
         id: "repo-origin",
         type: "text",
         value: "",
-        placeholder: "git@github.com:you/repo.git",
+        placeholder: "git@your-git-host:you/repo.git",
       }),
       h("p", { class: "hint", text: "Wired up as the origin remote right after git init. Leave empty to skip." }),
     ),
