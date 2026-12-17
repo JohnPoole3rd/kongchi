@@ -541,8 +541,13 @@ tr:hover td { background: #111315; }
 .repo-suggest {
   display: flex;
   flex-direction: column;
-  max-height: 180px;
+  /* Bounded box: capped at 180px (less on short screens) and scrolls
+     inside itself instead of squishing its items. flex-shrink: 0 keeps
+     the box at its full size inside the flex column field. */
+  max-height: min(180px, 40vh);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  flex-shrink: 0;
   border: 1px solid var(--line);
   background: #0b0c0d;
 }
@@ -560,6 +565,8 @@ tr:hover td { background: #111315; }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* Items keep their natural height; the box scrolls when it fills up. */
+  flex-shrink: 0;
 }
 .repo-suggest-item:last-child { border-bottom: none; }
 .repo-suggest-item:hover, .repo-suggest-item:focus {
@@ -986,7 +993,7 @@ tr:hover td { background: #111315; }
 /* modal */
 .modal { border: 1px solid var(--orange-dim); background: var(--panel); color: var(--text); width: min(640px, 94vw); padding: 0; }
 .modal::backdrop { background: rgba(0, 0, 0, 0.7); }
-.modal form { padding: 16px; }
+.modal form { padding: 16px; max-height: 85vh; overflow-y: auto; overscroll-behavior: contain; }
 .modal h2 { margin-bottom: 12px; }
 .modal .form-actions { justify-content: flex-end; }
 /* Footer with extra actions: action on the left, Close on the right. */
