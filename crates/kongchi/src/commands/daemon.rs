@@ -5539,32 +5539,25 @@ fn notify_blocked_tasks(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Task states that mean work is actively moving toward the goal. A run with
-/// no task in one of these states has an empty queue and is a candidate for a
-/// "plan the next batch" nudge to the operator. `blocked` counts: the
-/// scheduler actively retries blocked tasks, so the run is not exhausted.
-const IN_FLIGHT_TASK_STATES: [&str; 10] = [
-    "ready",
-    "assigned",
-    "running",
-    "blocked",
-    "submitted",
-    "verifying",
-    "reviewing",
-    "changes_requested",
-    "approved",
-    "merging",
-];
+/// Task states that mark work as resolved. A task reaching one of these
+/// since the last nudge makes the run due for a top-up nudge: the operator
+/// reviews the run and queues the next tasks. `cancelled` counts because a
+/// cancellation frees queue capacity the operator may want to refill.
+const RESOLVED_TASK_STATES: [&str; 2] = ["merged", "cancelled"];
 
-/// A dispatchable run whose task queue is empty (nothing in flight) has an
-/// exhausted — or never-started — plan. Mark it as nudged and return it so the
-/// caller can wake the operator to decide whether the goal is met or to create
-/// the next batch of tasks. The watermark recorded here stops the next tick
-/// from re-nudging while the operator works; a run is only due again after its
-/// tasks change (the operator acted), so a "goal met" decision that creates no
-/// tasks ends the loop instead of refiring every tick.
+/// A dispatchable run is nudged whenever work resolves in it: a task reached
+/// `merged` or `cancelled` since the last nudge. The caller wakes the operator
+/// to review the run and top the queue up with the next tasks, keeping
+/// follow-up work inside the run instead of spawning sibling runs. A run that
+/// has never been nudged is always due, so a cold start generates its first
+/// batch. The watermark recorded here stops the next tick from re-nudging
+/// without new completions, so a "goal met" decision that creates no tasks
+/// ends the loop instead of refiring every tick.
 fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    // The watermark shares the store's monotonic clock so a task resolved in
+    // the same wall-clock millisecond as this decision cannot collide with
+    // the watermark and re-nudge spuriously.
+    let now = kongchi_store::now();
     let mut nudged = state
         .nudged_runs
         .lock()
@@ -5578,19 +5571,18 @@ fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
             continue;
         }
         let tasks = state.store.list_tasks(&run.id)?;
-        if tasks_in_flight(&tasks) {
+        // Due when never nudged (cold start), or when a task resolved at or
+        // after the last nudge: completions are the top-up signal, whether or
+        // not other work is still in flight.
+        let due_now = match nudged.get(&run.id) {
+            None => true,
+            Some(watermark) => tasks.iter().any(|task| {
+                RESOLVED_TASK_STATES.contains(&task.state.as_str())
+                    && task.updated_at.as_str() >= watermark.as_str()
+            }),
+        };
+        if !due_now {
             continue;
-        }
-        // Re-arm only after the operator acted on the last nudge: a task was
-        // touched at or after it. A run that has never been nudged is always
-        // due, so a cold start generates its first batch.
-        if let Some(watermark) = nudged.get(&run.id) {
-            let acted = tasks
-                .iter()
-                .any(|task| task.updated_at.as_str() >= watermark.as_str());
-            if !acted {
-                continue;
-            }
         }
         nudged.insert(run.id.clone(), now.clone());
         due.push(run);
@@ -5598,28 +5590,25 @@ fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
     Ok(due)
 }
 
-fn tasks_in_flight(tasks: &[Task]) -> bool {
-    tasks
-        .iter()
-        .any(|task| IN_FLIGHT_TASK_STATES.contains(&task.state.as_str()))
-}
-
-/// True when a run has no task in flight, so the operator should be asked to
-/// plan the next batch. Shared by the nudge decision and the re-check the
-/// nudge turn makes under the operator lock: the queue can fill between the
-/// two (another operator turn holds the lock in the meantime). A failed read
-/// fails open — send the nudge rather than leave the run stalled.
-fn queue_needs_nudge(state: &AppState, run: &Run) -> bool {
+/// True while the run has not changed since the nudge was queued. A
+/// concurrent operator turn (console reply, agent-message wake) that touched
+/// the run in the meantime has handled the completion itself, so the nudge
+/// would be redundant; the watermark re-arms the next nudge when completions
+/// resume. A failed read fails open — send the nudge rather than leave the
+/// run stalled.
+fn nudge_is_current(state: &AppState, run: &Run, queued_at: &str) -> bool {
     state
         .store
         .list_tasks(&run.id)
-        .map(|tasks| !tasks_in_flight(&tasks))
+        .map(|tasks| tasks.iter().all(|task| task.updated_at.as_str() < queued_at))
         .unwrap_or(true)
 }
 
-/// The prompt that wakes the operator for a run whose queue is empty. Mode
-/// aware: a persistent run keeps generating work toward the goal until its
-/// deadline, while other modes may stop once the goal is met.
+/// The prompt that wakes the operator to review a run and top its queue up.
+/// Mode aware: a persistent run keeps generating work toward the goal until
+/// its deadline, while other modes may stop once the goal is met. Both steer
+/// follow-up work into this run: the operator adds tasks to it rather than
+/// creating sibling runs.
 fn nudge_prompt(run: &Run) -> String {
     let deadline = run
         .ends_at
@@ -5628,9 +5617,9 @@ fn nudge_prompt(run: &Run) -> String {
         .filter(|value| !value.is_empty())
         .unwrap_or("none");
     let guidance = if run.mode == "persistent" {
-        "The task queue for this run is empty. Keep generating work toward the goal until the deadline: create the next batch of tasks that moves the goal forward in whatever way you judge best. The run should stay busy working the goal until time runs out."
+        "Keep this run moving toward the goal until the deadline. Each time work completes, top the queue up: add the next tasks to this run. Keep follow-up work inside this run — only create a new run when the goal itself changes, not for the next batch. The run should stay busy working the goal until time runs out."
     } else {
-        "The task queue for this run is empty. Decide whether the goal has been met: if it has and the work is complete, no new tasks are needed and the run will wait for landing approval; otherwise, create the next batch of tasks that moves the goal forward."
+        "Decide whether the goal has been met: if it has and the work is complete, no new tasks are needed and the run will wait for landing approval; otherwise, top the queue up by adding the next tasks to this run. Keep follow-up work inside this run — only create a new run when the goal itself changes."
     };
     format!(
         "Kongchi run {id} ({mode} mode) for repository {repo}.\nGoal: {goal}\nDeadline: {deadline}\n\n{guidance}\n\nUse the task tools to add or adjust tasks for this run. Act on the run; do not just describe it.",
@@ -6332,26 +6321,27 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         .load(std::sync::atomic::Ordering::Relaxed)
         .max(1);
     reconcile_merge_conflicts(state)?;
-    // A dispatchable run with no work in flight has an exhausted (or
-    // never-started) plan. Wake the operator to decide whether the goal is met
-    // or to generate the next batch of tasks. The turn is fire-and-forget; the
-    // watermark that `mark_runs_for_nudge` records keeps the next tick from
-    // re-nudging while it runs, and a failed turn clears the watermark so the
-    // next tick retries.
+    // A dispatchable run whose work is resolving needs an operator to top the
+    // queue up. Wake the operator whenever tasks have completed since the last
+    // nudge (or the run has never been nudged). The turn is fire-and-forget;
+    // the watermark that `mark_runs_for_nudge` records keeps the next tick from
+    // re-nudging without new completions, and a failed turn clears the
+    // watermark so the next tick retries.
     for run in mark_runs_for_nudge(state)? {
         let state = state.clone();
+        let queued_at = kongchi_store::now();
         tokio::spawn(async move {
             // The nudge decision was made before this turn could take the
             // chat lock; a console reply or operator turn that held the lock
-            // may have filled the queue in the meantime. Re-check under the
-            // lock so the prompt never claims an empty queue that is no
-            // longer empty.
+            // may have touched the run in the meantime. Re-check under the
+            // lock so a nudge the operator has already handled does not fire;
+            // the watermark re-arms the next nudge when completions resume.
             let repo_mutex = state.chat_locks.mutex_for(&run.repo).await;
             let _guard = repo_mutex.lock().await;
-            if !queue_needs_nudge(&state, &run) {
+            if !nudge_is_current(&state, &run, &queued_at) {
                 tracing::info!(
                     run = %run.id,
-                    "nudge skipped; the queue filled while the nudge waited for the operator"
+                    "nudge skipped; the run changed while the nudge waited for the operator"
                 );
                 return;
             }
@@ -10369,16 +10359,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nudge_recheck_skips_a_queue_that_filled_while_waiting() {
+    async fn nudge_recheck_skips_a_run_that_changed_while_waiting() {
         // The nudge decision runs before the turn takes the chat lock, and
-        // another operator turn can fill the queue while it waits. The
-        // re-check under the lock must suppress the stale empty-queue prompt.
+        // another operator turn can touch the run while it waits. The
+        // re-check under the lock must suppress the redundant nudge; the
+        // watermark re-arms the next nudge when completions resume.
         let state = test_state();
         let run = state
             .store
             .create_run(NewRun::new("nudge", "/repo"))
             .unwrap();
-        assert!(queue_needs_nudge(&state, &run));
+        let queued_at = "2020-01-01T00:00:00.000Z";
+        assert!(nudge_is_current(&state, &run, queued_at));
         let task = state
             .store
             .create_task(NewTask {
@@ -10391,9 +10383,7 @@ mod tests {
             })
             .unwrap();
         state.store.update_task_state(&task.id, "ready").unwrap();
-        assert!(!queue_needs_nudge(&state, &run));
-        state.store.update_task_state(&task.id, "merged").unwrap();
-        assert!(queue_needs_nudge(&state, &run));
+        assert!(!nudge_is_current(&state, &run, queued_at));
     }
 
     #[tokio::test]
@@ -12100,19 +12090,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_queue_nudges_the_operator_until_work_resumes() {
+    fn completions_nudge_the_operator_even_with_work_in_flight() {
         let state = test_state();
         let run = state
             .store
             .create_run(NewRun::new("ship the feature", "/repo"))
             .unwrap();
-        // Nothing is in flight, so the run is due for a nudge and gets marked
-        // to avoid re-nudging on the next tick.
+        // A run that has never been nudged is due for its first batch.
         let due = mark_runs_for_nudge(&state).unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, run.id);
-        // The operator acts: a task is created and put in flight.
-        let task = state
+        // The operator acts: two tasks go in flight.
+        let first = state
             .store
             .create_task(NewTask {
                 run_id: run.id.clone(),
@@ -12123,13 +12112,243 @@ mod tests {
                 budget_usd: 1.0,
             })
             .unwrap();
-        state.store.update_task_state(&task.id, "ready").unwrap();
-        // While work is in flight the run is not due for a nudge.
-        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
-        // The work completes and the queue empties again: the run is due once
-        // more, because the operator acted after the previous nudge.
-        state.store.update_task_state(&task.id, "merged").unwrap();
+        let second = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "test it".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&first.id, "ready").unwrap();
+        state.store.update_task_state(&second.id, "ready").unwrap();
+        // One task completes while the other is still in flight: the run is
+        // due again so the operator can top the queue up. The old
+        // empty-queue trigger would have stayed silent here.
+        state.store.update_task_state(&first.id, "merged").unwrap();
         assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+        // No new completions since that nudge: the run stays quiet even with
+        // work in flight.
+        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+        // The second task completes: due once more.
+        state.store.update_task_state(&second.id, "merged").unwrap();
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cancelling_a_task_nudges_the_operator_for_a_top_up() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("ship it", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+        // The first nudge consumes the cold-start due.
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+        // Cancelling the task resolves it, so the run is due for a top-up.
+        state.store.update_task_state(&task.id, "cancelled").unwrap();
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn nudge_prompt_steers_follow_up_work_into_the_run() {
+        let state = test_state();
+        let persistent = state
+            .store
+            .create_run(NewRun {
+                mode: "persistent".into(),
+                ends_at: Some("2026-12-18T00:00:00.000Z".into()),
+                ..NewRun::new("keep improving the repo", "/repo")
+            })
+            .unwrap();
+        let prompt = nudge_prompt(&persistent);
+        assert!(prompt.contains("add the next tasks to this run"));
+        assert!(
+            prompt.contains("only create a new run when the goal itself changes"),
+            "persistent nudge must steer follow-up work into the run: {prompt}"
+        );
+        let auto = state
+            .store
+            .create_run(NewRun::new("ship it", "/repo"))
+            .unwrap();
+        let prompt = nudge_prompt(&auto);
+        assert!(prompt.contains("landing approval"));
+        assert!(
+            prompt.contains("only create a new run when the goal itself changes"),
+            "auto nudge must steer follow-up work into the run: {prompt}"
+        );
+    }
+
+    #[test]
+    fn stress_nudge_survives_many_completion_waves() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("ship steadily", "/repo"))
+            .unwrap();
+        // Cold start: the run is due for its first nudge.
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+        // 25 waves of top-ups, all within a few wall-clock milliseconds: the
+        // watermark clock must stay strictly ahead of every row write so a
+        // same-millisecond completion cannot re-nudge spuriously.
+        for wave in 0..25 {
+            let mut tasks = Vec::new();
+            for index in 0..3 {
+                let task = state
+                    .store
+                    .create_task(NewTask {
+                        run_id: run.id.clone(),
+                        title: format!("wave {wave} task {index}"),
+                        role: "implementer".into(),
+                        risk: "low".into(),
+                        priority: 10,
+                        budget_usd: 1.0,
+                    })
+                    .unwrap();
+                state.store.update_task_state(&task.id, "ready").unwrap();
+                tasks.push(task.id);
+            }
+            // While the wave is in flight the run stays quiet.
+            assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+            // The whole wave resolves at once: exactly one nudge tops it up,
+            // and the dedup watermark holds until the next wave.
+            for id in &tasks {
+                state.store.update_task_state(id, "merged").unwrap();
+            }
+            assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+            assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn stress_nudge_interleaves_merges_cancellations_and_new_work() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("interleave", "/repo"))
+            .unwrap();
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+        for round in 0..12 {
+            // New work goes in flight without a nudge.
+            let task = state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: format!("round {round}"),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 1.0,
+                })
+                .unwrap();
+            state.store.update_task_state(&task.id, "ready").unwrap();
+            assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+            // Resolve it — merges and cancellations both count as completions.
+            let resolved = if round % 2 == 0 {
+                "merged"
+            } else {
+                "cancelled"
+            };
+            state.store.update_task_state(&task.id, resolved).unwrap();
+            assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+            assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn stress_nudge_gates_skip_wrapping_up_unapproved_and_exhausted_runs() {
+        // A past deadline means the run is wrapping up: completions do not
+        // nudge it.
+        let state = test_state();
+        state
+            .store
+            .create_run(NewRun {
+                ends_at: Some("2020-01-01T00:00:00.000Z".into()),
+                ..NewRun::new("old deadline", "/repo")
+            })
+            .unwrap();
+        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+
+        // An unapproved plan-approval run is not dispatchable yet; approving
+        // it makes the cold start due.
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun {
+                mode: "plan_approval".into(),
+                ..NewRun::new("approval run", "/repo")
+            })
+            .unwrap();
+        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+        state.store.approve_plan(&run.id).unwrap();
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+
+        // A run at budget does not nudge even when work completes.
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun {
+                budget_usd: 1.0,
+                ..NewRun::new("budget run", "/repo")
+            })
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "spent work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.add_run_spend(&run.id, 1.0).unwrap();
+        state.store.update_task_state(&task.id, "merged").unwrap();
+        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stress_nudge_recheck_tracks_run_changes() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("recheck", "/repo"))
+            .unwrap();
+        let queued_at = kongchi_store::now();
+        // An untouched run keeps its nudge current.
+        assert!(nudge_is_current(&state, &run, &queued_at));
+        // Any change after the nudge was queued makes it stale.
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "late work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+        assert!(!nudge_is_current(&state, &run, &queued_at));
+        // A nudge queued after the change is current again.
+        let later = kongchi_store::now();
+        assert!(nudge_is_current(&state, &run, &later));
     }
 
     #[tokio::test]

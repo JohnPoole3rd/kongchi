@@ -7970,7 +7970,12 @@ fn set_store_file_perms(db_path: &Path) {
 /// millisecond. That keeps `ORDER BY created_at` and "since this instant"
 /// comparisons (e.g. [`Store::count_implementer_attempts`]) deterministic
 /// instead of tie-broken by identical timestamps.
-fn now() -> String {
+///
+/// Public so callers that watermark "since this instant" comparisons against
+/// stored rows (e.g. the scheduler's nudge logic) share the same monotonic
+/// clock and cannot collide with a row timestamp written in the same
+/// wall-clock millisecond.
+pub fn now() -> String {
     use std::sync::atomic::{AtomicI64, Ordering};
     static LAST_MILLIS: AtomicI64 = AtomicI64::new(0);
     let wall = Utc::now().timestamp_millis();

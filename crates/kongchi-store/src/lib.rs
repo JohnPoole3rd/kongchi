@@ -15,4 +15,6 @@ pub use model::{
     ScopeConflict, SearchResults, Task, TaskEdit, TaskEditOutcome, TranscriptMatch,
     TranscriptSearch, UserMessage, Worktree,
 };
-pub use store::{extract_note_links, normalize_note_path, RepoNoteMove, RepoNoteWrite, Store};
+pub use store::{
+    extract_note_links, normalize_note_path, now, RepoNoteMove, RepoNoteWrite, Store,
+};

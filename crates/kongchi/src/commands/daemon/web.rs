@@ -3777,9 +3777,9 @@ pub(super) async fn run_operator_turn(
 }
 
 /// Body of [`run_operator_turn`] for callers that already hold the chat lock.
-/// The nudge path uses this to re-check the run's queue under the lock before
+/// The nudge path uses this to re-check the run under the lock before
 /// prompting, so a nudge decided while another operator turn was still running
-/// cannot claim the queue is empty after that turn filled it.
+/// cannot fire redundantly after that turn already topped the queue up.
 pub(super) async fn run_operator_turn_locked(
     state: &AppState,
     repo: &Path,
