@@ -439,6 +439,9 @@ pub struct HostConfigArgs {
     /// Model for the operator bridge agent.
     #[arg(long, default_value = "deepseek/deepseek-flash")]
     pub model_operator: Option<String>,
+    /// Disable OpenCode's built-in web search tool for agents (on by default).
+    #[arg(long)]
+    pub no_web_search: bool,
     /// Overwrite an existing config.
     #[arg(long)]
     pub force: bool,
