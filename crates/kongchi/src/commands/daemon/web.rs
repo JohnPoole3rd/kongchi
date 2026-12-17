@@ -3862,7 +3862,10 @@ pub(super) async fn run_operator_turn_locked(
     }
     let session_id = session_id.expect("session id set above");
 
-    let workspace = Workspace::open(&operator_dir)
+    // The operator's file tools inspect the repository itself (read-only:
+    // writes and shell are rejected for the role), so the workspace is the
+    // repo root rather than the session's scratch directory.
+    let workspace = Workspace::open(repo)
         .map_err(|error| ApiError::internal(format!("opening operator workspace: {error}")))?;
     if let Some(existing) = workspaces.bind(session_id.clone(), workspace).await {
         return Err(ApiError::conflict(format!(

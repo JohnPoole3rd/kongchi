@@ -5622,7 +5622,7 @@ fn nudge_prompt(run: &Run) -> String {
         "Decide whether the goal has been met: if it has and the work is complete, no new tasks are needed and the run will wait for landing approval; otherwise, top the queue up by adding the next tasks to this run. Keep follow-up work inside this run — only create a new run when the goal itself changes."
     };
     format!(
-        "Kongchi run {id} ({mode} mode) for repository {repo}.\nGoal: {goal}\nDeadline: {deadline}\n\n{guidance}\n\nUse the task tools to add or adjust tasks for this run. Act on the run; do not just describe it.",
+        "Kongchi run {id} ({mode} mode) for repository {repo}.\nGoal: {goal}\nDeadline: {deadline}\n\n{guidance}\n\nUse the task tools to add or adjust tasks for this run. You can inspect the repository with file_read and file_list while planning: do a full repo read when the plan note is stale or the direction changed; light top-ups need no deep reread. Act on the run; do not just describe it.",
         id = run.id,
         mode = run.mode,
         repo = run.repo,
@@ -12190,6 +12190,21 @@ mod tests {
         assert!(
             prompt.contains("only create a new run when the goal itself changes"),
             "auto nudge must steer follow-up work into the run: {prompt}"
+        );
+    }
+
+    #[test]
+    fn nudge_prompt_invites_repo_inspection_while_planning() {
+        let state = test_state();
+        let run = state.store.create_run(NewRun::new("ship it", "/repo")).unwrap();
+        let prompt = nudge_prompt(&run);
+        assert!(
+            prompt.contains("file_read and file_list"),
+            "nudge must offer read-only inspection: {prompt}"
+        );
+        assert!(
+            prompt.contains("full repo read when the plan note is stale"),
+            "nudge must gate deep reads on staleness: {prompt}"
         );
     }
 

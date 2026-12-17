@@ -447,17 +447,12 @@ impl KongchiMcp {
     }
 
     fn reject_read_only_role(&self, ctx: &RequestContext<RoleServer>) -> Result<(), McpError> {
-        match self.session_role(ctx).as_deref() {
-            Some("architect") => Err(McpError::invalid_params(
-                "architect sessions are read-only; write the plan to a note with note_write",
-                None,
-            )),
-            Some("reviewer") => Err(McpError::invalid_params(
-                "reviewer sessions are read-only; report findings in the review JSON",
-                None,
-            )),
-            _ => Ok(()),
+        if let Some(role) = self.session_role(ctx) {
+            if let Some(message) = read_only_role_message(&role) {
+                return Err(McpError::invalid_params(message, None));
+            }
         }
+        Ok(())
     }
 
     async fn write_workspace(
@@ -497,14 +492,11 @@ impl KongchiMcp {
             .get(SESSION_META_KEY)
             .and_then(|value| value.as_str());
         if let Some(session_id) = session_id {
-            if let Some(store) = &self.store {
-                if store.is_operator_session(session_id).unwrap_or(false) {
-                    return Err(McpError::invalid_params(
-                        "file and shell tools are not available to the operator bridge",
-                        None,
-                    ));
-                }
-            }
+            // Every role resolves to its registered workspace: task sessions
+            // get the task worktree, the operator bridge gets the repository
+            // root so it can inspect the repo while planning. Read-only roles
+            // are rejected on the write and shell surfaces by
+            // `reject_read_only_role`.
             if let Some(workspace) = self.workspaces.get(session_id).await {
                 return Ok(workspace);
             }
@@ -957,6 +949,26 @@ fn default_sandbox_binary() -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from("kongchi-sandbox")
+}
+
+/// The read-only guidance message for a role, if the role may only inspect
+/// the workspace. Read-only roles get the read tools (`file_read`,
+/// `file_list`) but are rejected on the file-write and shell surfaces: the
+/// architect shapes the plan, the reviewer judges, and the operator bridges —
+/// none of them edit code.
+fn read_only_role_message(role: &str) -> Option<&'static str> {
+    match role {
+        "architect" => Some(
+            "architect sessions are read-only; write the plan to a note with note_write",
+        ),
+        "reviewer" => Some(
+            "reviewer sessions are read-only; report findings in the review JSON",
+        ),
+        "operator" => Some(
+            "operator sessions are read-only; inspect the repository with file_read and file_list, and shape the plan with note_write",
+        ),
+        _ => None,
+    }
 }
 
 #[tool_router]
@@ -2782,6 +2794,22 @@ mod tests {
             "implementer"
         );
         assert_eq!(KongchiMcp::normalized_role("reviewer"), "reviewer");
+    }
+
+    #[test]
+    fn read_only_roles_keep_read_tools_and_get_write_guidance() {
+        // The read-only roles (architect, reviewer, operator) keep the read
+        // tools but are pointed at the surface their job needs; edit-heavy
+        // roles get no restriction.
+        assert!(read_only_role_message("architect").is_some());
+        assert!(read_only_role_message("reviewer").is_some());
+        assert!(read_only_role_message("operator").is_some());
+        assert!(read_only_role_message("implementer").is_none());
+        assert!(read_only_role_message("integrator").is_none());
+        // The operator guidance names the read tools it gains.
+        let operator = read_only_role_message("operator").unwrap_or_default();
+        assert!(operator.contains("file_read"), "{operator}");
+        assert!(operator.contains("file_list"), "{operator}");
     }
 
     #[test]
