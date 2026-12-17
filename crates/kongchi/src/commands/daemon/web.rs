@@ -1231,6 +1231,15 @@ async fn setup_repo(
         .and_then(|name| name.to_str())
         .unwrap_or("repo")
         .to_owned();
+    // A brand-new repo has no commits, and run creation requires the base
+    // branch to exist; seed an initial commit so the repo is immediately
+    // usable for runs. Re-setting-up an existing repo skips this.
+    if repo.branches().unwrap_or_default().is_empty() {
+        std::fs::write(root.join("README.md"), format!("# {name}\n"))
+            .map_err(|error| ApiError::internal(format!("writing README: {error}")))?;
+        repo.commit_all(&root, "Initialize repository", "")
+            .map_err(|error| ApiError::internal(format!("initial commit: {error}")))?;
+    }
     let entry = state
         .store
         .add_repo(&root.to_string_lossy(), &name)
@@ -3977,6 +3986,42 @@ mod tests {
         // A not-yet-created folder falls back to its nearest existing
         // ancestor, so the dropdown still suggests matches for the fragment.
         assert!(suggest_dirs(&base, "deep/nested/thing", 25).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn setup_repo_creates_an_initialized_repository() {
+        let state = web_test_state();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("kongchi-setup-{nanos}"));
+        let target = base.join("new-project");
+        let value = setup_repo(
+            State(state.clone()),
+            Extension(AuthUser::local_admin()),
+            Json(SetupRepoArgs {
+                path: target.to_string_lossy().into_owned(),
+                origin_url: Some("git@github.com:example/new-project.git".into()),
+            }),
+        )
+        .await
+        .expect("setup repo")
+        .0;
+        assert_eq!(
+            value["repo"]["path"].as_str(),
+            Some(target.to_string_lossy().as_ref())
+        );
+        // The folder now holds an initialized repository: an initial commit
+        // on main (so runs can be created against it) and the origin remote.
+        let repo = Repo::discover(&target).unwrap();
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        assert!(!repo.branches().unwrap().is_empty());
+        assert_eq!(
+            repo.remote_url("origin").unwrap(),
+            "git@github.com:example/new-project.git"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

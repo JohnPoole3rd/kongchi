@@ -98,6 +98,12 @@ impl Repo {
         }
     }
 
+    /// The URL a named remote points at; errors when the remote is missing.
+    pub fn remote_url(&self, name: &str) -> Result<String> {
+        let name = require_simple_token("remote name", name)?;
+        Ok(self.run(&["remote", "get-url", name])?.trim().to_owned())
+    }
+
     pub fn current_branch(&self) -> Result<String> {
         match self.run(&["rev-parse", "--abbrev-ref", "HEAD"]) {
             Ok(name) => Ok(name.trim().to_owned()),
