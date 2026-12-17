@@ -20,7 +20,12 @@ pub async fn run(args: LandArgs) -> anyhow::Result<ExitCode> {
         args.run
     );
 
-    let mut request = reqwest::Client::new().post(&url);
+    // Same console mutation headers as the run CLI: CSRF signal plus JSON
+    // content type, even though this POST carries no body.
+    let mut request = reqwest::Client::new()
+        .post(&url)
+        .header("sec-fetch-site", "same-origin")
+        .header("content-type", "application/json");
     if let Some(token) = crate::commands::local_control_token() {
         request = request.header("authorization", format!("Bearer {token}"));
     }
