@@ -71,11 +71,51 @@ impl Repo {
         &self.root
     }
 
+    /// Initialize a new git repository at `path`, creating the directory (and
+    /// any parents) when it does not exist. Idempotent: re-initializing an
+    /// existing repository leaves its history and remotes untouched.
+    pub fn init(path: impl AsRef<Path>, default_branch: &str) -> Result<Self> {
+        let path = path.as_ref();
+        let branch = require_simple_token("default branch", default_branch)?;
+        std::fs::create_dir_all(path)?;
+        git_command(path, &["init", "-q", "-b", branch])
+            .output()
+            .map_err(GitError::Io)?;
+        // Re-discover so the returned repo points at the canonical root even
+        // when the caller passed a path containing symlinks or `..`.
+        Self::discover(path)
+    }
+
+    /// Attach a named remote to the repository. Idempotent: adds the remote
+    /// when missing, updates its URL in place when it already exists.
+    pub fn set_remote(&self, name: &str, url: &str) -> Result<()> {
+        let name = require_simple_token("remote name", name)?;
+        let url = require_simple_token("remote url", url)?;
+        if self.run(&["remote", "get-url", name]).is_ok() {
+            self.run(&["remote", "set-url", name, url]).map(|_| ())
+        } else {
+            self.run(&["remote", "add", name, url]).map(|_| ())
+        }
+    }
+
     pub fn current_branch(&self) -> Result<String> {
-        Ok(self
-            .run(&["rev-parse", "--abbrev-ref", "HEAD"])?
-            .trim()
-            .to_owned())
+        match self.run(&["rev-parse", "--abbrev-ref", "HEAD"]) {
+            Ok(name) => Ok(name.trim().to_owned()),
+            Err(error) => {
+                // A brand-new repository has an unborn HEAD, which rev-parse
+                // cannot resolve; fall back to the symbolic ref so the branch
+                // name still reads before the first commit.
+                match error {
+                    GitError::Command(_) => {
+                        Ok(self
+                            .run(&["symbolic-ref", "--short", "HEAD"])?
+                            .trim()
+                            .to_owned())
+                    }
+                    other => Err(other),
+                }
+            }
+        }
     }
 
     /// Local branches with their tips and upstream names for the Git console.
@@ -561,6 +601,21 @@ fn remove_agent_temp_dirs(worktree: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Reject empty or whitespace-laden values before they reach a git command,
+/// so a malformed remote name or URL fails with a clear message instead of a
+/// confusing git error.
+fn require_simple_token<'a>(field: &str, value: &'a str) -> Result<&'a str> {
+    if value.trim().is_empty() {
+        return Err(GitError::Command(format!("{field} must not be empty")));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(GitError::Command(format!(
+            "{field} must not contain whitespace"
+        )));
+    }
+    Ok(value)
+}
+
 fn git_command(directory: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
@@ -792,6 +847,38 @@ mod tests {
             Err(GitError::NothingToCommit)
         ));
         repo.remove_worktree(&worktree, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn init_creates_a_git_repository_in_a_new_folder() {
+        let dir = std::env::temp_dir().join(format!("kongchi-git-init-{}", Uuid::new_v4()));
+        let target = dir.join("nested").join("project");
+        let repo = Repo::init(&target, "main").unwrap();
+        assert!(target.join(".git").is_dir());
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        // Initializing the same folder again is safe and keeps the branch.
+        let again = Repo::init(&target, "trunk").unwrap();
+        assert_eq!(again.current_branch().unwrap(), "main");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn set_remote_adds_and_updates_without_duplicates() {
+        let (repo, dir) = test_repo();
+        repo.set_remote("origin", "git@github.com:example/repo.git").unwrap();
+        assert_eq!(
+            repo.run(&["remote", "get-url", "origin"]).unwrap().trim(),
+            "git@github.com:example/repo.git"
+        );
+        // Setting the same remote again updates the URL instead of failing.
+        repo.set_remote("origin", "https://github.com/example/repo.git").unwrap();
+        assert_eq!(
+            repo.run(&["remote", "get-url", "origin"]).unwrap().trim(),
+            "https://github.com/example/repo.git"
+        );
+        // Whitespace-laden values are rejected before they reach git.
+        assert!(repo.set_remote("or ign", "url").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

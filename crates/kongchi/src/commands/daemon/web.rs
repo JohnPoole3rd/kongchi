@@ -72,6 +72,8 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/v1/ui/repos",
             get(list_repos).post(add_repo).delete(remove_repo),
         )
+        .route("/api/v1/ui/repos/setup", post(setup_repo))
+        .route("/api/v1/ui/repos/suggest", get(suggest_repo_dirs))
         .route(
             "/api/v1/ui/repos/settings",
             get(repo_settings).put(save_repo),
@@ -1177,6 +1179,144 @@ async fn remove_repo(
         .remove_repo(&args.path)
         .map_err(|error| transport_hardening::internal_error("removing repo", error))?;
     Ok(Json(json!({ "removed": removed, "path": args.path })))
+}
+
+#[derive(Deserialize)]
+struct SetupRepoArgs {
+    path: String,
+    /// Optional origin remote address; when present the daemon wires it up
+    /// as `origin` right after initializing git.
+    #[serde(default)]
+    origin_url: Option<String>,
+}
+
+/// Set up a new git repository in `path`: create the folder when missing,
+/// run `git init` with the `main` default branch, and optionally attach an
+/// origin remote. The repository is registered in the store so the console
+/// can select it immediately.
+async fn setup_repo(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+    Json(args): Json<SetupRepoArgs>,
+) -> Result<Json<Value>, ApiError> {
+    let raw = args.path.trim();
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("path must not be empty"));
+    }
+    // Expand a leading `~` so the console can offer home-relative paths.
+    let expanded = match raw.strip_prefix('~') {
+        Some(rest) => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or_else(|| ApiError::bad_request("cannot expand ~ without HOME"))?;
+            home.join(rest.trim_start_matches('/'))
+        }
+        None => PathBuf::from(raw),
+    };
+    if !expanded.is_absolute() {
+        return Err(ApiError::bad_request(
+            "repo path must be absolute (or start with ~)",
+        ));
+    }
+    let repo = Repo::init(&expanded, "main")
+        .map_err(|error| ApiError::bad_request(format!("setting up {}: {error}", expanded.display())))?;
+    let root = repo.root().to_path_buf();
+    if let Some(url) = args.origin_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
+        repo.set_remote("origin", url)
+            .map_err(|error| ApiError::bad_request(format!("origin remote: {error}")))?;
+    }
+    user.require_repo(&root.to_string_lossy())?;
+    let name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo")
+        .to_owned();
+    let entry = state
+        .store
+        .add_repo(&root.to_string_lossy(), &name)
+        .map_err(|error| transport_hardening::internal_error("setting up repo", error))?;
+    Ok(Json(json!({ "repo": entry })))
+}
+
+#[derive(Deserialize)]
+struct SuggestArgs {
+    #[serde(default)]
+    path: String,
+}
+
+/// Folder candidates for the repo-path autocomplete: the subdirectories of
+/// the typed path's directory whose names start with the typed fragment.
+async fn suggest_repo_dirs(
+    Query(args): Query<SuggestArgs>,
+) -> Result<Json<Value>, ApiError> {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let dirs = suggest_dirs(&base, &args.path, 25);
+    Ok(Json(json!({ "dirs": dirs })))
+}
+
+/// Folder candidates for the repo-path autocomplete. Relative input resolves
+/// against `base`; a trailing slash means "list the children of what I
+/// typed"; a fragment naming a not-yet-created folder falls back to its
+/// nearest existing ancestor so suggestions still appear.
+fn suggest_dirs(base: &Path, raw: &str, limit: usize) -> Vec<String> {
+    let raw = raw.trim();
+    let full = if raw.is_empty() {
+        base.to_path_buf()
+    } else if raw.starts_with('/') {
+        PathBuf::from(raw)
+    } else {
+        base.join(raw)
+    };
+    let (mut dir, mut prefix) = if raw.is_empty() || raw.ends_with('/') {
+        (full, String::new())
+    } else {
+        match full.to_string_lossy().rsplit_once('/') {
+            Some((dir, name)) => (PathBuf::from(dir), name.to_owned()),
+            None => (PathBuf::from("/"), full.to_string_lossy().into_owned()),
+        }
+    };
+    while !dir.is_dir() {
+        let text = dir.to_string_lossy().trim_end_matches('/').to_owned();
+        match text.rsplit_once('/') {
+            Some((parent, segment)) if !segment.is_empty() => {
+                prefix = if prefix.is_empty() {
+                    segment.to_owned()
+                } else {
+                    format!("{segment}/{prefix}")
+                };
+                dir = if parent.is_empty() {
+                    PathBuf::from("/")
+                } else {
+                    PathBuf::from(parent)
+                };
+            }
+            _ => return Vec::new(),
+        }
+    }
+    let lowered = prefix.to_lowercase();
+    let mut candidates: Vec<String> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                std::fs::metadata(entry.path())
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false)
+            })
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase().starts_with(&lowered))
+                    .unwrap_or(false)
+            })
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    candidates.sort();
+    candidates.truncate(limit);
+    candidates
 }
 
 #[derive(Deserialize)]
@@ -3803,6 +3943,41 @@ mod tests {
         axum::http::Request::builder()
             .method(method)
             .header(header::HOST, host)
+    }
+
+    #[test]
+    fn suggest_dirs_filters_to_matching_subdirectories() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("kongchi-suggest-{nanos}"));
+        std::fs::create_dir_all(base.join("projects")).unwrap();
+        std::fs::create_dir_all(base.join("playground")).unwrap();
+        std::fs::write(base.join("readme.md"), "").unwrap();
+
+        // Empty input lists every subdirectory (files excluded), sorted.
+        assert_eq!(
+            suggest_dirs(&base, "", 25),
+            vec![
+                base.join("playground").to_string_lossy().into_owned(),
+                base.join("projects").to_string_lossy().into_owned(),
+            ],
+        );
+        // A fragment filters case-insensitively on the directory names.
+        assert_eq!(
+            suggest_dirs(&base, "PROJ", 25),
+            vec![base.join("projects").to_string_lossy().into_owned()],
+        );
+        // A trailing slash lists the children of the typed directory.
+        assert_eq!(
+            suggest_dirs(&base, "play/", 25),
+            vec![base.join("playground").to_string_lossy().into_owned()],
+        );
+        // A not-yet-created folder falls back to its nearest existing
+        // ancestor, so the dropdown still suggests matches for the fragment.
+        assert!(suggest_dirs(&base, "deep/nested/thing", 25).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

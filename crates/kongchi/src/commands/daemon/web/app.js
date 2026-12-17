@@ -6870,15 +6870,93 @@ async function hostAction(name, action) {
 
 /* -------------------------------------------------------------------- repos */
 
+/* The new-repository setup menu: type a path (folder suggestions appear as
+ * you type), optionally give an origin remote address, and the daemon
+ * initializes git in that folder and registers it with the console. */
 function openAddRepo() {
-  openModal("Add repository", [
-    fieldText("repo-path", "Absolute path to a git repository", ""),
+  const suggestBox = h("div", { class: "repo-suggest", hidden: true });
+  let suggestTimer = null;
+  let suggestSeq = 0;
+  const hideSuggestions = () => {
+    suggestBox.replaceChildren();
+    suggestBox.hidden = true;
+  };
+  const loadSuggestions = async (input) => {
+    const seq = ++suggestSeq;
+    let dirs = [];
+    try {
+      const data = await api(`/api/v1/ui/repos/suggest?path=${encodeURIComponent(input.value.trim())}`);
+      dirs = data.dirs || [];
+    } catch (_error) {
+      dirs = [];
+    }
+    // Drop stale responses so a slow earlier query cannot overwrite a newer
+    // one, and never populate a field the user has already left.
+    if (seq !== suggestSeq || !input.isConnected) return;
+    if (!dirs.length) {
+      hideSuggestions();
+      return;
+    }
+    suggestBox.replaceChildren(...dirs.map((dir) => h("button", {
+      class: "repo-suggest-item",
+      type: "button",
+      title: dir,
+      text: dir,
+      onmousedown: (event) => {
+        // mousedown runs before blur, and preventDefault keeps the input
+        // focused so the choice fills the field without dismissing the menu.
+        event.preventDefault();
+        input.value = dir;
+        hideSuggestions();
+      },
+    })));
+    suggestBox.hidden = false;
+  };
+  const pathInput = h("input", {
+    id: "repo-path",
+    type: "text",
+    value: "",
+    placeholder: "/home/you/my-project",
+    autocomplete: "off",
+    oninput: () => {
+      clearTimeout(suggestTimer);
+      suggestTimer = setTimeout(() => loadSuggestions(pathInput), 150);
+    },
+    onblur: () => {
+      clearTimeout(suggestTimer);
+      suggestTimer = setTimeout(hideSuggestions, 150);
+    },
+    onkeydown: (event) => {
+      if (event.key === "Escape") hideSuggestions();
+    },
+  });
+  openModal("New repository", [
+    h("div", { class: "field" },
+      h("span", { class: "new-repo-note", text: "New repo — Kongchi initializes git in this folder." }),
+    ),
+    h("div", { class: "field" },
+      h("label", { for: "repo-path", text: "Repository folder" }),
+      pathInput,
+      suggestBox,
+    ),
+    h("div", { class: "field" },
+      h("label", { for: "repo-origin", text: "Origin remote URL (optional)" }),
+      h("input", {
+        id: "repo-origin",
+        type: "text",
+        value: "",
+        placeholder: "git@github.com:you/repo.git",
+      }),
+      h("p", { class: "hint", text: "Wired up as the origin remote right after git init. Leave empty to skip." }),
+    ),
   ], async () => {
-    const data = await api("/api/v1/ui/repos", {
+    const path = val("repo-path").trim();
+    if (!path) throw new Error("Enter a repository path");
+    const data = await api("/api/v1/ui/repos/setup", {
       method: "POST",
-      body: JSON.stringify({ path: val("repo-path").trim() }),
+      body: JSON.stringify({ path, origin_url: val("repo-origin").trim() || null }),
     });
-    toast("Repository added");
+    toast("Repository created");
     state.repo = data.repo?.path || "";
     state.usageReady = false;
     state.usageRendered = false;

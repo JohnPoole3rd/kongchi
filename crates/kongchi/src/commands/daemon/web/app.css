@@ -534,6 +534,38 @@ tr:hover td { background: #111315; }
 }
 .field textarea { min-height: 82px; resize: vertical; }
 .field-warning { color: var(--red); font-size: 10px; }
+
+/* New-repository setup menu: the green "this is a new repo" note and the
+   folder autocomplete dropdown that appears under the path input. */
+.new-repo-note { color: var(--green); font-size: 11px; }
+.repo-suggest {
+  display: flex;
+  flex-direction: column;
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  background: #0b0c0d;
+}
+.repo-suggest[hidden] { display: none; }
+.repo-suggest-item {
+  background: none;
+  border: none;
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: left;
+  padding: 6px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.repo-suggest-item:last-child { border-bottom: none; }
+.repo-suggest-item:hover, .repo-suggest-item:focus {
+  background: var(--panel-3);
+  color: var(--orange-soft);
+}
 .check { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 .check input { width: auto; }
 .form-actions { display: flex; gap: 8px; margin-top: 12px; }
