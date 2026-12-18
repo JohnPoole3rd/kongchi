@@ -2037,6 +2037,7 @@ fn task_items(
         items.push(json!({
             "task": task,
             "files": state.store.task_files(&task.id)?,
+            "checks": state.store.task_checks(&task.id)?,
             "repo": run.map(|run| run.repo.clone()),
             "pending_devshell": run
                 .is_some_and(|run| pending_devshell_repos.contains(run.repo.as_str())),

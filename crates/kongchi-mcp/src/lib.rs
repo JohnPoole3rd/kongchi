@@ -856,6 +856,14 @@ pub struct TaskCreateArgs {
     /// Task ids in the same run that must be merged before this task can dispatch.
     #[serde(default)]
     pub depends_on: Option<Vec<String>>,
+    /// Per-task verification commands. Verification runs the union of
+    /// task, repo-configured, and autodetected checks (exact-match
+    /// deduplicated) and every member must pass before auto-merge. Pass
+    /// checks only for commands the repo baseline does not already run,
+    /// or when nothing is configured or detectable; do not repeat
+    /// baseline commands.
+    #[serde(default)]
+    pub checks: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2388,7 +2396,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters); pass files for the exact paths the task owns so overlapping active tasks are rejected; pass depends_on with task ids in the same run that must merge first; put the spec in a tasks/<task-id>/spec note. Operator bridge only."
+        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters); pass files for the exact paths the task owns so overlapping active tasks are rejected; pass depends_on with task ids in the same run that must merge first; pass checks with per-task verification commands (verification runs the union of task, configured, and detected checks and all must pass); put the spec in a tasks/<task-id>/spec note. Operator bridge only."
     )]
     async fn task_create(
         &self,
@@ -2458,6 +2466,12 @@ impl KongchiMcp {
                 &files,
             )
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        let checks = args.checks.unwrap_or_default();
+        if !checks.is_empty() {
+            store
+                .set_task_checks(&task.id, &checks)
+                .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        }
         let depends_on = args.depends_on.unwrap_or_default();
         if !depends_on.is_empty() {
             store
@@ -3100,5 +3114,29 @@ mod tests {
             args.depends_on,
             Some(vec!["tsk_1".to_owned(), "tsk_2".to_owned()])
         );
+    }
+
+    #[test]
+    fn task_create_args_accept_per_task_checks() {
+        let args: TaskCreateArgs = serde_json::from_value(serde_json::json!({
+            "run_id": "run_1",
+            "title": "checked task",
+            "checks": ["python -m unittest discover -s tests", "pytest"]
+        }))
+        .expect("task_create args");
+        assert_eq!(
+            args.checks,
+            Some(vec![
+                "python -m unittest discover -s tests".to_owned(),
+                "pytest".to_owned()
+            ])
+        );
+        // Checks are optional: omitting the key keeps the default plan.
+        let args: TaskCreateArgs = serde_json::from_value(serde_json::json!({
+            "run_id": "run_1",
+            "title": "plain task"
+        }))
+        .expect("task_create args");
+        assert_eq!(args.checks, None);
     }
 }

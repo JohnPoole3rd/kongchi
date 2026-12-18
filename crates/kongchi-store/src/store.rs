@@ -50,6 +50,10 @@ pub const MAX_PUSH_ENDPOINT_CHARS: usize = 2048;
 pub const MAX_PUSH_KEY_CHARS: usize = 512;
 pub const MAX_TASK_FILE_CHARS: usize = 256;
 pub const MAX_TASK_FILES_BYTES: usize = 8192;
+/// Per-task verification check limits (enforced by `set_task_checks`).
+pub const MAX_TASK_CHECKS: usize = 20;
+pub const MAX_TASK_CHECK_CHARS: usize = 500;
+pub const MAX_TASK_CHECK_BYTES: usize = 4096;
 /// Repeated non-productive outcomes that trip a task's circuit breaker.
 pub const CIRCUIT_BREAKER_DEFAULT_THRESHOLD: i64 = 3;
 pub const CIRCUIT_BREAKER_REASON: &str = "circuit_breaker_tripped";
@@ -760,6 +764,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS tasks_integrator_unique
 CREATE TABLE IF NOT EXISTS task_files (
     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
     files_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_checks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    checks_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
@@ -2136,6 +2146,65 @@ impl Store {
             )
             .optional()?;
         Ok(files_json
+            .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
+            .unwrap_or_default())
+    }
+
+    /// Set the per-task verification checks, replacing any previous list.
+    ///
+    /// Checks are normalized (trimmed, exact-match deduplicated, bounded)
+    /// at this boundary. An empty list clears the task's checks, leaving
+    /// verification to fall back to the repo's configured and autodetected
+    /// checks. Returns the normalized list that was stored.
+    pub fn set_task_checks(&self, task_id: &str, checks: &[String]) -> Result<Vec<String>> {
+        let normalized = normalize_task_checks(checks)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        tx.execute(
+            "DELETE FROM task_checks WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        if !normalized.is_empty() {
+            tx.execute(
+                "INSERT INTO task_checks (task_id, checks_json, created_at) VALUES (?1, ?2, ?3)",
+                params![
+                    task_id,
+                    // Propagate serialization failures instead of silently
+                    // dropping the checks (a check-loss integrity bug would
+                    // otherwise hide in the write path).
+                    serde_json::to_string(&normalized)?,
+                    now()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        Ok(normalized)
+    }
+
+    /// Per-task verification checks, empty when unset. Verification unions
+    /// these with the repo's configured and autodetected checks; all members
+    /// must pass before a task auto-merges.
+    pub fn task_checks(&self, task_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let checks_json: Option<String> = conn
+            .query_row(
+                "SELECT checks_json FROM task_checks WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(checks_json
             .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
             .unwrap_or_default())
     }
@@ -8603,6 +8672,41 @@ fn validate_task_glob(value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Canonical form for one task check command: trimmed, non-empty, and
+/// bounded. `set_task_checks` calls this; the verification union re-trims
+/// for safety, so a stray whitespace variant can never split one check
+/// into two runs with different verdicts.
+fn normalize_task_checks(checks: &[String]) -> Result<Vec<String>> {
+    let mut normalized: Vec<String> = Vec::new();
+    for raw in checks {
+        let value = raw.trim();
+        if value.is_empty() {
+            return Err(StoreError::Invalid(
+                "task check entries must not be empty".into(),
+            ));
+        }
+        if value.chars().count() > MAX_TASK_CHECK_CHARS {
+            return Err(StoreError::Invalid(format!(
+                "task check {value:?} must be {MAX_TASK_CHECK_CHARS} characters or fewer"
+            )));
+        }
+        if !normalized.iter().any(|existing| existing == value) {
+            normalized.push(value.to_owned());
+        }
+    }
+    if normalized.len() > MAX_TASK_CHECKS {
+        return Err(StoreError::Invalid(format!(
+            "task may list at most {MAX_TASK_CHECKS} checks"
+        )));
+    }
+    if serde_json::to_string(&normalized)?.len() > MAX_TASK_CHECK_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "task checks must be {MAX_TASK_CHECK_BYTES} bytes or smaller"
+        )));
+    }
+    Ok(normalized)
+}
+
 fn normalize_task_files(files: &[String]) -> Result<Vec<String>> {
     let mut normalized: Vec<String> = Vec::new();
     for raw in files {
@@ -9181,6 +9285,120 @@ mod tests {
         assert!(store.task_files(&architect.id).unwrap().is_empty());
         let implementer = create("implementer claims it", &["src/a.js"]).unwrap();
         assert_eq!(store.task_files(&implementer.id).unwrap(), vec!["src/a.js"]);
+    }
+
+    #[test]
+    fn set_task_checks_normalizes_replaces_and_clears() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("checks test", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "checked task".into(),
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.2,
+                },
+                &["src/a.js".into()],
+            )
+            .unwrap();
+
+        // Unset tasks carry no checks; verification falls back to the
+        // repo's configured and autodetected checks.
+        assert!(store.task_checks(&task.id).unwrap().is_empty());
+
+        // Normalization trims and deduplicates exact matches only; a
+        // scoped near-duplicate survives as its own check.
+        let normalized = store
+            .set_task_checks(
+                &task.id,
+                &[
+                    "pytest".into(),
+                    " cargo test --workspace ".into(),
+                    "pytest".into(),
+                    "pytest tests/".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            normalized,
+            vec![
+                "pytest".to_string(),
+                "cargo test --workspace".to_string(),
+                "pytest tests/".to_string(),
+            ]
+        );
+        assert_eq!(store.task_checks(&task.id).unwrap(), normalized);
+
+        // Setting again replaces the previous list.
+        store.set_task_checks(&task.id, &["go test ./...".into()]).unwrap();
+        assert_eq!(store.task_checks(&task.id).unwrap(), vec!["go test ./..."]);
+
+        // An empty list clears the checks.
+        store.set_task_checks(&task.id, &[]).unwrap();
+        assert!(store.task_checks(&task.id).unwrap().is_empty());
+
+        let missing = store.set_task_checks("tsk_missing", &["pytest".into()]);
+        assert!(matches!(missing, Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn set_task_checks_rejects_invalid_entries() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("checks validation", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "validated task".into(),
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.2,
+                },
+                &[],
+            )
+            .unwrap();
+
+        let empty = store.set_task_checks(&task.id, &["  ".into()]);
+        assert!(empty
+            .unwrap_err()
+            .to_string()
+            .contains("must not be empty"));
+
+        let long = store.set_task_checks(
+            &task.id,
+            &[format!("pytest --kvm={}", "a".repeat(MAX_TASK_CHECK_CHARS))],
+        );
+        assert!(long
+            .unwrap_err()
+            .to_string()
+            .contains(&MAX_TASK_CHECK_CHARS.to_string()));
+
+        let many: Vec<String> = (0..=MAX_TASK_CHECKS)
+            .map(|index| format!("make check-{index}"))
+            .collect();
+        let too_many = store.set_task_checks(&task.id, &many);
+        assert!(too_many
+            .unwrap_err()
+            .to_string()
+            .contains(&MAX_TASK_CHECKS.to_string()));
+
+        // Few enough checks but over the total byte cap.
+        let bulky: Vec<String> = (0..10)
+            .map(|index| format!("make check-{}-{}", index, "x".repeat(450)))
+            .collect();
+        let bulky_error = store.set_task_checks(&task.id, &bulky);
+        assert!(bulky_error
+            .unwrap_err()
+            .to_string()
+            .contains(&MAX_TASK_CHECK_BYTES.to_string()));
     }
 
     #[test]

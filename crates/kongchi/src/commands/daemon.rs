@@ -2585,6 +2585,11 @@ struct CreateTaskRequest {
     /// Explicit task dependencies. Only merged dependencies satisfy an edge.
     #[serde(default)]
     depends_on: Vec<String>,
+    /// Per-task verification commands. Verification runs the union of
+    /// task, configured, and autodetected checks (exact-match deduplicated);
+    /// every member must pass before auto-merge.
+    #[serde(default)]
+    checks: Vec<String>,
 }
 
 fn default_task_role() -> String {
@@ -2699,6 +2704,12 @@ async fn create_task(
                 MAX_TASK_TITLE_CHARS as u64,
             ),
         );
+        if !input.checks.is_empty() {
+            if let Err(error) = state.store.set_task_checks(&task.id, &input.checks) {
+                let _ = state.store.cancel_task(&task.id);
+                return Err(ApiError::from(error));
+            }
+        }
         if !depends_on.is_empty() {
             if let Err(error) = state.store.set_task_dependencies(&task.id, &depends_on) {
                 let _ = state.store.cancel_task(&task.id);
@@ -7809,7 +7820,31 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     let worktree_display = worktree.to_string_lossy().into_owned();
 
     let repo_config_path = Paths::repo_config(std::path::Path::new(&run.repo));
-    let mut checks = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
+    let task_checks = match state.store.task_checks(&task.id) {
+        Ok(checks) => checks,
+        Err(error) => {
+            tracing::warn!(task = %task.id, error = %error, "reading task checks");
+            let _ = state.store.update_task_state(&task.id, "blocked");
+            let detail = format!("could not read task checks: {error}");
+            let _ = record_verify_evidence(
+                &state,
+                VerifyEvidence {
+                    task: &task,
+                    changeset_id: &changeset.id,
+                    name: "task checks",
+                    command: None,
+                    cwd: Some(&worktree_display),
+                    timeout_secs: None,
+                    executor: "kongchi",
+                    exit_code: Some(-1),
+                    duration_ms: None,
+                    output: &detail,
+                },
+            );
+            return;
+        }
+    };
+    let configured = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
         Ok((config, _)) => config.checks,
         Err(error) => {
             tracing::warn!(task = %task.id, path = %repo_config_path.display(), error = %error, "reading repo checks");
@@ -7833,40 +7868,41 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             return;
         }
     };
-
-    if checks.is_empty() {
-        let mut detected = Repo::discover(&run.repo)
-            .ok()
-            .and_then(|repo| repo.list_files(&worktree).ok())
-            .map(|files| detect_checks_for_files(&files))
-            .unwrap_or_default();
-        // A root flake with no `checks` output makes `nix flake check` a
-        // no-op. Do not let that alone turn verification green.
-        if drop_vacuous_flake_check(&worktree, &mut detected) {
-            tracing::warn!(task = %task.id, "ignoring root flake without a checks output");
-        }
-        if detected.is_empty() {
-            let _ = record_verify_evidence(
-                &state,
-                VerifyEvidence {
-                    task: &task,
-                    changeset_id: &changeset.id,
-                    name: "unverified: no checks configured or detected",
-                    command: None,
-                    cwd: Some(&worktree_display),
-                    timeout_secs: None,
-                    executor: "kongchi",
-                    exit_code: None,
-                    duration_ms: None,
-                    output: "Add [checks] entries to .kongchi/repo.toml or add a supported project marker (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile). Review may continue, but automatic merging is blocked until a human merges it.",
-                },
-            );
-            tracing::warn!(task = %task.id, "verification is unverified: no checks configured or detected");
-            return;
-        }
-        tracing::info!(task = %task.id, checks = ?detected, "using autodetected repository checks");
-        checks = detected;
+    let mut detected = Repo::discover(&run.repo)
+        .ok()
+        .and_then(|repo| repo.list_files(&worktree).ok())
+        .map(|files| detect_checks_for_files(&files))
+        .unwrap_or_default();
+    // A root flake with no `checks` output makes `nix flake check` a
+    // no-op. Do not let that alone turn verification green.
+    if drop_vacuous_flake_check(&worktree, &mut detected) {
+        tracing::warn!(task = %task.id, "ignoring root flake without a checks output");
     }
+    // Union of all three sources, most-specific first: every member must
+    // pass. Dedup is exact-string only, so a scoped near-duplicate
+    // (`pytest tests/` beside `pytest`) runs twice rather than being
+    // silently dropped.
+    let checks = crate::check_commands::union_checks(vec![task_checks, configured, detected]);
+    if checks.is_empty() {
+        let _ = record_verify_evidence(
+            &state,
+            VerifyEvidence {
+                task: &task,
+                changeset_id: &changeset.id,
+                name: "unverified: no checks configured or detected",
+                command: None,
+                cwd: Some(&worktree_display),
+                timeout_secs: None,
+                executor: "kongchi",
+                exit_code: None,
+                duration_ms: None,
+                output: "Pass per-task checks when creating the task, add [checks] entries to .kongchi/repo.toml, or add a supported project marker (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile). Review may continue, but automatic merging is blocked until a human merges it.",
+            },
+        );
+        tracing::warn!(task = %task.id, "verification is unverified: no checks configured or detected");
+        return;
+    }
+    tracing::info!(task = %task.id, checks = ?checks, "verification runs the union of task, configured, and detected checks");
 
     // The shared build cache is only reused safely when this worktree's
     // sources look newer than the cached fingerprints; see

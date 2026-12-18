@@ -81,6 +81,33 @@ pub fn detect_check_commands(paths: &[&str]) -> Vec<String> {
     commands
 }
 
+/// Merge check sources into one ordered verification list.
+///
+/// Sources are given most-specific first (task, then configured, then
+/// detected). The result keeps first-seen order and deduplicates only on
+/// exact string equality after trimming: near-duplicates such as `pytest`
+/// and `pytest tests/` both survive, which is harmless because checks are
+/// idempotent, and avoids silently dropping an intentionally scoped check.
+/// Empty or whitespace-only entries are skipped.
+///
+/// This function is pure: it performs no filesystem, environment, clock,
+/// network, or process access.
+pub fn union_checks(sources: Vec<Vec<String>>) -> Vec<String> {
+    let mut checks: Vec<String> = Vec::new();
+    for source in sources {
+        for command in source {
+            let command = command.trim();
+            if command.is_empty() {
+                continue;
+            }
+            if !checks.iter().any(|existing| existing == command) {
+                checks.push(command.to_owned());
+            }
+        }
+    }
+    checks
+}
+
 /// Return the final path component without touching the filesystem.
 ///
 /// A path ending in a separator has no file basename and yields `None`, as do
@@ -241,6 +268,40 @@ mod tests {
         // Unknown programs get no cache management.
         assert_eq!(super::ecosystem_for_command("make check"), None);
         assert_eq!(super::ecosystem_for_command(""), None);
+    }
+
+    #[test]
+    fn union_checks_keeps_order_and_deduplicates_exact_matches_only() {
+        // Task checks come first, then configured, then detected; every
+        // source contributes and all must run (the caller treats a failing
+        // member as a failed verification).
+        let checks = super::union_checks(vec![
+            vec![
+                "python -m unittest discover -s tests".to_owned(),
+                "pytest".to_owned(),
+            ],
+            vec![" pytest ".to_owned()], // exact match after trim: dedup
+            vec![
+                "pytest tests/".to_owned(), // near-duplicate: both survive
+                String::new(),              // empty: skipped
+                "cargo test --workspace".to_owned(),
+            ],
+        ]);
+        assert_eq!(
+            checks,
+            vec![
+                "python -m unittest discover -s tests".to_owned(),
+                "pytest".to_owned(),
+                "pytest tests/".to_owned(),
+                "cargo test --workspace".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn union_checks_of_empty_sources_is_empty() {
+        assert!(super::union_checks(vec![vec![], vec![], vec![]]).is_empty());
+        assert!(super::union_checks(vec![vec!["  ".to_owned()]]).is_empty());
     }
 
     #[test]
