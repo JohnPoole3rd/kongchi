@@ -8,6 +8,11 @@ pub mod messaging;
 
 mod validation;
 
+pub use validation::{
+    generate_mcp_token, validate_mcp_token_strength, MIN_MCP_TOKEN_CHARS,
+    MIN_MCP_TOKEN_ENTROPY_PER_CHAR,
+};
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -914,6 +919,38 @@ pub struct LimitArgs {
 }
 
 const MAX_SHELL_OUTPUT_BYTES: usize = 100_000;
+
+/// SEC-002: cap for attached images (4 MiB). Enforced by `stat` before
+/// the file is read, so a workspace file of arbitrary size is rejected
+/// without ever being buffered into memory.
+pub const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Resolve a workspace-relative image path for attachment (SEC-002).
+///
+/// The workspace root is canonicalized once so the containment check
+/// compares fully-resolved paths on both sides, and the size cap is
+/// enforced by `stat` before any bytes are read. Returns the resolved
+/// absolute path.
+fn resolve_image_path(root: &std::path::Path, rel: &str) -> Result<std::path::PathBuf, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("workspace root {}: {error}", root.display()))?;
+    let path = root
+        .join(rel)
+        .canonicalize()
+        .map_err(|error| format!("image {rel}: {error}"))?;
+    if !path.starts_with(&root) {
+        return Err("image path must stay inside the task workspace".to_owned());
+    }
+    let metadata = std::fs::metadata(&path).map_err(|error| format!("stat image: {error}"))?;
+    if !metadata.is_file() {
+        return Err("image path must be a file".to_owned());
+    }
+    if metadata.len() > MAX_IMAGE_BYTES {
+        return Err("image must be under 4 MiB".to_owned());
+    }
+    Ok(path)
+}
 
 fn image_mime(bytes: &[u8], path: &std::path::Path) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -1835,19 +1872,14 @@ impl KongchiMcp {
                 McpError::invalid_params("this session is not registered to a task", None)
             })?;
         let workspace = self.workspace(&ctx).await?;
-        let root = workspace.root();
-        let path = root.join(&args.path).canonicalize().map_err(|error| {
-            McpError::invalid_params(format!("image {}: {error}", args.path), None)
-        })?;
-        if !path.starts_with(root) {
-            return Err(McpError::invalid_params(
-                "image path must stay inside the task workspace",
-                None,
-            ));
-        }
+        // SEC-002: resolve containment and enforce the size cap by `stat`
+        // before reading, so an oversized file is never buffered into
+        // daemon memory.
+        let path = resolve_image_path(workspace.root(), &args.path).map_err(message_failure)?;
         let bytes = std::fs::read(&path)
             .map_err(|error| McpError::invalid_params(format!("reading image: {error}"), None))?;
-        if bytes.len() > 4 * 1024 * 1024 {
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            // TOCTOU defense: the file may have grown between stat and read.
             return Err(McpError::invalid_params("image must be under 4 MiB", None));
         }
         let mime = image_mime(&bytes, &path).ok_or_else(|| {
@@ -2803,6 +2835,42 @@ mod tests {
             Some("image/png")
         );
         assert_eq!(image_mime(b"not-an-image", Path::new("x.txt")), None);
+    }
+
+    #[test]
+    fn resolve_image_path_enforces_containment_and_size_cap() {
+        // SEC-002: containment compares fully-resolved paths on both sides,
+        // and the size cap is enforced by `stat` before the read.
+        let base = std::env::temp_dir().join(format!("kongchi-mcp-img-{}", Uuid::new_v4()));
+        let root = base.join("workspace");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("shot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(root.join("assets/logo.png"), b"GIF89a").unwrap();
+        // A sibling file outside the workspace root, for escape probes.
+        std::fs::write(base.join("outside.png"), b"GIF89a").unwrap();
+        // A symlink inside the workspace pointing outside the root.
+        std::os::unix::fs::symlink(base.join("outside.png"), root.join("link.png")).unwrap();
+        // An oversized (sparse) file: must be rejected by stat, not by read.
+        let big = std::fs::File::create(root.join("big.png")).unwrap();
+        big.set_len(MAX_IMAGE_BYTES + 1).unwrap();
+        drop(big);
+
+        assert!(resolve_image_path(&root, "shot.png").is_ok());
+        assert!(resolve_image_path(&root, "assets/logo.png").is_ok());
+        let error = resolve_image_path(&root, "../outside.png").unwrap_err();
+        assert!(error.contains("inside the task workspace"), "{error}");
+        let error = resolve_image_path(&root, "link.png").unwrap_err();
+        assert!(error.contains("inside the task workspace"), "{error}");
+        let error = resolve_image_path(&root, "big.png").unwrap_err();
+        assert!(error.contains("under 4 MiB"), "{error}");
+        // An absolute path outside the root is rejected too.
+        let absolute = base.join("outside.png").display().to_string();
+        let error = resolve_image_path(&root, &absolute).unwrap_err();
+        assert!(error.contains("inside the task workspace"), "{error}");
+        // A directory inside the root gets a clear message.
+        let error = resolve_image_path(&root, "assets").unwrap_err();
+        assert!(error.contains("must be a file"), "{error}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

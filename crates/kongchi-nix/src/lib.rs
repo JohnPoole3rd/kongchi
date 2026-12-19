@@ -207,6 +207,10 @@ pub async fn ensure_package_env(
     store: &Store,
     packages: &[String],
 ) -> anyhow::Result<NixEnv> {
+    // Fail closed on selector syntax before any I/O: package names are
+    // interpolated into the generated Nix expression, so a caller that
+    // skips validation cannot inject expression syntax.
+    let packages = validate_packages(config, packages)?;
     if packages.is_empty() {
         bail!("cannot build an empty package environment");
     }
@@ -278,6 +282,23 @@ pub async fn ensure_package_env(
     }
 }
 
+/// The Nix `system` string is interpolated into the generated build
+/// expression; keep it to identifier-like characters so config values
+/// cannot inject Nix syntax.
+fn validate_system(system: &str) -> anyhow::Result<()> {
+    if system.is_empty() {
+        bail!("nix system must not be empty");
+    }
+    if system.len() > 64
+        || !system
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        bail!("nix system {system:?} must use only letters, digits, '-', '_', and '.'");
+    }
+    Ok(())
+}
+
 async fn build_package_env(
     config: &NixConfig,
     paths: &Paths,
@@ -285,6 +306,7 @@ async fn build_package_env(
     nixpkgs: &Path,
     packages: &[String],
 ) -> anyhow::Result<String> {
+    validate_system(&config.system)?;
     let out_link = paths.data_dir.join("nix").join("envs").join(hash);
     if let Some(parent) = out_link.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1164,5 +1186,53 @@ mod tests {
         assert_eq!(second.source_hash, third.source_hash);
         assert_eq!(third.source_sha, sha);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn package_selection_is_fail_closed_for_expression_injection() {
+        // Nix config handling: selectors are interpolated into the generated
+        // build expression, so only identifier-like dotted paths are accepted.
+        let config = config();
+        assert!(validate_packages(&config, &["hello world".into()]).is_err());
+        assert!(validate_packages(&config, &[r#"pkgs."quoted""#.into()]).is_err());
+        assert!(validate_packages(&config, &["path/like".into()]).is_err());
+        assert!(validate_packages(&config, &["builtins.foo".into()]).is_err());
+        assert!(validate_packages(&config, &["-flag".into()]).is_err());
+        assert!(validate_packages(&config, &["pkgs.hello".into()]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ensure_package_env_rejects_invalid_selectors_before_io() {
+        // The public entry point validates selectors before touching the
+        // store, filesystem, or nix, so injection payloads fail fast.
+        let dir = std::env::temp_dir().join(format!("kongchi-nix-env-{}", Uuid::new_v4()));
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            runtime_dir: dir.join("runtime"),
+        };
+        let store = Store::open_in_memory().unwrap();
+        let error = ensure_package_env(
+            &config(),
+            &paths,
+            &store,
+            &[r#"evil'); injection; --"#.into()],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid character"),
+            "{error:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nix_system_string_is_identifier_like() {
+        assert!(validate_system("x86_64-linux").is_ok());
+        assert!(validate_system("aarch64-darwin").is_ok());
+        assert!(validate_system("").is_err());
+        assert!(validate_system(r#"x86_64-linux"; evil = "#.into()).is_err());
     }
 }

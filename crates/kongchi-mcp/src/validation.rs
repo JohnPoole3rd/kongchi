@@ -174,6 +174,79 @@ pub fn validate_shell_command(command: &str) -> Result<(), String> {
     check_max_bytes(command, MAX_SHELL_COMMAND_BYTES, "shell command")
 }
 
+/// WEB-006 (audit pass #2): minimum length for MCP bearer tokens. The
+/// token is the sole boundary for `/mcp` and `/api/v1/mcp/sessions`
+/// (machine clients bypass browser CSRF signals by design), so weak
+/// tokens must be rejected at issuance/startup rather than brute-forced
+/// on the LAN.
+pub const MIN_MCP_TOKEN_CHARS: usize = 32;
+/// Minimum Shannon entropy per character for MCP bearer tokens: 3.0
+/// bits/char, i.e. at least 8 equally-used distinct characters (a
+/// periodic "abcdefgh..." token scores exactly log2(8) = 3.0; shorter
+/// patterns score lower and are rejected). WEB-006 asks for ~32
+/// characters or >= 128 bits; the plug-in entropy estimator
+/// underestimates finite samples by ~(m-1)/(2n ln 2) bits/char, so a
+/// 3.0 floor over the 32-character minimum corresponds to >= ~105 true
+/// bits even in the worst case, and genuinely random tokens (true
+/// entropy 4.0+ bits/char) measure ~3.6-4.0 and pass with margin.
+pub const MIN_MCP_TOKEN_ENTROPY_PER_CHAR: f64 = 3.0;
+
+/// WEB-006: validate the strength of an MCP bearer token before it is
+/// accepted for the daemon's MCP endpoints. Enforces a length floor and
+/// a Shannon-entropy floor so short or low-entropy tokens (`"x"`,
+/// `"password"`, `"abcabc..."`) cannot guard `/mcp`. Surrounding
+/// whitespace is trimmed before the checks.
+pub fn validate_mcp_token_strength(token: &str) -> Result<(), String> {
+    let token = token.trim();
+    let chars = token.chars().count();
+    if chars < MIN_MCP_TOKEN_CHARS {
+        return Err(format!(
+            "MCP token must be at least {MIN_MCP_TOKEN_CHARS} characters"
+        ));
+    }
+    let entropy = shannon_entropy_per_char(token);
+    if entropy + 1e-9 < MIN_MCP_TOKEN_ENTROPY_PER_CHAR {
+        return Err(format!(
+            "MCP token is too low-entropy ({entropy:.1} bits/char over {chars} \
+             characters); use at least {MIN_MCP_TOKEN_CHARS} random characters \
+             (>= {MIN_MCP_TOKEN_ENTROPY_PER_CHAR} bits/char)"
+        ));
+    }
+    Ok(())
+}
+
+/// Generate a strong MCP bearer token for daemon issuance: 2x UUIDv4 hex
+/// (64 characters, ~244 bits), matching the console control-token
+/// pattern. Pairs with [`validate_mcp_token_strength`].
+pub fn generate_mcp_token() -> String {
+    let mut token = uuid::Uuid::new_v4().simple().to_string();
+    token.push_str(&uuid::Uuid::new_v4().simple().to_string());
+    token
+}
+
+/// Shannon entropy per character of `value`, in bits. Measures character
+/// diversity, not positional randomness; it is a cheap floor, not a
+/// proof of randomness, which is why the length floor also applies.
+fn shannon_entropy_per_char(value: &str) -> f64 {
+    let mut counts: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+    let mut total = 0usize;
+    for character in value.chars() {
+        *counts.entry(character).or_default() += 1;
+        total += 1;
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let total = total as f64;
+    -counts
+        .values()
+        .map(|count| {
+            let probability = *count as f64 / total;
+            probability * probability.log2()
+        })
+        .sum::<f64>()
+}
+
 fn check_finite_numbers(value: &Value, field: &str) -> Result<(), String> {
     match value {
         Value::Number(number) => {
@@ -418,5 +491,49 @@ mod tests {
             "message body"
         )
         .is_err());
+    }
+
+    #[test]
+    fn mcp_token_strength_rejects_weak_and_accepts_strong_tokens() {
+        // WEB-006: short tokens are rejected regardless of content.
+        assert!(validate_mcp_token_strength("").is_err());
+        assert!(validate_mcp_token_strength("x").is_err());
+        assert!(validate_mcp_token_strength("password").is_err());
+        assert!(
+            validate_mcp_token_strength(&"a".repeat(MIN_MCP_TOKEN_CHARS)).is_err(),
+            "single-character-class token has zero entropy"
+        );
+        // Periodic low-diversity tokens are rejected even at full length.
+        assert!(validate_mcp_token_strength("abcabcabcabcabcabcabcabcabcabcab").is_err());
+        // 32-char hex (UUID-simple shape) uses 16 distinct characters and
+        // measures 4.0 bits/char, above the 3.0 floor.
+        assert!(validate_mcp_token_strength("0123456789abcdef0123456789abcdef").is_ok());
+        // Random-looking alphanumeric passes.
+        assert!(validate_mcp_token_strength("Z7rKp2vB9xQm4tLs8nYc6dFg1hJk0wXe").is_ok());
+        // Surrounding whitespace is trimmed before the checks.
+        assert!(validate_mcp_token_strength("  0123456789abcdef0123456789abcdef\n").is_ok());
+    }
+
+    #[test]
+    fn generated_mcp_token_is_strong_hex() {
+        // Loop: the plug-in entropy estimator varies sample to sample, so
+        // every issued token must clear the floor, not just one.
+        for _ in 0..8 {
+            let token = generate_mcp_token();
+            assert_eq!(token.len(), 64);
+            assert!(token.chars().all(|character| character.is_ascii_hexdigit()));
+            validate_mcp_token_strength(&token).unwrap();
+        }
+        // Issuance is random: two tokens differ.
+        assert_ne!(generate_mcp_token(), generate_mcp_token());
+    }
+
+    #[test]
+    fn shannon_entropy_floor_matches_documented_values() {
+        // Uniform over k distinct characters => log2(k) bits/char.
+        assert!((shannon_entropy_per_char("aaaa") - 0.0).abs() < 1e-9);
+        assert!((shannon_entropy_per_char("ab") - 1.0).abs() < 1e-9);
+        assert!((shannon_entropy_per_char("abcd") - 2.0).abs() < 1e-9);
+        assert!(shannon_entropy_per_char("").abs() < 1e-9);
     }
 }

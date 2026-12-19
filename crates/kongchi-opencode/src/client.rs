@@ -21,6 +21,44 @@ pub enum ClientError {
     Status { status: StatusCode, body: String },
     #[error("failed to decode OpenCode response: {0}")]
     Decode(#[source] reqwest::Error),
+    #[error("invalid OpenCode session id: {0}")]
+    InvalidSession(String),
+}
+
+/// Percent-encode a value as a single URL path segment (RFC 3986
+/// unreserved set). OpenCode session ids are opaque strings supplied by
+/// the caller and are interpolated into API paths; without encoding, ids
+/// like `../../admin` or `a/b?x=1` would inject path structure or query
+/// syntax into the request URL.
+pub fn encode_path_segment(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    encoded
+}
+
+/// Validate a session id and percent-encode it for use as one URL path
+/// segment, so caller-supplied ids cannot inject path structure into
+/// OpenCode API URLs.
+pub fn session_path_segment(session_id: &str) -> Result<String, ClientError> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err(ClientError::InvalidSession("must not be empty".to_owned()));
+    }
+    if session_id.len() > 256 {
+        return Err(ClientError::InvalidSession(
+            "must be 256 bytes or fewer".to_owned(),
+        ));
+    }
+    Ok(encode_path_segment(session_id))
 }
 
 /// Typed client for the subset of the OpenCode API Kongchi uses.
@@ -91,9 +129,8 @@ impl OpencodeClient {
         text: &str,
         images: &[String],
     ) -> Result<Value, ClientError> {
-        let url = self
-            .base
-            .join(&format!("/api/session/{session_id}/prompt"))?;
+        let segment = session_path_segment(session_id)?;
+        let url = self.base.join(&format!("/api/session/{segment}/prompt"))?;
         let mut body = serde_json::json!({ "text": text, "delivery": "queue" });
         if !images.is_empty() {
             body["files"] = serde_json::Value::Array(
@@ -122,9 +159,10 @@ impl OpencodeClient {
         session_id: &str,
         timeout: Duration,
     ) -> Result<(), ClientError> {
+        let segment = session_path_segment(session_id)?;
         let url = self
             .base
-            .join(&format!("/api/experimental/session/{session_id}/wait"))?;
+            .join(&format!("/api/experimental/session/{segment}/wait"))?;
         let response = self
             .with_auth(self.http.post(url).timeout(timeout))
             .send()
@@ -135,16 +173,19 @@ impl OpencodeClient {
     }
 
     pub async fn session(&self, session_id: &str) -> Result<Value, ClientError> {
-        self.get_json(&format!("/api/session/{session_id}")).await
+        let segment = session_path_segment(session_id)?;
+        self.get_json(&format!("/api/session/{segment}")).await
     }
 
     pub async fn messages(&self, session_id: &str) -> Result<Value, ClientError> {
-        self.get_json(&format!("/api/session/{session_id}/message"))
+        let segment = session_path_segment(session_id)?;
+        self.get_json(&format!("/api/session/{segment}/message"))
             .await
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<(), ClientError> {
-        let url = self.base.join(&format!("/api/session/{session_id}"))?;
+        let segment = session_path_segment(session_id)?;
+        let url = self.base.join(&format!("/api/session/{segment}"))?;
         let response = self
             .with_auth(self.http.delete(url))
             .send()
@@ -194,4 +235,48 @@ async fn ensure_success(response: reqwest::Response) -> Result<(), ClientError> 
         status,
         body: body.chars().take(500).collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_segment_encoding_keeps_structure_out_of_session_ids() {
+        // Integration hardening: session ids are interpolated into API
+        // paths; encoding keeps path/query structure out of them.
+        assert_eq!(encode_path_segment("ses_1"), "ses_1");
+        assert_eq!(encode_path_segment("ses-1.2~3"), "ses-1.2~3");
+        assert_eq!(encode_path_segment("../../admin"), "..%2F..%2Fadmin");
+        assert_eq!(encode_path_segment("a b/c?d=e#f"), "a%20b%2Fc%3Fd%3De%23f");
+        // UTF-8 ids encode byte-wise.
+        assert_eq!(encode_path_segment("é"), "%C3%A9");
+    }
+
+    #[test]
+    fn session_segment_validates_and_encodes() {
+        assert_eq!(session_path_segment("ses_42").unwrap(), "ses_42");
+        assert_eq!(
+            session_path_segment("../../admin").unwrap(),
+            "..%2F..%2Fadmin"
+        );
+        // Surrounding whitespace is trimmed before validation.
+        assert_eq!(session_path_segment("  ses_42\n").unwrap(), "ses_42");
+        assert!(session_path_segment("").is_err());
+        assert!(session_path_segment("   ").is_err());
+        assert!(session_path_segment(&"x".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn encoded_session_id_stays_a_single_url_segment() {
+        // A dot-segment-laden id must not escape /api/session/ when the
+        // client builds request URLs.
+        let base = Url::parse("http://127.0.0.1:4096").unwrap();
+        let segment = session_path_segment("../../admin/prompt").unwrap();
+        let url = base.join(&format!("/api/session/{segment}")).expect("join");
+        assert!(url
+            .as_str()
+            .starts_with("http://127.0.0.1:4096/api/session/"));
+        assert!(url.as_str().contains("..%2F..%2Fadmin%2Fprompt"), "{}", url);
+    }
 }

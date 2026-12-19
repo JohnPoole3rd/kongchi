@@ -23,6 +23,91 @@ pub enum GitError {
 
 pub type Result<T> = std::result::Result<T, GitError>;
 
+/// Validate a branch name before it is interpolated into a ref or passed
+/// as a positional argument to a git subcommand (command-injection
+/// hardening: [`git_command`] is already argv-style, but a name like
+/// `-force` or `feature/../x` would still be misparsed by git or produce
+/// a broken ref). Rules are a permissive subset of git's
+/// `check-ref-format`.
+pub fn validate_branch_name(branch: &str) -> Result<()> {
+    let invalid =
+        |reason: &str| GitError::Command(format!("invalid branch name {branch:?}: {reason}"));
+    if branch.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if branch.len() > 255 {
+        return Err(invalid("must be 255 bytes or fewer"));
+    }
+    if branch.starts_with('-') || branch.starts_with('/') {
+        return Err(invalid("must not start with '-' or '/'"));
+    }
+    if branch.ends_with('/') || branch.ends_with('.') {
+        return Err(invalid("must not end with '/' or '.'"));
+    }
+    if branch.ends_with(".lock") {
+        return Err(invalid("must not end with '.lock'"));
+    }
+    if branch.chars().any(|ch| ch.is_control() || ch == ' ') {
+        return Err(invalid("must not contain control characters or spaces"));
+    }
+    if branch.contains('~')
+        || branch.contains('^')
+        || branch.contains(':')
+        || branch.contains('?')
+        || branch.contains('*')
+        || branch.contains('[')
+    {
+        return Err(invalid("must not contain any of ~ ^ : ? * ["));
+    }
+    if branch.contains("..") {
+        return Err(invalid("must not contain '..'"));
+    }
+    if branch.contains("@{") {
+        return Err(invalid("must not contain '@{'"));
+    }
+    if branch.split('/').any(str::is_empty) {
+        return Err(invalid("must not contain empty path segments"));
+    }
+    Ok(())
+}
+
+/// Validate a revision-ish argument (commit sha, branch, tag, or range)
+/// used as a positional argument in git commands. Rejects option-looking
+/// values (a leading `-`) and control characters/whitespace, so caller
+/// data cannot be misparsed as git options.
+pub fn validate_revision(revision: &str) -> Result<()> {
+    let invalid =
+        |reason: &str| GitError::Command(format!("invalid revision {revision:?}: {reason}"));
+    if revision.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if revision.len() > 255 {
+        return Err(invalid("must be 255 bytes or fewer"));
+    }
+    if revision.starts_with('-') {
+        return Err(invalid("must not start with '-'"));
+    }
+    if revision.chars().any(|ch| ch.is_control() || ch == ' ') {
+        return Err(invalid("must not contain control characters or spaces"));
+    }
+    Ok(())
+}
+
+/// Validate a merge-strategy option value (`-X <strategy>`): a single
+/// word without control characters or spaces.
+fn validate_merge_strategy(strategy: &str) -> Result<()> {
+    if strategy.is_empty()
+        || strategy.len() > 64
+        || strategy.chars().any(|ch| ch.is_control() || ch == ' ')
+    {
+        return Err(GitError::Command(format!(
+            "invalid merge strategy {strategy:?}: expected a single word of \
+             64 characters or fewer"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BranchInfo {
     pub name: String,
@@ -182,11 +267,15 @@ impl Repo {
     }
 
     pub fn diff_files_between(&self, from: &str, to: &str) -> Result<Vec<DiffEntry>> {
+        validate_revision(from)?;
+        validate_revision(to)?;
         let output = self.run(&["diff", "--name-status", from, to])?;
         Ok(parse_diff_entries(&output))
     }
 
     pub fn diff_between(&self, from: &str, to: &str, path: Option<&str>) -> Result<String> {
+        validate_revision(from)?;
+        validate_revision(to)?;
         let mut args = vec![
             "diff".to_owned(),
             "--no-ext-diff".to_owned(),
@@ -239,6 +328,7 @@ impl Repo {
     }
 
     pub fn branch_head(&self, branch: &str) -> Result<String> {
+        validate_branch_name(branch)?;
         let reference = format!("refs/heads/{branch}");
         Ok(self
             .run(&["rev-parse", "--verify", &reference])?
@@ -248,6 +338,11 @@ impl Repo {
 
     /// Compare-and-swap a branch ref. Protects against concurrent target moves.
     pub fn update_ref(&self, branch: &str, new: &str, old: &str) -> Result<()> {
+        validate_branch_name(branch)?;
+        validate_revision(new)?;
+        if !old.is_empty() {
+            validate_revision(old)?;
+        }
         let reference = format!("refs/heads/{branch}");
         self.run(&["update-ref", &reference, new, old])?;
         Ok(())
@@ -257,6 +352,8 @@ impl Repo {
     /// Landing uses this to refuse rewinding a target branch that moved while
     /// a run was in flight.
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        validate_revision(ancestor)?;
+        validate_revision(descendant)?;
         let output = git_command(
             &self.root,
             &["merge-base", "--is-ancestor", ancestor, descendant],
@@ -284,6 +381,8 @@ impl Repo {
     }
 
     pub fn create_worktree(&self, branch: &str, path: &Path, base: &str) -> Result<()> {
+        validate_branch_name(branch)?;
+        validate_revision(base)?;
         if path.exists() {
             return Err(GitError::WorktreeExists(path.display().to_string()));
         }
@@ -296,6 +395,7 @@ impl Repo {
     }
 
     pub fn branch_exists(&self, branch: &str) -> Result<bool> {
+        validate_branch_name(branch)?;
         let reference = format!("refs/heads/{branch}");
         let output = git_command(&self.root, &["show-ref", "--verify", "--quiet", &reference])
             .output()
@@ -305,6 +405,8 @@ impl Repo {
 
     /// Attach an existing branch to a worktree, or create the branch if needed.
     pub fn ensure_worktree(&self, branch: &str, path: &Path, base: &str) -> Result<()> {
+        validate_branch_name(branch)?;
+        validate_revision(base)?;
         if path.exists() {
             return Ok(());
         }
@@ -326,11 +428,14 @@ impl Repo {
     }
 
     pub fn delete_branch(&self, branch: &str) -> Result<()> {
+        validate_branch_name(branch)?;
         self.run(&["branch", "-D", branch])?;
         Ok(())
     }
 
     pub fn branches_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        // A prefix may end with '/' ("kongchi/"); strip it for validation.
+        validate_branch_name(prefix.trim_end_matches('/'))?;
         let pattern = format!("refs/heads/{prefix}");
         let output = self.run(&["for-each-ref", "--format=%(refname:short)", &pattern])?;
         Ok(output
@@ -342,6 +447,7 @@ impl Repo {
     }
 
     pub fn worktree_paths_for_branch(&self, branch: &str) -> Result<Vec<std::path::PathBuf>> {
+        validate_branch_name(branch)?;
         let output = self.run(&["worktree", "list", "--porcelain"])?;
         let target = format!("branch refs/heads/{branch}");
         let mut paths = Vec::new();
@@ -391,6 +497,7 @@ impl Repo {
     /// order. Unlike [`Repo::list_files`] this does not need a worktree, so
     /// callers can compare a commit's tree with a working copy.
     pub fn list_files_at(&self, revision: &str) -> Result<Vec<String>> {
+        validate_revision(revision)?;
         Ok(self
             .run(&["ls-tree", "-r", "--name-only", revision])?
             .lines()
@@ -403,6 +510,7 @@ impl Repo {
     /// exist there. Used to read manifest state across commits (for example
     /// dependency approval diffs) without checking anything out.
     pub fn show_file(&self, revision: &str, path: &str) -> Result<Option<String>> {
+        validate_revision(revision)?;
         let listing = self.run(&["ls-tree", "--name-only", revision, "--", path])?;
         if listing.trim().is_empty() {
             return Ok(None);
@@ -419,6 +527,7 @@ impl Repo {
     }
 
     pub fn commit_file_count(&self, revision: &str) -> Result<usize> {
+        validate_revision(revision)?;
         Ok(self
             .run(&["ls-tree", "-r", "--name-only", revision])?
             .lines()
@@ -436,11 +545,13 @@ impl Repo {
     /// Fast-forward a checked-out worktree to a descendant commit, updating
     /// its index and files. Fails rather than creating a merge commit.
     pub fn fast_forward(&self, worktree: &Path, target: &str) -> Result<()> {
+        validate_revision(target)?;
         self.run_in(worktree, &["merge", "--ff-only", target])?;
         Ok(())
     }
 
     pub fn diff_name_status(&self, worktree: &Path, base: &str) -> Result<String> {
+        validate_revision(base)?;
         self.run_in(worktree, &["diff", "--name-status", base])
     }
 
@@ -460,6 +571,7 @@ impl Repo {
     }
 
     pub fn diff(&self, worktree: &Path, base: &str) -> Result<String> {
+        validate_revision(base)?;
         self.run_in(worktree, &["diff", base])
     }
 
@@ -475,6 +587,7 @@ impl Repo {
     }
 
     pub fn merge_no_ff(&self, worktree: &Path, branch: &str, message: &str) -> Result<String> {
+        validate_branch_name(branch)?;
         self.run_in(worktree, &["merge", "--no-ff", "-m", message, branch])?;
         self.head_sha_in(worktree)
     }
@@ -491,6 +604,8 @@ impl Repo {
         message: &str,
         strategy: &str,
     ) -> Result<String> {
+        validate_branch_name(branch)?;
+        validate_merge_strategy(strategy)?;
         self.run_in(
             worktree,
             &["merge", "--no-ff", "-X", strategy, "-m", message, branch],
@@ -510,6 +625,9 @@ impl Repo {
         message: &str,
         strategy: &str,
     ) -> Result<String> {
+        validate_revision(into)?;
+        validate_revision(from)?;
+        validate_merge_strategy(strategy)?;
         let tree = self
             .run(&["merge-tree", "--write-tree", "-X", strategy, into, from])?
             .lines()
@@ -792,6 +910,70 @@ mod tests {
             Err(GitError::NothingToCommit)
         ));
         repo.remove_worktree(&worktree, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn branch_names_are_validated_for_option_and_ref_safety() {
+        // Command/path-injection hardening: argv-style spawning already
+        // blocks shell injection; these rules additionally reject names
+        // git would misparse as options or refs.
+        assert!(validate_branch_name("main").is_ok());
+        assert!(validate_branch_name("kongchi/run/run_1").is_ok());
+        assert!(validate_branch_name("feature/v2.1-rc_1").is_ok());
+        assert!(validate_branch_name("").is_err());
+        assert!(validate_branch_name("-force").is_err());
+        assert!(validate_branch_name("/leading").is_err());
+        assert!(validate_branch_name("trailing/").is_err());
+        assert!(validate_branch_name("ends.with.dot.").is_err());
+        assert!(validate_branch_name("name.lock").is_err());
+        assert!(validate_branch_name("with space").is_err());
+        assert!(validate_branch_name("feature/../x").is_err());
+        assert!(validate_branch_name("weird~char").is_err());
+        assert!(validate_branch_name("a..b").is_err());
+        assert!(validate_branch_name("x@{y}").is_err());
+        assert!(validate_branch_name("//double//").is_err());
+        assert!(validate_branch_name(&"x".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn revisions_are_validated_for_option_safety() {
+        assert!(validate_revision("HEAD").is_ok());
+        assert!(validate_revision("main~2..feature").is_ok());
+        assert!(validate_revision(&"a".repeat(40)).is_ok());
+        assert!(validate_revision("").is_err());
+        assert!(validate_revision("--force").is_err());
+        assert!(validate_revision("has space").is_err());
+        assert!(validate_revision("ctrl\u{1}char").is_err());
+        assert!(validate_revision(&"r".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn merge_strategies_are_single_words() {
+        assert!(validate_merge_strategy("ours").is_ok());
+        assert!(validate_merge_strategy("theirs").is_ok());
+        assert!(validate_merge_strategy("").is_err());
+        assert!(validate_merge_strategy("ours -X patience").is_err());
+        assert!(validate_merge_strategy(&"s".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn entry_points_reject_bad_branches_and_revisions_before_running_git() {
+        // The validators are applied inside the Repo methods; bad input
+        // must fail fast with a clear error (no git invocation needed).
+        let (repo, dir) = test_repo();
+        let error = repo.branch_head("-force").unwrap_err();
+        assert!(error.to_string().contains("invalid branch name"), "{error}");
+        let error = repo
+            .create_worktree("", &dir.join("wt-bad"), "main")
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid branch name"), "{error}");
+        let error = repo
+            .create_worktree("ok-branch", &dir.join("wt-bad2"), "--base")
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
+        let error = repo.diff_files_between("main", "--bogus").unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
