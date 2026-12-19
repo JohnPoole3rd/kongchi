@@ -215,7 +215,7 @@ pub async fn ensure_package_env(
         bail!("cannot build an empty package environment");
     }
     let nixpkgs = resolve_nixpkgs(config)?;
-    let hash = package_spec_hash(config, &nixpkgs, packages);
+    let hash = package_spec_hash(config, &nixpkgs, &packages);
     if let Some(existing) = store.nix_env(&hash)? {
         if existing.state == "ready" && Path::new(&existing.env_file).is_file() {
             return Ok(existing);
@@ -242,7 +242,7 @@ pub async fn ensure_package_env(
         error: None,
     })?;
 
-    let outcome = build_package_env(config, paths, &hash, &nixpkgs, packages).await;
+    let outcome = build_package_env(config, paths, &hash, &nixpkgs, &packages).await;
     match outcome {
         Ok(store_path) => {
             let env = package_env_map(&store_path);
