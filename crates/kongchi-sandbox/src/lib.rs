@@ -56,13 +56,49 @@ pub struct CgroupLimits {
     pub cpu_period_us: u64,
 }
 
+/// Process-count ceiling (`RLIMIT_NPROC`) for one sandbox command, with an
+/// environment override. SEC-001 (2026-12-19 audit) observed `EAGAIN` under
+/// a bounded 300-fork burst at the previous fixed 256: `cargo test` and
+/// parallel cargo builds routinely spawn more processes than that. The
+/// default is generous but still bounded; the launcher clamps any override
+/// to [`SANDBOX_NPROC_MIN`]..=[`SANDBOX_NPROC_MAX`].
+pub const SANDBOX_NPROC_DEFAULT: u64 = 1024;
+/// Lower clamp for the [`SANDBOX_NPROC_ENV`] override.
+pub const SANDBOX_NPROC_MIN: u64 = 32;
+/// Upper clamp for the [`SANDBOX_NPROC_ENV`] override.
+pub const SANDBOX_NPROC_MAX: u64 = 65_536;
+/// Environment variable the daemon (or an operator) sets on the launcher to
+/// override [`SANDBOX_NPROC_DEFAULT`].
+pub const SANDBOX_NPROC_ENV: &'static str = "KONGCHI_SANDBOX_NPROC";
+
+/// Resolve the `RLIMIT_NPROC` value from a raw environment string. `None`,
+/// empty, or unparseable input falls back to [`SANDBOX_NPROC_DEFAULT`]; a
+/// parsed value is clamped to [`SANDBOX_NPROC_MIN`]..=[`SANDBOX_NPROC_MAX`].
+pub fn parse_sandbox_nproc(raw: Option<&str>) -> u64 {
+    let value = raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(SANDBOX_NPROC_DEFAULT);
+    value.clamp(SANDBOX_NPROC_MIN, SANDBOX_NPROC_MAX)
+}
+
+/// Read the `RLIMIT_NPROC` override from the launcher environment (the
+/// launcher passes its own environment through `unshare` into `__enter`).
+pub fn sandbox_nproc_from_env() -> u64 {
+    parse_sandbox_nproc(std::env::var(SANDBOX_NPROC_ENV).ok().as_deref())
+}
+
 impl Default for CgroupLimits {
     fn default() -> Self {
         Self {
             enabled: true,
             manager: false,
             memory_max_bytes: 2 * 1024 * 1024 * 1024,
-            pids_max: 256,
+            // SEC-001: keep the cgroup pids ceiling at the same generous
+            // bound as the rlimit fallback, so moving a sandbox into its
+            // cgroup cannot re-introduce the process-count EAGAIN failure.
+            pids_max: SANDBOX_NPROC_DEFAULT,
             cpu_quota_us: 200_000,
             cpu_period_us: 100_000,
         }
@@ -360,6 +396,30 @@ mod tests {
         };
         assert!(managed.args().contains(&"--cgroup-manager".to_string()));
         assert_eq!(CgroupLimits::disabled().args(), vec!["--no-cgroup"]);
+    }
+
+    #[test]
+    fn nproc_limit_defaults_and_clamps() {
+        // SEC-001: the audited 256-process ceiling failed under a bounded
+        // 300-fork burst, so the default must leave build parallelism
+        // headroom; invalid input degrades to the default, not to a panic.
+        assert_eq!(parse_sandbox_nproc(None), SANDBOX_NPROC_DEFAULT);
+        assert_eq!(parse_sandbox_nproc(Some("")), SANDBOX_NPROC_DEFAULT);
+        assert_eq!(parse_sandbox_nproc(Some("bogus")), SANDBOX_NPROC_DEFAULT);
+        assert!(SANDBOX_NPROC_DEFAULT >= 1024);
+        assert_eq!(parse_sandbox_nproc(Some("512")), 512);
+        assert_eq!(parse_sandbox_nproc(Some(" 2048 ")), 2048);
+        assert_eq!(parse_sandbox_nproc(Some("1")), SANDBOX_NPROC_MIN);
+        assert_eq!(parse_sandbox_nproc(Some("999999999")), SANDBOX_NPROC_MAX);
+        assert!(SANDBOX_NPROC_MIN < SANDBOX_NPROC_DEFAULT);
+        assert!(SANDBOX_NPROC_MAX > SANDBOX_NPROC_DEFAULT);
+    }
+
+    #[test]
+    fn default_cgroup_pids_ceiling_matches_the_rlimit_default() {
+        // The cgroup pids controller and the rlimit fallback must agree, or
+        // a cgroup move silently re-introduces the process-count failure.
+        assert!(CgroupLimits::default().pids_max >= SANDBOX_NPROC_DEFAULT);
     }
 
     #[test]

@@ -58,7 +58,9 @@ pub mod digest {
 /// reads. A hit requires the digest of the bytes read from disk to equal the
 /// stored digest, so changed content misses even before explicit invalidation.
 /// Writers still call [`ReadCache::invalidate_path`] to reset repeat counts
-/// promptly. Only digests and slice sizes are retained, never file bodies, and
+/// promptly. Entries retain only the digest, slice size, and repeat
+/// bookkeeping — never the file body — so a long-lived MCP process does not
+/// accumulate workspace content (which may contain secrets) in its cache;
 /// entries are bounded by both entry count and recorded slice bytes.
 pub mod cache {
     use std::collections::HashMap;
@@ -88,7 +90,6 @@ pub mod cache {
     struct Entry {
         sha: String,
         bytes: usize,
-        content: String,
         reads: u32,
         last_used: u64,
     }
@@ -172,9 +173,9 @@ pub mod cache {
         ///
         /// `content` must be the bytes just read from disk. A hit means the
         /// freshly computed digest equals the stored digest, so changed content
-        /// always misses even before explicit invalidation. The bounded body is
-        /// retained with its digest and size; slices larger than [`MAX_BYTES`]
-        /// are not cached.
+        /// always misses even before explicit invalidation. Only the digest,
+        /// size, and repeat bookkeeping are retained — never the body; slices
+        /// larger than [`MAX_BYTES`] are not cached.
         pub fn record(
             &self,
             root: &Path,
@@ -213,7 +214,6 @@ pub mod cache {
                     let repeated = entry.sha == sha;
                     entry.sha = sha.clone();
                     entry.bytes = bytes;
-                    entry.content = content.to_owned();
                     entry.reads = if repeated {
                         entry.reads.saturating_add(1)
                     } else {
@@ -226,7 +226,6 @@ pub mod cache {
                     slot.insert(Entry {
                         sha: sha.clone(),
                         bytes,
-                        content: content.to_owned(),
                         reads: 1,
                         last_used: clock,
                     });
@@ -381,6 +380,22 @@ pub mod cache {
             assert!(!after.repeated);
             assert_ne!(after.read_sha, first.read_sha);
             let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn hits_echo_the_body_without_storing_it() {
+            // The cache retains digest/size bookkeeping only: a hit must
+            // return the caller-supplied body unchanged, so no workspace
+            // content (possibly secret-bearing) accumulates in the cache.
+            let cache = ReadCache::new();
+            let root = Path::new("/work/task");
+            let body = "API_TOKEN=super-secret-value\n";
+            let first = cache.record(root, "ses_a", "src/config.toml", 0, 2000, body);
+            assert_eq!(first.content, body);
+            let hit = cache.record(root, "ses_a", "src/config.toml", 0, 2000, body);
+            assert!(hit.repeated);
+            assert_eq!(hit.content, body);
+            assert_eq!(cache.len(), 1);
         }
 
         #[test]

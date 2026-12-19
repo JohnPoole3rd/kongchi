@@ -514,9 +514,15 @@ mod linux {
             rlim_max: 0,
         };
         libc::setrlimit(libc::RLIMIT_CORE, &core);
+        // SEC-001: parallel builds/tests (`cargo test`, multi-job cargo
+        // builds) routinely exceed a few hundred processes; the audited
+        // fixed 256 ceiling produced EAGAIN under a bounded 300-fork burst.
+        // Generous but bounded, overridable via KONGCHI_SANDBOX_NPROC (see
+        // `crate::SANDBOX_NPROC_ENV`).
+        let nproc_value = crate::sandbox_nproc_from_env();
         let nproc = libc::rlimit {
-            rlim_cur: 256,
-            rlim_max: 256,
+            rlim_cur: nproc_value as libc::rlim_t,
+            rlim_max: nproc_value as libc::rlim_t,
         };
         libc::setrlimit(libc::RLIMIT_NPROC, &nproc);
         let fsize = libc::rlimit {
@@ -1151,9 +1157,9 @@ mod linux {
         // list and host addresses. The sandbox only needs root and nobody.
         write_file_ro(
             &rootfs.join("etc/passwd"),
-            b"root:x:0:0:Kongchi agent:/home/agent:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n",
+            synthetic_passwd().as_bytes(),
         )?;
-        write_file_ro(&rootfs.join("etc/group"), b"root:x:0:\nnogroup:x:65534:\n")?;
+        write_file_ro(&rootfs.join("etc/group"), synthetic_group().as_bytes())?;
         write_file_ro(
             &rootfs.join("etc/nsswitch.conf"),
             b"passwd: files\ngroup: files\nhosts: files\n",
@@ -1228,6 +1234,28 @@ mod linux {
         install_device_shims(rootfs)?;
         std::os::unix::fs::symlink("pts/ptmx", rootfs.join("dev/ptmx"))?;
         Ok(())
+    }
+
+    /// Synthetic `/etc/passwd` content for the disposable rootfs.
+    ///
+    /// The entries avoid leaking the host user list: the sandbox only needs
+    /// root (the task) and nobody (the convention for unowned artifacts).
+    ///
+    /// SEC-005 (id-mapping contract): the launcher enters via `unshare -Ur`,
+    /// which writes a single user-namespace map — the host effective UID/GID
+    /// map to container 0 — so UID/GID `0` is the only ID valid as a `chown`
+    /// target inside the sandbox. The `nobody` (65534) entry is a naming
+    /// convention, not a chown target; widening the map (and with it the set
+    /// of valid chown targets) is a deliberate launcher change with
+    /// host-side file-ownership implications.
+    fn synthetic_passwd() -> &'static str {
+        "root:x:0:0:Kongchi agent:/home/agent:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
+    }
+
+    /// Synthetic `/etc/group` content; see [`synthetic_passwd`] for the
+    /// mapped-ID contract.
+    fn synthetic_group() -> &'static str {
+        "root:x:0:\nnogroup:x:65534:\n"
     }
 
     /// Expose `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, and
@@ -1731,6 +1759,45 @@ mod linux {
 
     fn with_step(step: &str, error: io::Error) -> io::Error {
         io::Error::new(error.kind(), format!("{step}: {error}"))
+    }
+
+    #[cfg(test)]
+    mod account_contract_tests {
+        use super::*;
+
+        /// The synthetic account files must carry exactly the IDs the
+        /// launcher's single user-namespace map can produce (SEC-005):
+        /// root (0, mapped from the host effective UID) and nobody (65534,
+        /// naming convention for unowned artifacts). Homes stay inside the
+        /// synthetic sandbox layout.
+        #[test]
+        fn synthetic_accounts_cover_exactly_the_mapped_id_range() {
+            // passwd: name:pass:uid:gid:gecos:home:shell
+            let passwd: Vec<Vec<&str>> = synthetic_passwd()
+                .lines()
+                .map(|line| line.split(':').collect())
+                .collect();
+            assert_eq!(passwd.len(), 2);
+            for fields in &passwd {
+                assert_eq!(fields.len(), 7, "passwd line: {fields:?}");
+            }
+            let uids: Vec<&str> = passwd.iter().map(|fields| fields[2]).collect();
+            assert_eq!(uids, vec!["0", "65534"]);
+            let homes: Vec<&str> = passwd.iter().map(|fields| fields[5]).collect();
+            assert_eq!(homes, vec!["/home/agent", "/nonexistent"]);
+
+            // group: name:pass:gid:members (member list empty here)
+            let group: Vec<Vec<&str>> = synthetic_group()
+                .lines()
+                .map(|line| line.split(':').collect())
+                .collect();
+            assert_eq!(group.len(), 2);
+            for fields in &group {
+                assert_eq!(fields.len(), 4, "group line: {fields:?}");
+            }
+            let gids: Vec<&str> = group.iter().map(|fields| fields[2]).collect();
+            assert_eq!(gids, vec!["0", "65534"]);
+        }
     }
 
     #[cfg(test)]
