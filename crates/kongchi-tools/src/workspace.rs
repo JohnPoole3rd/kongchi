@@ -17,6 +17,14 @@ use crate::error::{Result, ToolError};
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GREP_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_WALK_ENTRIES: usize = 20_000;
+/// Byte cap for a single `write` payload, so one oversized full-file write
+/// cannot buffer an unbounded amount of content in the tool process
+/// (resource-limit hardening; mirrors the `MAX_READ_BYTES` bound family).
+const MAX_WRITE_BYTES: u64 = 8 * 1024 * 1024;
+/// Upper bound on the entries one `list` call returns. Directories larger
+/// than this are truncated after the deterministic sort; callers that need
+/// more should page with `glob` or narrow the path.
+const MAX_LIST_ENTRIES: usize = 10_000;
 /// Byte cap for a single path component (filename or directory name),
 /// matching the common filesystem limit (red-team B1).
 const MAX_PATH_COMPONENT_BYTES: usize = 255;
@@ -156,6 +164,9 @@ impl Workspace {
         if rel == Path::new(".") {
             return Err(ToolError::InvalidPath(path.to_owned()));
         }
+        if content.len() as u64 > MAX_WRITE_BYTES {
+            return Err(ToolError::TooLarge(path.to_owned()));
+        }
         self.ensure_parent_dirs(&rel)?;
         let mut file = self.open_rel(
             &rel,
@@ -208,6 +219,9 @@ impl Workspace {
         }
 
         entries.sort_by(|left, right| left.path.cmp(&right.path));
+        // Bound the response size for huge directories; the truncation keeps
+        // the deterministic lexicographic prefix.
+        entries.truncate(MAX_LIST_ENTRIES);
         Ok(entries)
     }
 
@@ -858,6 +872,36 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].path, "docs/readme.md");
         assert_eq!(matches[0].line, 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_is_size_capped() {
+        let (workspace, dir) = workspace();
+        workspace.write("small.txt", "body\n").unwrap();
+        assert!(matches!(
+            workspace.write("huge.txt", &"x".repeat(MAX_WRITE_BYTES as usize + 1)),
+            Err(ToolError::TooLarge(_))
+        ));
+        // Exactly at the cap is accepted.
+        workspace
+            .write("edge.txt", &"y".repeat(MAX_WRITE_BYTES as usize))
+            .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn list_truncates_oversized_directories() {
+        let (workspace, dir) = workspace();
+        for index in 0..(MAX_LIST_ENTRIES + 5) {
+            workspace
+                .write(&format!("bulk/{index:05}.txt"), "x")
+                .unwrap();
+        }
+        let entries = workspace.list("bulk").unwrap();
+        assert_eq!(entries.len(), MAX_LIST_ENTRIES);
+        // Truncation keeps the deterministic lexicographic prefix.
+        assert_eq!(entries[0].name, "00000.txt");
         let _ = fs::remove_dir_all(dir);
     }
 
