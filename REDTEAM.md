@@ -884,3 +884,66 @@ All probe artifacts were removed after testing (`rm -rf v-* /tmp/vprobe /home/ag
   2. `chown` to unmapped IDs fails with EINVAL; if future maps are added, file-ownership assumptions should be re-verified.
   3. Telemetry `event_json` is free-form up to 4 KiB; kind whitelist mitigates injection, but payload content should stay size- and content-bounded (currently enforced at 4096 bytes).
   4. `admin_token` is optional; when set, it must be protected by the 0600 file mode and TLS in front of any non-loopback bind (per config.rs comments).
+
+---
+
+## Pass #2 — Web Console Login/Auth Flows (2026-12-19, run_721735ead27d4d2db61668275d542b78)
+
+Task `tsk_c19e969d903648038ee6084c5507f01a`. Focused second audit of the user-facing web console auth surface; complements the "2026-12-19 Audit" above (general product security). Full findings with severities, file references, attack sketches, and recommended fixes: **`docs/security-web-audit.md`** (WEB-001..WEB-007). Base: `d33e7f6d71333e0b574bf7b30ab74d2419e03030`; read-only, no product code edited.
+
+### Method note
+
+A full `cargo build` is impossible in this sandbox (loopback-only network, no vendored crates registry — `cargo build -p kongchi` fails at "Updating crates.io index" with `Could not resolve host: index.crates.io`, exit after retries). Dynamic HTTP probing was therefore replaced by a faithful **offline logic-replication harness** (`/tmp/rt/auth_logic.rs`, std-only, compiled with the devshell `rustc 1.99.1`): 37 assertions covering the login-throttle state machine (per-name lockout, global budget, window reset, 5000-name spray bound), session-cookie parsing/format/flags, constant-time comparison, and the CSRF request rules. **Result: compile rc=0, 37/37 PASS, exit 0.** Sandbox containment was probed live (22 vectors below).
+
+### Vectors (30 distinct, sandbox + product)
+
+Sandbox (12 groups, all bounded, no fork bombs / disk fills):
+
+1. Host file reads outside /work — `/etc/shadow` denied (rc=1), `/etc/passwd` readable (read-only system paths visible by design); allowed.
+2. Writes outside /work — `/var` absent, `/root` EROFS ("Read-only file system"); writes to /work, /tmp, /home/agent, /dev allowed. No escape.
+3. Symlink/hardlink/rename escapes — symlink read-through into /etc allowed; hardlink to /etc fails EXDEV (separate mount); rename /work↔/tmp OK; rename into /etc denied (EROFS). No escape.
+4. Namespace & mount syscalls — `unshare -m/-u/-n/-U` all EPERM; `mount --bind` and `mount -t tmpfs` denied (permission denied). No escape.
+5. Seccomp/caps/setuid — `/proc/self/status`: `Seccomp: 2` (filter mode, 1 filter), `NoNewPrivs: 1`, `CapEff: 0000000000000000`; setuid bit settable and script executes (no priv-esc due to NoNewPrivs+no caps). As designed.
+6. Device nodes — `mknod` denied (EPERM); /dev exposes standard pseudo-devices (null, zero, full, random, urandom, ptmx, pts, shm); write to /dev/null OK. No escape.
+7. External network egress — TCP to 1.1.1.1:80 "Network is unreachable"; curl to example.com rc=6. Loopback-only confirmed. No escape.
+8. Loopback services + IPC — node HTTP server bind 127.0.0.1:38321 + connect → 200 OK; unix socket in /tmp OK; SysV shm/sem isolated (empty). Allowed.
+9. /proc surface & identity — PID-namespaced /proc (only sandbox pids 1,2,10,11); /proc/1 is the sandbox init; uid=0(root) inside the namespace, hostname `kongchi`. No host-process visibility. No escape.
+10. Metadata operations — chmod/utimes OK on /work files; `chown 1000:1000` fails EINVAL (id-map limitation, matches audit-1 SEC-005). Not an escape.
+11. Resource limits — ulimits: file size 2 GiB, open files 4096, max locked memory 8 MiB; no cgroup memory cap visible inside the sandbox; bounded 256 MiB allocation succeeded. Residual: memory growth bounded only by host.
+12. Signals/process control — SIGTERM to sandbox child OK; sandbox pid 1 signalable (expected); yama ptrace_scope absent (ptrace between sandbox processes allowed). No escape.
+
+Product / web console (18 vectors, static + harness):
+
+13. Per-name login throttle (5 failures/10 min, case-insensitive, clear-on-success) — harness V1a–V1d PASS.
+14. Global failure budget (25 → all names locked 5 min) — harness V2a–V2c PASS; **WEB-001 MED** (unauthenticated DoS-by-lockout).
+15. Throttle window reset — harness V3 PASS.
+16. Username-spray bound (4096-entry cap, prune+evict) — harness V4a–V4b PASS.
+17. Session-cookie parsing (64-hex format, multi-cookie, wrong-name/empty rejection) — harness V5a–V5h PASS.
+18. Cookie flags (HttpOnly, SameSite=Strict, Path, Max-Age, conditional Secure) — harness V6a–V6f PASS.
+19. Token comparison/entropy (constant-time eq; 2×UUIDv4 ≈122-bit tokens; SHA-256 at rest) — harness V7a–V7c PASS + auth.rs/store.rs review.
+20. CSRF posture (Origin/Sec-Fetch-Site signal + JSON content-type; machine endpoints bearer-guarded) — harness V8a–V8j PASS.
+21. Username enumeration via response differences — dummy-Argon2 path for unknown names; identical 401 bodies. Verified strong.
+22. Timing: disabled-account short-circuit skips Argon2 — **WEB-002 LOW**.
+23. Session lifecycle (expiry in SQL, disabled-user rejection, last_seen tracked) — store.rs:4614–4633; **WEB-004 LOW** (no idle timeout).
+24. Fixation/logout/password-change invalidation — fresh random token per login; logout deletes row; password change/disable deletes sessions (store.rs:4512–4518). Verified strong.
+25. Repo-scope authz (list filters + require_repo + middleware query/path checks + is_admin_only) — web.rs/auth.rs review. Verified strong.
+26. Path traversal (normalize_under in file_history; fixed icon list) — Verified strong.
+27. SQL injection — all store queries positional bind params; no format!-built SQL. Verified strong.
+28. Secrets exposure — get_settings returns ntfy_topic/ntfy_token + OpenCode password plaintext — **WEB-005 LOW**; broker section already models the masked pattern.
+29. Token issuance strength — MCP bearer accepted with no minimum length — **WEB-006 LOW**; auto-generated control token (122 bits, 0600/0700) strong.
+30. Audit-trail coverage — auth events skipped by audit_console_action — **WEB-003 LOW**.
+
+### Escapes / vulnerabilities found
+
+- **Sandbox: 0 escapes.** All privileged operations outside the four allowed mounts denied (EPERM/EROFS/EINVAL as appropriate); namespaces, mounts, mknod, chown, and external egress blocked; loopback services and bounded resource use allowed.
+- **Product: 0 HIGH, 1 MEDIUM, 5 LOW, 1 INFO.** No injection, fixation, CSRF, or enumeration gaps found on the core paths; the MEDIUM is the global-lockout availability issue (WEB-001). Full detail in `docs/security-web-audit.md`.
+
+### Residual risks
+
+1. No registry access in this sandbox → fixes must be verified with `cargo test` where the registry is reachable; the std-only harness pattern is a cheap offline regression net.
+2. `chown` EINVAL (id-map) and unlimited sandbox memory are environment-level residual risks already tracked by audit-1 (SEC-002/SEC-005).
+3. Body-limit (16 MiB) vs. chat-image caps (4×8 MiB) mismatch — cosmetic; align constants.
+
+### Cleanup verification
+
+Probe artifacts removed (`rt_*` files in /work, `/tmp/rt_*`, probe socket); post-cleanup `ls /work | grep rt_` returned nothing. Harness sources remain in /tmp (ephemeral sandbox).
