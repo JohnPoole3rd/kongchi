@@ -147,7 +147,13 @@ fn extract_cargo(content: &str) -> Vec<DepEntry> {
                     .map(String::from),
                 _ => None,
             };
-            deps.insert(name.clone(), DepEntry { name: name.clone(), version });
+            deps.insert(
+                name.clone(),
+                DepEntry {
+                    name: name.clone(),
+                    version,
+                },
+            );
         }
     }
     deps.values().cloned().collect()
@@ -203,7 +209,10 @@ fn extract_pyproject(content: &str) -> Vec<DepEntry> {
             }
         }
     }
-    if let Some(groups) = project.get("optional-dependencies").and_then(toml::Value::as_table) {
+    if let Some(groups) = project
+        .get("optional-dependencies")
+        .and_then(toml::Value::as_table)
+    {
         for entries in groups.values() {
             if let Some(array) = entries.as_array() {
                 for entry in array {
@@ -390,9 +399,7 @@ fn quoted_strings(text: &str) -> Vec<String> {
 }
 
 fn looks_like_version_constraint(text: &str) -> bool {
-    text.starts_with(|c: char| {
-        c.is_ascii_digit() || matches!(c, '>' | '<' | '=' | '~' | '^')
-    })
+    text.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '>' | '<' | '=' | '~' | '^'))
 }
 
 /// Insert a PEP 508 requirement (`name[extras]>=1.0, <2 ; marker`) into the
@@ -577,7 +584,10 @@ libc = "0.2"
         );
         assert_eq!(
             npm,
-            vec![entry("react", Some("^18.0.0")), entry("vitest", Some("^2.0.0"))]
+            vec![
+                entry("react", Some("^18.0.0")),
+                entry("vitest", Some("^2.0.0"))
+            ]
         );
 
         let pyproject = extract_for_manifest(
@@ -689,10 +699,7 @@ dev = ["pytest>=8.0"]
     #[test]
     fn manifest_added_or_removed_diffs_completely() {
         let mut base = BTreeMap::new();
-        base.insert(
-            "Gemfile".to_string(),
-            vec![entry("rails", Some("~> 7.0"))],
-        );
+        base.insert("Gemfile".to_string(), vec![entry("rails", Some("~> 7.0"))]);
         let mut head = BTreeMap::new();
         head.insert(
             "package.json".to_string(),

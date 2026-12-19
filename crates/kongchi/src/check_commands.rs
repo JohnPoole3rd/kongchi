@@ -236,7 +236,10 @@ mod tests {
         assert_eq!(super::ecosystem_for_command("pytest"), Some(Pip));
         assert_eq!(super::ecosystem_for_command("python3 -m pytest"), Some(Pip));
         assert_eq!(super::ecosystem_for_command("go test ./..."), Some(Go));
-        assert_eq!(super::ecosystem_for_command("bundle exec rspec"), Some(Bundle));
+        assert_eq!(
+            super::ecosystem_for_command("bundle exec rspec"),
+            Some(Bundle)
+        );
         assert_eq!(super::ecosystem_for_command("rspec"), Some(Bundle));
         // Unknown programs get no cache management.
         assert_eq!(super::ecosystem_for_command("make check"), None);

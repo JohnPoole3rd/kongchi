@@ -171,6 +171,9 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
 
     let mut mcp = match (args.mcp_root, args.mcp_token) {
         (Some(root), Some(token)) => {
+            // WEB-006: reject a weak operator token at startup instead of
+            // letting it guard the MCP endpoints.
+            validate_mcp_token_at_startup(&token)?;
             let workspace = Workspace::open(&root)
                 .with_context(|| format!("opening MCP workspace {}", root.display()))?;
             Some(McpContext {
@@ -225,10 +228,14 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         // with --mcp-token when they need to match a fixed value.
         let workspace = Workspace::open(&paths.data_dir)
             .with_context(|| format!("opening MCP workspace {}", paths.data_dir.display()))?;
+        let token = Uuid::new_v4().simple().to_string();
+        // WEB-006 invariant: the generated token must clear the same strength
+        // bar as an operator-supplied one.
+        validate_mcp_token_at_startup(&token).context("generated MCP token")?;
         mcp = Some(McpContext {
             workspaces: McpWorkspaces::new(),
             default_workspace: workspace,
-            token: Uuid::new_v4().simple().to_string(),
+            token,
         });
     }
     let mcp_enabled = mcp.is_some();
@@ -383,6 +390,16 @@ struct McpContext {
     workspaces: McpWorkspaces,
     default_workspace: Workspace,
     token: String,
+}
+
+/// WEB-006 (audit pass #2): the MCP bearer token is the sole boundary for
+/// `/mcp` and `/api/v1/mcp/sessions` (machine clients bypass browser CSRF
+/// signals by design), so weak tokens are rejected at daemon startup rather
+/// than brute-forced on the LAN. Reuses the exported kongchi-mcp validator so
+/// token issuance and startup enforcement cannot drift apart.
+fn validate_mcp_token_at_startup(token: &str) -> anyhow::Result<()> {
+    kongchi_mcp::validate_mcp_token_strength(token)
+        .map_err(|message| anyhow::anyhow!("invalid MCP token: {message}"))
 }
 
 /// Resolve a parsed bind address to the socket address the TLS listener
@@ -7426,8 +7443,9 @@ fn dep_approval_gate(
     base_sha: &str,
     worktree: &std::path::Path,
 ) -> Result<(), String> {
-    let git = kongchi_git::Repo::discover(repo)
-        .map_err(|error| format!("could not inspect the repository for dependency approval: {error}"))?;
+    let git = kongchi_git::Repo::discover(repo).map_err(|error| {
+        format!("could not inspect the repository for dependency approval: {error}")
+    })?;
     let diff = crate::dep_approvals::collect_diff(&git, worktree, base_sha)
         .map_err(|error| format!("could not diff the changeset's dependencies: {error}"))?;
     if diff.is_empty() {
@@ -7785,14 +7803,12 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     // change re-warms even when the repo's dependencies are unchanged. A run
     // with no Nix environment falls back to the host toolchain.
     let (sandbox_extras, toolchain) = match state.store.task_nix_env(&task.id) {
-        Ok(Some(env)) if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() => {
-            (
-                SandboxExtras {
-                    env_file: Some(std::path::PathBuf::from(env.env_file)),
-                },
-                env.hash.clone(),
-            )
-        }
+        Ok(Some(env)) if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() => (
+            SandboxExtras {
+                env_file: Some(std::path::PathBuf::from(env.env_file)),
+            },
+            env.hash.clone(),
+        ),
         _ => (
             SandboxExtras::default(),
             crate::build_cache::HOST_TOOLCHAIN.to_string(),
@@ -7826,31 +7842,28 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         .cache_dir
         .clone()
         .unwrap_or_else(|| state.paths.cache_dir.join("build"));
-    let cache = match crate::build_cache::RepoCache::prepare(
-        &cache_root,
-        &run.repo,
-        &worktree,
-        &toolchain,
-    ) {
-        Ok(cache) => cache,
-        Err(error) => {
-            let detail = format!("could not prepare the shared build cache: {error}");
-            blocking_evidence(
-                &state,
-                &task,
-                &changeset.id,
-                0,
-                "build cache preparation",
-                &detail,
-                std::time::Instant::now(),
-                &worktree_display,
-                build_timeout,
-                "kongchi-build-cache",
-            );
-            let _ = state.store.update_task_state(&task.id, "blocked");
-            return;
-        }
-    };
+    let cache =
+        match crate::build_cache::RepoCache::prepare(&cache_root, &run.repo, &worktree, &toolchain)
+        {
+            Ok(cache) => cache,
+            Err(error) => {
+                let detail = format!("could not prepare the shared build cache: {error}");
+                blocking_evidence(
+                    &state,
+                    &task,
+                    &changeset.id,
+                    0,
+                    "build cache preparation",
+                    &detail,
+                    std::time::Instant::now(),
+                    &worktree_display,
+                    build_timeout,
+                    "kongchi-build-cache",
+                );
+                let _ = state.store.update_task_state(&task.id, "blocked");
+                return;
+            }
+        };
     let base_env_file = sandbox_extras.env_file.clone();
     tracing::debug!(
         task = %task.id,
@@ -9646,6 +9659,22 @@ mod tests {
             )),
             scheduler_paused: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[test]
+    fn mcp_token_strength_is_enforced_at_startup() {
+        // WEB-006: weak operator tokens are rejected at startup…
+        assert!(validate_mcp_token_at_startup("x").is_err());
+        assert!(validate_mcp_token_at_startup("password").is_err());
+        assert!(
+            validate_mcp_token_at_startup("abcabcabcabcabcabcabcabcabcabcab").is_err(),
+            "periodic low-diversity token scores below the entropy floor"
+        );
+        // …the auto-generated 32-char hex shape passes…
+        assert!(validate_mcp_token_at_startup("0123456789abcdef0123456789abcdef").is_ok());
+        // …and so does the crate's issuance helper.
+        let issued = kongchi_mcp::generate_mcp_token();
+        assert!(validate_mcp_token_at_startup(&issued).is_ok());
     }
 
     fn test_git_repo(prefix: &str) -> std::path::PathBuf {
@@ -13177,7 +13206,10 @@ mod tests {
         );
         assert_eq!(
             detect_checks_for_files(&["Cargo.toml".to_owned(), "flake.nix".to_owned()]),
-            vec!["cargo test --workspace".to_owned(), "nix flake check".to_owned()]
+            vec![
+                "cargo test --workspace".to_owned(),
+                "nix flake check".to_owned()
+            ]
         );
         assert_eq!(
             detect_checks_for_files(&["flake.nix".to_owned(), "crates/app/flake.nix".to_owned()]),

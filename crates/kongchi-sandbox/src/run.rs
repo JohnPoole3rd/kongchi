@@ -62,7 +62,12 @@ pub fn probe_cgroup_limits(limits: &crate::CgroupLimits) -> (bool, String) {
 }
 
 /// Internal mode: already inside `unshare -Ur -m -p -n -i -u`.
-pub fn enter(rootfs: &Path, worktree: &Path, command: &[String], cache: Option<&Path>) -> io::Result<i32> {
+pub fn enter(
+    rootfs: &Path,
+    worktree: &Path,
+    command: &[String],
+    cache: Option<&Path>,
+) -> io::Result<i32> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (rootfs, worktree, command, cache);
@@ -461,7 +466,12 @@ mod linux {
         }
     }
 
-    pub fn enter(rootfs: &Path, worktree: &Path, command: &[String], cache: Option<&Path>) -> io::Result<i32> {
+    pub fn enter(
+        rootfs: &Path,
+        worktree: &Path,
+        command: &[String],
+        cache: Option<&Path>,
+    ) -> io::Result<i32> {
         let extra_env = load_extra_env(worktree)?;
         mount_private().map_err(|error| with_step("make mounts private", error))?;
         build_root(worktree, rootfs, cache).map_err(|error| with_step("build rootfs", error))?;
@@ -1155,10 +1165,7 @@ mod linux {
         }
         // Synthetic account and name-service files avoid leaking the host user
         // list and host addresses. The sandbox only needs root and nobody.
-        write_file_ro(
-            &rootfs.join("etc/passwd"),
-            synthetic_passwd().as_bytes(),
-        )?;
+        write_file_ro(&rootfs.join("etc/passwd"), synthetic_passwd().as_bytes())?;
         write_file_ro(&rootfs.join("etc/group"), synthetic_group().as_bytes())?;
         write_file_ro(
             &rootfs.join("etc/nsswitch.conf"),
@@ -1181,10 +1188,7 @@ mod linux {
         if let Some(cache) = cache {
             std::fs::create_dir_all(cache)?;
             bind_rw(cache, &rootfs.join("cache"))?;
-            let _ = set_mount_attrs(
-                &rootfs.join("cache"),
-                MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
-            );
+            let _ = set_mount_attrs(&rootfs.join("cache"), MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV);
         }
         protect_git_metadata(rootfs)?;
         mask_worktree_config(rootfs)?;
@@ -2197,10 +2201,19 @@ mod env_tests {
             env.get("CARGO_TARGET_DIR").map(String::as_str),
             Some("/cache/cargo")
         );
-        assert_eq!(env.get("CARGO_NET_OFFLINE").map(String::as_str), Some("true"));
-        assert_eq!(env.get("npm_config_cache").map(String::as_str), Some("/cache/npm"));
+        assert_eq!(
+            env.get("CARGO_NET_OFFLINE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("npm_config_cache").map(String::as_str),
+            Some("/cache/npm")
+        );
         assert_eq!(env.get("GOPROXY").map(String::as_str), Some("off"));
-        assert_eq!(env.get("BUNDLE_PATH").map(String::as_str), Some("/cache/bundle"));
+        assert_eq!(
+            env.get("BUNDLE_PATH").map(String::as_str),
+            Some("/cache/bundle")
+        );
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir_all(worktree);
     }
@@ -2217,7 +2230,10 @@ mod env_tests {
         let env = load(&path, &worktree).unwrap();
         assert!(!env.contains_key("CARGO_TARGET_DIR"));
         assert!(!env.contains_key("CARGO_HOME"));
-        assert_eq!(env.get("npm_config_cache").map(String::as_str), Some("/cache/npm"));
+        assert_eq!(
+            env.get("npm_config_cache").map(String::as_str),
+            Some("/cache/npm")
+        );
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir_all(worktree);
     }

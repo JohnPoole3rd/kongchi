@@ -11581,7 +11581,10 @@ mod tests {
             .unwrap();
         assert_eq!(again.source_hash, first.source_hash);
         assert_eq!(again.status, "pending");
-        assert_eq!(again.source_sha, "base-sha", "an existing row is never overwritten");
+        assert_eq!(
+            again.source_sha, "base-sha",
+            "an existing row is never overwritten"
+        );
         // A different delta is a different revision.
         let second = store
             .ensure_repo_dep_approval("/repo", "diff-hash-2", "base-sha", r#"{"manifests":[]}"#)
@@ -11617,7 +11620,10 @@ mod tests {
         assert_eq!(rejected.rejected_by.as_deref(), Some("human"));
         assert!(rejected.rejected_at.is_some());
         // Decided revisions drop out of the pending list.
-        assert!(store.list_pending_dep_approvals(None, 10).unwrap().is_empty());
+        assert!(store
+            .list_pending_dep_approvals(None, 10)
+            .unwrap()
+            .is_empty());
         // An unknown revision is a 404, not a silent no-op.
         assert!(store
             .decide_repo_dep_approval("/repo", "diff-hash-3", true, "human")
