@@ -129,7 +129,11 @@ impl RepoCache {
                 }
             }
         }
-        Ok(Self { root, key, needs_warm })
+        Ok(Self {
+            root,
+            key,
+            needs_warm,
+        })
     }
 
     /// Commit the content key after the dependency warm succeeded. Until this
@@ -172,13 +176,14 @@ impl RepoCache {
         let mut env = match base_env_file {
             Some(path) if path.is_file() => {
                 let text = std::fs::read_to_string(path)?;
-                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
-                    .map_err(|error| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).map_err(
+                    |error| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             format!("base env file {path:?} is not a JSON object: {error}"),
                         )
-                    })?
+                    },
+                )?
             }
             _ => serde_json::Map::new(),
         };
@@ -189,11 +194,13 @@ impl RepoCache {
             ".env-{}.json",
             task_id
                 .chars()
-                .map(|ch| if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
-                    ch
-                } else {
-                    '-'
-                })
+                .map(
+                    |ch| if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+                        ch
+                    } else {
+                        '-'
+                    }
+                )
                 .collect::<String>()
         );
         let path = self.root.join(file_name);
@@ -292,7 +299,11 @@ pub fn cache_slug(repo: &str) -> String {
         })
         .collect();
     let digest = Sha256::digest(normalized.as_bytes());
-    let hash: String = digest.iter().take(6).map(|byte| format!("{byte:02x}")).collect();
+    let hash: String = digest
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     format!("{sanitized}-{hash}")
 }
 
@@ -364,8 +375,14 @@ mod tests {
 
     #[test]
     fn slug_is_deterministic_and_distinct() {
-        assert_eq!(cache_slug("/home/john/kongchi"), cache_slug("/home/john/kongchi"));
-        assert_ne!(cache_slug("/home/john/kongchi"), cache_slug("/home/john/other"));
+        assert_eq!(
+            cache_slug("/home/john/kongchi"),
+            cache_slug("/home/john/kongchi")
+        );
+        assert_ne!(
+            cache_slug("/home/john/kongchi"),
+            cache_slug("/home/john/other")
+        );
         // Different repos with the same basename still get distinct slugs.
         assert_ne!(cache_slug("/a/kongchi"), cache_slug("/b/kongchi"));
         // Slugs are filesystem-safe.
@@ -377,17 +394,21 @@ mod tests {
 
     #[test]
     fn prepare_creates_ecosystem_dirs_and_key() {
-        let repo = temp_repo(&[("Cargo.toml", "[package]\n"), ("Cargo.lock", "version = 1\n")]);
+        let repo = temp_repo(&[
+            ("Cargo.toml", "[package]\n"),
+            ("Cargo.lock", "version = 1\n"),
+        ]);
         let cache_root = repo.path().join("cache");
-        let cache =
-            RepoCache::prepare(&cache_root, "/home/john/kongchi", repo.path(), HOST_TOOLCHAIN)
-                .unwrap();
+        let cache = RepoCache::prepare(
+            &cache_root,
+            "/home/john/kongchi",
+            repo.path(),
+            HOST_TOOLCHAIN,
+        )
+        .unwrap();
         assert!(cache.needs_warm, "fresh cache must request a warm");
         for dir in CACHE_DIRS {
-            assert!(
-                cache.root.join(dir).is_dir(),
-                "missing cache dir {dir}"
-            );
+            assert!(cache.root.join(dir).is_dir(), "missing cache dir {dir}");
         }
         // The key is not committed at prepare time: the warm has not run yet.
         assert!(
@@ -419,8 +440,11 @@ mod tests {
         // Prepare, warm partially (drop artifacts in), then the warm dies
         // before mark_warmed: the cache must read cold so it is retried.
         let cache = RepoCache::prepare(&cache_root, "/repo", repo.path(), HOST_TOOLCHAIN).unwrap();
-        std::fs::write(cache.root.join("cargo").join("partial.rmeta"), b"half-baked")
-            .unwrap();
+        std::fs::write(
+            cache.root.join("cargo").join("partial.rmeta"),
+            b"half-baked",
+        )
+        .unwrap();
         assert!(
             !cache.root.join("KEY").exists(),
             "an aborted warm must not commit the key"
@@ -486,13 +510,17 @@ mod tests {
             RepoCache::prepare(&cache_root, "/x/kongchi", repo_a.path(), HOST_TOOLCHAIN).unwrap();
         let b =
             RepoCache::prepare(&cache_root, "/y/kongchi", repo_b.path(), HOST_TOOLCHAIN).unwrap();
-        assert_ne!(a.root, b.root, "distinct repos must get distinct cache dirs");
+        assert_ne!(
+            a.root, b.root,
+            "distinct repos must get distinct cache dirs"
+        );
         // Warm one with artifacts; the other must start empty, not inherit.
         std::fs::write(a.root.join("cargo").join("a-only.rmeta"), b"a").unwrap();
-        let b_dir_count = std::fs::read_dir(b.root.join("cargo"))
-            .unwrap()
-            .count();
-        assert_eq!(b_dir_count, 0, "repo B must not see repo A's cache contents");
+        let b_dir_count = std::fs::read_dir(b.root.join("cargo")).unwrap().count();
+        assert_eq!(
+            b_dir_count, 0,
+            "repo B must not see repo A's cache contents"
+        );
         // Repo A's artifacts survive a re-prepare of itself (warm cache).
         a.mark_warmed().unwrap();
         let a2 =
@@ -565,7 +593,13 @@ mod tests {
     #[test]
     fn offline_env_per_ecosystem() {
         let repo = temp_repo(&[]);
-        let cache = RepoCache::prepare(&repo.path().join("cache"), "/repo", repo.path(), HOST_TOOLCHAIN).unwrap();
+        let cache = RepoCache::prepare(
+            &repo.path().join("cache"),
+            "/repo",
+            repo.path(),
+            HOST_TOOLCHAIN,
+        )
+        .unwrap();
         let cargo = cache.sandbox_env(Some(Ecosystem::Cargo), true);
         assert!(cargo.contains(&("CARGO_TARGET_DIR".to_string(), "/cache/cargo".to_string())));
         assert!(cargo.contains(&("CARGO_HOME".to_string(), "/cache/cargo-home".to_string())));
@@ -587,7 +621,13 @@ mod tests {
     #[test]
     fn host_env_uses_real_cache_paths() {
         let repo = temp_repo(&[]);
-        let cache = RepoCache::prepare(&repo.path().join("cache"), "/repo", repo.path(), HOST_TOOLCHAIN).unwrap();
+        let cache = RepoCache::prepare(
+            &repo.path().join("cache"),
+            "/repo",
+            repo.path(),
+            HOST_TOOLCHAIN,
+        )
+        .unwrap();
         let env = cache.host_env(Ecosystem::Npm, true);
         let expected_root = cache.root.join("npm");
         assert!(env.contains(&(
@@ -606,11 +646,14 @@ mod tests {
             r#"{"PATH":"/nix/store/rust/bin","HOME":"/home/agent"}"#,
         )
         .unwrap();
-        let cache = RepoCache::prepare(&repo.path().join("cache"), "/repo", repo.path(), HOST_TOOLCHAIN).unwrap();
-        let extra = vec![(
-            "CARGO_TARGET_DIR".to_string(),
-            "/cache/cargo".to_string(),
-        )];
+        let cache = RepoCache::prepare(
+            &repo.path().join("cache"),
+            "/repo",
+            repo.path(),
+            HOST_TOOLCHAIN,
+        )
+        .unwrap();
+        let extra = vec![("CARGO_TARGET_DIR".to_string(), "/cache/cargo".to_string())];
         let merged = cache
             .merged_env_file("task_1", Some(&base), &extra)
             .unwrap();
@@ -625,9 +668,19 @@ mod tests {
     #[test]
     fn merged_env_file_without_base_still_writes_cache_vars() {
         let repo = temp_repo(&[]);
-        let cache = RepoCache::prepare(&repo.path().join("cache"), "/repo", repo.path(), HOST_TOOLCHAIN).unwrap();
+        let cache = RepoCache::prepare(
+            &repo.path().join("cache"),
+            "/repo",
+            repo.path(),
+            HOST_TOOLCHAIN,
+        )
+        .unwrap();
         let merged = cache
-            .merged_env_file("task/2", None, &[("GOPROXY".to_string(), "off".to_string())])
+            .merged_env_file(
+                "task/2",
+                None,
+                &[("GOPROXY".to_string(), "off".to_string())],
+            )
             .unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&merged).unwrap()).unwrap();

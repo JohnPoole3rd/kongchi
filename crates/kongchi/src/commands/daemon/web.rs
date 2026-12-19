@@ -4149,10 +4149,7 @@ mod tests {
 
         let before = list(state.clone()).await;
         assert_eq!(before["user_messages"].as_array().unwrap().len(), 1);
-        assert!(before["read_user_messages"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(before["read_user_messages"].as_array().unwrap().is_empty());
         assert_eq!(before["count"], 1);
 
         read_user_message(
@@ -4299,10 +4296,16 @@ mod tests {
                 budget_usd: 0.1,
             })
             .unwrap();
-        state.store.update_task_state(&task.id, "submitted").unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "submitted")
+            .unwrap();
 
         // Hold the only build slot, then queue this task behind it.
-        let held = state.build_queue.acquire("/repo", "task-holding-slot").await;
+        let held = state
+            .build_queue
+            .acquire("/repo", "task-holding-slot")
+            .await;
         let queue = state.build_queue.clone();
         let task_id = task.id.clone();
         let waiter = tokio::spawn(async move { queue.acquire("/repo", &task_id).await });

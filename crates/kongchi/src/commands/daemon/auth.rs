@@ -20,7 +20,9 @@ use axum::{Extension, Json, Router};
 use chrono::{SecondsFormat, Utc};
 use kongchi_core::Paths;
 use kongchi_git::Repo;
-use kongchi_store::{ConsoleUser, ConsoleUserUpdate, NewConsoleAudit, NewConsoleUser};
+use kongchi_store::{
+    ConsoleAuthEvent, ConsoleUser, ConsoleUserUpdate, NewConsoleAudit, NewConsoleUser,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -342,6 +344,25 @@ pub(super) async fn audit_console_action(
         status,
     });
     response
+}
+
+/// WEB-003 (audit pass #2): record a console auth lifecycle event in the
+/// audit trail through the store's auth-event wrapper. `user_id` is `None`
+/// when the attempted identity could not be resolved (e.g. an unknown login
+/// name); `detail` must stay non-secret — it is stored plaintext and shown
+/// in the console audit list. 429 responses are deliberately not audited so
+/// lockout spam cannot flood the trail.
+fn audit_auth_event(
+    state: &AppState,
+    event: ConsoleAuthEvent,
+    user_id: Option<&str>,
+    user_name: &str,
+    detail: Option<&str>,
+    status: i64,
+) {
+    let _ = state
+        .store
+        .record_console_auth_event(event, user_id, user_name, detail, status);
 }
 
 fn is_public_path(path: &str) -> bool {
@@ -809,6 +830,14 @@ async fn setup(
     let setup_code = input.setup_code.as_deref().unwrap_or_default();
     if !constant_time_eq(setup_code.as_bytes(), state.auth.control_token.as_bytes()) {
         state.auth.record_login_failure(SETUP_ATTEMPT_KEY);
+        audit_auth_event(
+            &state,
+            ConsoleAuthEvent::Setup,
+            None,
+            SETUP_ATTEMPT_KEY,
+            Some("invalid setup code"),
+            StatusCode::FORBIDDEN.as_u16() as i64,
+        );
         return forbidden(
             "setup code is required; copy it from the daemon runtime control.token file",
         );
@@ -842,6 +871,14 @@ async fn setup(
         Ok(session) => session,
         Err(error) => return error.into_response(),
     };
+    audit_auth_event(
+        &state,
+        ConsoleAuthEvent::Setup,
+        Some(&user.id),
+        &user.name,
+        None,
+        StatusCode::OK.as_u16() as i64,
+    );
     with_cookie(Json(json!({ "user": user })), Some(cookie))
 }
 
@@ -889,6 +926,14 @@ async fn login(
             .get_or_init(|| hash_password("kongchi-dummy-password").unwrap_or_default());
         let _ = verify_password(dummy, &input.password);
         state.auth.record_login_failure(&name);
+        audit_auth_event(
+            &state,
+            ConsoleAuthEvent::LoginFailure,
+            None,
+            &clip(&name, 100),
+            None,
+            StatusCode::UNAUTHORIZED.as_u16() as i64,
+        );
         return ApiError::with_code(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
@@ -896,8 +941,24 @@ async fn login(
         )
         .into_response();
     };
-    if secret.user.disabled || !verify_password(&secret.password_hash, &input.password) {
+    // WEB-002: always run the password verification so a disabled account
+    // does not short-circuit into a timing-enumeration signal (the dummy
+    // hash above already covers the unknown-name branch).
+    let verified = verify_password(&secret.password_hash, &input.password);
+    if secret.user.disabled || !verified {
         state.auth.record_login_failure(&name);
+        audit_auth_event(
+            &state,
+            ConsoleAuthEvent::LoginFailure,
+            Some(&secret.user.id),
+            &secret.user.name,
+            Some(if secret.user.disabled {
+                "account disabled"
+            } else {
+                "wrong password"
+            }),
+            StatusCode::UNAUTHORIZED.as_u16() as i64,
+        );
         return ApiError::with_code(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
@@ -910,6 +971,14 @@ async fn login(
         Ok(session) => session,
         Err(error) => return error.into_response(),
     };
+    audit_auth_event(
+        &state,
+        ConsoleAuthEvent::LoginSuccess,
+        Some(&secret.user.id),
+        &secret.user.name,
+        None,
+        StatusCode::OK.as_u16() as i64,
+    );
     with_cookie(
         Json(json!({
             "user": {
@@ -925,7 +994,32 @@ async fn login(
 
 async fn logout(State(state): State<AppState>, request: Request) -> Response {
     if let Some(token) = session_cookie(&request) {
+        // WEB-003: attribute the logout before deleting the session; a token
+        // that no longer resolves to a user is audited as "anonymous".
+        let identity = state
+            .store
+            .console_session_user(&token_hash(&token))
+            .ok()
+            .flatten();
         let _ = state.store.delete_console_session(&token_hash(&token));
+        match identity {
+            Some(user) => audit_auth_event(
+                &state,
+                ConsoleAuthEvent::Logout,
+                Some(&user.id),
+                &user.name,
+                None,
+                StatusCode::OK.as_u16() as i64,
+            ),
+            None => audit_auth_event(
+                &state,
+                ConsoleAuthEvent::Logout,
+                None,
+                "anonymous",
+                None,
+                StatusCode::OK.as_u16() as i64,
+            ),
+        }
     }
     with_cookie(
         Json(json!({ "ok": true })),
@@ -1155,5 +1249,93 @@ mod tests {
         );
         // The global budget still engages even after per-name eviction.
         assert!(state.global_failures.lock().unwrap().locked_until.is_some());
+    }
+
+    #[test]
+    fn audit_auth_event_records_store_conventions() {
+        // WEB-003: auth lifecycle events land in the console audit trail via
+        // the store wrapper: unresolved identities keep user_id NULL, the
+        // action strings are stable, and rows carry the default auth swatch
+        // with no repo scope.
+        use arc_swap::ArcSwap;
+        use kongchi_core::KongchiConfig;
+        use kongchi_store::Store;
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: "/tmp/kongchi-auth-audit/config".into(),
+                data_dir: "/tmp/kongchi-auth-audit/data".into(),
+                cache_dir: "/tmp/kongchi-auth-audit/cache".into(),
+                runtime_dir: "/tmp/kongchi-auth-audit/runtime".into(),
+            },
+            store: Arc::new(Store::open_in_memory().unwrap()),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(AuthState::new("control-token".into())),
+            verifying: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            build_queue: Arc::new(crate::build_queue::BuildQueue::new(1)),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        audit_auth_event(
+            &state,
+            ConsoleAuthEvent::LoginFailure,
+            None,
+            "mallory",
+            Some("wrong password"),
+            401,
+        );
+        audit_auth_event(
+            &state,
+            ConsoleAuthEvent::LoginSuccess,
+            Some("user-1"),
+            "alice",
+            None,
+            200,
+        );
+        audit_auth_event(
+            &state,
+            ConsoleAuthEvent::Logout,
+            None,
+            "anonymous",
+            None,
+            200,
+        );
+
+        // Order within one millisecond falls back to random UUID ids, so
+        // assert membership rather than sequence.
+        let rows = state.store.list_console_audit(10).unwrap();
+        assert_eq!(rows.len(), 3);
+        let failure = rows
+            .iter()
+            .find(|row| row.action == ConsoleAuthEvent::LoginFailure.as_str())
+            .expect("login failure row");
+        assert_eq!(failure.user_id, None);
+        assert_eq!(failure.user_name, "mallory");
+        assert_eq!(failure.status, 401);
+        let success = rows
+            .iter()
+            .find(|row| row.action == ConsoleAuthEvent::LoginSuccess.as_str())
+            .expect("login success row");
+        assert_eq!(success.user_id.as_deref(), Some("user-1"));
+        assert_eq!(success.user_name, "alice");
+        let logout = rows
+            .iter()
+            .find(|row| row.action == ConsoleAuthEvent::Logout.as_str())
+            .expect("logout row");
+        assert_eq!(logout.user_id, None);
+        assert_eq!(logout.user_name, "anonymous");
+        assert!(
+            rows.iter().all(|row| row.repo.is_none()
+                && row.user_color == kongchi_store::CONSOLE_AUTH_EVENT_COLOR),
+            "auth rows must carry no repo scope and the default auth swatch"
+        );
     }
 }

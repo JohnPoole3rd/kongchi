@@ -511,8 +511,7 @@ mod tests {
         let pos = filters
             .iter()
             .position(|filter| {
-                filter.code == (BPF_JMP | BPF_JEQ | BPF_K)
-                    && filter.k == libc::SYS_clone3 as u32
+                filter.code == (BPF_JMP | BPF_JEQ | BPF_K) && filter.k == libc::SYS_clone3 as u32
             })
             .expect("denylist must match clone3");
         // Fall through to the ENOSYS answer on a match; skip it otherwise so

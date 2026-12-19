@@ -365,7 +365,7 @@ crates/
   kongchi-core/     config, paths, shared types
   kongchi-tools/    file and shell workspace primitives
   kongchi-opencode/ OpenCode client
-docs/               web, broker, sandbox, decisions, concurrency
+docs/               web, broker, sandbox, decisions, concurrency, security
 scripts/            e2e smoke test and helpers
 ```
 
@@ -407,6 +407,7 @@ nix build --no-link .#checks.x86_64-linux.kongchi
 | [`docs/WEB.md`](docs/WEB.md) | Console tabs, actions, and behaviors |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture and state-machine decisions |
 | [`docs/SANDBOX.md`](docs/SANDBOX.md) | Sandbox threat model, controls, and tests |
+| [`docs/security-hardening.md`](docs/security-hardening.md) | Security threat model, controls, and reviewer checklist |
 | [`docs/BROKER.md`](docs/BROKER.md) | Broker proxy, tokens, OAuth, and audit |
 | [`docs/CONCURRENCY.md`](docs/CONCURRENCY.md) | Measured 60-agent concurrency |
 | [`docs/FULL_NIX.md`](docs/FULL_NIX.md) | Proposed operator-selected Nix package environments |

@@ -173,10 +173,7 @@ mod tests {
         assert_eq!(queue.running_count(), 1);
 
         let second = tokio::time::timeout(short(), queue.acquire("repo-a", "task-2")).await;
-        assert!(
-            second.is_err(),
-            "same-repo build must wait for the first"
-        );
+        assert!(second.is_err(), "same-repo build must wait for the first");
 
         drop(first);
         let second = tokio::time::timeout(short(), queue.acquire("repo-a", "task-2"))
@@ -216,9 +213,11 @@ mod tests {
         ];
         assert_eq!(queue.running_count(), 3);
         // A fourth repo queues behind the cap.
-        assert!(tokio::time::timeout(short(), queue.acquire("repo-d", "task-4"))
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(short(), queue.acquire("repo-d", "task-4"))
+                .await
+                .is_err()
+        );
         drop(permits);
         assert_eq!(queue.running_count(), 0);
     }
@@ -228,9 +227,11 @@ mod tests {
         let queue = Arc::new(BuildQueue::new(0));
         let first = queue.acquire("repo-a", "task-1").await;
         assert_eq!(queue.running_count(), 1);
-        assert!(tokio::time::timeout(short(), queue.acquire("repo-b", "task-2"))
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(short(), queue.acquire("repo-b", "task-2"))
+                .await
+                .is_err()
+        );
         drop(first);
         assert_eq!(queue.running_count(), 0);
     }
@@ -258,14 +259,7 @@ mod tests {
         // lock-ordering regression into a test failure instead of a hang.
         let queue = Arc::new(BuildQueue::new(1));
         let repos = [
-            "repo-a",
-            "repo-b",
-            "repo-c",
-            "repo-a",
-            "repo-d",
-            "repo-b",
-            "repo-c",
-            "repo-a",
+            "repo-a", "repo-b", "repo-c", "repo-a", "repo-d", "repo-b", "repo-c", "repo-a",
         ];
         let mut handles = Vec::new();
         for (index, repo) in repos.iter().copied().enumerate() {

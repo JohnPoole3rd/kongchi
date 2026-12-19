@@ -681,7 +681,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(parsed.build.cache_dir.as_deref(), Some(std::path::Path::new("/var/cache/kongchi")));
+        assert_eq!(
+            parsed.build.cache_dir.as_deref(),
+            Some(std::path::Path::new("/var/cache/kongchi"))
+        );
         assert_eq!(parsed.build.queue_concurrency, 4);
         assert!(!parsed.build.offline);
         assert_eq!(parsed.build.timeout_secs, 600);
