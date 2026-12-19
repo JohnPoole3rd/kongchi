@@ -7,6 +7,6 @@ pub mod client;
 pub mod discovery;
 pub mod types;
 
-pub use client::{ClientError, OpencodeClient};
+pub use client::{session_path_segment, ClientError, OpencodeClient};
 pub use discovery::{discover, DiscoveryError, Endpoint};
 pub use types::{ConfigEntry, ServerInfo};
