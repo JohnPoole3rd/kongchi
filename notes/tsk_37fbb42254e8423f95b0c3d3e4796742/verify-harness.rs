@@ -15,6 +15,7 @@
 // Function bodies are copied verbatim from the crate sources.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 
 // ---- stubs for external types ------------------------------------------------
 
@@ -156,6 +157,17 @@ fn resolve_image_path(
         return Err("image must be under 4 MiB".to_owned());
     }
     Ok(path)
+}
+
+/// SEC-002: read an image through a bounded reader. The reader is capped
+/// at `MAX_IMAGE_BYTES + 1` bytes, so even a file that grows (or is
+/// replaced) after the pre-read `stat` in [`resolve_image_path`] can
+/// never buffer more than the cap into daemon memory; callers detect
+/// overflow by comparing `bytes.len()` against [`MAX_IMAGE_BYTES`].
+fn read_bounded_image(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 // ---- kongchi-git/src/repo.rs ---------------------------------------------------
@@ -464,6 +476,39 @@ fn main() {
     let error = resolve_image_path(&root, "assets").unwrap_err();
     check!(error.contains("must be a file"), "directory rejected: {error}");
     let _ = std::fs::remove_dir_all(&base);
+
+    // kongchi-mcp: SEC-002 bounded read — independent of the pre-read stat.
+    struct EndlessImage;
+    impl std::io::Read for EndlessImage {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            for byte in buf.iter_mut() {
+                *byte = b'x';
+            }
+            Ok(buf.len())
+        }
+    }
+    let bytes = read_bounded_image(EndlessImage).unwrap();
+    check!(
+        bytes.len() == MAX_IMAGE_BYTES as usize + 1,
+        &format!(
+            "endless reader capped at MAX_IMAGE_BYTES + 1 (got {})",
+            bytes.len()
+        )
+    );
+    check!(
+        bytes.len() as u64 > MAX_IMAGE_BYTES,
+        "overflow detectable by length check"
+    );
+    let bytes = read_bounded_image(std::io::repeat(b'z').take(MAX_IMAGE_BYTES)).unwrap();
+    check!(
+        bytes.len() == MAX_IMAGE_BYTES as usize,
+        &format!(
+            "reader exactly at cap passes through (got {})",
+            bytes.len()
+        )
+    );
+    let bytes = read_bounded_image(&b"\x89PNG\r\n\x1a\ntiny"[..]).unwrap();
+    check!(bytes == b"\x89PNG\r\n\x1a\ntiny", "small reader passes through");
 
     // kongchi-git: branch/rev/strategy validators.
     check!(validate_branch_name("main").is_ok(), "simple branch accepted");

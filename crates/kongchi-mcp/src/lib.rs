@@ -14,6 +14,7 @@ pub use validation::{
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -920,9 +921,11 @@ pub struct LimitArgs {
 
 const MAX_SHELL_OUTPUT_BYTES: usize = 100_000;
 
-/// SEC-002: cap for attached images (4 MiB). Enforced by `stat` before
-/// the file is read, so a workspace file of arbitrary size is rejected
-/// without ever being buffered into memory.
+/// SEC-002: cap for attached images (4 MiB). Enforced in two layers:
+/// `stat` before the file is read rejects oversized files up front, and
+/// [`read_bounded_image`] buffers at most `MAX_IMAGE_BYTES + 1` bytes,
+/// so a file that grows (or is replaced) after the `stat` can never
+/// exhaust daemon memory.
 pub const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Resolve a workspace-relative image path for attachment (SEC-002).
@@ -950,6 +953,17 @@ fn resolve_image_path(root: &std::path::Path, rel: &str) -> Result<std::path::Pa
         return Err("image must be under 4 MiB".to_owned());
     }
     Ok(path)
+}
+
+/// SEC-002: read an image through a bounded reader. The reader is capped
+/// at `MAX_IMAGE_BYTES + 1` bytes, so even a file that grows (or is
+/// replaced) after the pre-read `stat` in [`resolve_image_path`] can
+/// never buffer more than the cap into daemon memory; callers detect
+/// overflow by comparing `bytes.len()` against [`MAX_IMAGE_BYTES`].
+fn read_bounded_image(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn image_mime(bytes: &[u8], path: &std::path::Path) -> Option<&'static str> {
@@ -1873,13 +1887,17 @@ impl KongchiMcp {
             })?;
         let workspace = self.workspace(&ctx).await?;
         // SEC-002: resolve containment and enforce the size cap by `stat`
-        // before reading, so an oversized file is never buffered into
-        // daemon memory.
+        // before reading, then read through a bounded reader so a file
+        // that grows (or is replaced) after the stat can never buffer
+        // more than the cap into daemon memory.
         let path = resolve_image_path(workspace.root(), &args.path).map_err(message_failure)?;
-        let bytes = std::fs::read(&path)
+        let mut file = std::fs::File::open(&path)
+            .map_err(|error| McpError::invalid_params(format!("reading image: {error}"), None))?;
+        let bytes = read_bounded_image(&mut file)
             .map_err(|error| McpError::invalid_params(format!("reading image: {error}"), None))?;
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
-            // TOCTOU defense: the file may have grown between stat and read.
+            // TOCTOU defense: the file may have grown between stat and read;
+            // the bounded reader guarantees at most cap + 1 bytes were read.
             return Err(McpError::invalid_params("image must be under 4 MiB", None));
         }
         let mime = image_mime(&bytes, &path).ok_or_else(|| {
@@ -2798,6 +2816,7 @@ pub async fn serve_stdio(root: std::path::PathBuf) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
     use std::path::Path;
     use uuid::Uuid;
 
@@ -2871,6 +2890,33 @@ mod tests {
         let error = resolve_image_path(&root, "assets").unwrap_err();
         assert!(error.contains("must be a file"), "{error}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_bounded_image_caps_oversized_streams() {
+        // SEC-002 regression: the bounded read must not depend on the
+        // pre-read stat. Feed it a reader larger than the cap (simulating
+        // a file that grew or was replaced after `resolve_image_path`)
+        // and verify at most MAX_IMAGE_BYTES + 1 bytes are buffered, so
+        // the overflow is detectable by the caller's length check.
+        struct EndlessImage;
+        impl std::io::Read for EndlessImage {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                for byte in buf.iter_mut() {
+                    *byte = b'x';
+                }
+                Ok(buf.len())
+            }
+        }
+        let bytes = read_bounded_image(EndlessImage).unwrap();
+        assert_eq!(bytes.len(), MAX_IMAGE_BYTES as usize + 1);
+        assert!(bytes.len() as u64 > MAX_IMAGE_BYTES); // overflow detectable
+
+        // A reader at or under the cap passes through unchanged.
+        let bytes = read_bounded_image(std::io::repeat(b'z').take(MAX_IMAGE_BYTES)).unwrap();
+        assert_eq!(bytes.len(), MAX_IMAGE_BYTES as usize);
+        let bytes = read_bounded_image(&b"\x89PNG\r\n\x1a\ntiny"[..]).unwrap();
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\ntiny");
     }
 
     #[tokio::test]
