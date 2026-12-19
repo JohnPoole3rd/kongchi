@@ -408,6 +408,48 @@ pub struct NewConsoleAudit {
     pub status: i64,
 }
 
+/// Default `user_color` for auth audit rows when no identity has been
+/// established yet (failed logins, lockouts of unregistered names). The
+/// console renders it as a color swatch, so keep it a valid CSS hex color.
+pub const CONSOLE_AUTH_EVENT_COLOR: &str = "#888888";
+
+/// Typed console authentication events for the audit trail (WEB-003).
+///
+/// The daemon's auth handlers record these on login/logout/setup and the
+/// login throttle records lockouts. The [`ConsoleAuthEvent::as_str`] values
+/// are stable audit `action` strings rendered by the console audit list, so
+/// add new variants instead of free-form action strings at call sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleAuthEvent {
+    /// Successful login: credentials verified, session created.
+    LoginSuccess,
+    /// Failed login attempt (unknown name, wrong password, or disabled
+    /// account). `user_name` carries the attempted name.
+    LoginFailure,
+    /// Login lockout engaged for one name or globally (WEB-001 throttle).
+    Lockout,
+    /// A session token was issued for an established identity.
+    TokenIssued,
+    /// Session destroyed by logout.
+    Logout,
+    /// First-admin bootstrap completed.
+    Setup,
+}
+
+impl ConsoleAuthEvent {
+    /// Stable audit `action` string for this event.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConsoleAuthEvent::LoginSuccess => "auth.login.success",
+            ConsoleAuthEvent::LoginFailure => "auth.login.failure",
+            ConsoleAuthEvent::Lockout => "auth.lockout",
+            ConsoleAuthEvent::TokenIssued => "auth.token_issued",
+            ConsoleAuthEvent::Logout => "auth.logout",
+            ConsoleAuthEvent::Setup => "auth.setup",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoDevshell {
     pub repo: String,
