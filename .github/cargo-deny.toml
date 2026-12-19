@@ -1,9 +1,10 @@
 # cargo-deny policy for the Kongchi workspace.
 # SP-01 / V2-12 (advisory gating) + SP-08 / V2-61 (duplicate-version policy).
-# Invoked from .github/workflows/ci.yml as:
-#   cargo deny check --config .github/cargo-deny.toml
-# (kept under .github/ to stay within the supply-chain lane's file scope;
-#  move to a root-level deny.toml if the layout grows.)
+# Invoked from .github/workflows/ci.yml (via scripts/ci-security.sh) as:
+#   cargo deny --config .github/cargo-deny.toml check
+# (--config is a top-level cargo-deny option; it must precede the check
+# subcommand. Kept under .github/ to stay within the supply-chain lane's
+# file scope; move to a root-level deny.toml if the layout grows.)
 
 [advisories]
 version = 2
