@@ -7,12 +7,12 @@ pub mod store;
 pub use error::{Result, StoreError};
 pub use model::{
     AgentMessage, AgentSession, AgentTranscript, BrokerLease, BrokerRequest, ChangeSet,
-    ConsoleAudit, ConsoleUser, ConsoleUserSecret, ConsoleUserUpdate, Evidence, FileHit, Finding,
-    MergeConflict, NewAgentMessage, NewAgentTranscript, NewConsoleAudit, NewConsoleUser,
-    NewEvidence, NewNixEnv, NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask,
-    NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDevshell, RepoEntry, RepoNote,
-    RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, Review, Run, RunActivity,
-    ScopeConflict, SearchResults, Task, TaskEdit, TaskEditOutcome, TranscriptMatch,
-    TranscriptSearch, UserMessage, Worktree,
+    ConsoleAudit, ConsoleAuthEvent, ConsoleUser, ConsoleUserSecret, ConsoleUserUpdate, Evidence,
+    FileHit, Finding, MergeConflict, NewAgentMessage, NewAgentTranscript, NewConsoleAudit,
+    NewConsoleUser, NewEvidence, NewNixEnv, NewOperatorMessage, NewPushSubscription, NewReview,
+    NewRun, NewTask, NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDevshell,
+    RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, Review, Run,
+    RunActivity, ScopeConflict, SearchResults, Task, TaskEdit, TaskEditOutcome, TranscriptMatch,
+    TranscriptSearch, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR,
 };
 pub use store::{extract_note_links, normalize_note_path, RepoNoteMove, RepoNoteWrite, Store};

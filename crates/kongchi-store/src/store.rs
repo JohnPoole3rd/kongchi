@@ -10,17 +10,17 @@ use crate::error::{Result, StoreError};
 use crate::model::{
     review_verdicts, task_states, telemetry_kinds, AgentContext, AgentContextSection, AgentMessage,
     AgentSession, AgentTranscript, ArchiveCounts, ArchivedRun, ArchivedTask, BrokerLease,
-    BrokerRequest, ChangeSet, ConsoleAudit, ConsoleUser, ConsoleUserSecret, ConsoleUserUpdate,
-    Evidence, FileHit, Finding, MergeConflict, NewAgentContext, NewAgentMessage,
+    BrokerRequest, ChangeSet, ConsoleAudit, ConsoleAuthEvent, ConsoleUser, ConsoleUserSecret,
+    ConsoleUserUpdate, Evidence, FileHit, Finding, MergeConflict, NewAgentContext, NewAgentMessage,
     NewAgentTranscript, NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv,
     NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask, NewUsageEvent,
     NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDepApproval, RepoDevshell,
-    RepoEntry, RepoNote,
-    RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope, Review, ReviewChurn,
-    ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults,
-    SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit,
-    TaskEditOutcome, TaskFailureState, TranscriptMatch, TranscriptSearch, UsageEvent, UsageReport,
-    UsageRunSummary, UsageTotals, UserMessage, Worktree, REVIEW_ERROR_VERDICT,
+    RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope,
+    Review, ReviewChurn, ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote,
+    SearchResults, SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState,
+    TaskEdit, TaskEditOutcome, TaskFailureState, TranscriptMatch, TranscriptSearch, UsageEvent,
+    UsageReport, UsageRunSummary, UsageTotals, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR,
+    REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -4680,6 +4680,35 @@ impl Store {
             [],
         )?;
         Ok(())
+    }
+
+    /// Record a console authentication event in the audit trail (WEB-003).
+    ///
+    /// Thin wrapper over [`Store::record_console_audit`] with the auth
+    /// conventions: `user_id` is `None` when the attempted identity could
+    /// not be resolved (failed login, lockout of an unregistered name), the
+    /// row color defaults to [`CONSOLE_AUTH_EVENT_COLOR`], and auth events
+    /// carry no repo scope. `detail` is for non-secret context (source
+    /// address, lockout reason); never put tokens or passwords in it — it
+    /// is stored plaintext and shown in the console audit list.
+    pub fn record_console_auth_event(
+        &self,
+        event: ConsoleAuthEvent,
+        user_id: Option<&str>,
+        user_name: &str,
+        detail: Option<&str>,
+        status: i64,
+    ) -> Result<()> {
+        self.record_console_audit(NewConsoleAudit {
+            user_id: user_id.map(str::to_owned),
+            user_name: user_name.to_owned(),
+            user_color: CONSOLE_AUTH_EVENT_COLOR.to_owned(),
+            action: event.as_str().to_owned(),
+            repo: None,
+            target: None,
+            detail: detail.map(str::to_owned),
+            status,
+        })
     }
 
     pub fn list_console_audit(&self, limit: usize) -> Result<Vec<ConsoleAudit>> {
@@ -11691,6 +11720,106 @@ mod tests {
         store.delete_console_user(&user.id).unwrap();
         assert!(store.console_user(&user.id).unwrap().is_none());
         assert!(store.console_session_user("token-hash").unwrap().is_none());
+    }
+
+    #[test]
+    fn console_auth_events_record_with_audit_conventions() {
+        // WEB-003: auth events (login ok/fail, lockout, token issuance,
+        // logout) must land in the console audit trail with the auth
+        // conventions: nullable user_id for unresolvable identities, no
+        // repo scope, and survival of user deletion (forensic trail).
+        let store = Store::open_in_memory().unwrap();
+        let user = store
+            .create_console_user(NewConsoleUser {
+                name: "Alice",
+                color: "#abcdef",
+                password_hash: "hash-alice",
+                is_admin: false,
+            })
+            .unwrap();
+
+        // Failed login + lockout of an unregistered name: user_id stays None.
+        store
+            .record_console_auth_event(
+                ConsoleAuthEvent::LoginFailure,
+                None,
+                "mallory",
+                Some("wrong password"),
+                401,
+            )
+            .unwrap();
+        store
+            .record_console_auth_event(
+                ConsoleAuthEvent::Lockout,
+                None,
+                "mallory",
+                Some("per-name lockout after 5 failures"),
+                429,
+            )
+            .unwrap();
+        // Successful login, token issuance, and logout for a real account.
+        store
+            .record_console_auth_event(
+                ConsoleAuthEvent::LoginSuccess,
+                Some(&user.id),
+                &user.name,
+                None,
+                200,
+            )
+            .unwrap();
+        store
+            .record_console_auth_event(
+                ConsoleAuthEvent::TokenIssued,
+                Some(&user.id),
+                &user.name,
+                None,
+                200,
+            )
+            .unwrap();
+        store
+            .record_console_auth_event(
+                ConsoleAuthEvent::Logout,
+                Some(&user.id),
+                &user.name,
+                None,
+                200,
+            )
+            .unwrap();
+
+        // Order within one millisecond falls back to random UUID ids, so
+        // assert membership rather than sequence.
+        let audit = store.list_console_audit(10).unwrap();
+        assert_eq!(audit.len(), 5);
+        for event in [
+            ConsoleAuthEvent::LoginFailure,
+            ConsoleAuthEvent::Lockout,
+            ConsoleAuthEvent::LoginSuccess,
+            ConsoleAuthEvent::TokenIssued,
+            ConsoleAuthEvent::Logout,
+        ] {
+            assert!(
+                audit.iter().any(|row| row.action == event.as_str()),
+                "missing audit row for {}",
+                event.as_str()
+            );
+        }
+        assert!(audit.iter().all(|row| row.repo.is_none()));
+
+        // Failure rows keep user_id NULL, the attempted name, the default
+        // color, the status, and the non-secret detail.
+        let failure = audit
+            .iter()
+            .find(|row| row.action == ConsoleAuthEvent::LoginFailure.as_str())
+            .unwrap();
+        assert!(failure.user_id.is_none());
+        assert_eq!(failure.user_name, "mallory");
+        assert_eq!(failure.user_color, CONSOLE_AUTH_EVENT_COLOR);
+        assert_eq!(failure.status, 401);
+        assert_eq!(failure.detail.as_deref(), Some("wrong password"));
+
+        // Deleting the user must not destroy the forensic auth trail (SD-09).
+        store.delete_console_user(&user.id).unwrap();
+        assert_eq!(store.list_console_audit(10).unwrap().len(), 5);
     }
 
     #[test]

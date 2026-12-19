@@ -439,11 +439,11 @@ impl KongchiConfig {
         if path.exists() {
             return Ok(false);
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let text = toml::to_string_pretty(self).map_err(Error::ConfigSerialize)?;
-        std::fs::write(path, text)?;
+        // Secrets at rest: the config can carry `broker.admin_token`,
+        // `notify.ntfy_token`, and `opencode.password`, so the initial
+        // write takes the same private (0600) atomic temp+rename path as
+        // `write` instead of the world-readable `std::fs::write` default.
+        self.write(path)?;
         Ok(true)
     }
 
@@ -631,6 +631,33 @@ mod tests {
         let repo = RepoConfig::default();
         assert!(repo.deny_paths.iter().any(|p| p == ".git/**"));
         assert!(repo.deny_paths.iter().any(|p| p == ".kongchi/**"));
+    }
+
+    #[test]
+    fn write_if_missing_creates_private_file() {
+        // Secrets at rest: kongchi.toml can hold admin_token/ntfy_token/
+        // password, so the initial write must be 0600 (not the 0644
+        // std::fs::write default) and must never clobber an existing file.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kongchi-core-wim-{nanos}"));
+        let path = dir.join("kongchi.toml");
+        let config = KongchiConfig::default();
+        assert!(config.write_if_missing(&path).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: KongchiConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.limits.max_agents, 40);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "config file must be 0600");
+        }
+        // A second write must not overwrite the existing config.
+        assert!(!config.write_if_missing(&path).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
