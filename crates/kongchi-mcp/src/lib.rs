@@ -3121,14 +3121,14 @@ mod tests {
         let args: TaskCreateArgs = serde_json::from_value(serde_json::json!({
             "run_id": "run_1",
             "title": "checked task",
-            "checks": ["python -m unittest discover -s tests", "pytest"]
+            "checks": ["uv run python -m unittest discover -s tests", "uv run pytest"]
         }))
         .expect("task_create args");
         assert_eq!(
             args.checks,
             Some(vec![
-                "python -m unittest discover -s tests".to_owned(),
-                "pytest".to_owned()
+                "uv run python -m unittest discover -s tests".to_owned(),
+                "uv run pytest".to_owned()
             ])
         );
         // Checks are optional: omitting the key keeps the default plan.

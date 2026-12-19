@@ -9,8 +9,8 @@
 const MARKERS: &[(&str, &str)] = &[
     ("Cargo.toml", "cargo test --workspace"),
     ("package.json", "npm test"),
-    ("pyproject.toml", "pytest"),
-    ("setup.py", "pytest"),
+    ("pyproject.toml", "uv run python -m unittest discover -v"),
+    ("setup.py", "uv run python -m unittest discover -v"),
     ("go.mod", "go test ./..."),
     ("Gemfile", "bundle exec rspec"),
 ];
@@ -36,7 +36,7 @@ pub fn ecosystem_for_command(command: &str) -> Option<Ecosystem> {
     match program {
         "cargo" => Some(Ecosystem::Cargo),
         "npm" | "yarn" | "pnpm" | "node" => Some(Ecosystem::Npm),
-        "pip" | "pytest" | "python" | "python3" => Some(Ecosystem::Pip),
+        "pip" | "pytest" | "python" | "python3" | "uv" | "uvx" => Some(Ecosystem::Pip),
         "go" => Some(Ecosystem::Go),
         "bundle" | "rspec" | "ruby" => Some(Ecosystem::Bundle),
         _ => None,
@@ -46,11 +46,16 @@ pub fn ecosystem_for_command(command: &str) -> Option<Ecosystem> {
 /// The one-time, networked warm command that fetches a repo's dependencies
 /// into the shared cache. `None` when the ecosystem needs no explicit warm
 /// step (its offline environment still applies).
+///
+/// The Pip warm uses `uv sync`, which is hermetic: it creates its own
+/// virtualenv and resolves from `pyproject.toml`, so externally-managed
+/// (PEP 668) interpreters such as Nix-managed Python are a non-issue and no
+/// `--break-system-packages`-style flag is needed.
 pub fn warm_command(ecosystem: Ecosystem) -> Option<&'static str> {
     match ecosystem {
         Ecosystem::Cargo => Some("cargo fetch"),
         Ecosystem::Npm => Some("npm install --ignore-scripts --no-audit --no-fund"),
-        Ecosystem::Pip => Some("pip install --dry-run ."),
+        Ecosystem::Pip => Some("uv sync"),
         Ecosystem::Go => Some("go mod download"),
         Ecosystem::Bundle => Some("bundle install"),
     }
@@ -66,6 +71,12 @@ pub fn warm_command(ecosystem: Ecosystem) -> Option<&'static str> {
 /// network, or process access. The result is deduplicated and ordered by
 /// [`MARKERS`], so it is stable across input order and duplicate paths.
 ///
+/// A Python project gets a hermetic stdlib unittest discovery check under
+/// `uv run` — no third-party packages are required, so it works even on
+/// loopback-only networks. The discovery root is refined by the test
+/// layout: a `tests/` directory is discovered from there, root-level test
+/// files use the default discovery root. The check never touches host Python.
+///
 /// An empty vector means no marker was recognized. The caller is responsible
 /// for fail-closed handling of that case.
 pub fn detect_check_commands(paths: &[&str]) -> Vec<String> {
@@ -75,6 +86,40 @@ pub fn detect_check_commands(paths: &[&str]) -> Vec<String> {
         let marker_present = paths.iter().any(|path| file_name(path) == Some(*marker));
         if marker_present && !commands.iter().any(|existing| existing == command) {
             commands.push((*command).to_string());
+        }
+    }
+
+    // Refine the Python check with layout-aware stdlib unittest discovery so
+    // it is hermetic (no third-party packages) and never leaks into host
+    // Python. Test files under a `tests/` directory are discovered from that
+    // directory, which works without `__init__.py`; root-level test files use
+    // the default discovery root. The layout-aware command upgrades the
+    // generic marker check in place rather than piling on a near-duplicate.
+    let test_files: Vec<&&str> = paths
+        .iter()
+        .filter(|path| {
+            let name = file_name(path).unwrap_or_default();
+            (name.starts_with("test") && name.ends_with(".py")) || name.ends_with("_test.py")
+        })
+        .collect();
+    if !test_files.is_empty() {
+        let under_tests_dir = test_files.iter().any(|path| {
+            path.replace('\\', "/")
+                .split('/')
+                .any(|segment| segment == "tests")
+        });
+        let generic = "uv run python -m unittest discover -v";
+        let discovery = if under_tests_dir {
+            "uv run python -m unittest discover -s tests -v"
+        } else {
+            generic
+        };
+        match commands.iter().position(|command| command == generic) {
+            Some(position) => commands[position] = discovery.to_string(),
+            None if !commands.iter().any(|command| command == discovery) => {
+                commands.push(discovery.to_string())
+            }
+            None => {}
         }
     }
 
@@ -137,8 +182,8 @@ mod tests {
         let markers = [
             ("Cargo.toml", "cargo test --workspace"),
             ("package.json", "npm test"),
-            ("pyproject.toml", "pytest"),
-            ("setup.py", "pytest"),
+            ("pyproject.toml", "uv run python -m unittest discover -v"),
+            ("setup.py", "uv run python -m unittest discover -v"),
             ("go.mod", "go test ./..."),
             ("Gemfile", "bundle exec rspec"),
         ];
@@ -174,10 +219,32 @@ mod tests {
             commands(&["Cargo.toml", "nested/Cargo.toml", "Cargo.toml"]),
             vec!["cargo test --workspace".to_string()]
         );
-        // `pyproject.toml` and `setup.py` both suggest pytest.
+        // `pyproject.toml` and `setup.py` both suggest the hermetic unittest
+        // check, which is deduplicated to a single command.
         assert_eq!(
             commands(&["setup.py", "pyproject.toml", "pkg/setup.py"]),
-            vec!["pytest".to_string()]
+            vec!["uv run python -m unittest discover -v".to_string()]
+        );
+    }
+
+    #[test]
+    fn python_test_layouts_fall_back_to_unittest_discovery() {
+        // Test files under a tests/ directory are discovered from that
+        // directory, which works without __init__.py.
+        assert_eq!(
+            commands(&["teamnotes/db.py", "tests/test_db.py"]),
+            vec!["uv run python -m unittest discover -s tests -v".to_string()]
+        );
+        // Root-level test files use the default discovery root.
+        assert_eq!(
+            commands(&["test_thing.py", "teamnotes/cli.py"]),
+            vec!["uv run python -m unittest discover -v".to_string()]
+        );
+        // A Python framework marker is refined by the test layout: tests
+        // under tests/ are discovered from that directory.
+        assert_eq!(
+            commands(&["pyproject.toml", "tests/test_db.py"]),
+            vec!["uv run python -m unittest discover -s tests -v".to_string()]
         );
     }
 
@@ -186,7 +253,7 @@ mod tests {
         let expected = vec![
             "cargo test --workspace".to_string(),
             "npm test".to_string(),
-            "pytest".to_string(),
+            "uv run python -m unittest discover -v".to_string(),
             "go test ./...".to_string(),
             "bundle exec rspec".to_string(),
         ];
@@ -262,6 +329,11 @@ mod tests {
         assert_eq!(super::ecosystem_for_command("yarn test"), Some(Npm));
         assert_eq!(super::ecosystem_for_command("pytest"), Some(Pip));
         assert_eq!(super::ecosystem_for_command("python3 -m pytest"), Some(Pip));
+        assert_eq!(super::ecosystem_for_command("uv run pytest"), Some(Pip));
+        assert_eq!(
+            super::ecosystem_for_command("uv run python -m unittest discover -v"),
+            Some(Pip)
+        );
         assert_eq!(super::ecosystem_for_command("go test ./..."), Some(Go));
         assert_eq!(super::ecosystem_for_command("bundle exec rspec"), Some(Bundle));
         assert_eq!(super::ecosystem_for_command("rspec"), Some(Bundle));
