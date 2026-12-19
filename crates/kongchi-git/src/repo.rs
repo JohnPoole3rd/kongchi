@@ -407,6 +407,18 @@ impl Repo {
         Ok(())
     }
 
+    /// Whether the worktree has an unfinished merge in progress (a `MERGE_HEAD`
+    /// is present), i.e. a merge was staged but never committed. Callers use
+    /// this to detect — and recover from — a worktree left mid-merge by an
+    /// interrupted process (daemon crash or restart) before staging a fresh
+    /// merge.
+    pub fn merge_in_progress(&self, worktree: &Path) -> Result<bool> {
+        let output = git_command(worktree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .output()
+            .map_err(GitError::Io)?;
+        Ok(output.status.success())
+    }
+
     pub fn delete_branch(&self, branch: &str) -> Result<()> {
         self.run(&["branch", "-D", branch])?;
         Ok(())
@@ -559,6 +571,42 @@ impl Repo {
     pub fn merge_no_ff(&self, worktree: &Path, branch: &str, message: &str) -> Result<String> {
         self.run_in(worktree, &["merge", "--no-ff", "-m", message, branch])?;
         self.head_sha_in(worktree)
+    }
+
+    /// Stage a no-ff merge into the branch checked out at `worktree` *without*
+    /// committing it, so the caller can run integration checks against the
+    /// merged tree before deciding whether to keep or abort. A clean merge
+    /// leaves the result staged in the index; a conflict surfaces as a
+    /// non-zero exit with the markers left in the worktree for
+    /// [`Repo::merge_abort`] to clean up.
+    pub fn merge_stage(&self, worktree: &Path, branch: &str) -> Result<()> {
+        self.run_in(worktree, &["merge", "--no-ff", "--no-commit", branch])?;
+        Ok(())
+    }
+
+    /// Commit whatever is staged in `worktree` (for example a merge staged by
+    /// [`Repo::merge_stage`]) with the given message, returning the new head
+    /// sha. Untracked scratch left by the checks is not part of the commit.
+    pub fn commit_staged(&self, worktree: &Path, message: &str) -> Result<String> {
+        self.run_in(worktree, &["commit", "-m", message])?;
+        self.head_sha_in(worktree)
+    }
+
+    /// Stash the worktree's local changes (tracked and untracked, but not
+    /// ignored files) so an operation can proceed on a clean tree. Used to keep
+    /// landings from being blocked by transient edits that were never committed.
+    pub fn stash_push(&self, worktree: &Path, message: &str) -> Result<()> {
+        self.run_in(
+            worktree,
+            &["stash", "push", "--include-untracked", "-m", message],
+        )?;
+        Ok(())
+    }
+
+    /// Restore the most recent stash into `worktree`, dropping it on success.
+    pub fn stash_pop(&self, worktree: &Path) -> Result<()> {
+        self.run_in(worktree, &["stash", "pop"])?;
+        Ok(())
     }
 
     /// Merge `branch` into the branch checked out at `worktree`, always creating
@@ -845,6 +893,38 @@ mod tests {
         repo.remove_worktree(&run_worktree, true).unwrap();
         repo.remove_worktree(&worktree, true).unwrap();
         assert!(!worktree.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn merge_stage_then_commit_staged_lands_a_two_parent_merge() {
+        let (repo, dir) = test_repo();
+        // A feature branch with one commit on top of main.
+        let feature = dir.join("feature-wt");
+        repo.create_worktree("kongchi/feature", &feature, "main").unwrap();
+        std::fs::write(feature.join("feature.txt"), "feature\n").unwrap();
+        repo.commit_all(&feature, "add feature", "Kongchi-Task: tsk_f").unwrap();
+
+        // The integration worktree tracks a fresh run branch off main.
+        let run_wt = dir.join("run-wt");
+        repo.ensure_worktree("kongchi/run/test", &run_wt, "main").unwrap();
+        let base_head = repo.head_sha_in(&run_wt).unwrap();
+
+        // Stage the merge without committing: HEAD must not move yet, but the
+        // feature's files are present in the staged (uncommitted) tree.
+        repo.merge_stage(&run_wt, "kongchi/feature").unwrap();
+        assert_eq!(repo.head_sha_in(&run_wt).unwrap(), base_head);
+        assert!(run_wt.join("feature.txt").exists());
+
+        // Commit the staged merge: HEAD advances to a two-parent merge commit.
+        let merge_head = repo.commit_staged(&run_wt, "Merge feature").unwrap();
+        assert_ne!(merge_head, base_head);
+        let parents = repo.commit_parents(&merge_head).unwrap();
+        assert_eq!(parents.len(), 2, "a merge commit must have two parents");
+        assert!(run_wt.join("feature.txt").exists());
+
+        repo.remove_worktree(&feature, true).unwrap();
+        repo.remove_worktree(&run_wt, true).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

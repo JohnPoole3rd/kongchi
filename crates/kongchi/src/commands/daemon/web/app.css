@@ -1692,6 +1692,9 @@ body.operator-mode .chat-form {
   overflow: hidden;
 }
 
+/* Run deadline editor */
+.deadline-editor { display: flex; flex-direction: column; gap: 9px; }
+
 /* Nix environments */
 .nix-environment { display: flex; flex-direction: column; gap: 9px; }
 .nix-source { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }

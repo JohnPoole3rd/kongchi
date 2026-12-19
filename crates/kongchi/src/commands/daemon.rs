@@ -13,7 +13,7 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
@@ -90,6 +90,26 @@ fn task_operation_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     locks
         .entry(task_id.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Per-run merge-gate locks. The integration worktree is shared by every task
+/// in a run, and the merge gate stages an uncommitted merge, runs checks, then
+/// commits; two gates running at once would stage into / abort each other's
+/// index and commit the wrong task's merge. Serialize the whole gate per run.
+static MERGE_OPERATION_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+fn merge_operation_lock(run_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = MERGE_OPERATION_LOCKS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .entry(run_id.to_owned())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
 }
@@ -451,6 +471,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/runs/{id}/workspace", get(get_run_workspace))
         .route("/api/v1/runs/{id}/health", get(get_run_health))
         .route("/api/v1/runs/{id}/nix", get(get_run_nix).put(set_run_nix))
+        .route("/api/v1/runs/{id}/deadline", put(set_run_deadline))
         .route("/api/v1/runs/{id}/report", get(get_run_report))
         .route("/api/v1/runs/{id}/duplicate", post(duplicate_run))
         .route("/api/v1/runs/{id}/land", post(land_run))
@@ -1140,19 +1161,31 @@ fn advance_target_branch(
         .map_err(|error| ApiError::internal(format!("checking target ancestry: {error}")))?;
     let message = format!("Merge run into {target_branch}");
     if let Some(path) = worktrees.first() {
-        if repo
-            .has_tracked_changes(path)
+        // Landings must never be blocked by uncommitted edits in the target
+        // worktree — nobody hand-edits a Kongchi-managed branch, so any local
+        // changes are transient. Stash them (tracked and untracked), advance the
+        // branch, then restore the edits so they survive the landing.
+        let stashed = !repo
+            .status_porcelain(path)
             .map_err(|error| ApiError::internal(format!("checking target worktree: {error}")))?
-        {
-            return Err(ApiError::conflict(format!(
-                "target branch {target_branch} is checked out at {} with local changes; commit or stash them before landing",
-                path.display()
-            )));
+            .trim()
+            .is_empty();
+        if stashed {
+            repo.stash_push(
+                path,
+                &format!("kongchi: auto-stash before landing into {target_branch}"),
+            )
+            .map_err(|error| {
+                ApiError::internal(format!("stashing local changes in target worktree: {error}"))
+            })?;
         }
         let current = repo
             .head_sha_in(path)
             .map_err(|error| ApiError::internal(format!("reading target worktree: {error}")))?;
         if current != previous_head {
+            if stashed {
+                let _ = repo.stash_pop(path);
+            }
             return Err(ApiError::conflict(format!(
                 "target branch moved: expected {previous_head}, found {current}"
             )));
@@ -1161,14 +1194,37 @@ fn advance_target_branch(
             // The target already contains the run head; nothing to advance.
         } else if fast_forward {
             repo.fast_forward(path, landed_head).map_err(|error| {
+                if stashed {
+                    let _ = repo.stash_pop(path);
+                }
                 ApiError::conflict(format!("fast-forwarding target worktree: {error}"))
             })?;
         } else {
             repo.merge_with_strategy(path, landed_head, &message, "ours")
                 .map_err(|error| {
                     let _ = repo.merge_abort(path);
-                    ApiError::conflict(format!("merging the run into the target worktree: {error}"))
+                    if stashed {
+                        let _ = repo.stash_pop(path);
+                    }
+                    ApiError::conflict(format!(
+                        "merging the run into the target worktree: {error}"
+                    ))
                 })?;
+        }
+        // Restore the stashed edits now that the target carries the run head. If
+        // they clash with the landed work, commit them on top so nothing is lost
+        // and the landing still completes.
+        if stashed {
+            if repo.stash_pop(path).is_err() {
+                repo.commit_all(
+                    path,
+                    &format!("Restore local changes after landing into {target_branch}"),
+                    "",
+                )
+                .map_err(|error| {
+                    ApiError::internal(format!("restoring local changes after landing: {error}"))
+                })?;
+            }
         }
     } else {
         if target_already_has_run {
@@ -2273,6 +2329,39 @@ async fn set_run_nix(
     }
     state.store.set_run_nix_packages(&run.id, &packages)?;
     nix_summary(&state, &run).await.map(Json)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SetDeadlineRequest {
+    ends_at: String,
+}
+
+/// Update a run's deadline (`ends_at`). The timestamp must be RFC3339 and lie
+/// in the future; the store normalizes it to the canonical UTC-millis form.
+/// Changing the deadline only gates when the run wraps up — work already in
+/// flight is not cancelled. Runs that are done/cancelled/deleting keep their
+/// deadline frozen.
+async fn set_run_deadline(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+    Json(input): Json<SetDeadlineRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    if matches!(run.state.as_str(), "done" | "cancelled" | "deleting") {
+        return Err(ApiError::conflict(format!(
+            "run {} is {}; its deadline can no longer be changed",
+            run.id, run.state
+        )));
+    }
+    let ends_at = normalize_ends_at(Some(&input.ends_at), false)?
+        .ok_or_else(|| ApiError::bad_request("ends_at is required"))?;
+    let run = state.store.set_run_ends_at(&run.id, &ends_at)?;
+    Ok(Json(json!({ "run": run })))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4005,6 +4094,229 @@ async fn merge_task(
     Ok(Json(result))
 }
 
+/// The union of task, configured, and detected check commands for a
+/// worktree — the same gate verification runs. The merge gate reuses it to
+/// test the *merged* integration tree rather than the task's own worktree.
+/// Lenient by design: a source that cannot be read is skipped (and logged)
+/// rather than failing the merge, because verification already failed closed
+/// on those errors before a task can reach the merge step.
+fn check_union_for(
+    state: &AppState,
+    run: &Run,
+    worktree: &std::path::Path,
+    task_id: &str,
+) -> Vec<String> {
+    let task_checks = match state.store.task_checks(task_id) {
+        Ok(checks) => checks,
+        Err(error) => {
+            tracing::warn!(task = %task_id, error = %error, "merge gate: reading task checks");
+            Vec::new()
+        }
+    };
+    let repo_config_path = Paths::repo_config(std::path::Path::new(&run.repo));
+    let configured = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
+        Ok((config, _)) => config.checks,
+        Err(error) => {
+            tracing::warn!(
+                task = %task_id,
+                path = %repo_config_path.display(),
+                error = %error,
+                "merge gate: reading repo checks"
+            );
+            Vec::new()
+        }
+    };
+    let mut detected = Repo::discover(&run.repo)
+        .ok()
+        .and_then(|repo| repo.list_files(worktree).ok())
+        .map(|files| detect_checks_for_files(&files))
+        .unwrap_or_default();
+    if drop_vacuous_flake_check(worktree, &mut detected) {
+        tracing::warn!(
+            task = %task_id,
+            "merge gate: ignoring root flake without a checks output"
+        );
+    }
+    crate::check_commands::union_checks(vec![task_checks, configured, detected])
+}
+
+/// Run the union checks against `worktree` (the merged integration tree) and
+/// report whether they all pass. This is the merge gate's integration test: a
+/// task can pass its own per-task checks yet break integration when combined
+/// with the other tasks' work (for example a call site that no longer matches
+/// a merged helper's signature), so the merged tree must pass the same checks
+/// verification runs before the merge is allowed to land.
+///
+/// Returns `Ok(())` when every check exits 0, or `Err` describing the failing
+/// checks (with bounded output tails) so the caller can roll the merge back.
+/// Build-cache preparation or warm failures are also `Err` (fail closed): an
+/// unverified merge is worse than a retried one.
+async fn run_integration_checks(
+    state: &AppState,
+    run: &Run,
+    worktree: &std::path::Path,
+    checks: &[String],
+) -> Result<(), String> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let config = state.config.load();
+    // Resolve the toolchain from the run's *current* Nix environment, exactly
+    // as verification does, so the integration checks run against the same
+    // toolchain the task was verified with.
+    let run_env = match kongchi_nix::resolve_run_env(&config.nix, &state.paths, &state.store, run)
+        .await
+    {
+        Ok(env) => env,
+        Err(error) => {
+            tracing::warn!(
+                run = %run.id,
+                error = %format!("{error:#}"),
+                "merge gate: could not resolve the run toolchain; using the host toolchain"
+            );
+            None
+        }
+    };
+    let (sandbox_extras, toolchain) = verify_toolchain(run_env);
+    let build_cfg = config.build.clone();
+    let build_timeout = build_cfg.timeout_secs.clamp(1, 7200);
+    let nix_timeout = bounded_nix_timeout(config.scheduler.nix_timeout_secs);
+    let limits = super::sandbox_limits(&config);
+    if let Err(error) = touch_worktree_sources(worktree) {
+        tracing::warn!(
+            run = %run.id,
+            error = %error,
+            "merge gate: could not refresh worktree mtimes before checks"
+        );
+    }
+    let cache_root = build_cfg
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| state.paths.cache_dir.join("build"));
+    let cache = crate::build_cache::RepoCache::prepare(
+        &cache_root,
+        &run.repo,
+        worktree,
+        &toolchain,
+    )
+    .map_err(|error| format!("could not prepare the shared build cache: {error}"))?;
+    let launcher = sandbox_launcher(&config);
+    let mut failures: Vec<String> = Vec::new();
+    let mut sandbox_check_ran = false;
+
+    for check in checks {
+        let host_nix = check.trim_start().starts_with("nix ");
+        if host_nix {
+            match run_host_nix_check(worktree, check, nix_timeout).await {
+                Ok((code, stdout, stderr)) => {
+                    if code != 0 {
+                        let mut combined = stdout;
+                        combined.extend_from_slice(stderr.as_bytes());
+                        let tail = tail_text(
+                            &String::from_utf8_lossy(&combined),
+                            CHECK_OUTPUT_TAIL_MAX_BYTES,
+                        );
+                        failures.push(format!("`{check}` exited {code}: {tail}"));
+                    }
+                }
+                Err(detail) => {
+                    return Err(format!(
+                        "host nix check `{check}` could not run: {detail}"
+                    ));
+                }
+            }
+        } else {
+            // Serialize through the shared build queue, warm the cache if it is
+            // cold/stale, then run the check offline against the shared cache.
+            let _permit = state.build_queue.acquire(&run.repo, &run.id).await;
+            sandbox_check_ran = true;
+            let ecosystem = crate::check_commands::ecosystem_for_command(check);
+            if cache.needs_warm {
+                if let Some(ecosystem) = ecosystem {
+                    if let Err(detail) = warm_build_cache(
+                        &cache,
+                        ecosystem,
+                        worktree,
+                        sandbox_extras.env_file.as_deref(),
+                        build_timeout,
+                    )
+                    .await
+                    {
+                        return Err(format!(
+                            "could not warm the build cache for `{check}`: {detail}"
+                        ));
+                    }
+                }
+            }
+            let check_env = match cache.merged_env_file(
+                &run.id,
+                sandbox_extras.env_file.as_deref(),
+                &cache.sandbox_env(ecosystem, build_cfg.offline),
+            ) {
+                Ok(path) => SandboxExtras {
+                    env_file: Some(path),
+                },
+                Err(_) => sandbox_extras.clone(),
+            };
+            let mut command = tokio::process::Command::new(&launcher);
+            command
+                .arg("run")
+                .arg("--root")
+                .arg(worktree)
+                .arg("--cache")
+                .arg(&cache.root)
+                .arg("--timeout")
+                .arg(build_timeout.to_string())
+                .args(limits.args())
+                .envs(super::sandbox_sizes(&config).env_pairs())
+                .envs(check_env.env_pairs())
+                .arg("--")
+                .arg("/bin/sh")
+                .arg("-lc")
+                .arg(check)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            match command.output().await {
+                Ok(output) => {
+                    let code = output.status.code().unwrap_or(1);
+                    if code != 0 {
+                        let mut combined = output.stdout;
+                        combined.extend_from_slice(&output.stderr);
+                        let tail = tail_text(
+                            &String::from_utf8_lossy(&combined),
+                            CHECK_OUTPUT_TAIL_MAX_BYTES,
+                        );
+                        failures.push(format!("`{check}` exited {code}: {tail}"));
+                    }
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "could not start sandbox launcher for `{check}`: {error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Commit the cache key only after the checks ran, so a failed warm leaves
+    // the cache cold and retried.
+    if sandbox_check_ran {
+        if let Err(error) = cache.mark_warmed() {
+            tracing::warn!(
+                run = %run.id,
+                "merge gate: could not record the warmed cache key: {error}"
+            );
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
 async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, ApiError> {
     let operation = task_operation_lock(&task.id);
     let _guard = operation.lock().await;
@@ -4032,6 +4344,10 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
         .store
         .get_run(&task.run_id)?
         .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    // Serialize the whole merge gate per run: every task merges through the
+    // same integration worktree, from staging through commit.
+    let merge_gate = merge_operation_lock(&run.id);
+    let _merge_gate = merge_gate.lock().await;
 
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
@@ -4048,30 +4364,91 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
     repo.ensure_worktree(&run_branch, &run_worktree, &base)
         .map_err(|error| ApiError::internal(format!("preparing integration worktree: {error}")))?;
 
-    match repo.merge_no_ff(
+    // Idempotent merge: if the task branch is already contained in the run
+    // branch (for example a previous gate committed the merge but did not get
+    // to record the task state, or another merge brought it in), there is
+    // nothing to stage or commit. Finalize the task as merged instead of
+    // failing with "nothing to commit".
+    if repo
+        .is_ancestor(&worktree.branch, &run_branch)
+        .unwrap_or(false)
+    {
+        let run_head = repo
+            .branch_head(&run_branch)
+            .map_err(|error| ApiError::internal(format!("reading run branch head: {error}")))?;
+        let Some(task) = state.store.finalize_task_merge(&task.id)? else {
+            return Err(ApiError::conflict(format!(
+                "task {} was cancelled before the merge could finish",
+                task.id
+            )));
+        };
+        let _ = state.store.clear_task_dispatch_state(&task.id);
+        return Ok(MergeResult {
+            task,
+            run_branch,
+            run_head,
+        });
+    }
+
+    // Self-heal a worktree left mid-merge by an interrupted process (for
+    // example a daemon crash or restart between staging a trial merge and
+    // committing it). Clear the unfinished merge so the gate stages a fresh
+    // one instead of failing on "MERGE_HEAD exists" and parking the task.
+    if repo
+        .merge_in_progress(&run_worktree)
+        .map_err(|error| ApiError::internal(format!("checking merge state: {error}")))?
+    {
+        repo.merge_abort(&run_worktree)
+            .map_err(|error| ApiError::internal(format!("clearing stale merge: {error}")))?;
+    }
+
+    // Trial merge: stage the task branch into the integration worktree
+    // without committing, so the integration checks below run against the
+    // *merged* tree. A conflict leaves markers for merge_abort to clean up.
+    if let Err(error) = repo.merge_stage(&run_worktree, &worktree.branch) {
+        let _ = repo.merge_abort(&run_worktree);
+        return Err(ApiError::conflict(format!("merge conflict: {error}")));
+    }
+
+    // Integration gate: a task can pass its own per-task checks yet break
+    // integration when combined with the other tasks' work (for example a
+    // call site that no longer matches a merged helper's signature). Run the
+    // same union of checks verification uses against the merged tree, and only
+    // land the merge if they all pass; otherwise roll the trial merge back so
+    // the run branch is left untouched.
+    let checks = check_union_for(&state, &run, &run_worktree, &task.id);
+    if let Err(detail) = run_integration_checks(&state, &run, &run_worktree, &checks).await {
+        let _ = repo.merge_abort(&run_worktree);
+        return Err(ApiError::conflict(format!(
+            "integration checks failed on the merged tree; the merge was rolled back: {detail}"
+        )));
+    }
+
+    // Every integration check passed: commit the staged merge.
+    let run_head = match repo.commit_staged(
         &run_worktree,
-        &worktree.branch,
         &format!("Merge task {}: {}", task.id, task.title),
     ) {
-        Ok(run_head) => {
-            let Some(task) = state.store.finalize_task_merge(&task.id)? else {
-                return Err(ApiError::conflict(format!(
-                    "task {} was cancelled before the merge could finish",
-                    task.id
-                )));
-            };
-            let _ = state.store.clear_task_dispatch_state(&task.id);
-            Ok(MergeResult {
-                task,
-                run_branch,
-                run_head,
-            })
-        }
+        Ok(sha) => sha,
         Err(error) => {
             let _ = repo.merge_abort(&run_worktree);
-            Err(ApiError::conflict(format!("merge conflict: {error}")))
+            return Err(ApiError::internal(format!(
+                "committing the merge: {error}"
+            )));
         }
-    }
+    };
+    let Some(task) = state.store.finalize_task_merge(&task.id)? else {
+        return Err(ApiError::conflict(format!(
+            "task {} was cancelled before the merge could finish",
+            task.id
+        )));
+    };
+    let _ = state.store.clear_task_dispatch_state(&task.id);
+    Ok(MergeResult {
+        task,
+        run_branch,
+        run_head,
+    })
 }
 
 /// Outcome of preparing a conflict resolver: the resolver task and its
@@ -7465,9 +7842,10 @@ async fn run_host_nix_check_with_program(
 
 /// One-time dependency warm: fetch the repo's dependencies into the shared
 /// cache using the pinned toolchain. This is the only networked step of a
-/// build; every later check runs offline from the cache. Fails closed: a warm
-/// that cannot complete blocks the task rather than verifying against an
-/// incomplete cache.
+/// build; every later check runs offline from the cache. The warm is
+/// best-effort: any failure (tool missing, warm runs and fails, timeout)
+/// degrades to a cold cache with a warning, because the checks — not the
+/// warm — are the correctness gate.
 async fn warm_build_cache(
     cache: &crate::build_cache::RepoCache,
     ecosystem: crate::check_commands::Ecosystem,
@@ -7475,9 +7853,27 @@ async fn warm_build_cache(
     base_env_file: Option<&std::path::Path>,
     timeout_secs: u64,
 ) -> Result<(), String> {
-    let Some(command) = crate::check_commands::warm_command(ecosystem) else {
-        return Ok(());
-    };
+    match crate::check_commands::warm_command(ecosystem) {
+        Some(command) => {
+            warm_with_command(cache, ecosystem, command, worktree, base_env_file, timeout_secs)
+                .await
+        }
+        None => Ok(()),
+    }
+}
+
+/// Run one warm command against the worktree. Every failure mode — the tool
+/// cannot start, the warm runs and fails, or it times out — degrades to a
+/// cold cache and lets the checks judge the work, so an optimization step
+/// never spuriously blocks a task.
+async fn warm_with_command(
+    cache: &crate::build_cache::RepoCache,
+    ecosystem: crate::check_commands::Ecosystem,
+    command: &str,
+    worktree: &std::path::Path,
+    base_env_file: Option<&std::path::Path>,
+    timeout_secs: u64,
+) -> Result<(), String> {
     let mut parts = command.split_whitespace();
     let Some(program) = parts.next() else {
         return Ok(());
@@ -7500,22 +7896,39 @@ async fn warm_build_cache(
     }
     match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
         Ok(Ok(output)) if output.status.success() => Ok(()),
+        // A warm that runs and fails degrades to a cold cache: the checks
+        // still judge the work, so a warm hiccup is not a task failure.
         Ok(Ok(output)) => {
             let tail = tail_text(
                 &String::from_utf8_lossy(&output.stderr),
                 CHECK_OUTPUT_TAIL_MAX_BYTES,
             );
-            Err(format!(
-                "dependency warm `{command}` failed (exit {}): {tail}",
-                output.status.code().unwrap_or(1)
-            ))
+            tracing::warn!(
+                command,
+                exit = output.status.code().unwrap_or(1),
+                "dependency warm failed; verifying against a cold cache: {tail}"
+            );
+            Ok(())
         }
-        Ok(Err(error)) => Err(format!(
-            "could not start dependency warm `{command}`: {error}"
-        )),
-        Err(_) => Err(format!(
-            "dependency warm `{command}` timed out after {timeout_secs}s"
-        )),
+        // A warm tool that cannot start is an environment gap, not a repo
+        // failure: degrade to a cold cache instead of blocking the task.
+        Ok(Err(error)) => {
+            tracing::warn!(
+                command,
+                error = %error,
+                "dependency warm could not start; verifying against a cold cache"
+            );
+            Ok(())
+        }
+        // A warm that times out degrades the same way: cold cache, checks
+        // still run.
+        Err(_) => {
+            tracing::warn!(
+                command,
+                "dependency warm timed out after {timeout_secs}s; verifying against a cold cache"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -7811,6 +8224,23 @@ fn touch_worktree_sources(worktree: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Map a resolved Nix environment to the sandbox extras and the build-cache
+/// toolchain identity used by verification. A ready environment with a
+/// readable env file keys the cache by its hash (so a toolchain change
+/// re-warms); `None`, a non-ready environment, or a missing env file falls
+/// back to the host toolchain.
+fn verify_toolchain(env: Option<kongchi_store::NixEnv>) -> (SandboxExtras, String) {
+    match env {
+        Some(env) if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() => (
+            SandboxExtras {
+                env_file: Some(std::path::PathBuf::from(env.env_file)),
+            },
+            env.hash,
+        ),
+        _ => (SandboxExtras::default(), crate::build_cache::HOST_TOOLCHAIN.to_string()),
+    }
+}
+
 async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet) {
     let _guard = VerifyGuard {
         state: state.clone(),
@@ -7880,8 +8310,8 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     }
     // Union of all three sources, most-specific first: every member must
     // pass. Dedup is exact-string only, so a scoped near-duplicate
-    // (`pytest tests/` beside `pytest`) runs twice rather than being
-    // silently dropped.
+    // (`uv run pytest tests/` beside `uv run pytest`) runs twice rather
+    // than being silently dropped.
     let checks = crate::check_commands::union_checks(vec![task_checks, configured, detected]);
     if checks.is_empty() {
         let _ = record_verify_evidence(
@@ -7896,7 +8326,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 executor: "kongchi",
                 exit_code: None,
                 duration_ms: None,
-                output: "Pass per-task checks when creating the task, add [checks] entries to .kongchi/repo.toml, or add a supported project marker (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile). Review may continue, but automatic merging is blocked until a human merges it.",
+                output: "Pass per-task checks when creating the task, add [checks] entries to .kongchi/repo.toml, or add a supported project marker (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile) or Python test files (tests/test_*.py). Review may continue, but automatic merging is blocked until a human merges it.",
             },
         );
         tracing::warn!(task = %task.id, "verification is unverified: no checks configured or detected");
@@ -7916,25 +8346,34 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     let build_timeout = build_cfg.timeout_secs.clamp(1, 7200);
     let nix_timeout = bounded_nix_timeout(state.config.load().scheduler.nix_timeout_secs);
     let limits = super::sandbox_limits(&state.config.load());
-    // The run's Nix environment doubles as the cache's toolchain identity:
-    // its hash (`pkg-...` for an operator-selected package env, `devshell-...`
-    // for an approved repo devshell) keys the build cache, so a toolchain
-    // change re-warms even when the repo's dependencies are unchanged. A run
-    // with no Nix environment falls back to the host toolchain.
-    let (sandbox_extras, toolchain) = match state.store.task_nix_env(&task.id) {
-        Ok(Some(env)) if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() => {
-            (
-                SandboxExtras {
-                    env_file: Some(std::path::PathBuf::from(env.env_file)),
-                },
-                env.hash.clone(),
-            )
+    // Verification resolves the toolchain from the run's *current* Nix
+    // environment rather than the environment captured at dispatch, so a
+    // package change (e.g. adding `uv` for a Python project) reaches
+    // in-flight and parked tasks on their next verify instead of being pinned
+    // to a stale snapshot. The environment's hash (`pkg-...` for an
+    // operator-selected package env, `devshell-...` for an approved repo
+    // devshell) also keys the build cache, so a toolchain change re-warms even
+    // when the repo's dependencies are unchanged. A run with no Nix
+    // environment, or a resolution failure, falls back to the host toolchain.
+    let run_env = match kongchi_nix::resolve_run_env(
+        &state.config.load().nix,
+        &state.paths,
+        &state.store,
+        &run,
+    )
+    .await
+    {
+        Ok(env) => env,
+        Err(error) => {
+            tracing::warn!(
+                task = %task.id,
+                error = %format!("{error:#}"),
+                "could not resolve the run toolchain for verification; using the host toolchain"
+            );
+            None
         }
-        _ => (
-            SandboxExtras::default(),
-            crate::build_cache::HOST_TOOLCHAIN.to_string(),
-        ),
     };
+    let (sandbox_extras, toolchain) = verify_toolchain(run_env);
     // Dependency approval gate: a changeset that adds, changes, or removes a
     // declared dependency needs a human decision before verification fetches
     // it. Fail-closed like cache preparation: an undetermined delta blocks
@@ -11109,6 +11548,50 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
     }
 
+    #[test]
+    fn verify_toolchain_uses_ready_env_and_falls_back_to_host() {
+        fn toolchain_env(hash: &str, state: &str, env_file: &str) -> kongchi_store::NixEnv {
+            kongchi_store::NixEnv {
+                hash: hash.into(),
+                kind: "packages".into(),
+                repo: None,
+                source_sha: None,
+                source_hash: None,
+                packages: vec![],
+                env: std::collections::BTreeMap::new(),
+                env_file: env_file.into(),
+                store_path: None,
+                state: state.into(),
+                error: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+        }
+        // A ready env with a readable file keys the build cache by its hash,
+        // so a toolchain change (e.g. adding uv) re-warms instead of reusing
+        // a stale cache.
+        let file =
+            std::env::temp_dir().join(format!("kongchi-verify-toolchain-{}.json", Uuid::new_v4()));
+        std::fs::write(&file, "{}").unwrap();
+        let (extras, toolchain) =
+            verify_toolchain(Some(toolchain_env("pkg-uv", "ready", &file.to_string_lossy())));
+        assert_eq!(extras.env_file, Some(file.clone()));
+        assert_eq!(toolchain, "pkg-uv");
+        // A run without a Nix toolchain falls back to the host toolchain.
+        let (extras, toolchain) = verify_toolchain(None);
+        assert_eq!(extras.env_file, None);
+        assert_eq!(toolchain, crate::build_cache::HOST_TOOLCHAIN);
+        // A ready env whose env file is missing also falls back to the host.
+        let (extras, toolchain) = verify_toolchain(Some(toolchain_env(
+            "pkg-stale",
+            "ready",
+            "/nonexistent/kongchi-verify-toolchain-stale.json",
+        )));
+        assert_eq!(extras.env_file, None);
+        assert_eq!(toolchain, crate::build_cache::HOST_TOOLCHAIN);
+        let _ = std::fs::remove_file(&file);
+    }
+
     #[tokio::test]
     async fn run_nix_endpoint_reports_baseline_and_clears_packages() {
         let state = test_state();
@@ -11129,6 +11612,48 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["run_packages"].as_array().unwrap().len(), 0);
         assert!(state.store.run_nix_packages(&run.id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_deadline_endpoint_updates_ends_at() {
+        let state = test_state();
+        let mut input = NewRun::new("deadline route", "/repo");
+        input.mode = "persistent".into();
+        let initial = (chrono::Utc::now() + chrono::Duration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        input.ends_at = Some(initial);
+        let run = state.store.create_run(input).unwrap();
+        let uri = format!("/api/v1/runs/{}/deadline?repo=/repo", run.id);
+
+        // A valid future deadline updates the run.
+        let moved = (chrono::Utc::now() + chrono::Duration::hours(48))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            &uri,
+            Some(json!({"ends_at": moved})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let updated = state.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(updated.ends_at.as_deref(), Some(moved.as_str()));
+        assert_eq!(value["run"]["ends_at"], moved);
+
+        // A past deadline is rejected without changing the run.
+        let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            &uri,
+            Some(json!({"ends_at": past})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_request");
+        let unchanged = state.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(unchanged.ends_at.as_deref(), Some(moved.as_str()));
     }
 
     #[tokio::test]
@@ -14630,9 +15155,16 @@ mod tests {
         );
         assert!(!repo.has_tracked_changes(&dir).unwrap());
 
+        // A dirty target worktree no longer blocks landing: the local edit is
+        // stashed while the branch advances, then restored afterwards.
         std::fs::write(dir.join("README.md"), "dirty\n").unwrap();
-        let error = advance_target_branch(&repo, "main", &landed, &landed).unwrap_err();
-        assert!(error.message.contains("local changes"));
+        advance_target_branch(&repo, "main", &landed, &landed)
+            .expect("a dirty target worktree lands without blocking");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("README.md")).unwrap(),
+            "dirty\n",
+            "the uncommitted edit must survive the landing"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -16200,6 +16732,44 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn warm_failures_degrade_to_a_cold_cache_instead_of_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("work");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let cache = crate::build_cache::RepoCache::prepare(
+            &dir.path().join("cache"),
+            "warm-test-repo",
+            &worktree,
+            "warm-test-toolchain",
+        )
+        .unwrap();
+        // A warm program that does not exist is an environment gap: the warm
+        // degrades to a cold cache instead of blocking the task.
+        warm_with_command(
+            &cache,
+            crate::check_commands::Ecosystem::Pip,
+            "kongchi-no-such-warm-program",
+            &worktree,
+            None,
+            30,
+        )
+        .await
+        .expect("a missing warm tool must degrade, not block");
+        // A warm that runs and fails degrades the same way: the checks are
+        // the correctness gate, not the warm step.
+        warm_with_command(
+            &cache,
+            crate::check_commands::Ecosystem::Pip,
+            "false",
+            &worktree,
+            None,
+            30,
+        )
+        .await
+        .expect("a failing warm must degrade, not block");
+    }
+
     #[test]
     fn verification_touch_refreshes_sources_and_skips_git_metadata() {
         let dir = tempfile::tempdir().unwrap();
@@ -16905,6 +17475,286 @@ mod tests {
             "awaiting_human_merge"
         );
         assert!(!mark_awaiting_human_merge(&state, &task.id, "again").unwrap());
+    }
+
+    #[tokio::test]
+    async fn merge_gate_serializes_merges_for_the_same_run() {
+        let run_id = format!("run_{}", Uuid::new_v4().simple());
+        let first = merge_operation_lock(&run_id);
+        let second = merge_operation_lock(&run_id);
+        assert!(Arc::ptr_eq(&first, &second));
+        let other = merge_operation_lock(&format!("{run_id}_other"));
+        assert!(!Arc::ptr_eq(&first, &other));
+
+        let guard = first.clone().lock_owned().await;
+        let acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_in_task = acquired.clone();
+        let waiting = tokio::spawn(async move {
+            let _guard = second.lock_owned().await;
+            acquired_in_task.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !acquired.load(std::sync::atomic::Ordering::SeqCst),
+            "second merge must wait for the first gate to finish"
+        );
+        drop(guard);
+        waiting.await.unwrap();
+        assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn merge_gate_finalizes_a_task_branch_already_in_the_run_branch() {
+        let dir = std::env::temp_dir().join(format!("kongchi-merge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("idempotent merge", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "already merged".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .create_changeset(&task.id, &base, &base, "work", "hash", &[])
+            .unwrap();
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "task work\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        store.update_task_state(&task.id, "approved").unwrap();
+
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let data_dir = dir.join("data");
+        let integration = data_dir.join("worktrees").join(&run.id).join("integration");
+        repo.create_worktree(&run_branch, &integration, &base)
+            .unwrap();
+        let merged_head = repo
+            .merge_no_ff(
+                &integration,
+                &task_branch,
+                &format!("Merge task {}: already merged", task.id),
+            )
+            .unwrap();
+        assert!(repo.is_ancestor(&task_branch, &run_branch).unwrap());
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir,
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        let result = merge_task_inner(&state, &task)
+            .await
+            .expect("already-merged branch finalizes cleanly");
+        assert_eq!(result.task.state, "merged");
+        assert_eq!(result.run_head, merged_head);
+        assert_eq!(repo.branch_head(&run_branch).unwrap(), merged_head);
+        assert_eq!(
+            repo.commit_parents(&merged_head).unwrap(),
+            vec![base.clone(), task_head]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn merge_gate_self_heals_a_worktree_left_mid_merge() {
+        let dir = std::env::temp_dir().join(format!("kongchi-stale-merge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("stale merge self-heal", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "recover from interrupted merge".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .create_changeset(&task.id, &base, &base, "work", "hash", &[])
+            .unwrap();
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "task work\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        store.update_task_state(&task.id, "approved").unwrap();
+
+        // Integration worktree left mid-merge: a trial merge was staged but
+        // never committed (as if the process was interrupted before commit).
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let data_dir = dir.join("data");
+        let integration = data_dir.join("worktrees").join(&run.id).join("integration");
+        repo.create_worktree(&run_branch, &integration, &base)
+            .unwrap();
+        repo.merge_stage(&integration, &task_branch).unwrap();
+        assert!(
+            repo.merge_in_progress(&integration).unwrap(),
+            "precondition: the worktree must be mid-merge"
+        );
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir,
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(BuildQueue::new(1)),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Without the self-heal, merge_stage would fail here on the stale
+        // MERGE_HEAD; with it, the gate clears the unfinished merge and lands a
+        // fresh one.
+        let result = merge_task_inner(&state, &task)
+            .await
+            .expect("stale mid-merge worktree self-heals and merges cleanly");
+        assert_eq!(result.task.state, "merged");
+        assert_eq!(repo.branch_head(&run_branch).unwrap(), result.run_head);
+        assert_eq!(
+            repo.commit_parents(&result.run_head).unwrap(),
+            vec![base.clone(), task_head]
+        );
+        assert!(
+            !repo.merge_in_progress(&integration).unwrap(),
+            "the worktree must be left clean after the merge"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advance_target_branch_keeps_landing_despite_local_changes() {
+        let dir = std::env::temp_dir().join(format!("kongchi-land-dirty-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Two tracked files so the run and the local edit touch different files.
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        std::fs::write(dir.join("readme.txt"), "readme\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        // A run branch that diverges from main, so landing needs a merge commit.
+        let run_branch = "kongchi/run/test-land-dirty";
+        let run_wt = dir.join("run-wt");
+        repo.create_worktree(run_branch, &run_wt, &base).unwrap();
+        std::fs::write(run_wt.join("app.txt"), "run work\n").unwrap();
+        repo.commit_all(&run_wt, "run work", "Kongchi-Task: test").unwrap();
+        let landed_head = repo.branch_head(run_branch).unwrap();
+
+        // Mainline moves on, then leaves an uncommitted local edit behind.
+        std::fs::write(dir.join("mainline.txt"), "mainline\n").unwrap();
+        let previous_head = repo.commit_all(&dir, "mainline move", "").unwrap();
+        std::fs::write(dir.join("readme.txt"), "readme edited locally\n").unwrap();
+        assert!(
+            repo.has_tracked_changes(&dir).unwrap(),
+            "precondition: the target worktree must have local changes"
+        );
+
+        // Landing must not be blocked by the local changes, and must restore them.
+        advance_target_branch(&repo, "main", &previous_head, &landed_head)
+            .expect("landing proceeds despite uncommitted local changes");
+
+        let main_head = repo.branch_head("main").unwrap();
+        assert!(
+            repo.is_ancestor(&landed_head, &main_head).unwrap(),
+            "the target branch must contain the run head after landing"
+        );
+        // The uncommitted edit was stashed and popped back, so it is still there.
+        let status = repo.status_porcelain(&dir).unwrap();
+        assert!(
+            status.contains("readme.txt"),
+            "the local edit must survive the landing, got: {status}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

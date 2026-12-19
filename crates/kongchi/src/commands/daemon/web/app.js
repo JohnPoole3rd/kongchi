@@ -61,6 +61,7 @@ const state = {
   runBulkSelection: new Set(),
   runBulkBusy: false,
   nixBusy: false,
+  deadlineBusy: false,
   searchQuery: "",
   searchResults: null,
   searchLoading: false,
@@ -1971,6 +1972,12 @@ function renderPlannerView() {
   const planner = state.plannerData;
   const validation = planner.validation || {};
   const run = planner.run || {};
+  // Keep the dependency graph's scroll position across re-renders (e.g. when
+  // selecting a node) so it does not teleport back to the top-left.
+  const prevGraph = view.querySelector(".planner-graph-scroll");
+  const graphScroll = prevGraph
+    ? { left: prevGraph.scrollLeft, top: prevGraph.scrollTop }
+    : null;
   view.replaceChildren(
     h("div", { class: "view-toolbar" },
       button("← Runs", closePlanner, "btn small ghost"),
@@ -2019,6 +2026,13 @@ function renderPlannerView() {
       plannerEditor(planner),
     ),
   );
+  if (graphScroll) {
+    const nextGraph = view.querySelector(".planner-graph-scroll");
+    if (nextGraph) {
+      nextGraph.scrollLeft = graphScroll.left;
+      nextGraph.scrollTop = graphScroll.top;
+    }
+  }
 }
 
 async function loadPlanner(seq) {
@@ -2230,6 +2244,83 @@ async function decideDevshell(run, devshell, approve) {
     toast(error.message, true);
   } finally {
     state.nixBusy = false;
+    renderRunWorkspaceView();
+  }
+}
+
+/* Format a Date as the local "YYYY-MM-DDTHH:MM" string a datetime-local input
+ * expects (no timezone suffix, no seconds). */
+function toLocalDatetimeValue(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    + `T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/* Editable deadline for a run: shows the current deadline and a native
+ * datetime-local picker whose calendar blocks times before its `min`. The
+ * polling re-render keeps the user's in-progress pick (see
+ * renderRunWorkspaceView), so it is not clobbered while they choose. */
+function runDeadlineView(run) {
+  const nowMin = toLocalDatetimeValue(new Date());
+  const existing = run.ends_at ? toLocalDatetimeValue(new Date(run.ends_at)) : "";
+  const prefill = existing && existing >= nowMin ? existing : "";
+  return h("div", { class: "deadline-editor" },
+    run.ends_at
+      ? h("div", { class: "dim", text: `Current deadline: ${fmtTime(run.ends_at)}` })
+      : h("div", { class: "dim", text: "No deadline set — the run will not wrap up on its own." }),
+    h("div", { class: "field" },
+      h("label", { for: "run-deadline", text: "New deadline" }),
+      h("input", {
+        id: "run-deadline",
+        type: "datetime-local",
+        min: nowMin,
+        value: state.deadlineDraft && state.deadlineDraft.runId === run.id
+          ? state.deadlineDraft.value
+          : prefill,
+        oninput: (event) => {
+          state.deadlineDraft = { runId: run.id, value: event.target.value };
+        },
+      }),
+      h("div", { class: "hint", text: "The picker blocks times before now. Saving changes when the run wraps up; work already in flight is not cancelled." }),
+    ),
+    h("div", { class: "actions" },
+      button(state.deadlineBusy ? "Saving…" : "Save deadline",
+        () => saveRunDeadline(run), "btn orange", state.deadlineBusy),
+    ),
+  );
+}
+
+async function saveRunDeadline(run) {
+  if (state.deadlineBusy) return;
+  const value = val("run-deadline").trim();
+  if (!value) {
+    toast("Pick a deadline first", true);
+    return;
+  }
+  const when = new Date(value);
+  if (Number.isNaN(when.getTime())) {
+    toast("That is not a valid date and time", true);
+    return;
+  }
+  if (when.getTime() <= Date.now()) {
+    toast("Deadline must be in the future", true);
+    return;
+  }
+  state.deadlineBusy = true;
+  renderRunWorkspaceView();
+  try {
+    await api(`/api/v1/runs/${encodeURIComponent(run.id)}/deadline${repoQuery()}`, {
+      method: "PUT",
+      body: JSON.stringify({ ends_at: when.toISOString() }),
+    });
+    toast("Deadline updated");
+    state.deadlineDraft = null;
+    state.runWorkspaceData = null;
+    await loadRunWorkspace();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.deadlineBusy = false;
     renderRunWorkspaceView();
   }
 }
@@ -2490,6 +2581,12 @@ function renderRunWorkspaceView() {
       ? button("Cancel run", () => runAction(run.id, "cancel"), "btn small danger")
       : null,
   );
+  // Keep the dependency graph's scroll position across the polling re-render
+  // so it does not teleport back to the top-left on every update.
+  const prevGraph = view.querySelector(".planner-graph-scroll");
+  const graphScroll = prevGraph
+    ? { left: prevGraph.scrollLeft, top: prevGraph.scrollTop }
+    : null;
   view.replaceChildren(
     toolbar,
     h("div", { class: "grid cols-4" },
@@ -2499,6 +2596,7 @@ function renderRunWorkspaceView() {
       card("Checks", (data.checks || []).length ? String((data.checks || []).length) : "none",
         (data.checks || []).length ? "configured" : "changes stay unverified", (data.checks || []).length === 0),
     ),
+    section("Deadline", runDeadlineView(run)),
     section("Run health", runHealthView(health)),
     section("Environment", runNixView(data.nix, run)),
     section("Dependency graph", taskGraph(
@@ -2517,6 +2615,13 @@ function renderRunWorkspaceView() {
       ))
       : section("Plan note", h("div", { class: "dim", text: "No architect plan note is present for this run." })),
   );
+  if (graphScroll) {
+    const nextGraph = view.querySelector(".planner-graph-scroll");
+    if (nextGraph) {
+      nextGraph.scrollLeft = graphScroll.left;
+      nextGraph.scrollTop = graphScroll.top;
+    }
+  }
 }
 
 async function loadRunWorkspace(seq) {
