@@ -892,7 +892,7 @@ const SETUP_ATTEMPT_KEY: &str = "setup:first-admin";
 
 async fn setup(
     State(state): State<AppState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
+    connect_info: ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(input): Json<Credentials>,
 ) -> Response {
@@ -910,7 +910,7 @@ async fn setup(
     // WEB-001: attribute the attempt to a source so one noisy peer cannot
     // spend the setup budget on everyone's behalf.
     let source = login_failure_source(
-        connect_info.map(|info| info.0),
+        Some(connect_info.0),
         &headers,
         allow_plain_http || tls_enabled,
     );
@@ -965,7 +965,7 @@ async fn setup(
 
 async fn login(
     State(state): State<AppState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
+    connect_info: ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Response {
@@ -983,7 +983,7 @@ async fn login(
     // WEB-001: attribute the attempt to a source so per-source lockout can
     // contain one noisy peer without locking out everybody.
     let source = login_failure_source(
-        connect_info.map(|info| info.0),
+        Some(connect_info.0),
         &headers,
         allow_plain_http || tls_enabled,
     );
