@@ -26,6 +26,12 @@ const runtimeDir = process.env.KONGCHI_RUNTIME_DIR;
 if (!runtimeDir) throw new Error("KONGCHI_RUNTIME_DIR must be set");
 const controlToken = fs.readFileSync(`${runtimeDir}/control.token`, "utf8").trim();
 if (!controlToken) throw new Error("daemon control token was empty");
+// Sandbox environments where /dev/null is an fd-relative symlink
+// (/proc/self/fd/N) break in Node children: Node closes inherited fds, so
+// the symlink resolves against Node's own (non-device) fd table. Give
+// spawned children an explicit writable fd 3 sink so their /dev/null
+// probes succeed.
+const nullSinkFd = fs.openSync(`${runtimeDir}/.ui-soak-null-sink`, "w+");
 const admin = {
   name: "Soak Admin",
   password: "soak-password-123",
@@ -48,6 +54,10 @@ async function api(method, path, body) {
     method,
     headers: {
       authorization: `Bearer ${controlToken}`,
+      // Browser-equivalent CSRF signals: the console guard requires an
+      // Origin or Sec-Fetch-Site header on mutations (red-team L2).
+      origin: base,
+      "sec-fetch-site": "same-origin",
       ...(method === "GET" ? {} : { "content-type": "application/json" }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -75,7 +85,9 @@ async function seedRepo(repo, label) {
     risk: "low",
     budget_usd: 1.0,
   });
-  execFileSync("git", ["-C", repo, "branch", "-f", `kongchi/run/${live.id}`]);
+  execFileSync("git", ["-C", repo, "branch", "-f", `kongchi/run/${live.id}`], {
+    stdio: ["pipe", "pipe", "pipe", nullSinkFd],
+  });
   for (let index = 0; index < 30; index += 1) {
     const title = `${label}-TASK-${String(index).padStart(2, "0")} ${"long-title ".repeat(8)}`;
     const task = await api("POST", `/api/v1/runs/${live.id}/tasks`, {
@@ -168,7 +180,12 @@ async function consoleCookie() {
   if (me.setup_required) {
     const response = await fetch(`${base}/api/v1/auth/setup`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        // Console guard: mutations need a browser-equivalent CSRF signal.
+        origin: base,
+        "sec-fetch-site": "same-origin",
+      },
       body: JSON.stringify({ ...admin, setup_code: controlToken }),
     });
     if (!response.ok) {
@@ -180,7 +197,11 @@ async function consoleCookie() {
   }
   const response = await fetch(`${base}/api/v1/auth/login`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      origin: base,
+      "sec-fetch-site": "same-origin",
+    },
     body: JSON.stringify({ name: admin.name, password: admin.password }),
   });
   if (!response.ok) {

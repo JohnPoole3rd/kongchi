@@ -200,9 +200,7 @@ fn record_failure_entry(
     threshold: u32,
     now: Instant,
 ) {
-    let entry = map
-        .entry(key.to_ascii_lowercase())
-        .or_insert_with(LoginFailure::default);
+    let entry = map.entry(key.to_ascii_lowercase()).or_default();
     if entry
         .first
         .is_none_or(|first| now.duration_since(first) > LOGIN_WINDOW)
