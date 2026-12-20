@@ -699,6 +699,8 @@ async fn runs(
         .into_iter()
         .map(|devshell| devshell.repo)
         .collect();
+    // Repo handle per path, so runs sharing a repo pay for discovery once.
+    let mut repo_cache: HashMap<String, Repo> = HashMap::new();
     let mut values = Vec::new();
     for run in runs {
         // Batched once outside the loop; see `tasks_by_run`.
@@ -758,6 +760,20 @@ async fn runs(
                 "state": integrator.map(|task| task.state.clone()),
             },
         });
+        // Push-sync state, compared against remote-tracking refs so the
+        // check stays local: the console colors the Push button from this.
+        value["push"] = if let Some(repo) = repo_cache.get(&run.repo) {
+            super::run_push_state(repo, &run)
+        } else {
+            match Repo::discover(std::path::Path::new(&run.repo)) {
+                Ok(repo) => {
+                    let state = super::run_push_state(&repo, &run);
+                    repo_cache.insert(run.repo.clone(), repo);
+                    state
+                }
+                Err(_) => json!({ "state": "unknown", "branches": 0, "stale": 0 }),
+            }
+        };
         values.push(value);
     }
     Ok(Json(
@@ -2843,7 +2859,10 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "agents": config.agents,
             "sandbox": sandbox,
             "build": {
-                "queue_concurrency": config.build.queue_concurrency,
+                // The live queue's effective cap (clamped), not the raw
+                // config value: the console reads this back to confirm a
+                // change was applied.
+                "queue_concurrency": state.build_queue.load().concurrency(),
             },
             "nix": config.nix,
             "notify": json!({

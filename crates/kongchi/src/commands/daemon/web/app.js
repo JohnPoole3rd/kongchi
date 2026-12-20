@@ -876,8 +876,12 @@ async function runAction(runId, action) {
   state.actionBusy = true;
   let ok = false;
   let cleanup = null;
+  let landedInto = null;
   try {
-    if (action === "land") await api(`/api/v1/runs/${runId}/land`, { method: "POST" });
+    if (action === "land") {
+      const result = await api(`/api/v1/runs/${runId}/land`, { method: "POST" });
+      landedInto = result?.target_branch;
+    }
     if (action === "cleanup") cleanup = await api(`/api/v1/runs/${runId}/cleanup`, { method: "POST" });
     if (action === "approve-plan") await api(`/api/v1/runs/${runId}/plan/approve`, { method: "POST" });
     if (action === "cancel") {
@@ -896,6 +900,8 @@ async function runAction(runId, action) {
         : `Removed ${branches} branch${branches === 1 ? "" : "es"} and ${worktrees} worktree${worktrees === 1 ? "" : "s"}`);
     } else if (action === "wrap-up") {
       toast("Run is wrapping up");
+    } else if (action === "land") {
+      toast(landedInto ? `Run landed into ${landedInto}` : "Run updated");
     } else {
       toast("Run updated");
     }
@@ -921,7 +927,11 @@ async function pushRun(run) {
       method: "POST",
     });
     const count = (data.pushed || []).length;
-    toast(`Pushed ${count} branch${count === 1 ? "" : "es"} to origin`);
+    if (data.synced) {
+      toast(data.message || "Already in sync with origin");
+    } else {
+      toast(`Pushed ${count} branch${count === 1 ? "" : "es"} to origin`);
+    }
   } catch (error) {
     toast(error.message, true);
   } finally {
@@ -963,7 +973,7 @@ function renderRunCard(item) {
   const landed = Boolean(landing.landed) || run.state === "done";
   const ready = Boolean(landing.ready);
   const status = landed
-    ? { key: "done", label: "landed to main" }
+    ? { key: "done", label: `landed to ${landing.target_branch || run.base_branch || "main"}` }
     : run.state === "plan_review"
       ? { key: "reviewing", label: "plan review" }
       : ready
@@ -986,7 +996,10 @@ function renderRunCard(item) {
   if (landed) {
     const remaining = Number(landing.branches_remaining ?? 0);
     actions = h("div", { class: "actions" },
-      h("span", { class: "chip done", text: "on main" }),
+      h("span", {
+        class: "chip done",
+        text: `on ${landing.target_branch || run.base_branch || "main"}`,
+      }),
       remaining > 0
         ? button(`Clean up branches (${remaining})`, () => runAction(run.id, "cleanup"), "btn small")
         : h("span", { class: "dim nowrap", text: "no branches left" }),
@@ -1018,6 +1031,20 @@ function renderRunCard(item) {
   const integrationClosed = Boolean(item.integration_closed)
     || runHasOpenIntegrator(item.tasks)
     || state.integrationClosed.has(run.id);
+  // Push button reflects whether the run's work has reached origin yet.
+  const push = item.push || {};
+  const pushCls = push.state === "synced"
+    ? "btn small ghost push-synced"
+    : push.state === "unsynced"
+      ? "btn small ghost push-unsynced"
+      : "btn small ghost";
+  const pushTitle = push.state === "synced"
+    ? "All run branches are on origin"
+    : push.state === "unsynced"
+      ? `${push.stale} of ${push.branches} branch${push.branches === 1 ? "" : "es"} not on origin yet`
+      : push.state === "no_remote"
+        ? "No origin remote configured for this repo"
+        : "Push run branches to origin";
   const addTaskButton = landed
     ? null
     : integrationClosed
@@ -1034,7 +1061,7 @@ function renderRunCard(item) {
       button("Open run", () => openRunWorkspace(run.id), "btn small"),
       button("Health", () => openRunHealth(run), "btn small ghost"),
       button("Report", () => openRunReport(run.id), "btn small ghost"),
-      button("Push", () => pushRun(run), "btn small ghost", state.actionBusy),
+      button("Push", () => pushRun(run), pushCls, state.actionBusy, pushTitle),
       button("Details", () => openRunDetails(run), "btn small ghost", state.actionBusy),
       !landed ? button("Diff", () => openGitDiff("run", run.id, null, run.goal), "btn small ghost") : null,
       addTaskButton,

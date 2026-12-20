@@ -1302,6 +1302,63 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// The branches a run pushes to `origin`: the run branch and its task
+/// branches while the run is in flight; once the run has landed and cleanup
+/// removed those, the base branch carries the merged state instead.
+fn run_push_branches(repo: &Repo, run: &Run) -> Vec<String> {
+    let mut branches = Vec::new();
+    let run_branch = format!("kongchi/run/{}", run.id);
+    if repo.branch_exists(&run_branch).unwrap_or(false) {
+        branches.push(run_branch);
+    }
+    for branch in repo
+        .branches_with_prefix(&format!("kongchi/{}/", run.id))
+        .unwrap_or_default()
+    {
+        if !branches.contains(&branch) {
+            branches.push(branch);
+        }
+    }
+    if run.state == "done" && repo.branch_exists(&run.base_branch).unwrap_or(false) {
+        if !branches.contains(&run.base_branch) {
+            branches.push(run.base_branch.clone());
+        }
+    }
+    branches
+}
+
+/// Whether a run's push-branches are all already on `origin`, compared
+/// against remote-tracking refs so the check stays local and cheap enough
+/// for the polled run list. `stale` counts the branches origin is missing
+/// or that moved since the last push/fetch.
+fn run_push_state(repo: &Repo, run: &Run) -> Value {
+    let branches = run_push_branches(repo, run);
+    if branches.is_empty() {
+        return json!({ "state": "no_branches", "branches": 0, "stale": 0 });
+    }
+    if repo.remote_url("origin").is_err() {
+        return json!({
+            "state": "no_remote",
+            "branches": branches.len(),
+            "stale": branches.len(),
+        });
+    }
+    let mut stale = 0;
+    for branch in &branches {
+        let local = repo.branch_head(branch).ok();
+        let remote = repo.remote_ref_head("origin", branch).ok().flatten();
+        let synced = match (local, remote) {
+            (Some(local), Some(remote)) => local == remote,
+            _ => false,
+        };
+        if !synced {
+            stale += 1;
+        }
+    }
+    let state = if stale == 0 { "synced" } else { "unsynced" };
+    json!({ "state": state, "branches": branches.len(), "stale": stale })
+}
+
 /// Push a run's branches to the repository's `origin` remote over SSH with
 /// the key registered in settings. Usable mid-run (run + task branches) and
 /// after landing (the base branch now carries the merged state).
@@ -1335,31 +1392,25 @@ async fn push_run(
     repo.remote_url("origin").map_err(|_| ApiError::conflict(
         "the repository has no origin remote; add one from the repository menu",
     ))?;
-    // The run's branches: the run branch and every task branch. Once the run
-    // has landed and cleanup removed those, the base branch carries the
-    // merged state instead.
-    let mut branches = Vec::new();
-    let run_branch = format!("kongchi/run/{}", run.id);
-    if repo.branch_exists(&run_branch).unwrap_or(false) {
-        branches.push(run_branch);
-    }
-    for branch in repo
-        .branches_with_prefix(&format!("kongchi/{}/", run.id))
-        .unwrap_or_default()
-    {
-        if !branches.contains(&branch) {
-            branches.push(branch);
-        }
-    }
-    if run.state == "done" && repo.branch_exists(&run.base_branch).unwrap_or(false) {
-        if !branches.contains(&run.base_branch) {
-            branches.push(run.base_branch.clone());
-        }
-    }
+    let branches = run_push_branches(&repo, &run);
     if branches.is_empty() {
         return Err(ApiError::conflict(
             "the run has no branches to push yet; start the run or land it first",
         ));
+    }
+    // Everything already on origin? Say so instead of burning an SSH
+    // round-trip on a no-op push.
+    if run_push_state(&repo, &run)["state"] == "synced" {
+        return Ok(Json(json!({
+            "pushed": Vec::<String>::new(),
+            "synced": true,
+            "remote": "origin",
+            "message": format!(
+                "all {} branch{} already on origin — nothing to push",
+                branches.len(),
+                if branches.len() == 1 { "" } else { "es" }
+            ),
+        })));
     }
     // A Kongchi-managed known_hosts keeps first-contact host keys out
     // of the user's own file while still accepting them on first push.
@@ -12092,6 +12143,136 @@ mod tests {
         assert!(
             remote_branches.contains(&format!("kongchi/run/{}", run.id)),
             "origin branches: {remote_branches}"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&origin);
+        let _ = std::fs::remove_file(&key_path);
+    }
+
+    #[tokio::test]
+    async fn runs_endpoint_reports_push_sync_state() {
+        let state = test_state();
+        let repo_dir = test_git_repo("push_state");
+        let origin = std::env::temp_dir().join(format!("kongchi-push-state-origin-{}", Uuid::new_v4()));
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&origin)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = Repo::discover(&repo_dir).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        let run = state
+            .store
+            .create_run(NewRun::new("push state", repo_dir.display().to_string()))
+            .unwrap();
+
+        // A run branch origin has never seen: the list says unsynced.
+        let status = std::process::Command::new("git")
+            .args(["branch", &format!("kongchi/run/{}", run.id)])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let value = get_json(state.clone(), "/api/v1/ui/runs").await;
+        let push = &value["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == run.id)
+            .expect("run in response")["push"];
+        assert_eq!(push["state"], "unsynced");
+        assert_eq!(push["branches"], 1);
+        assert_eq!(push["stale"], 1);
+
+        // Once the remote-tracking ref matches, the run reads as synced.
+        let head = repo
+            .branch_head(&format!("kongchi/run/{}", run.id))
+            .unwrap();
+        let status = std::process::Command::new("git")
+            .args([
+                "update-ref",
+                &format!("refs/remotes/origin/kongchi/run/{}", run.id),
+                &head,
+            ])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let value = get_json(state, "/api/v1/ui/runs").await;
+        let push = &value["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == run.id)
+            .expect("run in response")["push"];
+        assert_eq!(push["state"], "synced");
+        assert_eq!(push["stale"], 0);
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    #[tokio::test]
+    async fn push_run_reports_synced_without_pushing_twice() {
+        let state = test_state();
+        let repo_dir = test_git_repo("push_synced");
+        let origin = std::env::temp_dir().join(format!("kongchi-push-synced-origin-{}", Uuid::new_v4()));
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&origin)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = Repo::discover(&repo_dir).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        let run = state
+            .store
+            .create_run(NewRun::new("push synced", repo_dir.display().to_string()))
+            .unwrap();
+        // A dummy key is enough: the file:// remote ignores SSH auth.
+        let key_path = std::env::temp_dir().join(format!("kongchi-push-synced-key-{}", Uuid::new_v4()));
+        std::fs::write(&key_path, "dummy key").unwrap();
+        let mut config = KongchiConfig::default();
+        config.git.ssh_key_path = Some(key_path.clone());
+        state.config.store(Arc::new(config));
+
+        // Give the run a branch, then push it for real.
+        let status = std::process::Command::new("git")
+            .args(["branch", &format!("kongchi/run/{}", run.id)])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/push", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["pushed"].as_array().expect("pushed branches").len(), 1);
+
+        // A second push finds everything already on origin and says so
+        // instead of burning an SSH round-trip on a no-op.
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/push", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["synced"], true);
+        assert_eq!(value["pushed"].as_array().expect("pushed branches").len(), 0);
+        assert!(
+            value["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("nothing to push"),
+            "unexpected response: {value}"
         );
 
         let _ = std::fs::remove_dir_all(&repo_dir);

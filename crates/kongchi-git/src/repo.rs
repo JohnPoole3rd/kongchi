@@ -328,6 +328,16 @@ impl Repo {
             .to_owned())
     }
 
+    /// Head of a remote-tracking ref (e.g. `origin/main`), or `None` when the
+    /// remote branch has not been fetched or pushed to yet.
+    pub fn remote_ref_head(&self, remote: &str, branch: &str) -> Result<Option<String>> {
+        let reference = format!("refs/remotes/{remote}/{branch}");
+        match self.run(&["rev-parse", "--verify", &reference]) {
+            Ok(sha) => Ok(Some(sha.trim().to_owned())),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Compare-and-swap a branch ref. Protects against concurrent target moves.
     pub fn update_ref(&self, branch: &str, new: &str, old: &str) -> Result<()> {
         let reference = format!("refs/heads/{branch}");
