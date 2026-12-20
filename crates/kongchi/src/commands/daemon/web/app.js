@@ -494,9 +494,11 @@ function coastScrollRegion(el, vTop, vLeft) {
     velocity.top *= decay;
     velocity.left *= decay;
     let active = false;
-    if (Math.abs(velocity.top) > 0.02) { el.scrollTop += velocity.top * dt; active = true; }
-    if (Math.abs(velocity.left) > 0.02) { el.scrollLeft += velocity.left * dt; active = true; }
-    if (active && now - start < 800) {
+    // End below an imperceptible speed (~8 px/s) and give long flicks room to
+    // decay, so the coast glides to a rest instead of halting on a threshold.
+    if (Math.abs(velocity.top) > 0.008) { el.scrollTop += velocity.top * dt; active = true; }
+    if (Math.abs(velocity.left) > 0.008) { el.scrollLeft += velocity.left * dt; active = true; }
+    if (active && now - start < 1500) {
       state.raf = requestAnimationFrame(step);
     } else {
       coasts.delete(key);
