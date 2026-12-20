@@ -61,6 +61,7 @@ const state = {
   runBulkSelection: new Set(),
   runBulkBusy: false,
   nixBusy: false,
+  deadlineBusy: false,
   searchQuery: "",
   searchResults: null,
   searchLoading: false,
@@ -875,8 +876,12 @@ async function runAction(runId, action) {
   state.actionBusy = true;
   let ok = false;
   let cleanup = null;
+  let landedInto = null;
   try {
-    if (action === "land") await api(`/api/v1/runs/${runId}/land`, { method: "POST" });
+    if (action === "land") {
+      const result = await api(`/api/v1/runs/${runId}/land`, { method: "POST" });
+      landedInto = result?.target_branch;
+    }
     if (action === "cleanup") cleanup = await api(`/api/v1/runs/${runId}/cleanup`, { method: "POST" });
     if (action === "approve-plan") await api(`/api/v1/runs/${runId}/plan/approve`, { method: "POST" });
     if (action === "cancel") {
@@ -895,6 +900,8 @@ async function runAction(runId, action) {
         : `Removed ${branches} branch${branches === 1 ? "" : "es"} and ${worktrees} worktree${worktrees === 1 ? "" : "s"}`);
     } else if (action === "wrap-up") {
       toast("Run is wrapping up");
+    } else if (action === "land") {
+      toast(landedInto ? `Run landed into ${landedInto}` : "Run updated");
     } else {
       toast("Run updated");
     }
@@ -905,6 +912,32 @@ async function runAction(runId, action) {
     state.actionBusy = false;
   }
   if (ok) await refresh({ silent: true });
+}
+
+/* Push a run's branches to the repository's origin remote with the SSH key
+ * registered in settings. Works mid-run and after landing. */
+async function pushRun(run) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  state.actionBusy = true;
+  try {
+    const data = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/push${repoQuery()}`, {
+      method: "POST",
+    });
+    const count = (data.pushed || []).length;
+    if (data.synced) {
+      toast(data.message || "Already in sync with origin");
+    } else {
+      toast(`Pushed ${count} branch${count === 1 ? "" : "es"} to origin`);
+    }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  await refresh({ silent: true });
 }
 
 async function deleteRun(run) {
@@ -940,7 +973,7 @@ function renderRunCard(item) {
   const landed = Boolean(landing.landed) || run.state === "done";
   const ready = Boolean(landing.ready);
   const status = landed
-    ? { key: "done", label: "landed to main" }
+    ? { key: "done", label: `landed to ${landing.target_branch || run.base_branch || "main"}` }
     : run.state === "plan_review"
       ? { key: "reviewing", label: "plan review" }
       : ready
@@ -963,7 +996,10 @@ function renderRunCard(item) {
   if (landed) {
     const remaining = Number(landing.branches_remaining ?? 0);
     actions = h("div", { class: "actions" },
-      h("span", { class: "chip done", text: "on main" }),
+      h("span", {
+        class: "chip done",
+        text: `on ${landing.target_branch || run.base_branch || "main"}`,
+      }),
       remaining > 0
         ? button(`Clean up branches (${remaining})`, () => runAction(run.id, "cleanup"), "btn small")
         : h("span", { class: "dim nowrap", text: "no branches left" }),
@@ -995,6 +1031,20 @@ function renderRunCard(item) {
   const integrationClosed = Boolean(item.integration_closed)
     || runHasOpenIntegrator(item.tasks)
     || state.integrationClosed.has(run.id);
+  // Push button reflects whether the run's work has reached origin yet.
+  const push = item.push || {};
+  const pushCls = push.state === "synced"
+    ? "btn small ghost push-synced"
+    : push.state === "unsynced"
+      ? "btn small ghost push-unsynced"
+      : "btn small ghost";
+  const pushTitle = push.state === "synced"
+    ? "All run branches are on origin"
+    : push.state === "unsynced"
+      ? `${push.stale} of ${push.branches} branch${push.branches === 1 ? "" : "es"} not on origin yet`
+      : push.state === "no_remote"
+        ? "No origin remote configured for this repo"
+        : "Push run branches to origin";
   const addTaskButton = landed
     ? null
     : integrationClosed
@@ -1011,6 +1061,7 @@ function renderRunCard(item) {
       button("Open run", () => openRunWorkspace(run.id), "btn small"),
       button("Health", () => openRunHealth(run), "btn small ghost"),
       button("Report", () => openRunReport(run.id), "btn small ghost"),
+      button("Push", () => pushRun(run), pushCls, state.actionBusy, pushTitle),
       button("Details", () => openRunDetails(run), "btn small ghost", state.actionBusy),
       !landed ? button("Diff", () => openGitDiff("run", run.id, null, run.goal), "btn small ghost") : null,
       addTaskButton,
@@ -1948,6 +1999,12 @@ function renderPlannerView() {
   const planner = state.plannerData;
   const validation = planner.validation || {};
   const run = planner.run || {};
+  // Keep the dependency graph's scroll position across re-renders (e.g. when
+  // selecting a node) so it does not teleport back to the top-left.
+  const prevGraph = view.querySelector(".planner-graph-scroll");
+  const graphScroll = prevGraph
+    ? { left: prevGraph.scrollLeft, top: prevGraph.scrollTop }
+    : null;
   view.replaceChildren(
     h("div", { class: "view-toolbar" },
       button("← Runs", closePlanner, "btn small ghost"),
@@ -1996,6 +2053,13 @@ function renderPlannerView() {
       plannerEditor(planner),
     ),
   );
+  if (graphScroll) {
+    const nextGraph = view.querySelector(".planner-graph-scroll");
+    if (nextGraph) {
+      nextGraph.scrollLeft = graphScroll.left;
+      nextGraph.scrollTop = graphScroll.top;
+    }
+  }
 }
 
 async function loadPlanner(seq) {
@@ -2207,6 +2271,83 @@ async function decideDevshell(run, devshell, approve) {
     toast(error.message, true);
   } finally {
     state.nixBusy = false;
+    renderRunWorkspaceView();
+  }
+}
+
+/* Format a Date as the local "YYYY-MM-DDTHH:MM" string a datetime-local input
+ * expects (no timezone suffix, no seconds). */
+function toLocalDatetimeValue(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    + `T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/* Editable deadline for a run: shows the current deadline and a native
+ * datetime-local picker whose calendar blocks times before its `min`. The
+ * polling re-render keeps the user's in-progress pick (see
+ * renderRunWorkspaceView), so it is not clobbered while they choose. */
+function runDeadlineView(run) {
+  const nowMin = toLocalDatetimeValue(new Date());
+  const existing = run.ends_at ? toLocalDatetimeValue(new Date(run.ends_at)) : "";
+  const prefill = existing && existing >= nowMin ? existing : "";
+  return h("div", { class: "deadline-editor" },
+    run.ends_at
+      ? h("div", { class: "dim", text: `Current deadline: ${fmtTime(run.ends_at)}` })
+      : h("div", { class: "dim", text: "No deadline set — the run will not wrap up on its own." }),
+    h("div", { class: "field" },
+      h("label", { for: "run-deadline", text: "New deadline" }),
+      h("input", {
+        id: "run-deadline",
+        type: "datetime-local",
+        min: nowMin,
+        value: state.deadlineDraft && state.deadlineDraft.runId === run.id
+          ? state.deadlineDraft.value
+          : prefill,
+        oninput: (event) => {
+          state.deadlineDraft = { runId: run.id, value: event.target.value };
+        },
+      }),
+      h("div", { class: "hint", text: "The picker blocks times before now. Saving changes when the run wraps up; work already in flight is not cancelled." }),
+    ),
+    h("div", { class: "actions" },
+      button(state.deadlineBusy ? "Saving…" : "Save deadline",
+        () => saveRunDeadline(run), "btn orange", state.deadlineBusy),
+    ),
+  );
+}
+
+async function saveRunDeadline(run) {
+  if (state.deadlineBusy) return;
+  const value = val("run-deadline").trim();
+  if (!value) {
+    toast("Pick a deadline first", true);
+    return;
+  }
+  const when = new Date(value);
+  if (Number.isNaN(when.getTime())) {
+    toast("That is not a valid date and time", true);
+    return;
+  }
+  if (when.getTime() <= Date.now()) {
+    toast("Deadline must be in the future", true);
+    return;
+  }
+  state.deadlineBusy = true;
+  renderRunWorkspaceView();
+  try {
+    await api(`/api/v1/runs/${encodeURIComponent(run.id)}/deadline${repoQuery()}`, {
+      method: "PUT",
+      body: JSON.stringify({ ends_at: when.toISOString() }),
+    });
+    toast("Deadline updated");
+    state.deadlineDraft = null;
+    state.runWorkspaceData = null;
+    await loadRunWorkspace();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.deadlineBusy = false;
     renderRunWorkspaceView();
   }
 }
@@ -2467,6 +2608,12 @@ function renderRunWorkspaceView() {
       ? button("Cancel run", () => runAction(run.id, "cancel"), "btn small danger")
       : null,
   );
+  // Keep the dependency graph's scroll position across the polling re-render
+  // so it does not teleport back to the top-left on every update.
+  const prevGraph = view.querySelector(".planner-graph-scroll");
+  const graphScroll = prevGraph
+    ? { left: prevGraph.scrollLeft, top: prevGraph.scrollTop }
+    : null;
   view.replaceChildren(
     toolbar,
     h("div", { class: "grid cols-4" },
@@ -2476,6 +2623,7 @@ function renderRunWorkspaceView() {
       card("Checks", (data.checks || []).length ? String((data.checks || []).length) : "none",
         (data.checks || []).length ? "configured" : "changes stay unverified", (data.checks || []).length === 0),
     ),
+    section("Deadline", runDeadlineView(run)),
     section("Run health", runHealthView(health)),
     section("Environment", runNixView(data.nix, run)),
     section("Dependency graph", taskGraph(
@@ -2494,6 +2642,13 @@ function renderRunWorkspaceView() {
       ))
       : section("Plan note", h("div", { class: "dim", text: "No architect plan note is present for this run." })),
   );
+  if (graphScroll) {
+    const nextGraph = view.querySelector(".planner-graph-scroll");
+    if (nextGraph) {
+      nextGraph.scrollLeft = graphScroll.left;
+      nextGraph.scrollTop = graphScroll.top;
+    }
+  }
 }
 
 async function loadRunWorkspace(seq) {
@@ -4102,6 +4257,7 @@ function nextStep(stateName) {
     submitted: "Submitted. Verification and review run automatically.",
     reviewing: "A reviewer is working on this change.",
     approved: "Approved. Merge it into the run branch.",
+    merging: "The merge gate is running integration checks on the merged tree. The run branch updates when they pass.",
     awaiting_human_merge: "The reviewer raised no actionable in-scope change. Merge it, or cancel the task.",
     review_error: "The reviewer did not produce a usable review after one correction. Retry the review, or cancel the task.",
     merged: "Merged into the run branch.",
@@ -4310,13 +4466,13 @@ async function taskAction(taskId, action, head, buttonNode) {
       });
       if (action === "approve-merge") {
         await api(`/api/v1/tasks/${taskId}/merge`, { method: "POST" });
-        toast("Approved and merged");
+        toast("Approved; merge started");
       } else {
         toast("Approved");
       }
     } else if (action === "merge") {
       await api(`/api/v1/tasks/${taskId}/merge`, { method: "POST" });
-      toast("Merged into the run branch");
+      toast("Merge started; integration checks run in the background");
     }
     ok = true;
   } catch (error) {
@@ -6193,6 +6349,13 @@ function generalPanel(settings) {
   const scheduler = settings.scheduler || {};
   const opencode = settings.opencode || {};
   const notify = settings.notify || {};
+  const git = settings.git || {};
+  // WEB-005: the settings GET masks secrets; remember the masked display
+  // values so saveGeneralSettings can tell "untouched" from "replaced".
+  state.settingsSecrets = {
+    "notify-ntfy-topic": (notify.ntfy_topic_masked || "").trim(),
+    "notify-ntfy-token": (notify.ntfy_token_masked || "").trim(),
+  };
   const push = state.pushStatus || {};
   const pushAvailable = pushSupported();
   const pushSubscribed = Boolean(push.subscribed);
@@ -6229,6 +6392,14 @@ function generalPanel(settings) {
             ? h("div", { class: "settings-action-note below", text: `Last OpenCode error: ${opencode.last_error}` })
             : null,
           h("div", { class: "settings-action-row" },
+            h("span", { class: "settings-action-name", text: "OpenCode password" }),
+            h("span", {
+              class: `pill ${opencode.password_set ? "ok" : "warn"}`,
+              text: opencode.password_set ? `set (${opencode.password_masked})` : "not set",
+            }),
+            h("span", { class: "settings-action-note", text: "Masked on read; the settings API still accepts the raw value." }),
+          ),
+          h("div", { class: "settings-action-row" },
             h("span", { class: "settings-action-name", text: "Kongchi" }),
             button("Restart Kongchi", restartKongchi, "btn small danger", state.actionBusy || (state.overview?.counts?.active_agents ?? 0) > 0),
             h("span", { class: "settings-action-note", text: "Active agents and operator turns block restart." }),
@@ -6247,20 +6418,66 @@ function generalPanel(settings) {
         settingsSection("Automation", [
           fieldText("scheduler-enabled", "Scheduler active", scheduler.enabled, "checkbox"),
           fieldText("scheduler-max", "Parallel agents", scheduler.max_concurrent, "number"),
+          fieldText("build-queue-concurrency", "Parallel builds", (settings.build || {}).queue_concurrency, "number"),
+          h("p", {
+            class: "hint",
+            text: "Checks run through a build queue; 1 keeps builds from swamping the box. Raise it only when builds target different repos.",
+          }),
           fieldText("scheduler-auto-review", "Automatic review", scheduler.auto_review, "checkbox"),
           fieldText("scheduler-auto-merge", "Automatic merge into run branch", scheduler.auto_merge, "checkbox"),
           fieldText("scheduler-redteam", "Require red-team before landing", scheduler.require_redteam_for_landing, "checkbox"),
           fieldText("scheduler-integration", "Require final integration before landing", scheduler.require_integration_for_landing, "checkbox"),
           fieldText("scheduler-implementer-timeout", "Implementer session timeout (seconds)", scheduler.implementer_timeout_secs, "number"),
         ]),
+        settingsSection("Agents", [
+          fieldText("agents-web-search", "Web search for agents", (settings.agents || {}).web_search !== false, "checkbox"),
+          h("p", {
+            class: "hint",
+            text: "Agents can use OpenCode's built-in web search tool to look up up-to-date package and release information. Takes effect the next time the OpenCode host starts.",
+          }),
+        ]),
+        settingsSection("Git push", [
+          h("p", {
+            class: "hint",
+            text: "Push a run's branches to its repository's remote (GitHub, GitLab, self-hosted — anything with an origin) from its runs card. SSH-based remotes authenticate with a key registered here.",
+          }),
+          h("div", { class: "settings-action-row" },
+            h("span", { class: "settings-action-name", text: "SSH key" }),
+            h("span", { class: `pill ${git.registered ? "ok" : "warn"}`, text: git.registered ? "registered" : "not registered" }),
+            git.ssh_key_path
+              ? h("span", { class: "settings-action-note mono", title: git.ssh_key_path, text: short(git.ssh_key_path, 40) })
+              : null,
+          ),
+          git.registered && git.public_key
+            ? h("div", { class: "field" },
+              h("label", { text: "Public key — add it to your git host's SSH keys (e.g. GitHub → Settings → SSH keys)" }),
+              h("div", { class: "git-public-key", text: git.public_key }),
+            )
+            : null,
+          h("div", { class: "settings-action-row" },
+            button(
+              git.registered ? "Regenerate key" : "Generate SSH key",
+              () => generateGitKey(Boolean(git.registered)),
+              "btn small",
+              state.actionBusy,
+            ),
+            h("span", {
+              class: "settings-action-note",
+              text: git.registered
+                ? "Regenerating replaces the key; re-add the new public key to your git host."
+                : "Generates an ed25519 key pair and registers the private half.",
+            }),
+          ),
+          fieldText("git-ssh-key-path", "Or register an existing SSH key path", git.ssh_key_path || ""),
+        ]),
         settingsSection("Notifications", [
           h("p", {
             class: "hint",
-            text: "Push things that need you to ntfy.sh. The topic works like a password: pick an unguessable one and subscribe to it in the ntfy app. Clear the topic to disable pushes.",
+            text: "Push things that need you to ntfy.sh. The topic works like a password: pick an unguessable one and subscribe to it in the ntfy app. Secrets are masked here — leave a masked value untouched to keep it, type a new value to replace it, or clear the field to remove it.",
           }),
-          fieldText("notify-ntfy-topic", "ntfy topic", notify.ntfy_topic),
+          fieldText("notify-ntfy-topic", "ntfy topic", notify.ntfy_topic_masked || "", "text", undefined, undefined, "pick an unguessable topic"),
           fieldText("notify-ntfy-server", "ntfy server", notify.ntfy_server || "https://ntfy.sh"),
-          fieldText("notify-ntfy-token", "ntfy token (optional)", notify.ntfy_token),
+          fieldText("notify-ntfy-token", "ntfy token (optional)", notify.ntfy_token_masked || "", "text", undefined, undefined, "optional bearer token"),
           fieldText("notify-reminder-secs", "Re-push unresolved items every (seconds, 0 = once)", notify.ntfy_reminder_secs ?? 3600, "number"),
         ]),
         settingsSection("Push notifications (PWA)", [
@@ -6479,7 +6696,7 @@ function settingsSection(title, fields, wide = false) {
   );
 }
 
-function fieldText(id, label, value, type = "text", step = type === "number" ? "1" : undefined, maxlength = undefined) {
+function fieldText(id, label, value, type = "text", step = type === "number" ? "1" : undefined, maxlength = undefined, placeholder = undefined) {
   if (type === "checkbox") {
     return h("label", { class: "check field check-field" },
       h("input", { id, type: "checkbox", checked: Boolean(value) }),
@@ -6501,6 +6718,7 @@ function fieldText(id, label, value, type = "text", step = type === "number" ? "
       min: type === "number" ? "0" : undefined,
       step: type === "number" ? step : undefined,
       maxlength: maxlength,
+      placeholder: placeholder || undefined,
     }),
   );
 }
@@ -6606,9 +6824,56 @@ async function persistSettings(payload, message) {
   }
 }
 
+async function generateGitKey(regenerate) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  if (regenerate && !confirm("Regenerate the SSH key? The old key stops working for pushes.")) return;
+  state.actionBusy = true;
+  try {
+    const data = await api("/api/v1/ui/settings/git/key", {
+      method: "POST",
+      body: JSON.stringify({ regenerate }),
+    });
+    toast(data.generated
+      ? "SSH key generated — add the public key to your git host"
+      : "SSH key already registered");
+    state.renderedTab = "";
+    await renderSettings();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+}
+
+/* WEB-005: the settings GET masks secrets. A secret field is sent only when
+ * the user changed it: untouched keeps the masked display value (omitted →
+ * the backend keeps the current secret), an empty field clears it, anything
+ * else replaces it. The PUT contract itself is unchanged. */
+function notifySettingsPayload() {
+  const secrets = state.settingsSecrets || {};
+  const payload = {
+    ntfy_server: val("notify-ntfy-server"),
+    ntfy_reminder_secs: num("notify-reminder-secs"),
+  };
+  for (const [field, id] of [
+    ["ntfy_topic", "notify-ntfy-topic"],
+    ["ntfy_token", "notify-ntfy-token"],
+  ]) {
+    const value = val(id).trim();
+    const masked = (secrets[id] || "").trim();
+    if (!value) payload[field] = "";
+    else if (value !== masked) payload[field] = value;
+  }
+  return payload;
+}
+
 async function saveGeneralSettings() {
   if (!requireNumbers([
     ["scheduler-max", "Parallel agents"],
+    ["build-queue-concurrency", "Parallel builds"],
     ["scheduler-implementer-timeout", "Implementer session timeout"],
     ["notify-reminder-secs", "Notification reminder interval"],
   ])) return;
@@ -6622,13 +6887,17 @@ async function saveGeneralSettings() {
       require_integration_for_landing: checked("scheduler-integration"),
       implementer_timeout_secs: num("scheduler-implementer-timeout"),
     },
-    notify: {
-      ntfy_topic: val("notify-ntfy-topic"),
-      ntfy_server: val("notify-ntfy-server"),
-      ntfy_token: val("notify-ntfy-token"),
-      ntfy_reminder_secs: num("notify-reminder-secs"),
+    build: {
+      queue_concurrency: num("build-queue-concurrency"),
     },
-  }, "General settings saved. Changes apply immediately.");
+    agents: {
+      web_search: checked("agents-web-search"),
+    },
+    notify: notifySettingsPayload(),
+    git: {
+      ssh_key_path: val("git-ssh-key-path").trim(),
+    },
+  }, "General settings saved. Scheduler changes apply immediately; agent settings apply at the next OpenCode host start.");
 }
 
 async function saveModelSettings() {
@@ -6860,15 +7129,93 @@ async function hostAction(name, action) {
 
 /* -------------------------------------------------------------------- repos */
 
+/* The new-repository setup menu: type a path (folder suggestions appear as
+ * you type), optionally give an origin remote address, and the daemon
+ * initializes git in that folder and registers it with the console. */
 function openAddRepo() {
-  openModal("Add repository", [
-    fieldText("repo-path", "Absolute path to a git repository", ""),
+  const suggestBox = h("div", { class: "repo-suggest", hidden: true });
+  let suggestTimer = null;
+  let suggestSeq = 0;
+  const hideSuggestions = () => {
+    suggestBox.replaceChildren();
+    suggestBox.hidden = true;
+  };
+  const loadSuggestions = async (input) => {
+    const seq = ++suggestSeq;
+    let dirs = [];
+    try {
+      const data = await api(`/api/v1/ui/repos/suggest?path=${encodeURIComponent(input.value.trim())}`);
+      dirs = data.dirs || [];
+    } catch (_error) {
+      dirs = [];
+    }
+    // Drop stale responses so a slow earlier query cannot overwrite a newer
+    // one, and never populate a field the user has already left.
+    if (seq !== suggestSeq || !input.isConnected) return;
+    if (!dirs.length) {
+      hideSuggestions();
+      return;
+    }
+    suggestBox.replaceChildren(...dirs.map((dir) => h("button", {
+      class: "repo-suggest-item",
+      type: "button",
+      title: dir,
+      text: dir,
+      onmousedown: (event) => {
+        // mousedown runs before blur, and preventDefault keeps the input
+        // focused so the choice fills the field without dismissing the menu.
+        event.preventDefault();
+        input.value = dir;
+        hideSuggestions();
+      },
+    })));
+    suggestBox.hidden = false;
+  };
+  const pathInput = h("input", {
+    id: "repo-path",
+    type: "text",
+    value: "",
+    placeholder: "/home/you/my-project",
+    autocomplete: "off",
+    oninput: () => {
+      clearTimeout(suggestTimer);
+      suggestTimer = setTimeout(() => loadSuggestions(pathInput), 150);
+    },
+    onblur: () => {
+      clearTimeout(suggestTimer);
+      suggestTimer = setTimeout(hideSuggestions, 150);
+    },
+    onkeydown: (event) => {
+      if (event.key === "Escape") hideSuggestions();
+    },
+  });
+  openModal("New repository", [
+    h("div", { class: "field" },
+      h("span", { class: "new-repo-note", text: "New repo — Kongchi initializes git in this folder." }),
+    ),
+    h("div", { class: "field" },
+      h("label", { for: "repo-path", text: "Repository folder" }),
+      pathInput,
+      suggestBox,
+    ),
+    h("div", { class: "field" },
+      h("label", { for: "repo-origin", text: "Origin remote URL (optional)" }),
+      h("input", {
+        id: "repo-origin",
+        type: "text",
+        value: "",
+        placeholder: "git@your-git-host:you/repo.git",
+      }),
+      h("p", { class: "hint", text: "Wired up as the origin remote right after git init. Leave empty to skip." }),
+    ),
   ], async () => {
-    const data = await api("/api/v1/ui/repos", {
+    const path = val("repo-path").trim();
+    if (!path) throw new Error("Enter a repository path");
+    const data = await api("/api/v1/ui/repos/setup", {
       method: "POST",
-      body: JSON.stringify({ path: val("repo-path").trim() }),
+      body: JSON.stringify({ path, origin_url: val("repo-origin").trim() || null }),
     });
-    toast("Repository added");
+    toast("Repository created");
     state.repo = data.repo?.path || "";
     state.usageReady = false;
     state.usageRendered = false;

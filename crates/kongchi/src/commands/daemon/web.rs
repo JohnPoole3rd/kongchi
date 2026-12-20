@@ -72,6 +72,8 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/v1/ui/repos",
             get(list_repos).post(add_repo).delete(remove_repo),
         )
+        .route("/api/v1/ui/repos/setup", post(setup_repo))
+        .route("/api/v1/ui/repos/suggest", get(suggest_repo_dirs))
         .route(
             "/api/v1/ui/repos/settings",
             get(repo_settings).put(save_repo),
@@ -86,6 +88,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/ui/usage", get(usage))
         .route("/api/v1/ui/archive", get(archive).post(restore_archive))
         .route("/api/v1/ui/settings", get(get_settings).put(put_settings))
+        .route("/api/v1/ui/settings/git/key", post(generate_git_key))
         .route("/api/v1/ui/providers", get(list_providers))
         .route(
             "/api/v1/ui/providers/{name}",
@@ -696,6 +699,8 @@ async fn runs(
         .into_iter()
         .map(|devshell| devshell.repo)
         .collect();
+    // Repo handle per path, so runs sharing a repo pay for discovery once.
+    let mut repo_cache: HashMap<String, Repo> = HashMap::new();
     let mut values = Vec::new();
     for run in runs {
         // Batched once outside the loop; see `tasks_by_run`.
@@ -755,6 +760,20 @@ async fn runs(
                 "state": integrator.map(|task| task.state.clone()),
             },
         });
+        // Push-sync state, compared against remote-tracking refs so the
+        // check stays local: the console colors the Push button from this.
+        value["push"] = if let Some(repo) = repo_cache.get(&run.repo) {
+            super::run_push_state(repo, &run)
+        } else {
+            match Repo::discover(std::path::Path::new(&run.repo)) {
+                Ok(repo) => {
+                    let state = super::run_push_state(&repo, &run);
+                    repo_cache.insert(run.repo.clone(), repo);
+                    state
+                }
+                Err(_) => json!({ "state": "unknown", "branches": 0, "stale": 0 }),
+            }
+        };
         values.push(value);
     }
     Ok(Json(
@@ -1177,6 +1196,153 @@ async fn remove_repo(
         .remove_repo(&args.path)
         .map_err(|error| transport_hardening::internal_error("removing repo", error))?;
     Ok(Json(json!({ "removed": removed, "path": args.path })))
+}
+
+#[derive(Deserialize)]
+struct SetupRepoArgs {
+    path: String,
+    /// Optional origin remote address; when present the daemon wires it up
+    /// as `origin` right after initializing git.
+    #[serde(default)]
+    origin_url: Option<String>,
+}
+
+/// Set up a new git repository in `path`: create the folder when missing,
+/// run `git init` with the `main` default branch, and optionally attach an
+/// origin remote. The repository is registered in the store so the console
+/// can select it immediately.
+async fn setup_repo(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+    Json(args): Json<SetupRepoArgs>,
+) -> Result<Json<Value>, ApiError> {
+    let raw = args.path.trim();
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("path must not be empty"));
+    }
+    // Expand a leading `~` so the console can offer home-relative paths.
+    let expanded = match raw.strip_prefix('~') {
+        Some(rest) => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or_else(|| ApiError::bad_request("cannot expand ~ without HOME"))?;
+            home.join(rest.trim_start_matches('/'))
+        }
+        None => PathBuf::from(raw),
+    };
+    if !expanded.is_absolute() {
+        return Err(ApiError::bad_request(
+            "repo path must be absolute (or start with ~)",
+        ));
+    }
+    let repo = Repo::init(&expanded, "main")
+        .map_err(|error| ApiError::bad_request(format!("setting up {}: {error}", expanded.display())))?;
+    let root = repo.root().to_path_buf();
+    if let Some(url) = args.origin_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
+        repo.set_remote("origin", url)
+            .map_err(|error| ApiError::bad_request(format!("origin remote: {error}")))?;
+    }
+    user.require_repo(&root.to_string_lossy())?;
+    let name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo")
+        .to_owned();
+    // A brand-new repo has no commits, and run creation requires the base
+    // branch to exist; seed an initial commit so the repo is immediately
+    // usable for runs. Re-setting-up an existing repo skips this.
+    if repo.branches().unwrap_or_default().is_empty() {
+        std::fs::write(root.join("README.md"), format!("# {name}\n"))
+            .map_err(|error| ApiError::internal(format!("writing README: {error}")))?;
+        repo.commit_all(&root, "Initialize repository", "")
+            .map_err(|error| ApiError::internal(format!("initial commit: {error}")))?;
+    }
+    let entry = state
+        .store
+        .add_repo(&root.to_string_lossy(), &name)
+        .map_err(|error| transport_hardening::internal_error("setting up repo", error))?;
+    Ok(Json(json!({ "repo": entry })))
+}
+
+#[derive(Deserialize)]
+struct SuggestArgs {
+    #[serde(default)]
+    path: String,
+}
+
+/// Folder candidates for the repo-path autocomplete: the subdirectories of
+/// the typed path's directory whose names start with the typed fragment.
+async fn suggest_repo_dirs(
+    Query(args): Query<SuggestArgs>,
+) -> Result<Json<Value>, ApiError> {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let dirs = suggest_dirs(&base, &args.path, 25);
+    Ok(Json(json!({ "dirs": dirs })))
+}
+
+/// Folder candidates for the repo-path autocomplete. Relative input resolves
+/// against `base`; a trailing slash means "list the children of what I
+/// typed"; a fragment naming a not-yet-created folder falls back to its
+/// nearest existing ancestor so suggestions still appear.
+fn suggest_dirs(base: &Path, raw: &str, limit: usize) -> Vec<String> {
+    let raw = raw.trim();
+    let full = if raw.is_empty() {
+        base.to_path_buf()
+    } else if raw.starts_with('/') {
+        PathBuf::from(raw)
+    } else {
+        base.join(raw)
+    };
+    let (mut dir, mut prefix) = if raw.is_empty() || raw.ends_with('/') {
+        (full, String::new())
+    } else {
+        match full.to_string_lossy().rsplit_once('/') {
+            Some((dir, name)) => (PathBuf::from(dir), name.to_owned()),
+            None => (PathBuf::from("/"), full.to_string_lossy().into_owned()),
+        }
+    };
+    while !dir.is_dir() {
+        let text = dir.to_string_lossy().trim_end_matches('/').to_owned();
+        match text.rsplit_once('/') {
+            Some((parent, segment)) if !segment.is_empty() => {
+                prefix = if prefix.is_empty() {
+                    segment.to_owned()
+                } else {
+                    format!("{segment}/{prefix}")
+                };
+                dir = if parent.is_empty() {
+                    PathBuf::from("/")
+                } else {
+                    PathBuf::from(parent)
+                };
+            }
+            _ => return Vec::new(),
+        }
+    }
+    let lowered = prefix.to_lowercase();
+    let mut candidates: Vec<String> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                std::fs::metadata(entry.path())
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false)
+            })
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase().starts_with(&lowered))
+                    .unwrap_or(false)
+            })
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    candidates.sort();
+    candidates.truncate(limit);
+    candidates
 }
 
 #[derive(Deserialize)]
@@ -1887,6 +2053,7 @@ fn task_items(
         items.push(json!({
             "task": task,
             "files": state.store.task_files(&task.id)?,
+            "checks": state.store.task_checks(&task.id)?,
             "repo": run.map(|run| run.repo.clone()),
             "pending_devshell": run
                 .is_some_and(|run| pending_devshell_repos.contains(run.repo.as_str())),
@@ -1903,7 +2070,7 @@ fn task_items(
             // 1-based place in the serialized build queue, when this task is
             // waiting for a slot. The console shows this instead of claiming
             // a queued verification is already running.
-            "build_queue_position": state.build_queue.queue_position(&task.id),
+            "build_queue_position": state.build_queue.load().queue_position(&task.id),
             "attachments": attachments,
         }));
     }
@@ -2605,6 +2772,53 @@ async fn restore_archive(
 
 /* ----------------------------------------------------------------- settings */
 
+/// WEB-005: merge convention for secret fields on the settings write path,
+/// so a client that echoes the masked GET response back does not clobber the
+/// stored secret. Absent → keep stored; empty (or whitespace-only) → clear;
+/// starts with the masked prefix `••••` → keep stored; otherwise → replace
+/// with the trimmed value. Shared by ntfy_topic, ntfy_token, and the
+/// OpenCode password.
+fn merge_secret_field(current: Option<String>, incoming: Option<String>) -> Option<String> {
+    match incoming {
+        None => current,
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.starts_with("••••") {
+                current
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+    }
+}
+
+/// WEB-005: mask a secret for the settings GET. Returns whether the secret
+/// is set plus a masked tail (`••••` + the last 4 characters); secrets of 4
+/// characters or fewer are masked entirely so no tail leaks. Follows the
+/// S-04 redaction policy in `secrets_config.rs`. The write path is unchanged:
+/// PUT still accepts raw values and treats an empty value as "clear".
+fn masked_secret(secret: Option<&str>) -> (bool, Option<String>) {
+    match secret.map(str::trim).filter(|value| !value.is_empty()) {
+        None => (false, None),
+        Some(value) => {
+            let chars: Vec<char> = value.chars().collect();
+            let tail = if chars.len() > 4 {
+                chars[chars.len() - 4..].iter().collect::<String>()
+            } else {
+                String::new()
+            };
+            let masked = if tail.is_empty() {
+                "••••".to_owned()
+            } else {
+                format!("••••{tail}")
+            };
+            (true, Some(masked))
+        }
+    }
+}
+
 async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let config_path = state.paths.config_file();
     // Show the saved configuration. The console persists changes to disk and
@@ -2626,15 +2840,52 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             format!("configured but unavailable · {}", probe.cgroup_limits_detail)
         },
     });
+    // WEB-005: secrets are masked on read (the PUT write path is unchanged).
+    let (topic_set, topic_masked) = masked_secret(config.notify.ntfy_topic.as_deref());
+    let (token_set, token_masked) = masked_secret(config.notify.ntfy_token.as_deref());
+    let opencode_password = host_settings(&state)
+        .and_then(|(_, password)| password)
+        .or_else(|| config.opencode.password.clone());
+    let (password_set, password_masked) = masked_secret(opencode_password.as_deref());
+    let mut opencode_view = opencode_status(&state);
+    opencode_view["password_set"] = json!(password_set);
+    opencode_view["password_masked"] = json!(password_masked);
     Ok(Json(json!({
         "config_path": config_path,
         "restart_required": false,
         "settings": {
             "scheduler": config.scheduler,
             "models": config.models,
+            "agents": config.agents,
             "sandbox": sandbox,
+            "build": {
+                // The live queue's effective cap (clamped), not the raw
+                // config value: the console reads this back to confirm a
+                // change was applied.
+                "queue_concurrency": state.build_queue.load().concurrency(),
+            },
             "nix": config.nix,
-            "notify": config.notify,
+            "notify": json!({
+                "ntfy_topic_set": topic_set,
+                "ntfy_topic_masked": topic_masked,
+                "ntfy_server": config.notify.ntfy_server,
+                "ntfy_token_set": token_set,
+                "ntfy_token_masked": token_masked,
+                "ntfy_reminder_secs": config.notify.ntfy_reminder_secs,
+            }),
+            "git": {
+                "ssh_key_path": config.git.ssh_key_path,
+                "registered": config
+                    .git
+                    .ssh_key_path
+                    .as_ref()
+                    .is_some_and(|path| path.is_file()),
+                "public_key": config.git.ssh_key_path.as_ref().and_then(|path| {
+                    std::fs::read_to_string(format!("{}.pub", path.display()))
+                        .ok()
+                        .map(|text| text.trim().to_owned())
+                }),
+            },
             "broker": {
                 "always_on": true,
                 "bind": config.broker.bind,
@@ -2644,7 +2895,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
                 "provider_rate_limits": config.broker.provider_rate_limits,
                 "admin_token_set": config.broker.admin_token.as_deref().is_some_and(|token| !token.is_empty()),
             },
-            "opencode": opencode_status(&state),
+            "opencode": opencode_view,
             "paths": {
                 "config_dir": state.paths.config_dir,
                 "data_dir": state.paths.data_dir,
@@ -2660,13 +2911,39 @@ struct SettingsUpdate {
     #[serde(default)]
     models: Option<ModelSettings>,
     #[serde(default)]
+    agents: Option<AgentSettings>,
+    #[serde(default)]
     sandbox: Option<SandboxSettings>,
+    #[serde(default)]
+    build: Option<BuildSettings>,
     #[serde(default)]
     broker: Option<BrokerSettings>,
     #[serde(default)]
     opencode: Option<OpenCodeSettings>,
     #[serde(default)]
     notify: Option<NotifySettings>,
+    #[serde(default)]
+    git: Option<GitSettings>,
+}
+
+#[derive(Deserialize, Default)]
+struct BuildSettings {
+    /// Maximum number of builds running at once across the daemon. `1` is
+    /// the intended setting (one build at a time); higher values only help
+    /// when builds target different repos. Clamped to at least 1 on apply.
+    queue_concurrency: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+struct AgentSettings {
+    web_search: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct GitSettings {
+    /// An empty value clears the registered key; a path must name an
+    /// existing readable SSH private key.
+    ssh_key_path: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2798,6 +3075,13 @@ async fn put_settings(
             config.models.operator = value;
         }
     }
+    if let Some(agents) = update.agents {
+        if let Some(value) = agents.web_search {
+            // The toggle shapes the generated host config and persona files;
+            // it takes effect the next time the OpenCode host starts.
+            config.agents.web_search = value;
+        }
+    }
     if let Some(sandbox) = update.sandbox {
         if let Some(value) = sandbox.shell_timeout_secs {
             config.sandbox.shell_timeout_secs = value.clamp(1, 900);
@@ -2833,6 +3117,18 @@ async fn put_settings(
             config.sandbox.tmpfs_shm_mb = value;
         }
     }
+    if let Some(build) = update.build {
+        if let Some(value) = build.queue_concurrency {
+            let value = value.max(1);
+            config.build.queue_concurrency = value;
+            // Apply immediately: swap in a queue with the new cap. Builds
+            // already in flight keep their permits on the old queue (it
+            // stays alive through their permits) and finish there.
+            state.build_queue.store(std::sync::Arc::new(
+                crate::build_queue::BuildQueue::new(value),
+            ));
+        }
+    }
     if let Some(broker) = update.broker {
         if let Some(value) = broker.bind.filter(|v| !v.trim().is_empty()) {
             config.broker.bind = value;
@@ -2852,12 +3148,8 @@ async fn put_settings(
     }
     if let Some(notify) = update.notify {
         if let Some(topic) = notify.ntfy_topic {
-            let topic = topic.trim();
-            config.notify.ntfy_topic = if topic.is_empty() {
-                None
-            } else {
-                Some(topic.to_owned())
-            };
+            // WEB-005: a masked `••••` echo keeps the stored topic.
+            config.notify.ntfy_topic = merge_secret_field(config.notify.ntfy_topic, Some(topic));
         }
         if let Some(server) = notify.ntfy_server {
             let server = server.trim();
@@ -2873,15 +3165,36 @@ async fn put_settings(
             };
         }
         if let Some(token) = notify.ntfy_token {
-            let token = token.trim();
-            config.notify.ntfy_token = if token.is_empty() {
-                None
-            } else {
-                Some(token.to_owned())
-            };
+            // WEB-005: a masked `••••` echo keeps the stored token.
+            config.notify.ntfy_token = merge_secret_field(config.notify.ntfy_token, Some(token));
         }
         if let Some(reminder) = notify.ntfy_reminder_secs {
             config.notify.ntfy_reminder_secs = reminder;
+        }
+    }
+    if let Some(git) = update.git {
+        if let Some(path) = git.ssh_key_path {
+            let path = path.trim();
+            if path.is_empty() {
+                // Clearing the field unregisters the key; pushes stay blocked.
+                config.git.ssh_key_path = None;
+            } else {
+                let expanded = match path.strip_prefix('~') {
+                    Some(rest) => {
+                        let home = std::env::var_os("HOME")
+                            .map(PathBuf::from)
+                            .ok_or_else(|| ApiError::bad_request("cannot expand ~ without HOME"))?;
+                        home.join(rest.trim_start_matches('/'))
+                    }
+                    None => PathBuf::from(path),
+                };
+                if !expanded.is_file() {
+                    return Err(ApiError::bad_request(format!(
+                        "ssh key {path} does not exist"
+                    )));
+                }
+                config.git.ssh_key_path = Some(expanded);
+            }
         }
     }
     if !config.broker.bind.starts_with("unix:") {
@@ -2901,8 +3214,11 @@ async fn put_settings(
             if let Some(value) = opencode.server.filter(|v| !v.trim().is_empty()) {
                 config.opencode.server = Some(value);
             }
-            if let Some(value) = opencode.password.filter(|v| !v.is_empty()) {
-                config.opencode.password = Some(value);
+            if let Some(password) = opencode.password {
+                // WEB-005: empty clears; a masked `••••` echo keeps the
+                // stored password; anything else replaces it (trimmed).
+                config.opencode.password =
+                    merge_secret_field(config.opencode.password, Some(password));
             }
         }
     }
@@ -2921,6 +3237,86 @@ async fn put_settings(
         "restart_required": broker_updated,
         "config_path": config_path,
     })))
+}
+
+#[derive(Deserialize, Default)]
+struct GitKeyInput {
+    /// When true, replace an existing key pair instead of reusing it.
+    #[serde(default)]
+    regenerate: Option<bool>,
+}
+
+/// The git push key status as JSON: where the key lives, whether it is
+/// registered, and the public half to paste into your git host.
+fn git_key_json(key_path: &Path, generated: bool) -> Json<Value> {
+    Json(json!({
+        "ssh_key_path": key_path,
+        "registered": key_path.is_file(),
+        "public_key": std::fs::read_to_string(format!("{}.pub", key_path.display()))
+            .ok()
+            .map(|text| text.trim().to_owned()),
+        "generated": generated,
+    }))
+}
+
+/// Generate (or re-report) the SSH key pair Kongchi uses to push runs to
+/// any git host. The pair lives in the Kongchi config directory; the private
+/// half never leaves it, and the public half is returned for pasting into
+/// the host's SSH keys.
+async fn generate_git_key(
+    State(state): State<AppState>,
+    Json(input): Json<GitKeyInput>,
+) -> Result<Json<Value>, ApiError> {
+    let ssh_dir = state.paths.config_dir.join("ssh");
+    std::fs::create_dir_all(&ssh_dir)
+        .map_err(|error| transport_hardening::internal_error("creating ssh dir", error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let key_path = ssh_dir.join("kongchi_git");
+    if key_path.is_file() && !input.regenerate.unwrap_or(false) {
+        // A key already exists: report it instead of replacing a key that may
+        // be the one authorized on GitHub.
+        return Ok(git_key_json(&key_path, false));
+    }
+    if key_path.is_file() {
+        // ssh-keygen prompts before overwriting, so remove the old pair first.
+        let _ = std::fs::remove_file(&key_path);
+        let _ = std::fs::remove_file(format!("{}.pub", key_path.display()));
+    }
+    let output = std::process::Command::new("ssh-keygen")
+        .args([
+            "-t",
+            "ed25519",
+            "-C",
+            "kongchi-console",
+            "-N",
+            "",
+            "-f",
+            &key_path.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|error| transport_hardening::internal_error("running ssh-keygen", error))?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        return Err(ApiError::internal(format!(
+            "ssh-keygen failed: {}",
+            message.trim()
+        )));
+    }
+    // Remember the key so run pushes pick it up.
+    let config_path = state.paths.config_file();
+    let mut config = KongchiConfig::load_or_default(&config_path)
+        .map_err(|error| transport_hardening::internal_error("loading settings", error))?
+        .0;
+    config.git.ssh_key_path = Some(key_path.clone());
+    config
+        .write(&config_path)
+        .map_err(|error| transport_hardening::internal_error("writing settings", error))?;
+    state.config.store(std::sync::Arc::new(config));
+    Ok(git_key_json(&key_path, true))
 }
 
 /* ---------------------------------------------------------------- providers */
@@ -3485,9 +3881,9 @@ pub(super) async fn run_operator_turn(
 }
 
 /// Body of [`run_operator_turn`] for callers that already hold the chat lock.
-/// The nudge path uses this to re-check the run's queue under the lock before
+/// The nudge path uses this to re-check the run under the lock before
 /// prompting, so a nudge decided while another operator turn was still running
-/// cannot claim the queue is empty after that turn filled it.
+/// cannot fire redundantly after that turn already topped the queue up.
 pub(super) async fn run_operator_turn_locked(
     state: &AppState,
     repo: &Path,
@@ -3570,7 +3966,10 @@ pub(super) async fn run_operator_turn_locked(
     }
     let session_id = session_id.expect("session id set above");
 
-    let workspace = Workspace::open(&operator_dir)
+    // The operator's file tools inspect the repository itself (read-only:
+    // writes and shell are rejected for the role), so the workspace is the
+    // repo root rather than the session's scratch directory.
+    let workspace = Workspace::open(repo)
         .map_err(|error| ApiError::internal(format!("opening operator workspace: {error}")))?;
     if let Some(existing) = workspaces.bind(session_id.clone(), workspace).await {
         return Err(ApiError::conflict(format!(
@@ -3791,6 +4190,131 @@ mod tests {
     }
 
     #[test]
+    fn suggest_dirs_filters_to_matching_subdirectories() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("kongchi-suggest-{nanos}"));
+        std::fs::create_dir_all(base.join("projects")).unwrap();
+        std::fs::create_dir_all(base.join("playground")).unwrap();
+        std::fs::write(base.join("readme.md"), "").unwrap();
+
+        // Empty input lists every subdirectory (files excluded), sorted.
+        assert_eq!(
+            suggest_dirs(&base, "", 25),
+            vec![
+                base.join("playground").to_string_lossy().into_owned(),
+                base.join("projects").to_string_lossy().into_owned(),
+            ],
+        );
+        // A fragment filters case-insensitively on the directory names.
+        assert_eq!(
+            suggest_dirs(&base, "PROJ", 25),
+            vec![base.join("projects").to_string_lossy().into_owned()],
+        );
+        // A trailing slash lists the children of the typed directory.
+        assert_eq!(
+            suggest_dirs(&base, "play/", 25),
+            vec![base.join("playground").to_string_lossy().into_owned()],
+        );
+        // A not-yet-created folder falls back to its nearest existing
+        // ancestor, so the dropdown still suggests matches for the fragment.
+        assert!(suggest_dirs(&base, "deep/nested/thing", 25).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn setup_repo_creates_an_initialized_repository() {
+        let state = web_test_state();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("kongchi-setup-{nanos}"));
+        let target = base.join("new-project");
+        let value = setup_repo(
+            State(state.clone()),
+            Extension(AuthUser::local_admin()),
+            Json(SetupRepoArgs {
+                path: target.to_string_lossy().into_owned(),
+                origin_url: Some("git@github.com:example/new-project.git".into()),
+            }),
+        )
+        .await
+        .expect("setup repo")
+        .0;
+        assert_eq!(
+            value["repo"]["path"].as_str(),
+            Some(target.to_string_lossy().as_ref())
+        );
+        // The folder now holds an initialized repository: an initial commit
+        // on main (so runs can be created against it) and the origin remote.
+        let repo = Repo::discover(&target).unwrap();
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        assert!(!repo.branches().unwrap().is_empty());
+        assert_eq!(
+            repo.remote_url("origin").unwrap(),
+            "git@github.com:example/new-project.git"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn git_key_endpoint_generates_and_registers() {
+        let mut state = web_test_state();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kongchi-git-key-{nanos}"));
+        state.paths.config_dir = dir.clone();
+
+        let value = generate_git_key(
+            State(state.clone()),
+            Json(GitKeyInput::default()),
+        )
+        .await
+        .expect("generate key")
+        .0;
+        assert_eq!(value["generated"], true);
+        assert_eq!(value["registered"], true);
+        let public = value["public_key"].as_str().expect("public key");
+        assert!(public.starts_with("ssh-ed25519 "), "public key: {public}");
+
+        // The key pair lands in the config dir; the private half stays 0600.
+        let key_path = dir.join("ssh").join("kongchi_git");
+        assert!(key_path.is_file());
+        assert!(std::path::Path::new(&format!("{}.pub", key_path.display())).is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // The setting is remembered in the live config and persisted to
+        // kongchi.toml so pushes keep the key after a restart.
+        assert_eq!(
+            state.config.load().git.ssh_key_path.as_deref(),
+            Some(key_path.as_path())
+        );
+        let text = std::fs::read_to_string(dir.join("kongchi.toml")).unwrap();
+        assert!(text.contains("[git]"));
+
+        // Calling again without regenerating reuses the existing key.
+        let again = generate_git_key(
+            State(state.clone()),
+            Json(GitKeyInput { regenerate: Some(false) }),
+        )
+        .await
+        .expect("reuse key")
+        .0;
+        assert_eq!(again["generated"], false);
+        assert_eq!(again["public_key"], value["public_key"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn console_accepts_non_loopback_hosts() {
         // Any valid authority is acceptable; the Host/Origin match below is
         // what blocks forged cross-origin requests.
@@ -4001,6 +4525,201 @@ mod tests {
         );
     }
 
+    #[test]
+    fn masked_secret_masks_to_set_flag_and_tail() {
+        // Unset or whitespace-only secrets report set=false with no tail.
+        assert_eq!(masked_secret(None), (false, None));
+        assert_eq!(masked_secret(Some("")), (false, None));
+        assert_eq!(masked_secret(Some("   ")), (false, None));
+        // Short secrets are masked entirely: no tail leaks.
+        assert_eq!(masked_secret(Some("abc")), (true, Some("••••".to_owned())));
+        // Exactly five characters leave a one-character tail.
+        assert_eq!(
+            masked_secret(Some("abcde")),
+            (true, Some("••••bcde".to_owned()))
+        );
+        // Longer secrets keep only the last four characters.
+        assert_eq!(
+            masked_secret(Some("sk-live-abcdef1234")),
+            (true, Some("••••1234".to_owned()))
+        );
+        // Surrounding whitespace is trimmed before masking.
+        assert_eq!(
+            masked_secret(Some("  topic-name-999  ")),
+            (true, Some("••••-999".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn get_settings_masks_secrets_but_leaves_the_write_contract_alone() {
+        let dir = std::env::temp_dir().join(format!("kongchi-settings-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = KongchiConfig::default();
+        config.notify.ntfy_topic = Some("my-secret-topic-99".to_owned());
+        config.notify.ntfy_token = Some("tk_live_abcdef".to_owned());
+        config.notify.ntfy_server = Some("https://ntfy.example.com".to_owned());
+        config.notify.ntfy_reminder_secs = 1800;
+        config.opencode.server = Some("http://127.0.0.1:39999".to_owned());
+        config.opencode.password = Some("opencode-password-42".to_owned());
+        std::fs::write(dir.join("kongchi.toml"), config.to_toml().unwrap()).unwrap();
+
+        let mut state = web_test_state();
+        state.paths.config_dir = dir.clone();
+        state.config = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(config.clone()));
+
+        let response = get_settings(State(state))
+            .await
+            .expect("get_settings renders");
+        let settings = &response.0["settings"];
+        let notify = &settings["notify"];
+        // ntfy topic and token: set flag + masked tail, no raw values.
+        assert_eq!(notify["ntfy_topic_set"], json!(true));
+        assert_eq!(notify["ntfy_topic_masked"], json!("••••c-99"));
+        assert_eq!(notify["ntfy_token_set"], json!(true));
+        assert_eq!(notify["ntfy_token_masked"], json!("••••cdef"));
+        // Non-secret fields pass through unchanged.
+        assert_eq!(notify["ntfy_server"], json!("https://ntfy.example.com"));
+        assert_eq!(notify["ntfy_reminder_secs"], json!(1800));
+        // OpenCode password is masked the same way.
+        let opencode = &settings["opencode"];
+        assert_eq!(opencode["password_set"], json!(true));
+        assert_eq!(opencode["password_masked"], json!("••••d-42"));
+        // The raw secrets must not appear anywhere in the response body.
+        let serialized = serde_json::to_string(&response.0).unwrap();
+        for secret in [
+            "my-secret-topic-99",
+            "tk_live_abcdef",
+            "opencode-password-42",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "raw secret leaked into settings GET: {secret}"
+            );
+        }
+
+        // Unset secrets render as set=false with a null tail. Use a fresh
+        // empty config dir so the defaults come from KongchiConfig::default.
+        let bare_dir =
+            std::env::temp_dir().join(format!("kongchi-settings-bare-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        let mut bare = web_test_state();
+        bare.paths.config_dir = bare_dir.clone();
+        let response = get_settings(State(bare)).await.expect("defaults render");
+        let notify = &response.0["settings"]["notify"];
+        assert_eq!(notify["ntfy_topic_set"], json!(false));
+        assert_eq!(notify["ntfy_topic_masked"], json!(null));
+        assert_eq!(notify["ntfy_token_set"], json!(false));
+        assert_eq!(notify["ntfy_token_masked"], json!(null));
+        assert_eq!(
+            response.0["settings"]["opencode"]["password_set"],
+            json!(false)
+        );
+        assert_eq!(
+            response.0["settings"]["opencode"]["password_masked"],
+            json!(null)
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&bare_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn settings_secret_merge_round_trips_masks() {
+        let dir =
+            std::env::temp_dir().join(format!("kongchi-settings-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = KongchiConfig::default();
+        config.notify.ntfy_topic = Some("stored-topic-99".to_owned());
+        config.notify.ntfy_token = Some("stored-token-abcdef".to_owned());
+        config.opencode.server = Some("http://127.0.0.1:39999".to_owned());
+        config.opencode.password = Some("stored-password-42".to_owned());
+        std::fs::write(dir.join("kongchi.toml"), config.to_toml().unwrap()).unwrap();
+
+        let state = web_test_state();
+        let seeded = AppState {
+            paths: Paths {
+                config_dir: dir.clone(),
+                ..state.paths.clone()
+            },
+            ..state
+        };
+        let put = |body: Value| {
+            let update: SettingsUpdate = serde_json::from_value(body).unwrap();
+            put_settings(State(seeded.clone()), Json(update))
+        };
+
+        // 1. A client echoing the masked GET response: the `••••` sentinels
+        //    keep the stored secrets instead of clobbering them.
+        let _ = put(json!({
+            "notify": { "ntfy_topic": "••••y-99", "ntfy_token": "••••cdef" },
+            "opencode": { "password": "••••d-42" },
+        }))
+        .await
+        .expect("masked echo merges");
+        let saved = KongchiConfig::load_or_default(&dir.join("kongchi.toml"))
+            .unwrap()
+            .0;
+        assert_eq!(saved.notify.ntfy_topic.as_deref(), Some("stored-topic-99"));
+        assert_eq!(
+            saved.notify.ntfy_token.as_deref(),
+            Some("stored-token-abcdef")
+        );
+        assert_eq!(
+            saved.opencode.password.as_deref(),
+            Some("stored-password-42")
+        );
+
+        // 2. An empty string clears each secret.
+        let _ = put(json!({
+            "notify": { "ntfy_topic": "", "ntfy_token": "" },
+            "opencode": { "password": "" },
+        }))
+        .await
+        .expect("empty clears");
+        let saved = KongchiConfig::load_or_default(&dir.join("kongchi.toml"))
+            .unwrap()
+            .0;
+        assert_eq!(saved.notify.ntfy_topic, None);
+        assert_eq!(saved.notify.ntfy_token, None);
+        assert_eq!(saved.opencode.password, None);
+
+        // 3. A plain value replaces the secret, stored trimmed.
+        let _ = put(json!({
+            "notify": { "ntfy_topic": "  fresh-topic-7  ", "ntfy_token": "tk_fresh_123456" },
+            "opencode": { "password": "  fresh-pass  " },
+        }))
+        .await
+        .expect("plain value replaces");
+        let saved = KongchiConfig::load_or_default(&dir.join("kongchi.toml"))
+            .unwrap()
+            .0;
+        assert_eq!(saved.notify.ntfy_topic.as_deref(), Some("fresh-topic-7"));
+        assert_eq!(saved.notify.ntfy_token.as_deref(), Some("tk_fresh_123456"));
+        assert_eq!(saved.opencode.password.as_deref(), Some("fresh-pass"));
+
+        // 4. Absent secret fields keep what is stored while non-secret
+        //    fields still update.
+        let _ = put(json!({
+            "notify": { "ntfy_reminder_secs": 900 },
+            "opencode": { "server": "http://127.0.0.1:39998" },
+        }))
+        .await
+        .expect("absent keeps");
+        let saved = KongchiConfig::load_or_default(&dir.join("kongchi.toml"))
+            .unwrap()
+            .0;
+        assert_eq!(saved.notify.ntfy_topic.as_deref(), Some("fresh-topic-7"));
+        assert_eq!(saved.notify.ntfy_token.as_deref(), Some("tk_fresh_123456"));
+        assert_eq!(saved.opencode.password.as_deref(), Some("fresh-pass"));
+        assert_eq!(saved.notify.ntfy_reminder_secs, 900);
+        assert_eq!(
+            saved.opencode.server.as_deref(),
+            Some("http://127.0.0.1:39998")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn web_test_state() -> AppState {
         AppState {
             config: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(KongchiConfig::default())),
@@ -4018,7 +4737,9 @@ mod tests {
             verifying: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
             injected_notes: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             nudged_runs: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            build_queue: std::sync::Arc::new(crate::build_queue::BuildQueue::new(1)),
+            build_queue: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::build_queue::BuildQueue::new(1),
+            )),
             chat_locks: std::sync::Arc::new(super::transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: std::sync::Arc::new(std::sync::RwLock::new(None)),
@@ -4152,7 +4873,7 @@ mod tests {
         assert!(before["read_user_messages"].as_array().unwrap().is_empty());
         assert_eq!(before["count"], 1);
 
-        read_user_message(
+        let _ = read_user_message(
             State(state.clone()),
             Extension(AuthUser::local_admin()),
             AxumPath(message.id.clone()),
@@ -4302,20 +5023,17 @@ mod tests {
             .unwrap();
 
         // Hold the only build slot, then queue this task behind it.
-        let held = state
-            .build_queue
-            .acquire("/repo", "task-holding-slot")
-            .await;
-        let queue = state.build_queue.clone();
+        let held = state.build_queue.load().acquire("/repo", "task-holding-slot").await;
+        let queue = state.build_queue.load();
         let task_id = task.id.clone();
         let waiter = tokio::spawn(async move { queue.acquire("/repo", &task_id).await });
         for _ in 0..10_000 {
-            if state.build_queue.queue_position(&task.id) == Some(1) {
+            if state.build_queue.load().queue_position(&task.id) == Some(1) {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(state.build_queue.queue_position(&task.id), Some(1));
+        assert_eq!(state.build_queue.load().queue_position(&task.id), Some(1));
 
         let items = task_items(&state, None, None, 10).unwrap();
         assert_eq!(items[0]["build_queue_position"].as_u64(), Some(1));

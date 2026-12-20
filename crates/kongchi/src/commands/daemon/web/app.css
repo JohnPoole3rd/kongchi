@@ -510,6 +510,10 @@ tr:hover td { background: #111315; }
 .btn.orange { background: var(--orange); border-color: var(--orange); color: #0a0a0a; }
 .btn.orange:hover { background: var(--orange-soft); color: #0a0a0a; }
 .btn.ghost { background: transparent; color: var(--muted); }
+.btn.push-synced { color: var(--green); border-color: rgba(89, 209, 140, 0.45); }
+.btn.push-synced:hover { color: var(--green); border-color: var(--green); }
+.btn.push-unsynced { color: var(--orange); border-color: rgba(255, 106, 0, 0.5); }
+.btn.push-unsynced:hover { color: var(--orange-soft); border-color: var(--orange); }
 .btn.danger { color: var(--red); border-color: #5a201a; }
 .btn.small { padding: 3px 7px; font-size: 10px; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -534,6 +538,59 @@ tr:hover td { background: #111315; }
 }
 .field textarea { min-height: 82px; resize: vertical; }
 .field-warning { color: var(--red); font-size: 10px; }
+
+/* New-repository setup menu: the green "this is a new repo" note and the
+   folder autocomplete dropdown that appears under the path input. */
+.new-repo-note { color: var(--green); font-size: 11px; }
+.repo-suggest {
+  display: flex;
+  flex-direction: column;
+  /* Bounded box: capped at 180px (less on short screens) and scrolls
+     inside itself instead of squishing its items. flex-shrink: 0 keeps
+     the box at its full size inside the flex column field. */
+  max-height: min(180px, 40vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+  background: #0b0c0d;
+}
+.repo-suggest[hidden] { display: none; }
+.repo-suggest-item {
+  background: none;
+  border: none;
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: left;
+  padding: 6px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  /* Items keep their natural height; the box scrolls when it fills up. */
+  flex-shrink: 0;
+}
+.repo-suggest-item:last-child { border-bottom: none; }
+.repo-suggest-item:hover, .repo-suggest-item:focus {
+  background: var(--panel-3);
+  color: var(--orange-soft);
+}
+
+/* The GitHub push public key, shown for copying into GitHub's SSH keys.
+   Clicking selects the whole key. */
+.git-public-key {
+  background: #0b0c0d;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 7px 8px;
+  word-break: break-all;
+  user-select: all;
+  cursor: text;
+}
 .check { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 .check input { width: auto; }
 .form-actions { display: flex; gap: 8px; margin-top: 12px; }
@@ -954,7 +1011,7 @@ tr:hover td { background: #111315; }
 /* modal */
 .modal { border: 1px solid var(--orange-dim); background: var(--panel); color: var(--text); width: min(640px, 94vw); padding: 0; }
 .modal::backdrop { background: rgba(0, 0, 0, 0.7); }
-.modal form { padding: 16px; }
+.modal form { padding: 16px; max-height: 85vh; overflow-y: auto; overscroll-behavior: contain; }
 .modal h2 { margin-bottom: 12px; }
 .modal .form-actions { justify-content: flex-end; }
 /* Footer with extra actions: action on the left, Close on the right. */
@@ -1638,6 +1695,9 @@ body.operator-mode .chat-form {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+
+/* Run deadline editor */
+.deadline-editor { display: flex; flex-direction: column; gap: 9px; }
 
 /* Nix environments */
 .nix-environment { display: flex; flex-direction: column; gap: 9px; }

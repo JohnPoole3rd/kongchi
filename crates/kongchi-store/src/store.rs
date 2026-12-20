@@ -50,6 +50,10 @@ pub const MAX_PUSH_ENDPOINT_CHARS: usize = 2048;
 pub const MAX_PUSH_KEY_CHARS: usize = 512;
 pub const MAX_TASK_FILE_CHARS: usize = 256;
 pub const MAX_TASK_FILES_BYTES: usize = 8192;
+/// Per-task verification check limits (enforced by `set_task_checks`).
+pub const MAX_TASK_CHECKS: usize = 20;
+pub const MAX_TASK_CHECK_CHARS: usize = 500;
+pub const MAX_TASK_CHECK_BYTES: usize = 4096;
 /// Repeated non-productive outcomes that trip a task's circuit breaker.
 pub const CIRCUIT_BREAKER_DEFAULT_THRESHOLD: i64 = 3;
 pub const CIRCUIT_BREAKER_REASON: &str = "circuit_breaker_tripped";
@@ -358,6 +362,17 @@ fn normalize_timestamp(raw: &str, field: &str) -> Result<String> {
                 .to_rfc3339_opts(SecondsFormat::Millis, true)
         })
         .map_err(|_| StoreError::Invalid(format!("{field} must be an RFC3339 timestamp")))
+}
+
+/// Shift a timestamp by `delta_seconds` (negative goes back in time) and
+/// re-emit it in the canonical millis-`Z` form, so computed cutoffs (e.g. the
+/// session idle boundary) compare correctly against stored values.
+fn shift_timestamp(base: &str, delta_seconds: i64) -> Result<String> {
+    let parsed = DateTime::parse_from_rfc3339(base)
+        .map_err(|_| StoreError::Invalid(format!("timestamp {base} must be RFC3339")))?;
+    Ok((parsed + chrono::Duration::seconds(delta_seconds))
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 /// Kind tags (`note`, `question`, `handoff`, evidence kinds, …) are stored
@@ -760,6 +775,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS tasks_integrator_unique
 CREATE TABLE IF NOT EXISTS task_files (
     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
     files_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_checks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    checks_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
@@ -2140,6 +2161,65 @@ impl Store {
             .unwrap_or_default())
     }
 
+    /// Set the per-task verification checks, replacing any previous list.
+    ///
+    /// Checks are normalized (trimmed, exact-match deduplicated, bounded)
+    /// at this boundary. An empty list clears the task's checks, leaving
+    /// verification to fall back to the repo's configured and autodetected
+    /// checks. Returns the normalized list that was stored.
+    pub fn set_task_checks(&self, task_id: &str, checks: &[String]) -> Result<Vec<String>> {
+        let normalized = normalize_task_checks(checks)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        tx.execute(
+            "DELETE FROM task_checks WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        if !normalized.is_empty() {
+            tx.execute(
+                "INSERT INTO task_checks (task_id, checks_json, created_at) VALUES (?1, ?2, ?3)",
+                params![
+                    task_id,
+                    // Propagate serialization failures instead of silently
+                    // dropping the checks (a check-loss integrity bug would
+                    // otherwise hide in the write path).
+                    serde_json::to_string(&normalized)?,
+                    now()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        Ok(normalized)
+    }
+
+    /// Per-task verification checks, empty when unset. Verification unions
+    /// these with the repo's configured and autodetected checks; all members
+    /// must pass before a task auto-merges.
+    pub fn task_checks(&self, task_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let checks_json: Option<String> = conn
+            .query_row(
+                "SELECT checks_json FROM task_checks WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(checks_json
+            .and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
+            .unwrap_or_default())
+    }
+
     /// Overlapping file scopes among the run's planned tasks. The scheduler
     /// serializes these tasks; the planner surfaces them before approval.
     pub fn plan_scope_conflicts(&self, run_id: &str) -> Result<Vec<ScopeConflict>> {
@@ -2547,7 +2627,7 @@ impl Store {
         ensure_task_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE tasks SET state = ?1, updated_at = ?2
-             WHERE id = ?3 AND state = 'approved'",
+             WHERE id = ?3 AND state IN ('approved', 'merging')",
             params![task_states::AWAITING_HUMAN_MERGE, now(), id],
         )?;
         drop(conn);
@@ -2559,8 +2639,9 @@ impl Store {
 
     /// Finish an approved merge only if the task is still awaiting a merge.
     ///
-    /// Both `approved` (the normal auto-merge path) and
-    /// `awaiting_human_merge` (the explicit human path) are mergeable. A
+    /// Both `approved` (the normal auto-merge path),
+    /// `awaiting_human_merge` (the explicit human path), and `merging` (the
+    /// background gate in flight) are mergeable. A
     /// cancellation that wins the race leaves the row `cancelled`, so this
     /// returns `None` instead of resurrecting a cancelled task as merged.
     pub fn finalize_task_merge(&self, id: &str) -> Result<Option<Task>> {
@@ -2568,7 +2649,7 @@ impl Store {
         ensure_task_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE tasks SET state = 'merged', updated_at = ?1
-             WHERE id = ?2 AND state IN ('approved', 'awaiting_human_merge')",
+             WHERE id = ?2 AND state IN ('approved', 'awaiting_human_merge', 'merging')",
             params![now(), id],
         )?;
         drop(conn);
@@ -3203,8 +3284,12 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    /// Persist the raw OpenCode message stream for one agent session. A later
-    /// capture for the same session replaces the stored stream.
+    /// Persist the raw OpenCode message stream for one agent session.
+    /// Captures are append-only: a later capture keeps the messages already
+    /// stored and appends only the ones beyond that index, refreshing the
+    /// newest message (it may have grown in place while streaming). A
+    /// capture with nothing new skips the write entirely, so the per-poll
+    /// incremental capture stays cheap.
     pub fn create_agent_transcript(&self, input: NewAgentTranscript) -> Result<AgentTranscript> {
         let conn = self.lock()?;
         let (task_id, role, run_id): (String, String, Option<String>) = conn
@@ -3220,36 +3305,63 @@ impl Store {
             .ok_or_else(|| {
                 StoreError::NotFound(format!("agent session {}", input.agent_session_id))
             })?;
-        let id = format!("trn_{}", Uuid::new_v4().simple());
-        let now = now();
-        // SD-13: propagate serialization failures instead of defaulting to
-        // an empty message list (mirrors create_agent_context).
-        let messages_json = serde_json::to_string(&input.messages)?;
-        conn.execute(
-            "INSERT INTO agent_transcripts
-             (id, agent_session_id, task_id, run_id, role, messages_json, bytes, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(agent_session_id) DO UPDATE SET
-                 messages_json = excluded.messages_json,
-                 bytes = excluded.bytes,
-                 created_at = excluded.created_at",
-            params![
-                id,
-                input.agent_session_id,
-                task_id,
-                input.run_id.or(run_id),
-                role,
-                messages_json,
-                input.bytes.min(i64::MAX as u64) as i64,
-                now,
-            ],
-        )?;
-        self.prune_retention(
-            &conn,
-            "agent_transcripts",
-            "created_at",
-            AGENT_TRANSCRIPT_RETENTION,
-        )?;
+        // Append-only capture: keep the stored entries and append only the
+        // incoming messages beyond that index. A capture with nothing new
+        // (same message count, unchanged newest message) skips the write.
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT messages_json FROM agent_transcripts WHERE agent_session_id = ?1",
+                params![input.agent_session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let capture = match existing.as_deref() {
+            Some(stored_json) => match serde_json::from_str::<serde_json::Value>(stored_json) {
+                Ok(stored) => merge_transcript_stream(&stored, &input.messages),
+                // An unparseable stored stream cannot be merged; fall back
+                // to replacing it with the incoming capture.
+                Err(_) => Some(input.messages),
+            },
+            None => Some(input.messages),
+        };
+        if let Some(messages) = capture {
+            // SD-13: propagate serialization failures instead of defaulting
+            // to an empty message list (mirrors create_agent_context).
+            let messages_json = serde_json::to_string(&messages)?;
+            // Stored bytes describe what lands in the row: the caller's
+            // count applies to a fresh insert; a merge recomputes.
+            let bytes = if existing.is_none() {
+                input.bytes.min(i64::MAX as u64) as i64
+            } else {
+                messages_json.len().min(i64::MAX as usize) as i64
+            };
+            let id = format!("trn_{}", Uuid::new_v4().simple());
+            conn.execute(
+                "INSERT INTO agent_transcripts
+                 (id, agent_session_id, task_id, run_id, role, messages_json, bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(agent_session_id) DO UPDATE SET
+                     messages_json = excluded.messages_json,
+                     bytes = excluded.bytes,
+                     created_at = excluded.created_at",
+                params![
+                    id,
+                    input.agent_session_id,
+                    task_id,
+                    input.run_id.or(run_id),
+                    role,
+                    messages_json,
+                    bytes,
+                    now(),
+                ],
+            )?;
+            self.prune_retention(
+                &conn,
+                "agent_transcripts",
+                "created_at",
+                AGENT_TRANSCRIPT_RETENTION,
+            )?;
+        }
         drop(conn);
         self.agent_transcript(&input.agent_session_id)?
             .ok_or_else(|| StoreError::NotFound(input.agent_session_id))
@@ -3276,6 +3388,9 @@ impl Store {
     /// empty query returns the newest transcripts in scope. Scope is `"run"`
     /// (default — the caller's run) or `"repo"` (every run in the caller's
     /// repository); transcripts are never searched across repositories.
+    /// Visibility follows `input.caller_role`: operators see every
+    /// transcript, reviewers see only reviewer-authored transcripts, and
+    /// other agent roles see only agent-authored transcripts.
     pub fn search_transcripts(&self, input: TranscriptSearch<'_>) -> Result<Vec<TranscriptMatch>> {
         let scope: &str = match input.scope.unwrap_or("run") {
             found @ ("run" | "repo") => found,
@@ -3297,6 +3412,12 @@ impl Store {
             input.limit.clamp(1, 50)
         };
         let conn = self.lock()?;
+        // Visibility: the caller's role class decides which authors'
+        // transcripts are visible. Author roles carry the `kongchi-`
+        // persona prefix (e.g. `kongchi-reviewer`), so normalize before
+        // classifying. `None`/`"operator"` callers see everything; a
+        // `"reviewer"` caller sees only reviewer transcripts; any other
+        // (agent) caller sees only agent transcripts.
         let mut statement = conn.prepare(
             "SELECT agent_transcripts.id, agent_transcripts.agent_session_id,
                     agent_transcripts.task_id, agent_transcripts.run_id,
@@ -3306,12 +3427,25 @@ impl Store {
              LEFT JOIN runs ON runs.id = agent_transcripts.run_id
              WHERE (?1 IS NULL OR agent_transcripts.run_id = ?1)
                AND (?2 IS NULL OR runs.repo = ?2)
+               AND (?4 IS NULL
+                    OR ?4 = 'operator'
+                    OR (CASE
+                          WHEN LOWER(REPLACE(agent_transcripts.role, 'kongchi-', ''))
+                               IN ('operator', 'reviewer')
+                            THEN LOWER(REPLACE(agent_transcripts.role, 'kongchi-', ''))
+                          ELSE 'agent'
+                        END)
+                        =
+                        (CASE
+                           WHEN ?4 IN ('operator', 'reviewer') THEN ?4
+                           ELSE 'agent'
+                         END))
              ORDER BY agent_transcripts.created_at DESC
              LIMIT ?3",
         )?;
         let candidates = statement
             .query_map(
-                params![run_id, repo, TRANSCRIPT_SEARCH_CANDIDATES],
+                params![run_id, repo, TRANSCRIPT_SEARCH_CANDIDATES, input.caller_role],
                 map_agent_transcript,
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -4611,16 +4745,28 @@ impl Store {
         Ok(())
     }
 
-    pub fn console_session_user(&self, token_hash: &str) -> Result<Option<ConsoleUser>> {
+    /// WEB-004: session lookup with idle-window enforcement. A session is
+    /// valid only while `last_seen` is newer than `idle_timeout_seconds`
+    /// before now and `expires_at` is still in the future; every successful
+    /// use refreshes `last_seen` (the refresh never touches `expires_at`, so
+    /// the absolute TTL still bounds the session). Rejected (idle or expired)
+    /// rows are deleted so stale sessions do not accumulate.
+    pub fn console_session_user(
+        &self,
+        token_hash: &str,
+        idle_timeout_seconds: i64,
+    ) -> Result<Option<ConsoleUser>> {
         let conn = self.lock()?;
         let now = now();
+        let idle_cutoff = shift_timestamp(&now, -idle_timeout_seconds)?;
         let user = conn
             .query_row(
                 "SELECT u.id, u.name, u.color, u.is_admin, u.disabled, u.created_at, u.updated_at
                  FROM console_sessions s
                  JOIN console_users u ON u.id = s.user_id
-                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled = 0",
-                params![token_hash, now],
+                 WHERE s.token_hash = ?1 AND s.expires_at > ?2
+                   AND s.last_seen > ?3 AND u.disabled = 0",
+                params![token_hash, now, idle_cutoff],
                 map_console_user,
             )
             .optional()?;
@@ -4628,6 +4774,11 @@ impl Store {
             conn.execute(
                 "UPDATE console_sessions SET last_seen = ?1 WHERE token_hash = ?2",
                 params![now, token_hash],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM console_sessions WHERE token_hash = ?1",
+                params![token_hash],
             )?;
         }
         Ok(user)
@@ -4649,6 +4800,28 @@ impl Store {
             params![user_id],
         )?;
         Ok(())
+    }
+
+    /// WEB-004: "log out everywhere" admin action — delete every console
+    /// session for the user and return how many rows were invalidated. Unlike
+    /// the implicit delete inside `update_console_user` (password change or
+    /// disable), this leaves the user row, repo grants, and audit trail
+    /// untouched; unknown users are a `NotFound`, not a silent no-op.
+    pub fn invalidate_all_sessions(&self, user_id: &str) -> Result<u64> {
+        let conn = self.lock()?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM console_users WHERE id = ?1)",
+            params![user_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError::NotFound(format!("console user {user_id}")));
+        }
+        let deleted = conn.execute(
+            "DELETE FROM console_sessions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        Ok(deleted as u64)
     }
 
     pub fn record_console_audit(&self, input: NewConsoleAudit) -> Result<()> {
@@ -7946,7 +8119,12 @@ fn set_store_file_perms(db_path: &Path) {
 /// millisecond. That keeps `ORDER BY created_at` and "since this instant"
 /// comparisons (e.g. [`Store::count_implementer_attempts`]) deterministic
 /// instead of tie-broken by identical timestamps.
-fn now() -> String {
+///
+/// Public so callers that watermark "since this instant" comparisons against
+/// stored rows (e.g. the scheduler's nudge logic) share the same monotonic
+/// clock and cannot collide with a row timestamp written in the same
+/// wall-clock millisecond.
+pub fn now() -> String {
     use std::sync::atomic::{AtomicI64, Ordering};
     static LAST_MILLIS: AtomicI64 = AtomicI64::new(0);
     let wall = Utc::now().timestamp_millis();
@@ -8078,6 +8256,59 @@ fn map_agent_transcript(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTransc
     })
 }
 
+/// Message-list shape shared by transcript search and incremental capture:
+/// either a bare array, or an object wrapping the list under `data` (the
+/// shape the OpenCode message endpoint returns).
+fn transcript_entries(value: &serde_json::Value) -> &[serde_json::Value] {
+    match value {
+        serde_json::Value::Array(entries) => entries,
+        serde_json::Value::Object(_) => value
+            .get("data")
+            .and_then(|data| data.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        _ => &[],
+    }
+}
+
+/// Append-only merge for incremental transcript captures. Keeps the entries
+/// already stored and appends the incoming messages beyond that index,
+/// refreshing the newest entry (an in-flight message can grow in place while
+/// streaming without changing the message count). Returns `None` when the
+/// capture adds nothing — same message count and an unchanged newest entry —
+/// so the caller can skip the write. The merged stream keeps the stored
+/// envelope: a bare array stays an array; an object keeps its other keys and
+/// carries the list under `data`.
+fn merge_transcript_stream(
+    stored: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let stored_entries = transcript_entries(stored);
+    let incoming_entries = transcript_entries(incoming);
+    let new_entries = if incoming_entries.len() > stored_entries.len() {
+        &incoming_entries[stored_entries.len()..]
+    } else {
+        &[]
+    };
+    if new_entries.is_empty() && incoming_entries.last() == stored_entries.last() {
+        return None;
+    }
+    let mut merged: Vec<serde_json::Value> = stored_entries.to_vec();
+    merged.extend_from_slice(new_entries);
+    if let (Some(last), Some(newest)) = (merged.last_mut(), incoming_entries.last()) {
+        *last = newest.clone();
+    }
+    let merged = serde_json::Value::Array(merged);
+    Some(match stored {
+        serde_json::Value::Object(map) => {
+            let mut object = map.clone();
+            object.insert("data".to_string(), merged);
+            serde_json::Value::Object(object)
+        }
+        _ => merged,
+    })
+}
+
 /// Flatten an OpenCode message stream into one searchable string. Handles a
 /// bare array of entries and the `{cursor, data}` wrapper; each entry
 /// contributes its `content` part texts plus any direct `text` field. Events
@@ -8094,15 +8325,7 @@ fn transcript_text(messages: &serde_json::Value) -> String {
         }
         out.push_str(text);
     };
-    let entries: &[serde_json::Value] = match messages {
-        serde_json::Value::Array(arr) => arr,
-        serde_json::Value::Object(_) => messages
-            .get("data")
-            .and_then(|data| data.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-        _ => &[],
-    };
+    let entries = transcript_entries(messages);
     for entry in entries {
         if let Some(parts) = entry.get("content").and_then(|content| content.as_array()) {
             for part in parts {
@@ -8527,6 +8750,41 @@ fn validate_task_glob(value: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Canonical form for one task check command: trimmed, non-empty, and
+/// bounded. `set_task_checks` calls this; the verification union re-trims
+/// for safety, so a stray whitespace variant can never split one check
+/// into two runs with different verdicts.
+fn normalize_task_checks(checks: &[String]) -> Result<Vec<String>> {
+    let mut normalized: Vec<String> = Vec::new();
+    for raw in checks {
+        let value = raw.trim();
+        if value.is_empty() {
+            return Err(StoreError::Invalid(
+                "task check entries must not be empty".into(),
+            ));
+        }
+        if value.chars().count() > MAX_TASK_CHECK_CHARS {
+            return Err(StoreError::Invalid(format!(
+                "task check {value:?} must be {MAX_TASK_CHECK_CHARS} characters or fewer"
+            )));
+        }
+        if !normalized.iter().any(|existing| existing == value) {
+            normalized.push(value.to_owned());
+        }
+    }
+    if normalized.len() > MAX_TASK_CHECKS {
+        return Err(StoreError::Invalid(format!(
+            "task may list at most {MAX_TASK_CHECKS} checks"
+        )));
+    }
+    if serde_json::to_string(&normalized)?.len() > MAX_TASK_CHECK_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "task checks must be {MAX_TASK_CHECK_BYTES} bytes or smaller"
+        )));
+    }
+    Ok(normalized)
 }
 
 fn normalize_task_files(files: &[String]) -> Result<Vec<String>> {
@@ -9107,6 +9365,120 @@ mod tests {
         assert!(store.task_files(&architect.id).unwrap().is_empty());
         let implementer = create("implementer claims it", &["src/a.js"]).unwrap();
         assert_eq!(store.task_files(&implementer.id).unwrap(), vec!["src/a.js"]);
+    }
+
+    #[test]
+    fn set_task_checks_normalizes_replaces_and_clears() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("checks test", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "checked task".into(),
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.2,
+                },
+                &["src/a.js".into()],
+            )
+            .unwrap();
+
+        // Unset tasks carry no checks; verification falls back to the
+        // repo's configured and autodetected checks.
+        assert!(store.task_checks(&task.id).unwrap().is_empty());
+
+        // Normalization trims and deduplicates exact matches only; a
+        // scoped near-duplicate survives as its own check.
+        let normalized = store
+            .set_task_checks(
+                &task.id,
+                &[
+                    "pytest".into(),
+                    " cargo test --workspace ".into(),
+                    "pytest".into(),
+                    "pytest tests/".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            normalized,
+            vec![
+                "pytest".to_string(),
+                "cargo test --workspace".to_string(),
+                "pytest tests/".to_string(),
+            ]
+        );
+        assert_eq!(store.task_checks(&task.id).unwrap(), normalized);
+
+        // Setting again replaces the previous list.
+        store.set_task_checks(&task.id, &["go test ./...".into()]).unwrap();
+        assert_eq!(store.task_checks(&task.id).unwrap(), vec!["go test ./..."]);
+
+        // An empty list clears the checks.
+        store.set_task_checks(&task.id, &[]).unwrap();
+        assert!(store.task_checks(&task.id).unwrap().is_empty());
+
+        let missing = store.set_task_checks("tsk_missing", &["pytest".into()]);
+        assert!(matches!(missing, Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn set_task_checks_rejects_invalid_entries() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("checks validation", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "validated task".into(),
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.2,
+                },
+                &[],
+            )
+            .unwrap();
+
+        let empty = store.set_task_checks(&task.id, &["  ".into()]);
+        assert!(empty
+            .unwrap_err()
+            .to_string()
+            .contains("must not be empty"));
+
+        let long = store.set_task_checks(
+            &task.id,
+            &[format!("pytest --kvm={}", "a".repeat(MAX_TASK_CHECK_CHARS))],
+        );
+        assert!(long
+            .unwrap_err()
+            .to_string()
+            .contains(&MAX_TASK_CHECK_CHARS.to_string()));
+
+        let many: Vec<String> = (0..=MAX_TASK_CHECKS)
+            .map(|index| format!("make check-{index}"))
+            .collect();
+        let too_many = store.set_task_checks(&task.id, &many);
+        assert!(too_many
+            .unwrap_err()
+            .to_string()
+            .contains(&MAX_TASK_CHECKS.to_string()));
+
+        // Few enough checks but over the total byte cap.
+        let bulky: Vec<String> = (0..10)
+            .map(|index| format!("make check-{}-{}", index, "x".repeat(450)))
+            .collect();
+        let bulky_error = store.set_task_checks(&task.id, &bulky);
+        assert!(bulky_error
+            .unwrap_err()
+            .to_string()
+            .contains(&MAX_TASK_CHECK_BYTES.to_string()));
     }
 
     #[test]
@@ -11156,7 +11528,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_transcript_round_trips_and_replaces_the_stream() {
+    fn agent_transcript_round_trips_and_appends_new_messages() {
         let store = Store::open_in_memory().unwrap();
         let run = store
             .create_run(NewRun::new("transcript", "/repo"))
@@ -11180,24 +11552,109 @@ mod tests {
         assert_eq!(first.run_id.as_deref(), Some(run.id.as_str()));
         assert_eq!(first.messages["data"][0]["content"][0]["text"], "first");
 
+        // A later capture appends only the messages beyond the stored index
+        // and keeps the stored row (same id); the bytes describe the merged
+        // stream, not just the incoming slice.
         let second = store
             .create_agent_transcript(NewAgentTranscript {
                 agent_session_id: session.id.clone(),
                 run_id: Some(run.id.clone()),
-                messages: serde_json::json!({"data": [{"type": "assistant", "content": "second"}]}),
+                messages: serde_json::json!({
+                    "data": [
+                        {"type": "assistant", "content": [{"type": "text", "text": "first"}]},
+                        {"type": "assistant", "content": [{"type": "text", "text": "second"}]}
+                    ]
+                }),
                 bytes: 20,
             })
             .unwrap();
         assert_eq!(second.id, first.id);
-        assert_eq!(second.messages["data"][0]["content"], "second");
+        assert_eq!(second.messages["data"].as_array().unwrap().len(), 2);
         assert_eq!(
-            store
-                .agent_transcript(&session.id)
-                .unwrap()
-                .unwrap()
-                .messages["data"][0]["content"],
+            second.messages["data"][1]["content"][0]["text"],
             "second"
         );
+        let stored = store.agent_transcript(&session.id).unwrap().unwrap();
+        assert_eq!(stored.messages["data"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            stored.bytes,
+            serde_json::to_string(&second.messages).unwrap().len() as u64
+        );
+    }
+
+    #[test]
+    fn agent_transcript_capture_skips_noop_captures_and_refreshes_the_tail() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("transcript lifecycle", "/repo"))
+            .unwrap();
+        let task = create_scoped_task(&store, &run.id, "lifecycle task", &["src/a.js"]);
+        let session = store
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_lifecycle", None)
+            .unwrap();
+        let message = |text: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "content": [{"type": "text", "text": text}]
+            })
+        };
+        store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id.clone(),
+                run_id: None,
+                messages: serde_json::json!({"data": [message("one"), message("two")]}),
+                bytes: 0,
+            })
+            .unwrap();
+        let stored = store.agent_transcript(&session.id).unwrap().unwrap();
+
+        // A capture with nothing new (same count, unchanged tail) keeps the
+        // row untouched — no rewrite, created_at pinned.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id.clone(),
+                run_id: None,
+                messages: serde_json::json!({"data": [message("one"), message("two")]}),
+                bytes: 0,
+            })
+            .unwrap();
+        let untouched = store.agent_transcript(&session.id).unwrap().unwrap();
+        assert_eq!(untouched.created_at, stored.created_at);
+        assert_eq!(untouched.bytes, stored.bytes);
+
+        // An in-flight tail that grew in place (same count, changed newest
+        // message) is refreshed even though the index count did not change.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id.clone(),
+                run_id: None,
+                messages: serde_json::json!({"data": [message("one"), message("two, refined")]}),
+                bytes: 0,
+            })
+            .unwrap();
+        let refreshed = store.agent_transcript(&session.id).unwrap().unwrap();
+        assert_eq!(
+            refreshed.messages["data"][1]["content"][0]["text"],
+            "two, refined"
+        );
+        assert_ne!(refreshed.created_at, stored.created_at);
+        assert_eq!(refreshed.id, stored.id);
+
+        // Appending beyond the stored index still works after a refresh.
+        store
+            .create_agent_transcript(NewAgentTranscript {
+                agent_session_id: session.id.clone(),
+                run_id: None,
+                messages: serde_json::json!({
+                    "data": [message("one"), message("two, refined"), message("three")]
+                }),
+                bytes: 0,
+            })
+            .unwrap();
+        let appended = store.agent_transcript(&session.id).unwrap().unwrap();
+        assert_eq!(appended.messages["data"].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -11320,6 +11777,72 @@ mod tests {
             })
             .unwrap();
         assert_eq!(recent.len(), 1);
+    }
+
+    #[test]
+    fn transcript_visibility_is_class_based_for_operator_reviewer_and_agents() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.create_run(NewRun::new("visibility", "/repo-vis")).unwrap();
+        // One transcript per author class: two agent roles (so peers stay
+        // visible to each other), a reviewer, and an operator.
+        let record = |role: &str, persona: &str, session_id: &str| {
+            let task = store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: format!("task {session_id}"),
+                    role: role.into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 0.5,
+                })
+                .unwrap();
+            let session = store
+                .create_agent_session(&task.id, persona, session_id, None)
+                .unwrap();
+            let messages =
+                serde_json::json!([{"text": format!("{persona} thoughts on the rule")}]);
+            let bytes = serde_json::to_string(&messages).unwrap().len() as u64;
+            store
+                .create_agent_transcript(NewAgentTranscript {
+                    agent_session_id: session.id,
+                    run_id: Some(run.id.clone()),
+                    messages,
+                    bytes,
+                })
+                .unwrap();
+        };
+        record("implementer", "kongchi-implementer", "ses_vis_impl");
+        record("architect", "kongchi-architect", "ses_vis_arch");
+        record("reviewer", "kongchi-reviewer", "ses_vis_rev");
+        record("implementer", "kongchi-operator", "ses_vis_op");
+
+        let search = |caller_role: Option<&str>| {
+            store
+                .search_transcripts(TranscriptSearch {
+                    run_id: Some(&run.id),
+                    query: "",
+                    limit: 50,
+                    caller_role,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+
+        // An unfiltered caller sees all four transcripts.
+        assert_eq!(search(None).len(), 4);
+        // The operator reads everyone's transcripts.
+        assert_eq!(search(Some("operator")).len(), 4);
+        // An agent caller sees agent-authored transcripts only: both agent
+        // roles (peers), but not the reviewer's or the operator's.
+        let mut agent_hits = search(Some("implementer"));
+        agent_hits.sort_by(|a, b| a.role.cmp(&b.role));
+        assert_eq!(agent_hits.len(), 2);
+        assert_eq!(agent_hits[0].role, "kongchi-architect");
+        assert_eq!(agent_hits[1].role, "kongchi-implementer");
+        // A reviewer caller sees only reviewer transcripts.
+        let reviewer_hits = search(Some("reviewer"));
+        assert_eq!(reviewer_hits.len(), 1);
+        assert_eq!(reviewer_hits[0].role, "kongchi-reviewer");
     }
 
     #[test]
@@ -11677,7 +12200,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .console_session_user("token-hash")
+                .console_session_user("token-hash", 7200)
                 .unwrap()
                 .unwrap()
                 .id,
@@ -11687,7 +12210,7 @@ mod tests {
             .create_console_session(&admin.id, "expired-hash", "2000-01-01T00:00:00.000Z")
             .unwrap();
         assert!(store
-            .console_session_user("expired-hash")
+            .console_session_user("expired-hash", 7200)
             .unwrap()
             .is_none());
 
@@ -11725,7 +12248,92 @@ mod tests {
 
         store.delete_console_user(&user.id).unwrap();
         assert!(store.console_user(&user.id).unwrap().is_none());
-        assert!(store.console_session_user("token-hash").unwrap().is_none());
+        assert!(store
+            .console_session_user("token-hash", 7200)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn console_sessions_enforce_idle_window_and_invalidate_all() {
+        let store = Store::open_in_memory().unwrap();
+        let alice = store
+            .create_console_user(NewConsoleUser {
+                name: "Alice",
+                color: "#abcdef",
+                password_hash: "hash-alice",
+                is_admin: false,
+            })
+            .unwrap();
+        let bob = store
+            .create_console_user(NewConsoleUser {
+                name: "Bob",
+                color: "#123456",
+                password_hash: "hash-bob",
+                is_admin: false,
+            })
+            .unwrap();
+
+        // WEB-004: a session whose last_seen is older than the idle window is
+        // rejected (and pruned) even though its absolute expiry is far in the
+        // future. A negative window pushes the cutoff past `now`, which is
+        // hermetic — no sleeping required.
+        store
+            .create_console_session(&alice.id, "stale-hash", "2999-01-01T00:00:00.000Z")
+            .unwrap();
+        assert!(store
+            .console_session_user("stale-hash", -3600)
+            .unwrap()
+            .is_none());
+        // The stale row was deleted, not merely hidden.
+        assert!(store
+            .console_session_user("stale-hash", 7200)
+            .unwrap()
+            .is_none());
+
+        // WEB-004: a fresh session is accepted, and every successful use
+        // refreshes last_seen, so repeated lookups stay valid without
+        // touching expires_at.
+        store
+            .create_console_session(&alice.id, "fresh-hash", "2999-01-01T00:00:00.000Z")
+            .unwrap();
+        assert_eq!(
+            store
+                .console_session_user("fresh-hash", 7200)
+                .unwrap()
+                .unwrap()
+                .id,
+            alice.id
+        );
+        assert!(store
+            .console_session_user("fresh-hash", 7200)
+            .unwrap()
+            .is_some());
+
+        // WEB-004: invalidate_all_sessions is user-scoped — every session of
+        // the user goes, other users' sessions survive.
+        store
+            .create_console_session(&bob.id, "bob-hash", "2999-01-01T00:00:00.000Z")
+            .unwrap();
+        assert_eq!(store.invalidate_all_sessions(&alice.id).unwrap(), 1);
+        assert!(store
+            .console_session_user("fresh-hash", 7200)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .console_session_user("bob-hash", 7200)
+                .unwrap()
+                .unwrap()
+                .id,
+            bob.id
+        );
+
+        // An unknown user is a NotFound, not a silent no-op.
+        assert!(matches!(
+            store.invalidate_all_sessions("missing-user"),
+            Err(StoreError::NotFound(_))
+        ));
     }
 
     #[test]

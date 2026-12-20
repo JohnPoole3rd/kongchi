@@ -5,12 +5,13 @@
 //! at daemon startup.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration as StdDuration, Instant};
 
 use argon2::password_hash::{PasswordHash, SaltString};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
@@ -34,6 +35,11 @@ use super::{ApiError, AppState};
 
 pub(super) const SESSION_COOKIE: &str = "kongchi_session";
 const SESSION_TTL_SECONDS: i64 = 12 * 60 * 60;
+/// WEB-004: session idle window. A session whose persisted `last_seen` is
+/// older than this is rejected (and pruned) even when the absolute
+/// `SESSION_TTL_SECONDS` has not elapsed; `last_seen` refreshes on every
+/// successful use, and the refresh never extends the absolute expiry.
+const SESSION_IDLE_TIMEOUT_SECONDS: i64 = 2 * 60 * 60;
 const LOGIN_WINDOW: StdDuration = StdDuration::from_secs(10 * 60);
 const LOGIN_LOCK: StdDuration = StdDuration::from_secs(5 * 60);
 const MAX_LOGIN_FAILURES: u32 = 5;
@@ -45,6 +51,18 @@ const MAX_GLOBAL_LOGIN_FAILURES: u32 = 25;
 /// unique usernames must not grow the throttle map without limit. Expired
 /// entries are pruned first; arbitrary overflow entries are evicted after.
 const MAX_TRACKED_LOGIN_NAMES: usize = 4096;
+/// WEB-001: per-source failure budget — every username attempted from one
+/// source (peer address, or the first `X-Forwarded-For` hop behind a trusted
+/// proxy). Kept strictly below the global budget so a single noisy source is
+/// contained before it can exhaust the aggregate and lock everyone out.
+const MAX_SOURCE_LOGIN_FAILURES: u32 = 10;
+/// WEB-001: upper bound on tracked source entries, mirroring
+/// `MAX_TRACKED_LOGIN_NAMES`: a spray of spoofed source keys (only possible
+/// when forwarding headers are trusted) must not grow the map without limit.
+const MAX_TRACKED_LOGIN_SOURCES: usize = 1024;
+/// WEB-001: header carrying the original client address when a trusted proxy
+/// sits in front of the daemon.
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 /// A real Argon2 hash so a missing user takes the same verification path as a
 /// wrong password. This avoids a trivial user-enumeration timing signal.
 static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
@@ -60,6 +78,9 @@ pub(super) struct AuthState {
     pub required: bool,
     pub control_token: String,
     failures: Mutex<HashMap<String, LoginFailure>>,
+    /// WEB-001: per-source failure budget, keyed by the attributed login
+    /// source (peer IP, or the first `X-Forwarded-For` hop in proxy mode).
+    source_failures: Mutex<HashMap<String, LoginFailure>>,
     global_failures: Mutex<LoginFailure>,
 }
 
@@ -69,6 +90,7 @@ impl AuthState {
             required: true,
             control_token,
             failures: Mutex::new(HashMap::new()),
+            source_failures: Mutex::new(HashMap::new()),
             global_failures: Mutex::new(LoginFailure::default()),
         }
     }
@@ -79,11 +101,12 @@ impl AuthState {
             required: false,
             control_token: "test-control-token".into(),
             failures: Mutex::new(HashMap::new()),
+            source_failures: Mutex::new(HashMap::new()),
             global_failures: Mutex::new(LoginFailure::default()),
         }
     }
 
-    fn login_allowed(&self, name: &str) -> bool {
+    fn login_allowed(&self, name: &str, source: &str) -> bool {
         let now = Instant::now();
         // Global budget (red-team L1): too many failures across any usernames
         // locks out every name until the lock window passes.
@@ -92,10 +115,19 @@ impl AuthState {
                 return false;
             }
         }
+        // WEB-001: per-source budget — one noisy source is contained on its
+        // own without cascading to other sources or resetting the global
+        // budget.
+        if let Ok(sources) = self.source_failures.lock() {
+            if entry_locked(&sources, source, now) {
+                return false;
+            }
+        }
         let Ok(mut failures) = self.failures.lock() else {
             return false;
         };
-        let Some(entry) = failures.get_mut(&name.to_ascii_lowercase()) else {
+        let key = name.to_ascii_lowercase();
+        let Some(entry) = failures.get_mut(&key) else {
             return true;
         };
         if entry.locked_until.is_some_and(|until| until > now) {
@@ -105,12 +137,12 @@ impl AuthState {
             .first
             .is_some_and(|first| now.duration_since(first) > LOGIN_WINDOW)
         {
-            failures.remove(&name.to_ascii_lowercase());
+            failures.remove(&key);
         }
         true
     }
 
-    fn record_login_failure(&self, name: &str) {
+    fn record_login_failure(&self, name: &str, source: &str) {
         let now = Instant::now();
         // Global budget across all names (red-team L1).
         if let Ok(mut global) = self.global_failures.lock() {
@@ -127,49 +159,112 @@ impl AuthState {
                 global.locked_until = Some(now + LOGIN_LOCK);
             }
         }
+        // WEB-001: per-source budget across all usernames from this source,
+        // bounded like the per-name map (red-team L6).
+        if let Ok(mut sources) = self.source_failures.lock() {
+            bound_throttle_map(&mut sources, MAX_TRACKED_LOGIN_SOURCES, now);
+            record_failure_entry(&mut sources, source, MAX_SOURCE_LOGIN_FAILURES, now);
+        }
+        // Per-name budget, bounded the same way: drop entries whose window
+        // has passed or that are no longer locked, then arbitrary overflow
+        // entries if still at capacity. The global budget above still caps
+        // aggregate spray damage even when per-name history is evicted.
         let Ok(mut failures) = self.failures.lock() else {
             return;
         };
-        // Bound the tracking map (red-team L6): drop entries whose window has
-        // passed or that are no longer locked, then arbitrary overflow entries
-        // if still at capacity. The global budget above still caps aggregate
-        // spray damage even when per-name history is evicted.
-        if failures.len() >= MAX_TRACKED_LOGIN_NAMES {
-            failures.retain(|_, entry| {
-                entry.locked_until.is_some_and(|until| until > now)
-                    || entry
-                        .first
-                        .is_none_or(|first| now.duration_since(first) <= LOGIN_WINDOW)
-            });
-            while failures.len() >= MAX_TRACKED_LOGIN_NAMES {
-                let Some(overflow) = failures.keys().next().cloned() else {
-                    break;
-                };
-                failures.remove(&overflow);
-            }
-        }
-        let entry = failures
-            .entry(name.to_ascii_lowercase())
-            .or_insert_with(LoginFailure::default);
-        if entry
-            .first
-            .is_none_or(|first| now.duration_since(first) > LOGIN_WINDOW)
-        {
-            entry.failures = 0;
-            entry.first = Some(now);
-            entry.locked_until = None;
-        }
-        entry.failures = entry.failures.saturating_add(1);
-        if entry.failures >= MAX_LOGIN_FAILURES {
-            entry.locked_until = Some(now + LOGIN_LOCK);
-        }
+        bound_throttle_map(&mut failures, MAX_TRACKED_LOGIN_NAMES, now);
+        record_failure_entry(&mut failures, name, MAX_LOGIN_FAILURES, now);
     }
 
-    fn clear_login_failures(&self, name: &str) {
+    fn clear_login_failures(&self, name: &str, source: &str) {
         if let Ok(mut failures) = self.failures.lock() {
             failures.remove(&name.to_ascii_lowercase());
         }
+        // WEB-001: a successful sign-in also clears the source's failure
+        // history, so one good login refreshes the source's budget.
+        if let Ok(mut sources) = self.source_failures.lock() {
+            sources.remove(&source.to_ascii_lowercase());
+        }
     }
+}
+
+/// WEB-001: true when the entry for `key` in `map` is currently locked.
+fn entry_locked(map: &HashMap<String, LoginFailure>, key: &str, now: Instant) -> bool {
+    map.get(&key.to_ascii_lowercase())
+        .is_some_and(|entry| entry.locked_until.is_some_and(|until| until > now))
+}
+
+/// WEB-001: record one failure against `key`, resetting the window when it
+/// has passed and locking the entry at `threshold` failures.
+fn record_failure_entry(
+    map: &mut HashMap<String, LoginFailure>,
+    key: &str,
+    threshold: u32,
+    now: Instant,
+) {
+    let entry = map.entry(key.to_ascii_lowercase()).or_default();
+    if entry
+        .first
+        .is_none_or(|first| now.duration_since(first) > LOGIN_WINDOW)
+    {
+        entry.failures = 0;
+        entry.first = Some(now);
+        entry.locked_until = None;
+    }
+    entry.failures = entry.failures.saturating_add(1);
+    if entry.failures >= threshold {
+        entry.locked_until = Some(now + LOGIN_LOCK);
+    }
+}
+
+/// WEB-001 (red-team L6): bound a throttle map — drop entries whose window
+/// has passed or that are no longer locked, then evict arbitrary overflow
+/// entries if still at capacity.
+fn bound_throttle_map(map: &mut HashMap<String, LoginFailure>, capacity: usize, now: Instant) {
+    if map.len() >= capacity {
+        map.retain(|_, entry| {
+            entry.locked_until.is_some_and(|until| until > now)
+                || entry
+                    .first
+                    .is_none_or(|first| now.duration_since(first) <= LOGIN_WINDOW)
+        });
+        while map.len() >= capacity {
+            let Some(overflow) = map.keys().next().cloned() else {
+                break;
+            };
+            map.remove(&overflow);
+        }
+    }
+}
+
+/// WEB-001: attribute a login attempt to a source for the per-source budget.
+///
+/// Reuses the `transport_hardening` proxy trust model: the first
+/// `X-Forwarded-For` hop is consulted only when the deployment runs in
+/// plain-HTTP/proxy mode (the `allow_plain_http` opt-in) or the listener
+/// itself is configured with TLS — otherwise the TCP peer address is
+/// authoritative and client-supplied forwarding headers are ignored. Without
+/// connect info the source degrades to a shared `unknown` key.
+fn login_failure_source(
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    proxy_trusted: bool,
+) -> String {
+    if proxy_trusted {
+        if let Some(value) = headers
+            .get(X_FORWARDED_FOR)
+            .and_then(|value| value.to_str().ok())
+        {
+            if let Some(first) = value.split(',').next() {
+                let candidate = first.trim();
+                if !candidate.is_empty() {
+                    return clip(candidate, 64);
+                }
+            }
+        }
+    }
+    peer.map(|peer| peer.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -261,6 +356,12 @@ pub(super) fn routes() -> Router<AppState> {
             patch(update_user).delete(delete_user),
         )
         .route("/api/v1/ui/users/{id}/repos", put(set_user_repos))
+        // WEB-004: "log out everywhere" admin action alongside the existing
+        // per-user delete on password change.
+        .route(
+            "/api/v1/ui/users/{id}/invalidate-sessions",
+            post(invalidate_user_sessions),
+        )
         .route("/api/v1/ui/users/audit", get(list_audit))
 }
 
@@ -423,7 +524,10 @@ fn authenticate(state: &AppState, request: &Request) -> anyhow::Result<Option<Au
     let Some(token) = session_cookie(request) else {
         return Ok(None);
     };
-    let Some(user) = state.store.console_session_user(&token_hash(&token))? else {
+    let Some(user) = state
+        .store
+        .console_session_user(&token_hash(&token), SESSION_IDLE_TIMEOUT_SECONDS)?
+    else {
         return Ok(None);
     };
     Ok(Some(AuthUser::from_user(&state.store, user)?))
@@ -807,19 +911,31 @@ const SETUP_ATTEMPT_KEY: &str = "setup:first-admin";
 
 async fn setup(
     State(state): State<AppState>,
+    connect_info: ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(input): Json<Credentials>,
 ) -> Response {
     // V2-01: `Secure` follows the transport — the listener's TLS or a proxy
     // reporting https. A plaintext LAN bind must not set it, or browsers drop
     // the cookie and the login silently fails.
-    let secure = transport_hardening::session_cookie_secure(
-        state.config.load().server.tls_cert_file.is_some(),
+    let (tls_enabled, allow_plain_http) = {
+        let config = state.config.load();
+        (
+            config.server.tls_cert_file.is_some(),
+            config.server.allow_plain_http,
+        )
+    };
+    let secure = transport_hardening::session_cookie_secure(tls_enabled, &headers);
+    // WEB-001: attribute the attempt to a source so one noisy peer cannot
+    // spend the setup budget on everyone's behalf.
+    let source = login_failure_source(
+        Some(connect_info.0),
         &headers,
+        allow_plain_http || tls_enabled,
     );
     // Throttle setup attempts so the control-token setup code cannot be
     // brute-forced (red-team L5).
-    if !state.auth.login_allowed(SETUP_ATTEMPT_KEY) {
+    if !state.auth.login_allowed(SETUP_ATTEMPT_KEY, &source) {
         return ApiError::with_code(
             StatusCode::TOO_MANY_REQUESTS,
             "setup_locked",
@@ -829,7 +945,7 @@ async fn setup(
     }
     let setup_code = input.setup_code.as_deref().unwrap_or_default();
     if !constant_time_eq(setup_code.as_bytes(), state.auth.control_token.as_bytes()) {
-        state.auth.record_login_failure(SETUP_ATTEMPT_KEY);
+        state.auth.record_login_failure(SETUP_ATTEMPT_KEY, &source);
         audit_auth_event(
             &state,
             ConsoleAuthEvent::Setup,
@@ -866,7 +982,7 @@ async fn setup(
         Ok(user) => user,
         Err(error) => return ApiError::from(error).into_response(),
     };
-    state.auth.clear_login_failures(SETUP_ATTEMPT_KEY);
+    state.auth.clear_login_failures(SETUP_ATTEMPT_KEY, &source);
     let (_, cookie) = match create_session(&state, &user, secure) {
         Ok(session) => session,
         Err(error) => return error.into_response(),
@@ -884,15 +1000,27 @@ async fn setup(
 
 async fn login(
     State(state): State<AppState>,
+    connect_info: ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Response {
     // V2-01: `Secure` follows the transport — the listener's TLS or a proxy
     // reporting https. A plaintext LAN bind must not set it, or browsers drop
     // the cookie and the login silently fails.
-    let secure = transport_hardening::session_cookie_secure(
-        state.config.load().server.tls_cert_file.is_some(),
+    let (tls_enabled, allow_plain_http) = {
+        let config = state.config.load();
+        (
+            config.server.tls_cert_file.is_some(),
+            config.server.allow_plain_http,
+        )
+    };
+    let secure = transport_hardening::session_cookie_secure(tls_enabled, &headers);
+    // WEB-001: attribute the attempt to a source so per-source lockout can
+    // contain one noisy peer without locking out everybody.
+    let source = login_failure_source(
+        Some(connect_info.0),
         &headers,
+        allow_plain_http || tls_enabled,
     );
     let count = match state.store.console_user_count() {
         Ok(count) => count,
@@ -910,7 +1038,7 @@ async fn login(
     if name.is_empty() || input.password.is_empty() {
         return ApiError::bad_request("name and password are required").into_response();
     }
-    if !state.auth.login_allowed(&name) {
+    if !state.auth.login_allowed(&name, &source) {
         return ApiError::with_code(
             StatusCode::TOO_MANY_REQUESTS,
             "login_locked",
@@ -925,7 +1053,7 @@ async fn login(
         let dummy = DUMMY_PASSWORD_HASH
             .get_or_init(|| hash_password("kongchi-dummy-password").unwrap_or_default());
         let _ = verify_password(dummy, &input.password);
-        state.auth.record_login_failure(&name);
+        state.auth.record_login_failure(&name, &source);
         audit_auth_event(
             &state,
             ConsoleAuthEvent::LoginFailure,
@@ -946,7 +1074,7 @@ async fn login(
     // hash above already covers the unknown-name branch).
     let verified = verify_password(&secret.password_hash, &input.password);
     if secret.user.disabled || !verified {
-        state.auth.record_login_failure(&name);
+        state.auth.record_login_failure(&name, &source);
         audit_auth_event(
             &state,
             ConsoleAuthEvent::LoginFailure,
@@ -966,7 +1094,7 @@ async fn login(
         )
         .into_response();
     }
-    state.auth.clear_login_failures(&name);
+    state.auth.clear_login_failures(&name, &source);
     let (_, cookie) = match create_session(&state, &secret.user, secure) {
         Ok(session) => session,
         Err(error) => return error.into_response(),
@@ -998,7 +1126,7 @@ async fn logout(State(state): State<AppState>, request: Request) -> Response {
         // that no longer resolves to a user is audited as "anonymous".
         let identity = state
             .store
-            .console_session_user(&token_hash(&token))
+            .console_session_user(&token_hash(&token), SESSION_IDLE_TIMEOUT_SECONDS)
             .ok()
             .flatten();
         let _ = state.store.delete_console_session(&token_hash(&token));
@@ -1121,6 +1249,19 @@ async fn delete_user(
     ))
 }
 
+/// WEB-004: "log out everywhere" admin action — invalidates every console
+/// session for the user without touching the user row, repo grants, or audit
+/// trail. Complements the implicit per-user session delete that already runs
+/// on password change or disable.
+async fn invalidate_user_sessions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Extension(_user): Extension<AuthUser>,
+) -> Result<Json<Value>, ApiError> {
+    let invalidated = state.store.invalidate_all_sessions(&id)?;
+    Ok(Json(json!({ "invalidated": invalidated, "id": id })))
+}
+
 #[derive(Debug, Deserialize)]
 struct ReposInput {
     #[serde(default)]
@@ -1240,7 +1381,7 @@ mod tests {
     fn login_failure_map_stays_bounded_under_username_spray() {
         let state = AuthState::new("control-token".into());
         for index in 0..(MAX_TRACKED_LOGIN_NAMES + 500) {
-            state.record_login_failure(&format!("user-{index}"));
+            state.record_login_failure(&format!("user-{index}"), "127.0.0.1");
         }
         let tracked = state.failures.lock().unwrap().len();
         assert!(
@@ -1277,7 +1418,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            build_queue: Arc::new(crate::build_queue::BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(crate::build_queue::BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -1337,5 +1478,93 @@ mod tests {
                 && row.user_color == kongchi_store::CONSOLE_AUTH_EVENT_COLOR),
             "auth rows must carry no repo scope and the default auth swatch"
         );
+    }
+
+    #[test]
+    fn per_source_lockout_isolates_sources() {
+        let state = AuthState::new("control-token".into());
+        // Source A exhausts its own budget under rotating usernames, so only
+        // the per-source budget (not the per-name one) can engage.
+        for index in 0..MAX_SOURCE_LOGIN_FAILURES {
+            state.record_login_failure(&format!("rotated-{index}"), "10.0.0.1");
+        }
+        // Source A is locked for every username…
+        assert!(!state.login_allowed("any-name", "10.0.0.1"));
+        assert!(!state.login_allowed("another-name", "10.0.0.1"));
+        // …while a quieter source keeps working. Total failures so far (18)
+        // stay below the global budget, so the aggregate lock has not fired.
+        for index in 0..8 {
+            state.record_login_failure(&format!("rotated-{index}"), "10.0.0.2");
+        }
+        assert!(state.login_allowed("brand-new-name", "10.0.0.2"));
+        // A source that has not failed at all is unaffected.
+        assert!(state.login_allowed("brand-new-name", "10.0.0.3"));
+    }
+
+    #[test]
+    fn successful_login_clears_source_and_name_failures() {
+        let state = AuthState::new("control-token".into());
+        for _ in 0..MAX_SOURCE_LOGIN_FAILURES {
+            state.record_login_failure("alice", "10.0.0.9");
+        }
+        // Both the per-name and the per-source budget are engaged.
+        assert!(!state.login_allowed("alice", "10.0.0.9"));
+        state.clear_login_failures("alice", "10.0.0.9");
+        // A successful sign-in refreshes both the name and the source.
+        assert!(state.login_allowed("alice", "10.0.0.9"));
+        assert!(state.login_allowed("alice", "10.0.0.8"));
+    }
+
+    #[test]
+    fn login_source_ignores_xff_without_proxy_mode() {
+        let mut headers = HeaderMap::new();
+        headers.insert(X_FORWARDED_FOR, "203.0.113.7".parse().unwrap());
+        // Default deployment (no proxy configured): the TCP peer address is
+        // authoritative and client-supplied forwarding headers are ignored.
+        let source =
+            login_failure_source(Some("192.0.2.55:51234".parse().unwrap()), &headers, false);
+        assert_eq!(source, "192.0.2.55");
+        // Without connect info the attribution degrades to a shared key.
+        let source = login_failure_source(None, &headers, false);
+        assert_eq!(source, "unknown");
+    }
+
+    #[test]
+    fn login_source_trusts_xff_behind_a_proxy() {
+        let mut headers = HeaderMap::new();
+        // Proxy mode (allow_plain_http or listener TLS): the first
+        // X-Forwarded-For hop is the real client, not the proxy peer.
+        headers.insert(
+            X_FORWARDED_FOR,
+            "203.0.113.7, 198.51.100.9".parse().unwrap(),
+        );
+        let source = login_failure_source(Some("10.0.0.2:443".parse().unwrap()), &headers, true);
+        assert_eq!(source, "203.0.113.7");
+        // A proxy-mode request without XFF falls back to the peer address.
+        let source = login_failure_source(
+            Some("10.0.0.2:443".parse().unwrap()),
+            &HeaderMap::new(),
+            true,
+        );
+        assert_eq!(source, "10.0.0.2");
+    }
+
+    #[test]
+    fn source_map_stays_bounded_under_source_spray() {
+        let state = AuthState::new("control-token".into());
+        // One failure per unique source, well past the source-map cap:
+        // in-window entries are pruned first, arbitrary overflow evicted.
+        for index in 0..(MAX_TRACKED_LOGIN_SOURCES + 500) {
+            state.record_login_failure(&format!("user-{index}"), &format!("peer-{index}"));
+        }
+        let tracked = state.source_failures.lock().unwrap().len();
+        assert!(
+            tracked <= MAX_TRACKED_LOGIN_SOURCES,
+            "source map grew to {tracked} entries"
+        );
+        // Per-name entries stay bounded the same way, and the global budget
+        // still engages even after both maps evict.
+        assert!(state.failures.lock().unwrap().len() <= MAX_TRACKED_LOGIN_NAMES);
+        assert!(state.global_failures.lock().unwrap().locked_until.is_some());
     }
 }

@@ -169,6 +169,7 @@ impl ManagedHost {
             set_private(path, 0o700)?;
         }
         let (config_file, _) = KongchiConfig::load_or_default(&self.config_path)?;
+        let web_search = config_file.agents.web_search;
         let models = Models {
             implementer: Some(config_file.models.implementer.clone()),
             reviewer: Some(config_file.models.reviewer.clone()),
@@ -176,7 +177,7 @@ impl ManagedHost {
             redteam: Some(config_file.models.redteam.clone()),
             operator: Some(config_file.models.operator.clone()),
         };
-        write_agents(&agents_dir, &models)?;
+        write_agents(&agents_dir, &models, web_search)?;
 
         let token = broker.ensure_host(&self.host_name)?;
         let host_config = broker.host_config_json(&self.host_name)?;
@@ -185,7 +186,7 @@ impl ManagedHost {
             .and_then(serde_json::Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let mut config = base_config(&self.mcp_url, &self.mcp_token);
+        let mut config = base_config(&self.mcp_url, &self.mcp_token, web_search);
         apply_providers(&mut config, &providers, &token)?;
         let config_path = config_dir.join("opencode.jsonc");
         write_private(

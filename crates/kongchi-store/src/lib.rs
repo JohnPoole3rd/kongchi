@@ -15,4 +15,6 @@ pub use model::{
     RunActivity, ScopeConflict, SearchResults, Task, TaskEdit, TaskEditOutcome, TranscriptMatch,
     TranscriptSearch, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR,
 };
-pub use store::{extract_note_links, normalize_note_path, RepoNoteMove, RepoNoteWrite, Store};
+pub use store::{
+    extract_note_links, normalize_note_path, now, RepoNoteMove, RepoNoteWrite, Store,
+};

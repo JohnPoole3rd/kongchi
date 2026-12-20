@@ -219,6 +219,14 @@ pub struct TranscriptSearch<'a> {
     /// Maximum transcripts returned; `0` selects the default of 10, values
     /// are clamped to 1..=50.
     pub limit: usize,
+    /// Role of the caller requesting the search, which decides which
+    /// authors' transcripts are visible: `None` leaves the search
+    /// unfiltered; `"operator"` sees every transcript; `"reviewer"` sees
+    /// only reviewer-authored transcripts; any other (agent) role sees
+    /// only agent-authored transcripts. Author roles are matched after
+    /// normalizing the `kongchi-` persona prefix, so both `reviewer` and
+    /// `kongchi-reviewer` classify as reviewer.
+    pub caller_role: Option<&'a str>,
 }
 
 /// One recorded event in a run's activity timeline.

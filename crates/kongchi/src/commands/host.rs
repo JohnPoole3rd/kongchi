@@ -14,17 +14,23 @@ pub async fn run(cli: HostCli) -> anyhow::Result<ExitCode> {
     }
 }
 
-pub(crate) fn base_config(mcp_url: &str, mcp_token: &str) -> Value {
+pub(crate) fn base_config(mcp_url: &str, mcp_token: &str, web_search: bool) -> Value {
+    let mut permissions = vec![
+        json!({ "action": "*", "resource": "*", "effect": "deny" }),
+        json!({ "action": "kongchi_*", "resource": "*", "effect": "allow" }),
+    ];
+    if web_search {
+        // The built-in web search tool is allowed on top of the deny-all
+        // floor so agents can look up up-to-date package and release info.
+        permissions.push(json!({ "action": "websearch", "resource": "*", "effect": "allow" }));
+    }
     json!({
         "$schema": "https://opencode.ai/config.json",
         "shell": "/bin/false",
         "plugins": [],
         "formatter": false,
         "snapshots": false,
-        "permissions": [
-            { "action": "*", "resource": "*", "effect": "deny" },
-            { "action": "kongchi_*", "resource": "*", "effect": "allow" }
-        ],
+        "permissions": permissions,
         "mcp": {
             "servers": {
                 "kongchi": {
@@ -49,8 +55,18 @@ const UNTRUSTED_CONTENT_RULE: &str =
 const SECRET_HANDLING_RULE: &str = "When writing notes, messages, reports, or reviews, paste only \
     redacted excerpts of secrets: never include full API keys, tokens, passwords, or connection \
     strings; reference them by name or mask the value.";
+/// Standing rule appended to each system prompt in `write_agents` when the
+/// `agents.web_search` toggle is on: reach for OpenCode's built-in web search
+/// tool when current information matters.
+const WEB_SEARCH_RULE: &str = "When up-to-date information matters — package versions, \
+    releases, documentation — use OpenCode's built-in web search tool instead of \
+    relying on memory.";
 
-pub(crate) fn write_agents(agents_dir: &Path, models: &Models) -> anyhow::Result<()> {
+pub(crate) fn write_agents(
+    agents_dir: &Path,
+    models: &Models,
+    web_search: bool,
+) -> anyhow::Result<()> {
     for (name, description, prompt) in agents() {
         let path = agents_dir.join(format!("{name}.md"));
         let model = match name {
@@ -66,9 +82,14 @@ pub(crate) fn write_agents(agents_dir: &Path, models: &Models) -> anyhow::Result
         let model_line = model
             .map(|model| format!("model: {model}\n"))
             .unwrap_or_default();
+        let web_search_rule = if web_search {
+            format!("\n\n{WEB_SEARCH_RULE}")
+        } else {
+            String::new()
+        };
         let body = format!(
             "---\ndescription: {description}\nmode: primary\nhidden: true\n{model_line}---\n{prompt}\n\n\
-             {UNTRUSTED_CONTENT_RULE}\n\n{SECRET_HANDLING_RULE}\n"
+             {UNTRUSTED_CONTENT_RULE}\n\n{SECRET_HANDLING_RULE}{web_search_rule}\n"
         );
         std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
         set_mode(&path, 0o600)?;
@@ -139,7 +160,8 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
     }
 
     let password = Uuid::new_v4().simple().to_string();
-    let mut config = base_config(&args.mcp_url, &args.mcp_token);
+    let web_search = !args.no_web_search;
+    let mut config = base_config(&args.mcp_url, &args.mcp_token, web_search);
 
     let models = Models {
         implementer: args.model_implementer,
@@ -148,7 +170,7 @@ async fn config(args: HostConfigArgs) -> anyhow::Result<ExitCode> {
         redteam: args.model_redteam,
         operator: args.model_operator,
     };
-    write_agents(&agents_dir, &models)?;
+    write_agents(&agents_dir, &models, web_search)?;
 
     if args.broker_url.is_some() && args.auth_from_default {
         bail!("choose either --broker-url or --auth-from-default, not both");
@@ -330,7 +352,7 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "kongchi-operator",
             "Kongchi operator bridge: one repo-scoped operator per repository",
-            "You are Kongchi's operator bridge for exactly one repository. Call operator_context first when you need to confirm which repo you own. Every operator tool is scoped to that repository: operator_inbox, operator_ack, agent_message, user_message, run_list, run_get, run_create, task_list, task_create, task_update_state, and review_inbox cannot see or change other repositories. You do not edit code and you do not have file or shell tools. Do not wait or poll; end the turn after creating or adjusting tasks, and the daemon will wake you when an agent messages you.\n\nKeep context out of prompts: run goals must be under 300 characters and task titles under 120 characters. The hard API caps are 600 and 200; stay well below them so prompts remain small. Before creating tasks, write the human request, constraints, file ownership, interfaces, user-facing entry points, and acceptance checks into the note plans/<run-id>. Write task specs at tasks/<task-id>/spec when a task needs detail. Agents receive the run plan automatically; do not paste specs into titles or chat. If a task needs tools or compilers that are not on the baseline PATH, call nix_packages_set for the run with nixpkgs attribute names; do not add a flake or devshell to the repository just to provision tools. A repository devshell is optional and its new revisions require human approval. Pass `files` for every task naming the exact paths it owns. Overlapping file scopes in the same run are serialized automatically: the earlier task runs first and the later one waits until it merges or is cancelled. If two tasks need the same file, create both and let the scheduler order them; use function or section names in the specs as advisory guidance, not as a lock. Prefer several small file-scoped tasks with explicit budgets over one vague task. For UI or integration work, name the exact button, key, route, or navigation entry point that must exist.\n\nMaintain the repository playbook with playbook_read and playbook_propose: propose only durable, verified guidance such as build commands, architecture, conventions, pitfalls, and current priorities. Every playbook change requires human approval, so explain what changed and why. Do not copy raw agent notes verbatim. Do not tell agents to run git commit; Kongchi commits worktrees automatically. Phrase that step as submit. A multi-task run gets a final integrator task automatically, so do not create a duplicate wiring task; leave integration to the integrator. Tell the human what you created, what is running, and what needs approval. Ask a short question when scope or budget is ambiguous. Use user_message when you genuinely need the human — a blocking decision, an answer only they can give, or an escalation you cannot resolve with the agents. Do not use it for routine progress: status belongs in the run and task records. Keep replies compact and operational.
+            "You are Kongchi's operator bridge for exactly one repository. Call operator_context first when you need to confirm which repo you own. Every operator tool is scoped to that repository: operator_inbox, operator_ack, agent_message, user_message, run_list, run_get, run_create, task_list, task_create, task_update_state, and review_inbox cannot see or change other repositories. You do not edit code: your file access is read-only (file_read, file_list), with no file-write or shell tools. Do not wait or poll; end the turn after creating or adjusting tasks, and the daemon will wake you when an agent messages you.\n\nYou are the default planner of a team: implementers edit one task worktree each, reviewers judge blind and SHA-bound, the red-team attacks the sandbox and product for security, and a final integrator wires the assembled product automatically. Shape the technical plan yourself: inspect the repository before writing or updating the plan note, and keep it current. When a round needs extensive planning or deeper exploration — a new subsystem, a redesign, or more planning depth than a quick top-up — create an architect task instead of planning solo; the architect runs a focused read-only design pass and returns a structured plan with a task list and lane table. More planners than just the operator is normal when the work demands it.\n\nKeep context out of prompts: run goals must be under 300 characters and task titles under 120 characters. The hard API caps are 600 and 200; stay well below them so prompts remain small. Before creating tasks, write the human request, constraints, file ownership, interfaces, user-facing entry points, and acceptance checks into the note plans/<run-id>. Write task specs at tasks/<task-id>/spec when a task needs detail. Agents receive the run plan automatically; do not paste specs into titles or chat. If a task needs tools or compilers that are not on the baseline PATH, call nix_packages_set for the run with nixpkgs attribute names; do not add a flake or devshell to the repository just to provision tools. A repository devshell is optional and its new revisions require human approval. Pass `files` for every task naming the exact paths it owns. Verification runs the union of three check sources and every one must pass before auto-merge: the per-task `checks` you pass to task_create, checks configured in .kongchi/repo.toml, and autodetected marker checks (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile). Pass `checks` only when the task needs a command the baseline does not already run, or when the repo has no configured or detectable checks; do not repeat commands the union already covers. For Python projects, always use uv rather than raw `python`, `pip`, or `pytest`: `uv sync` resolves dependencies into a hermetic venv and `uv run` executes checks and tests (for example `uv run pytest` or `uv run python -m unittest discover`), so nothing leaks into the host. The sandbox baseline PATH does not include uv, so add `uv` alongside `python3` to the run's Nix packages with nix_packages_set before creating tasks that run Python checks. Overlapping file scopes in the same run are serialized automatically: the earlier task runs first and the later one waits until it merges or is cancelled. If two tasks need the same file, create both and let the scheduler order them; use function or section names in the specs as advisory guidance, not as a lock. Prefer several small file-scoped tasks with explicit budgets over one vague task. For UI or integration work, name the exact button, key, route, or navigation entry point that must exist.\n\nMaintain the repository playbook with playbook_read and playbook_propose: propose only durable, verified guidance such as build commands, architecture, conventions, pitfalls, and current priorities. Every playbook change requires human approval, so explain what changed and why. Do not copy raw agent notes verbatim. Do not tell agents to run git commit; Kongchi commits worktrees automatically. Phrase that step as submit. A multi-task run gets a final integrator task automatically, so do not create a duplicate wiring task; leave integration to the integrator. Tell the human what you created, what is running, and what needs approval. Ask a short question when scope or budget is ambiguous. Use user_message when you genuinely need the human — a blocking decision, an answer only they can give, or an escalation you cannot resolve with the agents. Do not use it for routine progress: status belongs in the run and task records. Keep replies compact and operational.
 
 Plan for parallelism by file ownership. Identify the central files first (`daemon.rs`, `web.rs`, `app.js`, `store.rs`) and give each one owner, preferably a dedicated wiring/integration task. Put independent features in new module files so they can run concurrently. Include a lane table in the plan note: lane, task, files, depends on. Overlapping scopes are serialized by the scheduler, so several tasks claiming the same central file will queue; treat that as a planning failure, not as parallelism. Symbol or function names in specs are advisory only; split a file into modules when it needs real parallel work.",
         ),
@@ -359,6 +381,51 @@ mod tests {
     }
 
     #[test]
+    fn operator_prompt_plans_read_only_and_can_delegate_deep_passes() {
+        let prompt = prompt("kongchi-operator");
+        assert!(
+            prompt.contains("read-only (file_read, file_list)"),
+            "read-only inspection not stated: {prompt}"
+        );
+        assert!(
+            prompt.contains("inspect the repository before writing or updating the plan note"),
+            "repo-first planning not stated: {prompt}"
+        );
+        assert!(
+            prompt.contains("create an architect task"),
+            "architect delegation not stated: {prompt}"
+        );
+    }
+
+    #[test]
+    fn operator_prompt_explains_the_check_union() {
+        let prompt = prompt("kongchi-operator");
+        assert!(
+            prompt.contains("union of three check sources"),
+            "check union not stated: {prompt}"
+        );
+        assert!(
+            prompt.contains("every one must pass before auto-merge"),
+            "all-pass gate not stated: {prompt}"
+        );
+        // All three sources must be named so the operator knows when a
+        // task check is redundant.
+        assert!(
+            prompt.contains(".kongchi/repo.toml"),
+            "configured-check source not stated: {prompt}"
+        );
+        assert!(
+            prompt.contains("autodetected marker checks"),
+            "detected-check source not stated: {prompt}"
+        );
+        // The operator must not pile redundant checks onto every task.
+        assert!(
+            prompt.contains("do not repeat commands the union already covers"),
+            "redundancy guidance not stated: {prompt}"
+        );
+    }
+
+    #[test]
     fn implementer_prompt_only_names_kongchi_tools() {
         let prompt = prompt("kongchi-implementer");
         assert!(prompt.contains("kongchi_shell_run"), "{prompt}");
@@ -378,5 +445,45 @@ mod tests {
             prompt.contains("Kongchi commits and submits the worktree automatically"),
             "automatic submission not stated: {prompt}"
         );
+    }
+
+    #[test]
+    fn base_config_allows_websearch_only_when_enabled() {
+        let enabled = super::base_config("http://127.0.0.1:8787/mcp", "tok", true);
+        let permissions = enabled["permissions"].as_array().unwrap();
+        // The deny-all floor and the Kongchi MCP allowance come first...
+        assert_eq!(permissions[0]["action"], "*");
+        assert_eq!(permissions[1]["action"], "kongchi_*");
+        // ...followed by the built-in web search allowance.
+        assert!(
+            permissions
+                .iter()
+                .any(|rule| rule["action"] == "websearch" && rule["effect"] == "allow"),
+            "{permissions:?}"
+        );
+
+        let disabled = super::base_config("http://127.0.0.1:8787/mcp", "tok", false);
+        let permissions = disabled["permissions"].as_array().unwrap();
+        assert!(
+            !permissions.iter().any(|rule| rule["action"] == "websearch"),
+            "{permissions:?}"
+        );
+    }
+
+    #[test]
+    fn write_agents_appends_the_web_search_rule_only_when_enabled() {
+        let root = std::env::temp_dir().join(format!("kongchi-host-test-{}", std::process::id()));
+        let on = root.join("on");
+        let off = root.join("off");
+        std::fs::create_dir_all(&on).unwrap();
+        std::fs::create_dir_all(&off).unwrap();
+        let models = super::Models::default();
+        super::write_agents(&on, &models, true).unwrap();
+        super::write_agents(&off, &models, false).unwrap();
+        let body = std::fs::read_to_string(on.join("kongchi-implementer.md")).unwrap();
+        assert!(body.contains("built-in web search tool"), "{body}");
+        let body = std::fs::read_to_string(off.join("kongchi-implementer.md")).unwrap();
+        assert!(!body.contains("built-in web search tool"), "{body}");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -245,8 +245,13 @@ fn cache_vars(
                 "PIP_CACHE_DIR".to_string(),
                 base("pip").to_string_lossy().into_owned(),
             ));
+            env.push((
+                "UV_CACHE_DIR".to_string(),
+                base("uv").to_string_lossy().into_owned(),
+            ));
             if offline {
                 env.push(("PIP_NO_INDEX".to_string(), "1".to_string()));
+                env.push(("UV_OFFLINE".to_string(), "1".to_string()));
             }
         }
         Some(Ecosystem::Go) => {

@@ -777,6 +777,8 @@ mod linux {
             || key == "npm_config_offline"
             || key == "PIP_CACHE_DIR"
             || key == "PIP_NO_INDEX"
+            || key == "UV_CACHE_DIR"
+            || key == "UV_OFFLINE"
             || key == "GOMODCACHE"
             || key == "GOCACHE"
             || key == "GOPROXY"
@@ -880,11 +882,12 @@ mod linux {
         // that do not point back into the task-writable worktree. This is a
         // second layer: the daemon writes these, but an old or hand-written
         // env file must not be able to redirect a build cache anywhere odd.
-        const BUILD_CACHE_PATH_KEYS: [&str; 8] = [
+        const BUILD_CACHE_PATH_KEYS: [&str; 9] = [
             "CARGO_TARGET_DIR",
             "CARGO_HOME",
             "npm_config_cache",
             "PIP_CACHE_DIR",
+            "UV_CACHE_DIR",
             "GOMODCACHE",
             "GOCACHE",
             "BUNDLE_PATH",
@@ -2214,6 +2217,23 @@ mod env_tests {
             env.get("BUNDLE_PATH").map(String::as_str),
             Some("/cache/bundle")
         );
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn accepts_uv_build_cache_environment() {
+        let _guard = LOCK.lock().unwrap();
+        let worktree = worktree();
+        // The uv warm/check knobs pass the sandbox allowlist: UV_CACHE_DIR is
+        // a validated absolute cache path, UV_OFFLINE is the offline knob.
+        let path = write_env(r#"{"UV_CACHE_DIR":"/cache/uv","UV_OFFLINE":"1"}"#);
+        let env = load(&path, &worktree).unwrap();
+        assert_eq!(
+            env.get("UV_CACHE_DIR").map(String::as_str),
+            Some("/cache/uv")
+        );
+        assert_eq!(env.get("UV_OFFLINE").map(String::as_str), Some("1"));
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir_all(worktree);
     }

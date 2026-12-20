@@ -8,12 +8,12 @@ use std::time::Duration;
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Path as AxumPath, Query, Request, State};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
@@ -94,6 +94,26 @@ fn task_operation_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// Per-run merge-gate locks. The integration worktree is shared by every task
+/// in a run, and the merge gate stages an uncommitted merge, runs checks, then
+/// commits; two gates running at once would stage into / abort each other's
+/// index and commit the wrong task's merge. Serialize the whole gate per run.
+static MERGE_OPERATION_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+fn merge_operation_lock(run_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = MERGE_OPERATION_LOCKS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .entry(run_id.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 #[derive(Clone)]
 struct AppState {
     /// Live configuration. The console can update models, scheduler, and
@@ -116,8 +136,10 @@ struct AppState {
     nudged_runs: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     /// Serialized build queue over the shared per-repo build cache. Builds
     /// (the resource-contending part of a run) acquire a slot here; agents
-    /// keep working in parallel. Sized by `[build] queue_concurrency`.
-    build_queue: Arc<BuildQueue>,
+    /// keep working in parallel. Sized by `[build] queue_concurrency`; the
+    /// settings UI swaps in a fresh queue when that value changes, so this
+    /// is an `ArcSwap` rather than a plain `Arc`.
+    build_queue: Arc<ArcSwap<BuildQueue>>,
     chat_locks: Arc<transport_hardening::RepoChatLocks>,
     broker: Option<crate::broker::BrokerState>,
     managed_host: Arc<std::sync::RwLock<Option<Arc<ManagedHost>>>>,
@@ -254,7 +276,9 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        build_queue: Arc::new(BuildQueue::new(build_concurrency)),
+        build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(
+            build_concurrency,
+        ))),
         chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
         broker: Some(broker),
         managed_host: managed_host.clone(),
@@ -468,9 +492,11 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/runs/{id}/workspace", get(get_run_workspace))
         .route("/api/v1/runs/{id}/health", get(get_run_health))
         .route("/api/v1/runs/{id}/nix", get(get_run_nix).put(set_run_nix))
+        .route("/api/v1/runs/{id}/deadline", put(set_run_deadline))
         .route("/api/v1/runs/{id}/report", get(get_run_report))
         .route("/api/v1/runs/{id}/duplicate", post(duplicate_run))
         .route("/api/v1/runs/{id}/land", post(land_run))
+        .route("/api/v1/runs/{id}/push", post(push_run))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route("/api/v1/runs/{id}/wrap-up", post(wrap_up_run))
         .route("/api/v1/runs/{id}/cleanup", post(cleanup_run))
@@ -580,11 +606,33 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
     // The console guard is the request-level boundary for the whole control
     // plane, not only the /ui routes. MCP also passes through it. The V2-15
     // hardening middleware (per-peer in-flight cap + request timeout) wraps
-    // everything; peer identity comes from the connect-info serve call.
+    // everything; peer identity comes from the connect-info serve call, with
+    // `ensure_connect_info` guaranteeing the extension even when the router
+    // is exercised directly (WEB-001 per-source login attribution).
     transport_hardening::console_router(router, transport_hardening::TransportLimits::default())
         .layer(middleware::from_fn(web::guard_console))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(middleware::from_fn(ensure_connect_info))
         .with_state(state)
+}
+
+/// WEB-001: guarantee every request carries a peer address so the per-source
+/// login budget can attribute attempts. Production serving injects the real
+/// socket address via `Router::into_make_service_with_connect_info`; this
+/// layer only fires when the extension is missing (e.g. direct `oneshot`
+/// calls in tests), so the auth handlers can keep requiring
+/// `ConnectInfo<SocketAddr>`.
+async fn ensure_connect_info(mut request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .is_none()
+    {
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))));
+    }
+    next.run(request).await
 }
 
 async fn require_bearer(State(token): State<String>, request: Request, next: Next) -> Response {
@@ -1156,19 +1204,31 @@ fn advance_target_branch(
         .map_err(|error| ApiError::internal(format!("checking target ancestry: {error}")))?;
     let message = format!("Merge run into {target_branch}");
     if let Some(path) = worktrees.first() {
-        if repo
-            .has_tracked_changes(path)
+        // Landings must never be blocked by uncommitted edits in the target
+        // worktree — nobody hand-edits a Kongchi-managed branch, so any local
+        // changes are transient. Stash them (tracked and untracked), advance the
+        // branch, then restore the edits so they survive the landing.
+        let stashed = !repo
+            .status_porcelain(path)
             .map_err(|error| ApiError::internal(format!("checking target worktree: {error}")))?
-        {
-            return Err(ApiError::conflict(format!(
-                "target branch {target_branch} is checked out at {} with local changes; commit or stash them before landing",
-                path.display()
-            )));
+            .trim()
+            .is_empty();
+        if stashed {
+            repo.stash_push(
+                path,
+                &format!("kongchi: auto-stash before landing into {target_branch}"),
+            )
+            .map_err(|error| {
+                ApiError::internal(format!("stashing local changes in target worktree: {error}"))
+            })?;
         }
         let current = repo
             .head_sha_in(path)
             .map_err(|error| ApiError::internal(format!("reading target worktree: {error}")))?;
         if current != previous_head {
+            if stashed {
+                let _ = repo.stash_pop(path);
+            }
             return Err(ApiError::conflict(format!(
                 "target branch moved: expected {previous_head}, found {current}"
             )));
@@ -1177,14 +1237,37 @@ fn advance_target_branch(
             // The target already contains the run head; nothing to advance.
         } else if fast_forward {
             repo.fast_forward(path, landed_head).map_err(|error| {
+                if stashed {
+                    let _ = repo.stash_pop(path);
+                }
                 ApiError::conflict(format!("fast-forwarding target worktree: {error}"))
             })?;
         } else {
             repo.merge_with_strategy(path, landed_head, &message, "ours")
                 .map_err(|error| {
                     let _ = repo.merge_abort(path);
-                    ApiError::conflict(format!("merging the run into the target worktree: {error}"))
+                    if stashed {
+                        let _ = repo.stash_pop(path);
+                    }
+                    ApiError::conflict(format!(
+                        "merging the run into the target worktree: {error}"
+                    ))
                 })?;
+        }
+        // Restore the stashed edits now that the target carries the run head. If
+        // they clash with the landed work, commit them on top so nothing is lost
+        // and the landing still completes.
+        if stashed {
+            if repo.stash_pop(path).is_err() {
+                repo.commit_all(
+                    path,
+                    &format!("Restore local changes after landing into {target_branch}"),
+                    "",
+                )
+                .map_err(|error| {
+                    ApiError::internal(format!("restoring local changes after landing: {error}"))
+                })?;
+            }
         }
     } else {
         if target_already_has_run {
@@ -1229,6 +1312,147 @@ async fn land_run(
         .get_run(&id)?
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
     Ok(Json(land_run_inner(&state, &run)?))
+}
+
+/// Quote a value for inclusion in the shell-parsed `GIT_SSH_COMMAND` string.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The branches a run pushes to `origin`: the run branch and its task
+/// branches while the run is in flight; once the run has landed and cleanup
+/// removed those, the base branch carries the merged state instead.
+fn run_push_branches(repo: &Repo, run: &Run) -> Vec<String> {
+    let mut branches = Vec::new();
+    let run_branch = format!("kongchi/run/{}", run.id);
+    if repo.branch_exists(&run_branch).unwrap_or(false) {
+        branches.push(run_branch);
+    }
+    for branch in repo
+        .branches_with_prefix(&format!("kongchi/{}/", run.id))
+        .unwrap_or_default()
+    {
+        if !branches.contains(&branch) {
+            branches.push(branch);
+        }
+    }
+    if run.state == "done" && repo.branch_exists(&run.base_branch).unwrap_or(false) {
+        if !branches.contains(&run.base_branch) {
+            branches.push(run.base_branch.clone());
+        }
+    }
+    branches
+}
+
+/// Whether a run's push-branches are all already on `origin`, compared
+/// against remote-tracking refs so the check stays local and cheap enough
+/// for the polled run list. `stale` counts the branches origin is missing
+/// or that moved since the last push/fetch.
+fn run_push_state(repo: &Repo, run: &Run) -> Value {
+    let branches = run_push_branches(repo, run);
+    if branches.is_empty() {
+        return json!({ "state": "no_branches", "branches": 0, "stale": 0 });
+    }
+    if repo.remote_url("origin").is_err() {
+        return json!({
+            "state": "no_remote",
+            "branches": branches.len(),
+            "stale": branches.len(),
+        });
+    }
+    let mut stale = 0;
+    for branch in &branches {
+        let local = repo.branch_head(branch).ok();
+        let remote = repo.remote_ref_head("origin", branch).ok().flatten();
+        let synced = match (local, remote) {
+            (Some(local), Some(remote)) => local == remote,
+            _ => false,
+        };
+        if !synced {
+            stale += 1;
+        }
+    }
+    let state = if stale == 0 { "synced" } else { "unsynced" };
+    json!({ "state": state, "branches": branches.len(), "stale": stale })
+}
+
+/// Push a run's branches to the repository's `origin` remote over SSH with
+/// the key registered in settings. Usable mid-run (run + task branches) and
+/// after landing (the base branch now carries the merged state).
+async fn push_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    let key_path = {
+        let config = state.config.load();
+        config.git.ssh_key_path.clone()
+    };
+    let Some(key_path) = key_path else {
+        return Err(ApiError::conflict(
+            "no SSH key registered for git pushes; generate one in Settings → General",
+        ));
+    };
+    if !key_path.is_file() {
+        return Err(ApiError::conflict(format!(
+            "registered SSH key {} is missing; re-register it in Settings → General",
+            key_path.display()
+        )));
+    }
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    repo.remote_url("origin").map_err(|_| ApiError::conflict(
+        "the repository has no origin remote; add one from the repository menu",
+    ))?;
+    let branches = run_push_branches(&repo, &run);
+    if branches.is_empty() {
+        return Err(ApiError::conflict(
+            "the run has no branches to push yet; start the run or land it first",
+        ));
+    }
+    // Everything already on origin? Say so instead of burning an SSH
+    // round-trip on a no-op push.
+    if run_push_state(&repo, &run)["state"] == "synced" {
+        return Ok(Json(json!({
+            "pushed": Vec::<String>::new(),
+            "synced": true,
+            "remote": "origin",
+            "message": format!(
+                "all {} branch{} already on origin — nothing to push",
+                branches.len(),
+                if branches.len() == 1 { "" } else { "es" }
+            ),
+        })));
+    }
+    // A Kongchi-managed known_hosts keeps first-contact host keys out
+    // of the user's own file while still accepting them on first push.
+    let ssh_dir = state.paths.config_dir.join("ssh");
+    std::fs::create_dir_all(&ssh_dir)
+        .map_err(|error| ApiError::internal(format!("creating ssh dir: {error}")))?;
+    let known_hosts = ssh_dir.join("known_hosts");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&known_hosts)
+        .map_err(|error| ApiError::internal(format!("opening known_hosts: {error}")))?;
+    let ssh_command = format!(
+        "ssh -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={}",
+        shell_quote(&key_path.to_string_lossy()),
+        shell_quote(&known_hosts.to_string_lossy()),
+    );
+    let output = repo
+        .push("origin", &branches, Some(&ssh_command))
+        .map_err(|error| ApiError::conflict(format!("push to origin failed: {error}")))?;
+    Ok(Json(json!({
+        "pushed": branches,
+        "remote": "origin",
+        "output": clip_text(&output, 2_000),
+    })))
 }
 
 /// Land a run: check the landing gates, advance the target branch, write the
@@ -2202,6 +2426,39 @@ async fn set_run_nix(
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct SetDeadlineRequest {
+    ends_at: String,
+}
+
+/// Update a run's deadline (`ends_at`). The timestamp must be RFC3339 and lie
+/// in the future; the store normalizes it to the canonical UTC-millis form.
+/// Changing the deadline only gates when the run wraps up — work already in
+/// flight is not cancelled. Runs that are done/cancelled/deleting keep their
+/// deadline frozen.
+async fn set_run_deadline(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+    Json(input): Json<SetDeadlineRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    if matches!(run.state.as_str(), "done" | "cancelled" | "deleting") {
+        return Err(ApiError::conflict(format!(
+            "run {} is {}; its deadline can no longer be changed",
+            run.id, run.state
+        )));
+    }
+    let ends_at = normalize_ends_at(Some(&input.ends_at), false)?
+        .ok_or_else(|| ApiError::bad_request("ends_at is required"))?;
+    let run = state.store.set_run_ends_at(&run.id, &ends_at)?;
+    Ok(Json(json!({ "run": run })))
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct DuplicateRunRequest {
     #[serde(default)]
     goal: Option<String>,
@@ -2511,6 +2768,11 @@ struct CreateTaskRequest {
     /// Explicit task dependencies. Only merged dependencies satisfy an edge.
     #[serde(default)]
     depends_on: Vec<String>,
+    /// Per-task verification commands. Verification runs the union of
+    /// task, configured, and autodetected checks (exact-match deduplicated);
+    /// every member must pass before auto-merge.
+    #[serde(default)]
+    checks: Vec<String>,
 }
 
 fn default_task_role() -> String {
@@ -2625,6 +2887,12 @@ async fn create_task(
                 MAX_TASK_TITLE_CHARS as u64,
             ),
         );
+        if !input.checks.is_empty() {
+            if let Err(error) = state.store.set_task_checks(&task.id, &input.checks) {
+                let _ = state.store.cancel_task(&task.id);
+                return Err(ApiError::from(error));
+            }
+        }
         if !depends_on.is_empty() {
             if let Err(error) = state.store.set_task_dependencies(&task.id, &depends_on) {
                 let _ = state.store.cancel_task(&task.id);
@@ -3908,16 +4176,450 @@ fn redteam_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
     ))
 }
 
+/// Response for an accepted merge. The integration gate runs in the
+/// background, so the request returns as soon as the task reaches `merging`
+/// instead of blocking for the full check suite (which can run for minutes).
+#[derive(Debug, serde::Serialize)]
+struct MergeAccepted {
+    task: Task,
+    run_branch: String,
+    status: &'static str,
+}
+
 async fn merge_task(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<MergeResult>, ApiError> {
+) -> Result<(StatusCode, Json<MergeAccepted>), ApiError> {
     let task = state
         .store
         .get_task(&id)?
         .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
-    let result = merge_task_inner(&state, &task).await?;
-    Ok(Json(result))
+    let run_branch = format!("kongchi/run/{}", task.run_id);
+    match task.state.as_str() {
+        // A merge may already be in flight, or a previous one may have been
+        // interrupted (daemon restart, panic). merge_task_inner is idempotent
+        // and serialized per run, so spawning is safe either way: it resumes
+        // an interrupted merge instead of stranding the task in `merging`.
+        "merging" => spawn_task_merge(&state, &task),
+        "approved" | "awaiting_human_merge" => {
+            if state.store.get_changeset(&task.id)?.is_none() {
+                return Err(ApiError::conflict(format!(
+                    "task {} has no change set",
+                    task.id
+                )));
+            }
+            let merging = state.store.update_task_state(&task.id, "merging")?;
+            spawn_task_merge(&state, &merging);
+        }
+        other => {
+            return Err(ApiError::conflict(format!(
+                "task {id} is {other}, expected approved, awaiting_human_merge, or merging"
+            )))
+        }
+    }
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(MergeAccepted {
+            task,
+            run_branch,
+            status: "merging",
+        }),
+    ))
+}
+
+/// Run the merge gate in the background and record the outcome. The gate can
+/// run for minutes (the full union of integration checks on the merged
+/// tree), so it must not block the HTTP request or the scheduler tick; a
+/// failed merge parks the task for a human instead of leaving it stranded
+/// in `merging`.
+fn spawn_task_merge(state: &AppState, task: &Task) {
+    let state = state.clone();
+    let task = task.clone();
+    tokio::spawn(async move {
+        // Run the gate in an inner task so a panic inside it still records an
+        // outcome (parking the task for a human) instead of stranding it in
+        // `merging` with no state update.
+        let gate_state = state.clone();
+        let gate_task = task.clone();
+        let gate =
+            tokio::spawn(async move { merge_task_inner(&gate_state, &gate_task).await });
+        let result = match gate.await {
+            Ok(result) => result,
+            Err(join_error) => Err(ApiError::internal(format!(
+                "merge gate panicked: {join_error}"
+            ))),
+        };
+        merge_outcome(&state, &task, result).await;
+    });
+}
+
+/// Resume tasks left in `merging` with no merge actually in flight — a daemon
+/// restart or a crashed gate can strand them there forever. `merge_task_inner`
+/// is idempotent and serialized per run, and the per-task operation lock
+/// keeps a live merge from being resumed twice, so spawning is safe: the
+/// scheduler tick calls this each pass, the same way it recovers stranded
+/// `assigned` tasks.
+fn resume_stranded_merges(state: &AppState, run: &Run) -> Result<(), ApiError> {
+    for task in state.store.list_tasks_by_state(&run.id, "merging")? {
+        let operation = task_operation_lock(&task.id);
+        let Ok(_guard) = operation.try_lock() else {
+            // A merge is genuinely in flight; leave it alone.
+            continue;
+        };
+        drop(_guard);
+        tracing::info!(task = %task.id, "resuming stranded merge (none in flight)");
+        spawn_task_merge(state, &task);
+    }
+    Ok(())
+}
+
+/// Record the outcome of a background merge: success finalizes any linked
+/// conflict resolution; failure falls back to the same human/conflict paths
+/// the scheduler's inline auto-merge used to run.
+async fn merge_outcome(state: &AppState, task: &Task, result: Result<MergeResult, ApiError>) {
+    match result {
+        Ok(result) => {
+            if let Ok(Some(conflict)) = state.store.merge_conflict_for_resolution(&task.id) {
+                let _ = state.store.update_task_state(&conflict.task_id, "merged");
+                let _ = state
+                    .store
+                    .set_merge_conflict_status(&conflict.id, "resolved");
+                tracing::info!(
+                    conflict = %conflict.id,
+                    original = %conflict.task_id,
+                    resolution = %task.id,
+                    "conflict resolution merged"
+                );
+            }
+            tracing::info!(
+                task = %task.id,
+                run_head = %result.run_head,
+                "task merge completed"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                task = %task.id,
+                error = %error.message,
+                "task merge failed"
+            );
+            if !error.message.contains("merge conflict") {
+                let _ = mark_awaiting_human_merge(
+                    state,
+                    &task.id,
+                    &format!("merge_failed: {}", error.message),
+                );
+                return;
+            }
+            // Merge conflict: a conflict-role task that conflicts again
+            // becomes a manual decision instead of spawning another
+            // resolver; otherwise one automatic resolution attempt.
+            if task.role == "conflict" {
+                if let Ok(Some(conflict)) = state.store.merge_conflict_for_resolution(&task.id) {
+                    let _ = state.store.set_merge_conflict_status(&conflict.id, "manual");
+                    let _ = state.store.update_task_state(&conflict.task_id, "blocked");
+                }
+                let _ = state.store.update_task_state(&task.id, "blocked");
+                return;
+            }
+            if state
+                .store
+                .active_merge_conflict_for_task(&task.id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return;
+            }
+            let Some(run) = state.store.get_run(&task.run_id).ok().flatten() else {
+                let _ = mark_awaiting_human_merge(state, &task.id, "merge_failed: run_missing");
+                return;
+            };
+            let worktree = state.store.get_worktree(&task.id).ok().flatten();
+            let repo = Repo::discover(&run.repo);
+            match (worktree, repo) {
+                (Some(worktree), Ok(repo)) => {
+                    let run_branch = format!("kongchi/run/{}", run.id);
+                    let run_head = repo.branch_head(&run_branch).unwrap_or_default();
+                    let task_head = repo.branch_head(&worktree.branch).unwrap_or_default();
+                    match create_conflict_resolution(
+                        state,
+                        &run,
+                        task,
+                        &run_head,
+                        &task_head,
+                        &worktree.branch,
+                    ) {
+                        Ok(conflict) => {
+                            tracing::info!(
+                                task = %task.id,
+                                conflict = %conflict.id,
+                                "created conflict resolution task"
+                            );
+                            // Move the original task out of `merging` while
+                            // the resolver works; when the resolver's merge
+                            // lands, merge_outcome's success path finalizes
+                            // this task as merged.
+                            let _ = state.store.update_task_state(&task.id, "blocked");
+                        }
+                        Err(create_error) => {
+                            tracing::warn!(
+                                task = %task.id,
+                                error = %create_error.message,
+                                "could not create conflict resolution task"
+                            );
+                            let _ = mark_awaiting_human_merge(
+                                state,
+                                &task.id,
+                                "merge_failed: conflict_resolution_unavailable",
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    let _ = mark_awaiting_human_merge(
+                        state,
+                        &task.id,
+                        "merge_failed: missing_worktree_or_repo",
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The union of task, configured, and detected check commands for a
+/// worktree — the same gate verification runs. The merge gate reuses it to
+/// test the *merged* integration tree rather than the task's own worktree.
+/// Lenient by design: a source that cannot be read is skipped (and logged)
+/// rather than failing the merge, because verification already failed closed
+/// on those errors before a task can reach the merge step.
+fn check_union_for(
+    state: &AppState,
+    run: &Run,
+    worktree: &std::path::Path,
+    task_id: &str,
+) -> Vec<String> {
+    let task_checks = match state.store.task_checks(task_id) {
+        Ok(checks) => checks,
+        Err(error) => {
+            tracing::warn!(task = %task_id, error = %error, "merge gate: reading task checks");
+            Vec::new()
+        }
+    };
+    let repo_config_path = Paths::repo_config(std::path::Path::new(&run.repo));
+    let configured = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
+        Ok((config, _)) => config.checks,
+        Err(error) => {
+            tracing::warn!(
+                task = %task_id,
+                path = %repo_config_path.display(),
+                error = %error,
+                "merge gate: reading repo checks"
+            );
+            Vec::new()
+        }
+    };
+    let changed = state
+        .store
+        .get_changeset(task_id)
+        .ok()
+        .flatten()
+        .map(|changeset| changeset.files)
+        .unwrap_or_default();
+    let mut detected = Repo::discover(&run.repo)
+        .ok()
+        .and_then(|repo| repo.list_files(worktree).ok())
+        .map(|files| detect_checks_for_files(&files, &changed))
+        .unwrap_or_default();
+    if drop_vacuous_flake_check(worktree, &mut detected) {
+        tracing::warn!(
+            task = %task_id,
+            "merge gate: ignoring root flake without a checks output"
+        );
+    }
+    crate::check_commands::union_checks(vec![task_checks, configured, detected])
+}
+
+/// Run the union checks against `worktree` (the merged integration tree) and
+/// report whether they all pass. This is the merge gate's integration test: a
+/// task can pass its own per-task checks yet break integration when combined
+/// with the other tasks' work (for example a call site that no longer matches
+/// a merged helper's signature), so the merged tree must pass the same checks
+/// verification runs before the merge is allowed to land.
+///
+/// Returns `Ok(())` when every check exits 0, or `Err` describing the failing
+/// checks (with bounded output tails) so the caller can roll the merge back.
+/// Build-cache preparation or warm failures are also `Err` (fail closed): an
+/// unverified merge is worse than a retried one.
+async fn run_integration_checks(
+    state: &AppState,
+    run: &Run,
+    worktree: &std::path::Path,
+    checks: &[String],
+) -> Result<(), String> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let config = state.config.load();
+    // Resolve the toolchain from the run's *current* Nix environment, exactly
+    // as verification does, so the integration checks run against the same
+    // toolchain the task was verified with.
+    let run_env = match kongchi_nix::resolve_run_env(&config.nix, &state.paths, &state.store, run)
+        .await
+    {
+        Ok(env) => env,
+        Err(error) => {
+            tracing::warn!(
+                run = %run.id,
+                error = %format!("{error:#}"),
+                "merge gate: could not resolve the run toolchain; using the host toolchain"
+            );
+            None
+        }
+    };
+    let (sandbox_extras, toolchain) = verify_toolchain(run_env);
+    let build_cfg = config.build.clone();
+    let build_timeout = build_cfg.timeout_secs.clamp(1, 7200);
+    let nix_timeout = bounded_nix_timeout(config.scheduler.nix_timeout_secs);
+    let limits = super::sandbox_limits(&config);
+    if let Err(error) = touch_worktree_sources(worktree) {
+        tracing::warn!(
+            run = %run.id,
+            error = %error,
+            "merge gate: could not refresh worktree mtimes before checks"
+        );
+    }
+    let cache_root = build_cfg
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| state.paths.cache_dir.join("build"));
+    let cache = crate::build_cache::RepoCache::prepare(
+        &cache_root,
+        &run.repo,
+        worktree,
+        &toolchain,
+    )
+    .map_err(|error| format!("could not prepare the shared build cache: {error}"))?;
+    let launcher = sandbox_launcher(&config);
+    let mut failures: Vec<String> = Vec::new();
+    let mut sandbox_check_ran = false;
+
+    for check in checks {
+        let host_nix = check.trim_start().starts_with("nix ");
+        if host_nix {
+            match run_host_nix_check(worktree, check, nix_timeout).await {
+                Ok((code, stdout, stderr)) => {
+                    if code != 0 {
+                        let mut combined = stdout;
+                        combined.extend_from_slice(stderr.as_bytes());
+                        let tail = tail_text(
+                            &String::from_utf8_lossy(&combined),
+                            CHECK_OUTPUT_TAIL_MAX_BYTES,
+                        );
+                        failures.push(format!("`{check}` exited {code}: {tail}"));
+                    }
+                }
+                Err(detail) => {
+                    return Err(format!(
+                        "host nix check `{check}` could not run: {detail}"
+                    ));
+                }
+            }
+        } else {
+            // Serialize through the shared build queue, warm the cache if it is
+            // cold/stale, then run the check offline against the shared cache.
+            let _permit = state.build_queue.load().acquire(&run.repo, &run.id).await;
+            sandbox_check_ran = true;
+            let ecosystem = crate::check_commands::ecosystem_for_command(check);
+            if cache.needs_warm {
+                if let Some(ecosystem) = ecosystem {
+                    if let Err(detail) = warm_build_cache(
+                        &cache,
+                        ecosystem,
+                        worktree,
+                        sandbox_extras.env_file.as_deref(),
+                        build_timeout,
+                    )
+                    .await
+                    {
+                        return Err(format!(
+                            "could not warm the build cache for `{check}`: {detail}"
+                        ));
+                    }
+                }
+            }
+            let check_env = match cache.merged_env_file(
+                &run.id,
+                sandbox_extras.env_file.as_deref(),
+                &cache.sandbox_env(ecosystem, build_cfg.offline),
+            ) {
+                Ok(path) => SandboxExtras {
+                    env_file: Some(path),
+                },
+                Err(_) => sandbox_extras.clone(),
+            };
+            let mut command = tokio::process::Command::new(&launcher);
+            command
+                .arg("run")
+                .arg("--root")
+                .arg(worktree)
+                .arg("--cache")
+                .arg(&cache.root)
+                .arg("--timeout")
+                .arg(build_timeout.to_string())
+                .args(limits.args())
+                .envs(super::sandbox_sizes(&config).env_pairs())
+                .envs(check_env.env_pairs())
+                .arg("--")
+                .arg("/bin/sh")
+                .arg("-lc")
+                .arg(check)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            match command.output().await {
+                Ok(output) => {
+                    let code = output.status.code().unwrap_or(1);
+                    if code != 0 {
+                        let mut combined = output.stdout;
+                        combined.extend_from_slice(&output.stderr);
+                        let tail = tail_text(
+                            &String::from_utf8_lossy(&combined),
+                            CHECK_OUTPUT_TAIL_MAX_BYTES,
+                        );
+                        failures.push(format!("`{check}` exited {code}: {tail}"));
+                    }
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "could not start sandbox launcher for `{check}`: {error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Commit the cache key only after the checks ran, so a failed warm leaves
+    // the cache cold and retried.
+    if sandbox_check_ran {
+        if let Err(error) = cache.mark_warmed() {
+            tracing::warn!(
+                run = %run.id,
+                "merge gate: could not record the warmed cache key: {error}"
+            );
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
 }
 
 async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, ApiError> {
@@ -3927,18 +4629,19 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
         .store
         .get_task(&task.id)?
         .ok_or_else(|| ApiError::not_found(format!("task {} not found", task.id)))?;
-    if !matches!(current.state.as_str(), "approved" | "awaiting_human_merge") {
+    if !matches!(
+        current.state.as_str(),
+        "approved" | "awaiting_human_merge" | "merging"
+    ) {
         return Err(ApiError::conflict(format!(
-            "task {} is {}, expected approved or awaiting_human_merge",
+            "task {} is {}, expected approved, awaiting_human_merge, or merging",
             current.id, current.state
         )));
     }
-    if state.store.get_changeset(&task.id)?.is_none() {
-        return Err(ApiError::conflict(format!(
-            "task {} has no change set",
-            task.id
-        )));
-    }
+    let changeset = state
+        .store
+        .get_changeset(&task.id)?
+        .ok_or_else(|| ApiError::conflict(format!("task {} has no change set", task.id)))?;
     let worktree = state
         .store
         .get_worktree(&task.id)?
@@ -3947,6 +4650,10 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
         .store
         .get_run(&task.run_id)?
         .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    // Serialize the whole merge gate per run: every task merges through the
+    // same integration worktree, from staging through commit.
+    let merge_gate = merge_operation_lock(&run.id);
+    let _merge_gate = merge_gate.lock().await;
 
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
@@ -3963,30 +4670,114 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
     repo.ensure_worktree(&run_branch, &run_worktree, &base)
         .map_err(|error| ApiError::internal(format!("preparing integration worktree: {error}")))?;
 
-    match repo.merge_no_ff(
-        &run_worktree,
-        &worktree.branch,
-        &format!("Merge task {}: {}", task.id, task.title),
-    ) {
-        Ok(run_head) => {
-            let Some(task) = state.store.finalize_task_merge(&task.id)? else {
-                return Err(ApiError::conflict(format!(
-                    "task {} was cancelled before the merge could finish",
-                    task.id
-                )));
-            };
-            let _ = state.store.clear_task_dispatch_state(&task.id);
-            Ok(MergeResult {
-                task,
-                run_branch,
-                run_head,
-            })
-        }
-        Err(error) => {
+    // Idempotent merge: if the task branch is already contained in the run
+    // branch (for example a previous gate committed the merge but did not get
+    // to record the task state, or another merge brought it in), there is
+    // nothing to stage or commit. Finalize the task as merged instead of
+    // failing with "nothing to commit".
+    if repo
+        .is_ancestor(&worktree.branch, &run_branch)
+        .unwrap_or(false)
+    {
+        let run_head = repo
+            .branch_head(&run_branch)
+            .map_err(|error| ApiError::internal(format!("reading run branch head: {error}")))?;
+        let Some(task) = state.store.finalize_task_merge(&task.id)? else {
+            return Err(ApiError::conflict(format!(
+                "task {} was cancelled before the merge could finish",
+                task.id
+            )));
+        };
+        let _ = state.store.clear_task_dispatch_state(&task.id);
+        return Ok(MergeResult {
+            task,
+            run_branch,
+            run_head,
+        });
+    }
+
+    // Self-heal a worktree left mid-merge by an interrupted process (for
+    // example a daemon crash or restart between staging a trial merge and
+    // committing it). Clear the unfinished merge so the gate stages a fresh
+    // one instead of failing on "MERGE_HEAD exists" and parking the task.
+    if repo
+        .merge_in_progress(&run_worktree)
+        .map_err(|error| ApiError::internal(format!("checking merge state: {error}")))?
+    {
+        repo.merge_abort(&run_worktree)
+            .map_err(|error| ApiError::internal(format!("clearing stale merge: {error}")))?;
+    }
+
+    // Trial merge: stage the task branch into the integration worktree
+    // without committing, so the integration checks below run against the
+    // *merged* tree. A conflict leaves markers for merge_abort to clean up.
+    if let Err(error) = repo.merge_stage(&run_worktree, &worktree.branch) {
+        let _ = repo.merge_abort(&run_worktree);
+        return Err(ApiError::conflict(format!("merge conflict: {error}")));
+    }
+
+    // Integration gate: a task can pass its own per-task checks yet break
+    // integration when combined with the other tasks' work (for example a
+    // call site that no longer matches a merged helper's signature). Run the
+    // same union of checks verification uses against the merged tree, and only
+    // land the merge if they all pass; otherwise roll the trial merge back so
+    // the run branch is left untouched.
+    //
+    // The gate is skipped when the merged tree would be identical to the tree
+    // verification already passed: the run branch has not moved since the
+    // task's base (so the merge is a fast-forward in effect) and the task
+    // branch still matches the verified changeset. Re-running the same checks
+    // on the same tree would be pure waste.
+    let run_head_before = repo
+        .branch_head(&run_branch)
+        .map_err(|error| ApiError::internal(format!("reading run branch head: {error}")))?;
+    let task_head = repo
+        .branch_head(&worktree.branch)
+        .map_err(|error| ApiError::internal(format!("reading task branch head: {error}")))?;
+    let gate_skippable = run_head_before == changeset.base_sha
+        && task_head == changeset.head_sha
+        && verification_state(&state.store.list_evidence(&task.id)?, &changeset.id)
+            == VerifyState::Passed;
+    if gate_skippable {
+        tracing::info!(
+            task = %task.id,
+            "merge gate: skipping integration checks; merged tree matches the verified task tree"
+        );
+    } else {
+        let checks = check_union_for(&state, &run, &run_worktree, &task.id);
+        if let Err(detail) = run_integration_checks(&state, &run, &run_worktree, &checks).await {
             let _ = repo.merge_abort(&run_worktree);
-            Err(ApiError::conflict(format!("merge conflict: {error}")))
+            return Err(ApiError::conflict(format!(
+                "integration checks failed on the merged tree; the merge was rolled back: {detail}"
+            )));
         }
     }
+
+    // Every integration check passed: commit the staged merge.
+    let run_head = match repo.commit_staged(
+        &run_worktree,
+        &format!("Merge task {}: {}", task.id, task.title),
+    ) {
+        Ok(sha) => sha,
+        Err(error) => {
+            let _ = repo.merge_abort(&run_worktree);
+            return Err(ApiError::internal(format!(
+                "committing the merge: {error}"
+            )));
+        }
+    };
+    let Some(task) = state.store.finalize_task_merge(&task.id)? else {
+        return Err(ApiError::conflict(format!(
+            "task {} was cancelled before the merge could finish",
+            task.id
+        )));
+    };
+    let _ = state.store.clear_task_dispatch_state(&task.id);
+    Ok(MergeResult {
+        task,
+        run_branch,
+        run_head,
+    })
 }
 
 /// Outcome of preparing a conflict resolver: the resolver task and its
@@ -5015,6 +5806,26 @@ async fn wait_with_budget(
                 if idle.is_some_and(|idle| idle >= updated) {
                     return WaitOutcome::Completed;
                 }
+                // Keep the in-flight session searchable: capture its
+                // transcript on every healthy poll — the loop already runs
+                // roughly every two seconds, so no separate cadence is
+                // needed. The capture is a best-effort upsert spawned off
+                // the loop, so it never delays the budget or cancellation
+                // checks below, and the store appends only the messages
+                // beyond those already captured, so a poll with nothing new
+                // skips the write. The end-of-session capture still writes
+                // the final stream.
+                let capture_state = state.clone();
+                let capture_client = client.clone();
+                let capture_session = session_id.to_string();
+                tokio::spawn(async move {
+                    capture_agent_transcript(
+                        &capture_state,
+                        &capture_client,
+                        &capture_session,
+                    )
+                    .await;
+                });
             }
             Err(error) => {
                 errors += 1;
@@ -5445,32 +6256,25 @@ fn notify_blocked_tasks(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Task states that mean work is actively moving toward the goal. A run with
-/// no task in one of these states has an empty queue and is a candidate for a
-/// "plan the next batch" nudge to the operator. `blocked` counts: the
-/// scheduler actively retries blocked tasks, so the run is not exhausted.
-const IN_FLIGHT_TASK_STATES: [&str; 10] = [
-    "ready",
-    "assigned",
-    "running",
-    "blocked",
-    "submitted",
-    "verifying",
-    "reviewing",
-    "changes_requested",
-    "approved",
-    "merging",
-];
+/// Task states that mark work as resolved. A task reaching one of these
+/// since the last nudge makes the run due for a top-up nudge: the operator
+/// reviews the run and queues the next tasks. `cancelled` counts because a
+/// cancellation frees queue capacity the operator may want to refill.
+const RESOLVED_TASK_STATES: [&str; 2] = ["merged", "cancelled"];
 
-/// A dispatchable run whose task queue is empty (nothing in flight) has an
-/// exhausted — or never-started — plan. Mark it as nudged and return it so the
-/// caller can wake the operator to decide whether the goal is met or to create
-/// the next batch of tasks. The watermark recorded here stops the next tick
-/// from re-nudging while the operator works; a run is only due again after its
-/// tasks change (the operator acted), so a "goal met" decision that creates no
-/// tasks ends the loop instead of refiring every tick.
+/// A dispatchable run is nudged whenever work resolves in it: a task reached
+/// `merged` or `cancelled` since the last nudge. The caller wakes the operator
+/// to review the run and top the queue up with the next tasks, keeping
+/// follow-up work inside the run instead of spawning sibling runs. A run that
+/// has never been nudged is always due, so a cold start generates its first
+/// batch. The watermark recorded here stops the next tick from re-nudging
+/// without new completions, so a "goal met" decision that creates no tasks
+/// ends the loop instead of refiring every tick.
 fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    // The watermark shares the store's monotonic clock so a task resolved in
+    // the same wall-clock millisecond as this decision cannot collide with
+    // the watermark and re-nudge spuriously.
+    let now = kongchi_store::now();
     let mut nudged = state
         .nudged_runs
         .lock()
@@ -5484,19 +6288,18 @@ fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
             continue;
         }
         let tasks = state.store.list_tasks(&run.id)?;
-        if tasks_in_flight(&tasks) {
+        // Due when never nudged (cold start), or when a task resolved at or
+        // after the last nudge: completions are the top-up signal, whether or
+        // not other work is still in flight.
+        let due_now = match nudged.get(&run.id) {
+            None => true,
+            Some(watermark) => tasks.iter().any(|task| {
+                RESOLVED_TASK_STATES.contains(&task.state.as_str())
+                    && task.updated_at.as_str() >= watermark.as_str()
+            }),
+        };
+        if !due_now {
             continue;
-        }
-        // Re-arm only after the operator acted on the last nudge: a task was
-        // touched at or after it. A run that has never been nudged is always
-        // due, so a cold start generates its first batch.
-        if let Some(watermark) = nudged.get(&run.id) {
-            let acted = tasks
-                .iter()
-                .any(|task| task.updated_at.as_str() >= watermark.as_str());
-            if !acted {
-                continue;
-            }
         }
         nudged.insert(run.id.clone(), now.clone());
         due.push(run);
@@ -5504,28 +6307,25 @@ fn mark_runs_for_nudge(state: &AppState) -> Result<Vec<Run>, ApiError> {
     Ok(due)
 }
 
-fn tasks_in_flight(tasks: &[Task]) -> bool {
-    tasks
-        .iter()
-        .any(|task| IN_FLIGHT_TASK_STATES.contains(&task.state.as_str()))
-}
-
-/// True when a run has no task in flight, so the operator should be asked to
-/// plan the next batch. Shared by the nudge decision and the re-check the
-/// nudge turn makes under the operator lock: the queue can fill between the
-/// two (another operator turn holds the lock in the meantime). A failed read
-/// fails open — send the nudge rather than leave the run stalled.
-fn queue_needs_nudge(state: &AppState, run: &Run) -> bool {
+/// True while the run has not changed since the nudge was queued. A
+/// concurrent operator turn (console reply, agent-message wake) that touched
+/// the run in the meantime has handled the completion itself, so the nudge
+/// would be redundant; the watermark re-arms the next nudge when completions
+/// resume. A failed read fails open — send the nudge rather than leave the
+/// run stalled.
+fn nudge_is_current(state: &AppState, run: &Run, queued_at: &str) -> bool {
     state
         .store
         .list_tasks(&run.id)
-        .map(|tasks| !tasks_in_flight(&tasks))
+        .map(|tasks| tasks.iter().all(|task| task.updated_at.as_str() < queued_at))
         .unwrap_or(true)
 }
 
-/// The prompt that wakes the operator for a run whose queue is empty. Mode
-/// aware: a persistent run keeps generating work toward the goal until its
-/// deadline, while other modes may stop once the goal is met.
+/// The prompt that wakes the operator to review a run and top its queue up.
+/// Mode aware: a persistent run keeps generating work toward the goal until
+/// its deadline, while other modes may stop once the goal is met. Both steer
+/// follow-up work into this run: the operator adds tasks to it rather than
+/// creating sibling runs.
 fn nudge_prompt(run: &Run) -> String {
     let deadline = run
         .ends_at
@@ -5534,12 +6334,12 @@ fn nudge_prompt(run: &Run) -> String {
         .filter(|value| !value.is_empty())
         .unwrap_or("none");
     let guidance = if run.mode == "persistent" {
-        "The task queue for this run is empty. Keep generating work toward the goal until the deadline: create the next batch of tasks that moves the goal forward in whatever way you judge best. The run should stay busy working the goal until time runs out."
+        "Keep this run moving toward the goal until the deadline. Each time work completes, top the queue up: add the next tasks to this run. Keep follow-up work inside this run — only create a new run when the goal itself changes, not for the next batch. The run should stay busy working the goal until time runs out."
     } else {
-        "The task queue for this run is empty. Decide whether the goal has been met: if it has and the work is complete, no new tasks are needed and the run will wait for landing approval; otherwise, create the next batch of tasks that moves the goal forward."
+        "Decide whether the goal has been met: if it has and the work is complete, no new tasks are needed and the run will wait for landing approval; otherwise, top the queue up by adding the next tasks to this run. Keep follow-up work inside this run — only create a new run when the goal itself changes."
     };
     format!(
-        "Kongchi run {id} ({mode} mode) for repository {repo}.\nGoal: {goal}\nDeadline: {deadline}\n\n{guidance}\n\nUse the task tools to add or adjust tasks for this run. Act on the run; do not just describe it.",
+        "Kongchi run {id} ({mode} mode) for repository {repo}.\nGoal: {goal}\nDeadline: {deadline}\n\n{guidance}\n\nUse the task tools to add or adjust tasks for this run. You can inspect the repository with file_read and file_list while planning: do a full repo read when the plan note is stale or the direction changed; light top-ups need no deep reread. Act on the run; do not just describe it.",
         id = run.id,
         mode = run.mode,
         repo = run.repo,
@@ -6238,26 +7038,27 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
         .load(std::sync::atomic::Ordering::Relaxed)
         .max(1);
     reconcile_merge_conflicts(state)?;
-    // A dispatchable run with no work in flight has an exhausted (or
-    // never-started) plan. Wake the operator to decide whether the goal is met
-    // or to generate the next batch of tasks. The turn is fire-and-forget; the
-    // watermark that `mark_runs_for_nudge` records keeps the next tick from
-    // re-nudging while it runs, and a failed turn clears the watermark so the
-    // next tick retries.
+    // A dispatchable run whose work is resolving needs an operator to top the
+    // queue up. Wake the operator whenever tasks have completed since the last
+    // nudge (or the run has never been nudged). The turn is fire-and-forget;
+    // the watermark that `mark_runs_for_nudge` records keeps the next tick from
+    // re-nudging without new completions, and a failed turn clears the
+    // watermark so the next tick retries.
     for run in mark_runs_for_nudge(state)? {
         let state = state.clone();
+        let queued_at = kongchi_store::now();
         tokio::spawn(async move {
             // The nudge decision was made before this turn could take the
             // chat lock; a console reply or operator turn that held the lock
-            // may have filled the queue in the meantime. Re-check under the
-            // lock so the prompt never claims an empty queue that is no
-            // longer empty.
+            // may have touched the run in the meantime. Re-check under the
+            // lock so a nudge the operator has already handled does not fire;
+            // the watermark re-arms the next nudge when completions resume.
             let repo_mutex = state.chat_locks.mutex_for(&run.repo).await;
             let _guard = repo_mutex.lock().await;
-            if !queue_needs_nudge(&state, &run) {
+            if !nudge_is_current(&state, &run, &queued_at) {
                 tracing::info!(
                     run = %run.id,
-                    "nudge skipped; the queue filled while the nudge waited for the operator"
+                    "nudge skipped; the run changed while the nudge waited for the operator"
                 );
                 return;
             }
@@ -6332,6 +7133,11 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 let _ = state.store.update_task_state(&task.id, "ready");
             }
         }
+
+        // A daemon restart (or a crashed gate) can leave a task in `merging`
+        // with no merge actually in flight. Resume it instead of stranding it
+        // until a human re-POSTs the merge.
+        resume_stranded_merges(state, &run)?;
 
         // A blocked task is a dead end unless something revisits it: an
         // unattended run (a persistent run with ends_at, or a run whose
@@ -6545,113 +7351,12 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     )?;
                     continue;
                 }
-                match merge_task_inner(state, &task).await {
-                    Ok(result) => {
-                        if let Some(conflict) =
-                            state.store.merge_conflict_for_resolution(&task.id)?
-                        {
-                            let _ = state.store.update_task_state(&conflict.task_id, "merged");
-                            let _ = state
-                                .store
-                                .set_merge_conflict_status(&conflict.id, "resolved");
-                            tracing::info!(
-                                conflict = %conflict.id,
-                                original = %conflict.task_id,
-                                resolution = %task.id,
-                                "conflict resolution merged"
-                            );
-                        }
-                        tracing::info!(
-                            task = %task.id,
-                            run = %run.id,
-                            run_head = %result.run_head,
-                            "scheduler auto-merged task"
-                        );
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            task = %task.id,
-                            error = %error.message,
-                            "scheduler auto-merge failed"
-                        );
-                        if !error.message.contains("merge conflict") {
-                            mark_awaiting_human_merge(
-                                state,
-                                &task.id,
-                                &format!("auto_merge_failed: {}", error.message),
-                            )?;
-                            continue;
-                        }
-                        if error.message.contains("merge conflict") {
-                            if task.role == "conflict" {
-                                // One automatic resolution attempt: a resolver that
-                                // conflicts again becomes a manual decision instead of
-                                // spawning another resolver.
-                                if let Some(conflict) =
-                                    state.store.merge_conflict_for_resolution(&task.id)?
-                                {
-                                    let _ = state
-                                        .store
-                                        .set_merge_conflict_status(&conflict.id, "manual");
-                                    let _ =
-                                        state.store.update_task_state(&conflict.task_id, "blocked");
-                                }
-                                let _ = state.store.update_task_state(&task.id, "blocked");
-                                continue;
-                            }
-                            if state
-                                .store
-                                .active_merge_conflict_for_task(&task.id)?
-                                .is_some()
-                            {
-                                continue;
-                            }
-                            let worktree = state.store.get_worktree(&task.id)?;
-                            let repo = Repo::discover(&run.repo);
-                            if let (Some(worktree), Ok(repo)) = (worktree, repo) {
-                                let run_branch = format!("kongchi/run/{}", run.id);
-                                let run_head = repo.branch_head(&run_branch).unwrap_or_default();
-                                let task_head =
-                                    repo.branch_head(&worktree.branch).unwrap_or_default();
-                                match create_conflict_resolution(
-                                    state,
-                                    &run,
-                                    &task,
-                                    &run_head,
-                                    &task_head,
-                                    &worktree.branch,
-                                ) {
-                                    Ok(conflict) => {
-                                        tracing::info!(
-                                            task = %task.id,
-                                            conflict = %conflict.id,
-                                            resolution = ?conflict.resolution_task_id,
-                                            "created conflict resolution task"
-                                        );
-                                    }
-                                    Err(create_error) => {
-                                        tracing::warn!(
-                                            task = %task.id,
-                                            error = %create_error.message,
-                                            "could not create conflict resolution task"
-                                        );
-                                        mark_awaiting_human_merge(
-                                            state,
-                                            &task.id,
-                                            "auto_merge_failed: conflict_resolution_unavailable",
-                                        )?;
-                                    }
-                                }
-                            } else {
-                                mark_awaiting_human_merge(
-                                    state,
-                                    &task.id,
-                                    "auto_merge_failed: missing_worktree_or_repo",
-                                )?;
-                            }
-                        }
-                    }
-                }
+                // Move the task out of the approved queue so the next tick
+                // does not re-pick it, then run the gate in the background:
+                // the check suite can take minutes and must not block the
+                // scheduler tick. Failures park the task via merge_outcome.
+                let merging = state.store.update_task_state(&task.id, "merging")?;
+                spawn_task_merge(state, &merging);
             }
         }
 
@@ -7370,9 +8075,10 @@ async fn run_host_nix_check_with_program(
 
 /// One-time dependency warm: fetch the repo's dependencies into the shared
 /// cache using the pinned toolchain. This is the only networked step of a
-/// build; every later check runs offline from the cache. Fails closed: a warm
-/// that cannot complete blocks the task rather than verifying against an
-/// incomplete cache.
+/// build; every later check runs offline from the cache. The warm is
+/// best-effort: any failure (tool missing, warm runs and fails, timeout)
+/// degrades to a cold cache with a warning, because the checks — not the
+/// warm — are the correctness gate.
 async fn warm_build_cache(
     cache: &crate::build_cache::RepoCache,
     ecosystem: crate::check_commands::Ecosystem,
@@ -7380,9 +8086,27 @@ async fn warm_build_cache(
     base_env_file: Option<&std::path::Path>,
     timeout_secs: u64,
 ) -> Result<(), String> {
-    let Some(command) = crate::check_commands::warm_command(ecosystem) else {
-        return Ok(());
-    };
+    match crate::check_commands::warm_command(ecosystem) {
+        Some(command) => {
+            warm_with_command(cache, ecosystem, command, worktree, base_env_file, timeout_secs)
+                .await
+        }
+        None => Ok(()),
+    }
+}
+
+/// Run one warm command against the worktree. Every failure mode — the tool
+/// cannot start, the warm runs and fails, or it times out — degrades to a
+/// cold cache and lets the checks judge the work, so an optimization step
+/// never spuriously blocks a task.
+async fn warm_with_command(
+    cache: &crate::build_cache::RepoCache,
+    ecosystem: crate::check_commands::Ecosystem,
+    command: &str,
+    worktree: &std::path::Path,
+    base_env_file: Option<&std::path::Path>,
+    timeout_secs: u64,
+) -> Result<(), String> {
     let mut parts = command.split_whitespace();
     let Some(program) = parts.next() else {
         return Ok(());
@@ -7405,22 +8129,39 @@ async fn warm_build_cache(
     }
     match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
         Ok(Ok(output)) if output.status.success() => Ok(()),
+        // A warm that runs and fails degrades to a cold cache: the checks
+        // still judge the work, so a warm hiccup is not a task failure.
         Ok(Ok(output)) => {
             let tail = tail_text(
                 &String::from_utf8_lossy(&output.stderr),
                 CHECK_OUTPUT_TAIL_MAX_BYTES,
             );
-            Err(format!(
-                "dependency warm `{command}` failed (exit {}): {tail}",
-                output.status.code().unwrap_or(1)
-            ))
+            tracing::warn!(
+                command,
+                exit = output.status.code().unwrap_or(1),
+                "dependency warm failed; verifying against a cold cache: {tail}"
+            );
+            Ok(())
         }
-        Ok(Err(error)) => Err(format!(
-            "could not start dependency warm `{command}`: {error}"
-        )),
-        Err(_) => Err(format!(
-            "dependency warm `{command}` timed out after {timeout_secs}s"
-        )),
+        // A warm tool that cannot start is an environment gap, not a repo
+        // failure: degrade to a cold cache instead of blocking the task.
+        Ok(Err(error)) => {
+            tracing::warn!(
+                command,
+                error = %error,
+                "dependency warm could not start; verifying against a cold cache"
+            );
+            Ok(())
+        }
+        // A warm that times out degrades the same way: cold cache, checks
+        // still run.
+        Err(_) => {
+            tracing::warn!(
+                command,
+                "dependency warm timed out after {timeout_secs}s; verifying against a cold cache"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -7475,14 +8216,122 @@ fn dep_approval_gate(
 /// checks always run; a root `flake.nix` adds `nix flake check` instead of
 /// replacing them. A nested flake is ignored because a bare `nix flake check`
 /// from the worktree root would check the wrong flake (or fail outright).
-fn detect_checks_for_files(files: &[String]) -> Vec<String> {
+/// File kinds a changeset can touch, used to scope detected checks to the
+/// part of the repo the changeset actually exercises.
+#[derive(Debug, Default)]
+struct ChangesetKinds {
+    /// Every changed file is documentation (markdown/rst/txt/adoc): no
+    /// checks are required.
+    docs_only: bool,
+    rust: bool,
+    node: bool,
+    python: bool,
+    go: bool,
+    ruby: bool,
+    nix: bool,
+    /// A file that is neither documentation nor clearly source or build for
+    /// a known ecosystem (config, data, CI, build scripts, ...). Such files
+    /// can affect code in ways detection cannot see, so they trigger the
+    /// full detected suite instead of a scoped subset (fail closed).
+    other: bool,
+}
+
+/// Classify a changeset's files into ecosystem buckets. An empty changeset
+/// yields no kinds (and `docs_only == false`), which callers treat as
+/// "unknown" and fail closed with the full detected suite.
+fn classify_changed_files(changed: &[String]) -> ChangesetKinds {
+    let mut kinds = ChangesetKinds::default();
+    for path in changed {
+        let normalized = path.replace('\\', "/").to_ascii_lowercase();
+        let file_name = normalized.rsplit('/').next().unwrap_or("");
+        let extension = file_name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+        // Build/config markers name their ecosystem directly; otherwise fall
+        // back to the file extension.
+        let kind = match file_name {
+            "cargo.toml" | "cargo.lock" => "rust",
+            "package.json" => "node",
+            "pyproject.toml" | "setup.py" | "setup.cfg" => "python",
+            "go.mod" | "go.sum" => "go",
+            "gemfile" | "rakefile" => "ruby",
+            "flake.lock" => "nix",
+            _ => match extension {
+                "rs" => "rust",
+                "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" => "node",
+                "py" | "pyi" => "python",
+                "go" => "go",
+                "rb" | "gemspec" => "ruby",
+                "nix" => "nix",
+                "md" | "markdown" | "rst" | "txt" | "adoc" => "docs",
+                // Config, data, CI, build scripts, and anything else:
+                // potentially code-affecting, so fail closed.
+                _ => "other",
+            },
+        };
+        match kind {
+            "rust" => kinds.rust = true,
+            "node" => kinds.node = true,
+            "python" => kinds.python = true,
+            "go" => kinds.go = true,
+            "ruby" => kinds.ruby = true,
+            "nix" => kinds.nix = true,
+            "docs" => {}
+            _ => kinds.other = true,
+        }
+    }
+    kinds.docs_only = !changed.is_empty()
+        && !kinds.rust
+        && !kinds.node
+        && !kinds.python
+        && !kinds.go
+        && !kinds.ruby
+        && !kinds.nix
+        && !kinds.other;
+    kinds
+}
+
+fn detect_checks_for_files(files: &[String], changed: &[String]) -> Vec<String> {
     let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-    let mut checks = crate::check_commands::detect_check_commands(&refs);
+    let full = crate::check_commands::detect_check_commands(&refs);
     let has_root_flake = files.iter().any(|path| {
         let normalized = path.replace('\\', "/");
         normalized == "flake.nix"
     });
-    if has_root_flake && !checks.iter().any(|check| check == "nix flake check") {
+    let kinds = classify_changed_files(changed);
+    let mut checks = if changed.is_empty() {
+        // No changeset information: fail closed with the full detected suite.
+        full
+    } else if kinds.docs_only {
+        // A documentation-only changeset cannot break the build or the tests,
+        // so it needs no checks at all.
+        Vec::new()
+    } else if kinds.other {
+        // Config/data/unknown files can affect code in ways detection cannot
+        // see, so run the full detected suite (fail closed).
+        full
+    } else {
+        // Scope the detected suite to the ecosystems the changeset touches.
+        full.into_iter()
+            .filter(|command| {
+                match crate::check_commands::ecosystem_for_command(command) {
+                    Some(crate::check_commands::Ecosystem::Cargo) => kinds.rust,
+                    Some(crate::check_commands::Ecosystem::Npm) => kinds.node,
+                    Some(crate::check_commands::Ecosystem::Pip) => kinds.python,
+                    Some(crate::check_commands::Ecosystem::Go) => kinds.go,
+                    Some(crate::check_commands::Ecosystem::Bundle) => kinds.ruby,
+                    // Unclassifiable commands are kept (fail closed).
+                    None => true,
+                }
+            })
+            .collect()
+    };
+    // `nix flake check` rebuilds the workspace inside the Nix sandbox and is
+    // the slowest member of the check union, so it runs when the changeset
+    // touches Nix files — or when the changeset is unknown and we must fail
+    // closed.
+    if has_root_flake
+        && (changed.is_empty() || kinds.nix)
+        && !checks.iter().any(|check| check == "nix flake check")
+    {
         checks.push("nix flake check".to_owned());
     }
     checks
@@ -7717,6 +8566,23 @@ fn touch_worktree_sources(worktree: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Map a resolved Nix environment to the sandbox extras and the build-cache
+/// toolchain identity used by verification. A ready environment with a
+/// readable env file keys the cache by its hash (so a toolchain change
+/// re-warms); `None`, a non-ready environment, or a missing env file falls
+/// back to the host toolchain.
+fn verify_toolchain(env: Option<kongchi_store::NixEnv>) -> (SandboxExtras, String) {
+    match env {
+        Some(env) if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() => (
+            SandboxExtras {
+                env_file: Some(std::path::PathBuf::from(env.env_file)),
+            },
+            env.hash,
+        ),
+        _ => (SandboxExtras::default(), crate::build_cache::HOST_TOOLCHAIN.to_string()),
+    }
+}
+
 async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet) {
     let _guard = VerifyGuard {
         state: state.clone(),
@@ -7726,7 +8592,31 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     let worktree_display = worktree.to_string_lossy().into_owned();
 
     let repo_config_path = Paths::repo_config(std::path::Path::new(&run.repo));
-    let mut checks = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
+    let task_checks = match state.store.task_checks(&task.id) {
+        Ok(checks) => checks,
+        Err(error) => {
+            tracing::warn!(task = %task.id, error = %error, "reading task checks");
+            let _ = state.store.update_task_state(&task.id, "blocked");
+            let detail = format!("could not read task checks: {error}");
+            let _ = record_verify_evidence(
+                &state,
+                VerifyEvidence {
+                    task: &task,
+                    changeset_id: &changeset.id,
+                    name: "task checks",
+                    command: None,
+                    cwd: Some(&worktree_display),
+                    timeout_secs: None,
+                    executor: "kongchi",
+                    exit_code: Some(-1),
+                    duration_ms: None,
+                    output: &detail,
+                },
+            );
+            return;
+        }
+    };
+    let configured = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
         Ok((config, _)) => config.checks,
         Err(error) => {
             tracing::warn!(task = %task.id, path = %repo_config_path.display(), error = %error, "reading repo checks");
@@ -7750,40 +8640,64 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             return;
         }
     };
-
-    if checks.is_empty() {
-        let mut detected = Repo::discover(&run.repo)
-            .ok()
-            .and_then(|repo| repo.list_files(&worktree).ok())
-            .map(|files| detect_checks_for_files(&files))
-            .unwrap_or_default();
-        // A root flake with no `checks` output makes `nix flake check` a
-        // no-op. Do not let that alone turn verification green.
-        if drop_vacuous_flake_check(&worktree, &mut detected) {
-            tracing::warn!(task = %task.id, "ignoring root flake without a checks output");
-        }
-        if detected.is_empty() {
-            let _ = record_verify_evidence(
-                &state,
-                VerifyEvidence {
-                    task: &task,
-                    changeset_id: &changeset.id,
-                    name: "unverified: no checks configured or detected",
-                    command: None,
-                    cwd: Some(&worktree_display),
-                    timeout_secs: None,
-                    executor: "kongchi",
-                    exit_code: None,
-                    duration_ms: None,
-                    output: "Add [checks] entries to .kongchi/repo.toml or add a supported project marker (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile). Review may continue, but automatic merging is blocked until a human merges it.",
-                },
-            );
-            tracing::warn!(task = %task.id, "verification is unverified: no checks configured or detected");
-            return;
-        }
-        tracing::info!(task = %task.id, checks = ?detected, "using autodetected repository checks");
-        checks = detected;
+    let mut detected = Repo::discover(&run.repo)
+        .ok()
+        .and_then(|repo| repo.list_files(&worktree).ok())
+        .map(|files| detect_checks_for_files(&files, &changeset.files))
+        .unwrap_or_default();
+    // A root flake with no `checks` output makes `nix flake check` a
+    // no-op. Do not let that alone turn verification green.
+    if drop_vacuous_flake_check(&worktree, &mut detected) {
+        tracing::warn!(task = %task.id, "ignoring root flake without a checks output");
     }
+    // Union of all three sources, most-specific first: every member must
+    // pass. Dedup is exact-string only, so a scoped near-duplicate
+    // (`uv run pytest tests/` beside `uv run pytest`) runs twice rather
+    // than being silently dropped.
+    let checks = crate::check_commands::union_checks(vec![task_checks, configured, detected]);
+    if checks.is_empty() {
+        // A documentation-only changeset needs no verification: markdown and
+        // friends cannot break the build or the tests, so it passes without
+        // running any check. Anything else with no checks is unverified until
+        // a human merges it.
+        let docs_only = classify_changed_files(&changeset.files).docs_only;
+        let _ = record_verify_evidence(
+            &state,
+            VerifyEvidence {
+                task: &task,
+                changeset_id: &changeset.id,
+                name: if docs_only {
+                    "documentation-only change"
+                } else {
+                    "unverified: no checks configured or detected"
+                },
+                command: None,
+                cwd: Some(&worktree_display),
+                timeout_secs: None,
+                executor: "kongchi",
+                exit_code: if docs_only { Some(0) } else { None },
+                duration_ms: None,
+                output: if docs_only {
+                    "The changeset touches only documentation files (markdown/rst/txt); no code checks are required."
+                } else {
+                    "Pass per-task checks when creating the task, add [checks] entries to .kongchi/repo.toml, or add a supported project marker (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile) or Python test files (tests/test_*.py). Review may continue, but automatic merging is blocked until a human merges it."
+                },
+            },
+        );
+        if docs_only {
+            tracing::info!(
+                task = %task.id,
+                "documentation-only changeset passes verification without checks"
+            );
+        } else {
+            tracing::warn!(
+                task = %task.id,
+                "verification is unverified: no checks configured or detected"
+            );
+        }
+        return;
+    }
+    tracing::info!(task = %task.id, checks = ?checks, "verification runs the union of task, configured, and detected checks");
 
     // The shared build cache is only reused safely when this worktree's
     // sources look newer than the cached fingerprints; see
@@ -7797,23 +8711,34 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     let build_timeout = build_cfg.timeout_secs.clamp(1, 7200);
     let nix_timeout = bounded_nix_timeout(state.config.load().scheduler.nix_timeout_secs);
     let limits = super::sandbox_limits(&state.config.load());
-    // The run's Nix environment doubles as the cache's toolchain identity:
-    // its hash (`pkg-...` for an operator-selected package env, `devshell-...`
-    // for an approved repo devshell) keys the build cache, so a toolchain
-    // change re-warms even when the repo's dependencies are unchanged. A run
-    // with no Nix environment falls back to the host toolchain.
-    let (sandbox_extras, toolchain) = match state.store.task_nix_env(&task.id) {
-        Ok(Some(env)) if env.state == "ready" && std::path::Path::new(&env.env_file).is_file() => (
-            SandboxExtras {
-                env_file: Some(std::path::PathBuf::from(env.env_file)),
-            },
-            env.hash.clone(),
-        ),
-        _ => (
-            SandboxExtras::default(),
-            crate::build_cache::HOST_TOOLCHAIN.to_string(),
-        ),
+    // Verification resolves the toolchain from the run's *current* Nix
+    // environment rather than the environment captured at dispatch, so a
+    // package change (e.g. adding `uv` for a Python project) reaches
+    // in-flight and parked tasks on their next verify instead of being pinned
+    // to a stale snapshot. The environment's hash (`pkg-...` for an
+    // operator-selected package env, `devshell-...` for an approved repo
+    // devshell) also keys the build cache, so a toolchain change re-warms even
+    // when the repo's dependencies are unchanged. A run with no Nix
+    // environment, or a resolution failure, falls back to the host toolchain.
+    let run_env = match kongchi_nix::resolve_run_env(
+        &state.config.load().nix,
+        &state.paths,
+        &state.store,
+        &run,
+    )
+    .await
+    {
+        Ok(env) => env,
+        Err(error) => {
+            tracing::warn!(
+                task = %task.id,
+                error = %format!("{error:#}"),
+                "could not resolve the run toolchain for verification; using the host toolchain"
+            );
+            None
+        }
     };
+    let (sandbox_extras, toolchain) = verify_toolchain(run_env);
     // Dependency approval gate: a changeset that adds, changes, or removes a
     // declared dependency needs a human decision before verification fetches
     // it. Fail-closed like cache preparation: an undetermined delta blocks
@@ -7870,7 +8795,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         cache = %cache.root.display(),
         cache_key = %cache.key,
         needs_warm = cache.needs_warm,
-        running_builds = state.build_queue.running_count(),
+        running_builds = state.build_queue.load().running_count(),
         "prepared shared build cache"
     );
     let mut blocked = false;
@@ -7905,7 +8830,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             // Serialize this build through the shared queue, warm the cache if
             // it is cold/stale, then run the check offline against the shared
             // cache mounted at /cache.
-            let _permit = state.build_queue.acquire(&run.repo, &task.id).await;
+            let _permit = state.build_queue.load().acquire(&run.repo, &task.id).await;
             sandbox_check_ran = true;
             let ecosystem = crate::check_commands::ecosystem_for_command(check);
             if cache.needs_warm {
@@ -9650,7 +10575,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -10287,16 +11212,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nudge_recheck_skips_a_queue_that_filled_while_waiting() {
+    async fn nudge_recheck_skips_a_run_that_changed_while_waiting() {
         // The nudge decision runs before the turn takes the chat lock, and
-        // another operator turn can fill the queue while it waits. The
-        // re-check under the lock must suppress the stale empty-queue prompt.
+        // another operator turn can touch the run while it waits. The
+        // re-check under the lock must suppress the redundant nudge; the
+        // watermark re-arms the next nudge when completions resume.
         let state = test_state();
         let run = state
             .store
             .create_run(NewRun::new("nudge", "/repo"))
             .unwrap();
-        assert!(queue_needs_nudge(&state, &run));
+        let queued_at = "2020-01-01T00:00:00.000Z";
+        assert!(nudge_is_current(&state, &run, queued_at));
         let task = state
             .store
             .create_task(NewTask {
@@ -10309,9 +11236,7 @@ mod tests {
             })
             .unwrap();
         state.store.update_task_state(&task.id, "ready").unwrap();
-        assert!(!queue_needs_nudge(&state, &run));
-        state.store.update_task_state(&task.id, "merged").unwrap();
-        assert!(queue_needs_nudge(&state, &run));
+        assert!(!nudge_is_current(&state, &run, queued_at));
     }
 
     #[tokio::test]
@@ -11001,6 +11926,50 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
     }
 
+    #[test]
+    fn verify_toolchain_uses_ready_env_and_falls_back_to_host() {
+        fn toolchain_env(hash: &str, state: &str, env_file: &str) -> kongchi_store::NixEnv {
+            kongchi_store::NixEnv {
+                hash: hash.into(),
+                kind: "packages".into(),
+                repo: None,
+                source_sha: None,
+                source_hash: None,
+                packages: vec![],
+                env: std::collections::BTreeMap::new(),
+                env_file: env_file.into(),
+                store_path: None,
+                state: state.into(),
+                error: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+        }
+        // A ready env with a readable file keys the build cache by its hash,
+        // so a toolchain change (e.g. adding uv) re-warms instead of reusing
+        // a stale cache.
+        let file =
+            std::env::temp_dir().join(format!("kongchi-verify-toolchain-{}.json", Uuid::new_v4()));
+        std::fs::write(&file, "{}").unwrap();
+        let (extras, toolchain) =
+            verify_toolchain(Some(toolchain_env("pkg-uv", "ready", &file.to_string_lossy())));
+        assert_eq!(extras.env_file, Some(file.clone()));
+        assert_eq!(toolchain, "pkg-uv");
+        // A run without a Nix toolchain falls back to the host toolchain.
+        let (extras, toolchain) = verify_toolchain(None);
+        assert_eq!(extras.env_file, None);
+        assert_eq!(toolchain, crate::build_cache::HOST_TOOLCHAIN);
+        // A ready env whose env file is missing also falls back to the host.
+        let (extras, toolchain) = verify_toolchain(Some(toolchain_env(
+            "pkg-stale",
+            "ready",
+            "/nonexistent/kongchi-verify-toolchain-stale.json",
+        )));
+        assert_eq!(extras.env_file, None);
+        assert_eq!(toolchain, crate::build_cache::HOST_TOOLCHAIN);
+        let _ = std::fs::remove_file(&file);
+    }
+
     #[tokio::test]
     async fn run_nix_endpoint_reports_baseline_and_clears_packages() {
         let state = test_state();
@@ -11021,6 +11990,48 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["run_packages"].as_array().unwrap().len(), 0);
         assert!(state.store.run_nix_packages(&run.id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_deadline_endpoint_updates_ends_at() {
+        let state = test_state();
+        let mut input = NewRun::new("deadline route", "/repo");
+        input.mode = "persistent".into();
+        let initial = (chrono::Utc::now() + chrono::Duration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        input.ends_at = Some(initial);
+        let run = state.store.create_run(input).unwrap();
+        let uri = format!("/api/v1/runs/{}/deadline?repo=/repo", run.id);
+
+        // A valid future deadline updates the run.
+        let moved = (chrono::Utc::now() + chrono::Duration::hours(48))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            &uri,
+            Some(json!({"ends_at": moved})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let updated = state.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(updated.ends_at.as_deref(), Some(moved.as_str()));
+        assert_eq!(value["run"]["ends_at"], moved);
+
+        // A past deadline is rejected without changing the run.
+        let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            &uri,
+            Some(json!({"ends_at": past})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_request");
+        let unchanged = state.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(unchanged.ends_at.as_deref(), Some(moved.as_str()));
     }
 
     #[tokio::test]
@@ -11052,6 +12063,252 @@ mod tests {
         assert_eq!(value["saved"], true);
         assert_eq!(state.config.load().scheduler.implementer_timeout_secs, 60);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settings_update_applies_build_queue_concurrency() {
+        let mut state = test_state();
+        let dir = std::env::temp_dir().join(format!("kongchi-build-settings-{}", Uuid::new_v4()));
+        state.paths.config_dir = dir.clone();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            "/api/v1/ui/settings",
+            Some(json!({"build": {"queue_concurrency": 3}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["saved"], true);
+        assert_eq!(state.config.load().build.queue_concurrency, 3);
+        // The value lands in kongchi.toml so the next restart keeps it.
+        let text = std::fs::read_to_string(dir.join("kongchi.toml")).unwrap();
+        assert!(text.contains("queue_concurrency = 3"));
+        // Applied immediately: the live queue is swapped for the new cap.
+        assert_eq!(state.build_queue.load().concurrency(), 3);
+        // An implausibly small value clamps to the 1-build floor.
+        let (_, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            "/api/v1/ui/settings",
+            Some(json!({"build": {"queue_concurrency": 0}})),
+        )
+        .await;
+        assert_eq!(value["saved"], true);
+        assert_eq!(state.config.load().build.queue_concurrency, 1);
+        assert_eq!(state.build_queue.load().concurrency(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn push_endpoint_requires_a_key_then_pushes_run_branches() {
+        let state = test_state();
+        let repo_dir = test_git_repo("push");
+        let origin = std::env::temp_dir().join(format!("kongchi-push-origin-{}", Uuid::new_v4()));
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&origin)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = Repo::discover(&repo_dir).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        let run = state
+            .store
+            .create_run(NewRun::new("push test", repo_dir.display().to_string()))
+            .unwrap();
+
+        // No key registered yet: the endpoint refuses with a conflict.
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/push", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SSH key"),
+            "unexpected error: {value}"
+        );
+
+        // Register a key: the file:// remote ignores SSH auth, so a dummy
+        // file is enough to exercise the push plumbing end to end.
+        let key_path = std::env::temp_dir().join(format!("kongchi-push-key-{}", Uuid::new_v4()));
+        std::fs::write(&key_path, "dummy key").unwrap();
+        let mut config = KongchiConfig::default();
+        config.git.ssh_key_path = Some(key_path.clone());
+        state.config.store(Arc::new(config));
+
+        // Give the run a branch, then push it to origin.
+        let status = std::process::Command::new("git")
+            .args(["branch", &format!("kongchi/run/{}", run.id)])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/push", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pushed = value["pushed"].as_array().expect("pushed branches");
+        assert!(pushed
+            .iter()
+            .any(|branch| branch.as_str() == Some(&format!("kongchi/run/{}", run.id))));
+        // The origin remote now carries the run branch.
+        let remote_branches = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["branch", "--format=%(refname:short)"])
+                .current_dir(&origin)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned();
+        assert!(
+            remote_branches.contains(&format!("kongchi/run/{}", run.id)),
+            "origin branches: {remote_branches}"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&origin);
+        let _ = std::fs::remove_file(&key_path);
+    }
+
+    #[tokio::test]
+    async fn runs_endpoint_reports_push_sync_state() {
+        let state = test_state();
+        let repo_dir = test_git_repo("push_state");
+        let origin = std::env::temp_dir().join(format!("kongchi-push-state-origin-{}", Uuid::new_v4()));
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&origin)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = Repo::discover(&repo_dir).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        let run = state
+            .store
+            .create_run(NewRun::new("push state", repo_dir.display().to_string()))
+            .unwrap();
+
+        // A run branch origin has never seen: the list says unsynced.
+        let status = std::process::Command::new("git")
+            .args(["branch", &format!("kongchi/run/{}", run.id)])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let value = get_json(state.clone(), "/api/v1/ui/runs").await;
+        let push = &value["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == run.id)
+            .expect("run in response")["push"];
+        assert_eq!(push["state"], "unsynced");
+        assert_eq!(push["branches"], 1);
+        assert_eq!(push["stale"], 1);
+
+        // Once the remote-tracking ref matches, the run reads as synced.
+        let head = repo
+            .branch_head(&format!("kongchi/run/{}", run.id))
+            .unwrap();
+        let status = std::process::Command::new("git")
+            .args([
+                "update-ref",
+                &format!("refs/remotes/origin/kongchi/run/{}", run.id),
+                &head,
+            ])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let value = get_json(state, "/api/v1/ui/runs").await;
+        let push = &value["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == run.id)
+            .expect("run in response")["push"];
+        assert_eq!(push["state"], "synced");
+        assert_eq!(push["stale"], 0);
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    #[tokio::test]
+    async fn push_run_reports_synced_without_pushing_twice() {
+        let state = test_state();
+        let repo_dir = test_git_repo("push_synced");
+        let origin = std::env::temp_dir().join(format!("kongchi-push-synced-origin-{}", Uuid::new_v4()));
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&origin)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = Repo::discover(&repo_dir).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        let run = state
+            .store
+            .create_run(NewRun::new("push synced", repo_dir.display().to_string()))
+            .unwrap();
+        // A dummy key is enough: the file:// remote ignores SSH auth.
+        let key_path = std::env::temp_dir().join(format!("kongchi-push-synced-key-{}", Uuid::new_v4()));
+        std::fs::write(&key_path, "dummy key").unwrap();
+        let mut config = KongchiConfig::default();
+        config.git.ssh_key_path = Some(key_path.clone());
+        state.config.store(Arc::new(config));
+
+        // Give the run a branch, then push it for real.
+        let status = std::process::Command::new("git")
+            .args(["branch", &format!("kongchi/run/{}", run.id)])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/push", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["pushed"].as_array().expect("pushed branches").len(), 1);
+
+        // A second push finds everything already on origin and says so
+        // instead of burning an SSH round-trip on a no-op.
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/push", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["synced"], true);
+        assert_eq!(value["pushed"].as_array().expect("pushed branches").len(), 0);
+        assert!(
+            value["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("nothing to push"),
+            "unexpected response: {value}"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&origin);
+        let _ = std::fs::remove_file(&key_path);
     }
 
     #[tokio::test]
@@ -11430,7 +12687,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11530,7 +12787,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11624,7 +12881,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11842,7 +13099,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11936,19 +13193,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_queue_nudges_the_operator_until_work_resumes() {
+    fn completions_nudge_the_operator_even_with_work_in_flight() {
         let state = test_state();
         let run = state
             .store
             .create_run(NewRun::new("ship the feature", "/repo"))
             .unwrap();
-        // Nothing is in flight, so the run is due for a nudge and gets marked
-        // to avoid re-nudging on the next tick.
+        // A run that has never been nudged is due for its first batch.
         let due = mark_runs_for_nudge(&state).unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, run.id);
-        // The operator acts: a task is created and put in flight.
-        let task = state
+        // The operator acts: two tasks go in flight.
+        let first = state
             .store
             .create_task(NewTask {
                 run_id: run.id.clone(),
@@ -11959,13 +13215,258 @@ mod tests {
                 budget_usd: 1.0,
             })
             .unwrap();
-        state.store.update_task_state(&task.id, "ready").unwrap();
-        // While work is in flight the run is not due for a nudge.
-        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
-        // The work completes and the queue empties again: the run is due once
-        // more, because the operator acted after the previous nudge.
-        state.store.update_task_state(&task.id, "merged").unwrap();
+        let second = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "test it".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&first.id, "ready").unwrap();
+        state.store.update_task_state(&second.id, "ready").unwrap();
+        // One task completes while the other is still in flight: the run is
+        // due again so the operator can top the queue up. The old
+        // empty-queue trigger would have stayed silent here.
+        state.store.update_task_state(&first.id, "merged").unwrap();
         assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+        // No new completions since that nudge: the run stays quiet even with
+        // work in flight.
+        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+        // The second task completes: due once more.
+        state.store.update_task_state(&second.id, "merged").unwrap();
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cancelling_a_task_nudges_the_operator_for_a_top_up() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("ship it", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+        // The first nudge consumes the cold-start due.
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+        // Cancelling the task resolves it, so the run is due for a top-up.
+        state.store.update_task_state(&task.id, "cancelled").unwrap();
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn nudge_prompt_steers_follow_up_work_into_the_run() {
+        let state = test_state();
+        let persistent = state
+            .store
+            .create_run(NewRun {
+                mode: "persistent".into(),
+                ends_at: Some("2026-12-18T00:00:00.000Z".into()),
+                ..NewRun::new("keep improving the repo", "/repo")
+            })
+            .unwrap();
+        let prompt = nudge_prompt(&persistent);
+        assert!(prompt.contains("add the next tasks to this run"));
+        assert!(
+            prompt.contains("only create a new run when the goal itself changes"),
+            "persistent nudge must steer follow-up work into the run: {prompt}"
+        );
+        let auto = state
+            .store
+            .create_run(NewRun::new("ship it", "/repo"))
+            .unwrap();
+        let prompt = nudge_prompt(&auto);
+        assert!(prompt.contains("landing approval"));
+        assert!(
+            prompt.contains("only create a new run when the goal itself changes"),
+            "auto nudge must steer follow-up work into the run: {prompt}"
+        );
+    }
+
+    #[test]
+    fn nudge_prompt_invites_repo_inspection_while_planning() {
+        let state = test_state();
+        let run = state.store.create_run(NewRun::new("ship it", "/repo")).unwrap();
+        let prompt = nudge_prompt(&run);
+        assert!(
+            prompt.contains("file_read and file_list"),
+            "nudge must offer read-only inspection: {prompt}"
+        );
+        assert!(
+            prompt.contains("full repo read when the plan note is stale"),
+            "nudge must gate deep reads on staleness: {prompt}"
+        );
+    }
+
+    #[test]
+    fn stress_nudge_survives_many_completion_waves() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("ship steadily", "/repo"))
+            .unwrap();
+        // Cold start: the run is due for its first nudge.
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+        // 25 waves of top-ups, all within a few wall-clock milliseconds: the
+        // watermark clock must stay strictly ahead of every row write so a
+        // same-millisecond completion cannot re-nudge spuriously.
+        for wave in 0..25 {
+            let mut tasks = Vec::new();
+            for index in 0..3 {
+                let task = state
+                    .store
+                    .create_task(NewTask {
+                        run_id: run.id.clone(),
+                        title: format!("wave {wave} task {index}"),
+                        role: "implementer".into(),
+                        risk: "low".into(),
+                        priority: 10,
+                        budget_usd: 1.0,
+                    })
+                    .unwrap();
+                state.store.update_task_state(&task.id, "ready").unwrap();
+                tasks.push(task.id);
+            }
+            // While the wave is in flight the run stays quiet.
+            assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+            // The whole wave resolves at once: exactly one nudge tops it up,
+            // and the dedup watermark holds until the next wave.
+            for id in &tasks {
+                state.store.update_task_state(id, "merged").unwrap();
+            }
+            assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+            assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn stress_nudge_interleaves_merges_cancellations_and_new_work() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("interleave", "/repo"))
+            .unwrap();
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+        for round in 0..12 {
+            // New work goes in flight without a nudge.
+            let task = state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: format!("round {round}"),
+                    role: "implementer".into(),
+                    risk: "low".into(),
+                    priority: 10,
+                    budget_usd: 1.0,
+                })
+                .unwrap();
+            state.store.update_task_state(&task.id, "ready").unwrap();
+            assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+            // Resolve it — merges and cancellations both count as completions.
+            let resolved = if round % 2 == 0 {
+                "merged"
+            } else {
+                "cancelled"
+            };
+            state.store.update_task_state(&task.id, resolved).unwrap();
+            assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+            assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn stress_nudge_gates_skip_wrapping_up_unapproved_and_exhausted_runs() {
+        // A past deadline means the run is wrapping up: completions do not
+        // nudge it.
+        let state = test_state();
+        state
+            .store
+            .create_run(NewRun {
+                ends_at: Some("2020-01-01T00:00:00.000Z".into()),
+                ..NewRun::new("old deadline", "/repo")
+            })
+            .unwrap();
+        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+
+        // An unapproved plan-approval run is not dispatchable yet; approving
+        // it makes the cold start due.
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun {
+                mode: "plan_approval".into(),
+                ..NewRun::new("approval run", "/repo")
+            })
+            .unwrap();
+        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+        state.store.approve_plan(&run.id).unwrap();
+        assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
+
+        // A run at budget does not nudge even when work completes.
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun {
+                budget_usd: 1.0,
+                ..NewRun::new("budget run", "/repo")
+            })
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "spent work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.add_run_spend(&run.id, 1.0).unwrap();
+        state.store.update_task_state(&task.id, "merged").unwrap();
+        assert!(mark_runs_for_nudge(&state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stress_nudge_recheck_tracks_run_changes() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("recheck", "/repo"))
+            .unwrap();
+        let queued_at = kongchi_store::now();
+        // An untouched run keeps its nudge current.
+        assert!(nudge_is_current(&state, &run, &queued_at));
+        // Any change after the nudge was queued makes it stale.
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "late work".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "ready").unwrap();
+        assert!(!nudge_is_current(&state, &run, &queued_at));
+        // A nudge queued after the change is current again.
+        let later = kongchi_store::now();
+        assert!(nudge_is_current(&state, &run, &later));
     }
 
     #[tokio::test]
@@ -13194,28 +14695,95 @@ mod tests {
 
     #[test]
     fn flake_detection_adds_the_root_flake_without_suppressing_markers() {
+        // A root flake touched by the changeset adds `nix flake check`.
         assert_eq!(
-            detect_checks_for_files(&["flake.nix".to_owned()]),
+            detect_checks_for_files(&["flake.nix".to_owned()], &["flake.nix".to_owned()]),
             vec!["nix flake check".to_owned()]
         );
         // A nested flake must not produce a root-level `nix flake check`.
-        assert!(detect_checks_for_files(&["crates/app/flake.nix".to_owned()]).is_empty());
+        assert!(detect_checks_for_files(
+            &["crates/app/flake.nix".to_owned()],
+            &["crates/app/flake.nix".to_owned()]
+        )
+        .is_empty());
+        // Other markers still drive their ecosystem's check.
         assert_eq!(
-            detect_checks_for_files(&["Cargo.toml".to_owned()]),
+            detect_checks_for_files(&["Cargo.toml".to_owned()], &["Cargo.toml".to_owned()]),
             vec!["cargo test --workspace".to_owned()]
         );
+        // Root flake + Cargo marker, both touched: both checks run, markers
+        // are not suppressed by the flake rule.
         assert_eq!(
-            detect_checks_for_files(&["Cargo.toml".to_owned(), "flake.nix".to_owned()]),
-            vec![
-                "cargo test --workspace".to_owned(),
-                "nix flake check".to_owned()
-            ]
+            detect_checks_for_files(
+                &["Cargo.toml".to_owned(), "flake.nix".to_owned()],
+                &["Cargo.toml".to_owned(), "flake.nix".to_owned()]
+            ),
+            vec!["cargo test --workspace".to_owned(), "nix flake check".to_owned()]
         );
+        // A nested flake alongside a root flake: only the root-level check.
         assert_eq!(
-            detect_checks_for_files(&["flake.nix".to_owned(), "crates/app/flake.nix".to_owned()]),
+            detect_checks_for_files(
+                &["flake.nix".to_owned(), "crates/app/flake.nix".to_owned()],
+                &["flake.nix".to_owned()]
+            ),
             vec!["nix flake check".to_owned()]
         );
-        assert!(detect_checks_for_files(&[]).is_empty());
+        assert!(detect_checks_for_files(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn detected_checks_scope_to_changeset_file_kinds() {
+        let repo = [
+            "Cargo.toml".to_owned(),
+            "package.json".to_owned(),
+            "flake.nix".to_owned(),
+        ];
+        // A documentation-only changeset needs no checks at all.
+        assert!(detect_checks_for_files(
+            &repo,
+            &["README.md".to_owned(), "docs/guide.md".to_owned()]
+        )
+        .is_empty());
+        // A Rust-only changeset runs only the Rust check, not npm or the
+        // slow sandboxed flake build.
+        assert_eq!(
+            detect_checks_for_files(&repo, &["src/main.rs".to_owned()]),
+            vec!["cargo test --workspace".to_owned()]
+        );
+        // A Nix-only changeset runs the flake check (which builds and tests
+        // the package) rather than the standalone ecosystem checks.
+        assert_eq!(
+            detect_checks_for_files(&repo, &["flake.nix".to_owned()]),
+            vec!["nix flake check".to_owned()]
+        );
+        // A nested .nix file or a lock bump also triggers the flake check.
+        assert!(detect_checks_for_files(&repo, &["nix/module.nix".to_owned()])
+            .iter()
+            .any(|check| check == "nix flake check"));
+        assert!(detect_checks_for_files(&repo, &["flake.lock".to_owned()])
+            .iter()
+            .any(|check| check == "nix flake check"));
+        // A config/data change could affect code in ways detection cannot
+        // see, so it runs the repo's full detected ecosystem suite (fail
+        // closed); the flake check stays scoped to Nix files.
+        let mut config = detect_checks_for_files(&repo, &["config.json".to_owned()]);
+        config.sort();
+        assert_eq!(
+            config,
+            vec!["cargo test --workspace".to_owned(), "npm test".to_owned()]
+        );
+        // Without changeset information the full suite, flake included, is
+        // assumed (fail closed).
+        let mut unknown = detect_checks_for_files(&repo, &[]);
+        unknown.sort();
+        assert_eq!(
+            unknown,
+            vec![
+                "cargo test --workspace".to_owned(),
+                "nix flake check".to_owned(),
+                "npm test".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -13898,7 +15466,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -14010,7 +15578,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -14199,9 +15767,16 @@ mod tests {
         );
         assert!(!repo.has_tracked_changes(&dir).unwrap());
 
+        // A dirty target worktree no longer blocks landing: the local edit is
+        // stashed while the branch advances, then restored afterwards.
         std::fs::write(dir.join("README.md"), "dirty\n").unwrap();
-        let error = advance_target_branch(&repo, "main", &landed, &landed).unwrap_err();
-        assert!(error.message.contains("local changes"));
+        advance_target_branch(&repo, "main", &landed, &landed)
+            .expect("a dirty target worktree lands without blocking");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("README.md")).unwrap(),
+            "dirty\n",
+            "the uncommitted edit must survive the landing"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -15769,6 +17344,44 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn warm_failures_degrade_to_a_cold_cache_instead_of_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("work");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let cache = crate::build_cache::RepoCache::prepare(
+            &dir.path().join("cache"),
+            "warm-test-repo",
+            &worktree,
+            "warm-test-toolchain",
+        )
+        .unwrap();
+        // A warm program that does not exist is an environment gap: the warm
+        // degrades to a cold cache instead of blocking the task.
+        warm_with_command(
+            &cache,
+            crate::check_commands::Ecosystem::Pip,
+            "kongchi-no-such-warm-program",
+            &worktree,
+            None,
+            30,
+        )
+        .await
+        .expect("a missing warm tool must degrade, not block");
+        // A warm that runs and fails degrades the same way: the checks are
+        // the correctness gate, not the warm step.
+        warm_with_command(
+            &cache,
+            crate::check_commands::Ecosystem::Pip,
+            "false",
+            &worktree,
+            None,
+            30,
+        )
+        .await
+        .expect("a failing warm must degrade, not block");
+    }
+
     #[test]
     fn verification_touch_refreshes_sources_and_skips_git_metadata() {
         let dir = tempfile::tempdir().unwrap();
@@ -15805,6 +17418,7 @@ mod tests {
         session: Arc<std::sync::Mutex<Option<Value>>>,
         deletes: Arc<std::sync::Mutex<u32>>,
         sessions: Arc<std::sync::Mutex<u32>>,
+        message_fetches: Arc<std::sync::Mutex<u32>>,
     }
 
     async fn mock_create_session(
@@ -15822,7 +17436,11 @@ mod tests {
         Json(json!({}))
     }
 
-    async fn mock_messages(AxumPath(_id): AxumPath<String>) -> Json<Value> {
+    async fn mock_messages(
+        axum::extract::State(mock): axum::extract::State<MockHost>,
+        AxumPath(_id): AxumPath<String>,
+    ) -> Json<Value> {
+        *mock.message_fetches.lock().unwrap() += 1;
         Json(json!({
             "data": [{
                 "type": "assistant",
@@ -15854,6 +17472,7 @@ mod tests {
             session: Arc::new(std::sync::Mutex::new(session)),
             deletes: Arc::new(std::sync::Mutex::new(0)),
             sessions: Arc::new(std::sync::Mutex::new(0)),
+            message_fetches: Arc::new(std::sync::Mutex::new(0)),
         };
         let router = Router::new()
             .route("/api/session", post(mock_create_session))
@@ -15894,7 +17513,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -16197,6 +17816,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wait_captures_transcript_incrementally_while_session_runs() {
+        // A session that stays busy (idle < updated) keeps the monitor
+        // polling, so the incremental capture fires before any end-of-session
+        // capture would.
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (_mock, host) = start_mock_host(Some(busy)).await;
+        let state = test_state_with_host(&host);
+        let (run, task) = setup_recovery_task(&state, "running");
+        state
+            .store
+            .create_agent_session(
+                &task.id,
+                "kongchi-implementer",
+                "ses_incremental",
+                Some(&host),
+            )
+            .unwrap();
+        let client =
+            OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
+        let outcome = wait_with_budget(
+            &state,
+            &client,
+            "ses_incremental",
+            &task,
+            &run,
+            WaitSpec {
+                timeout: Duration::from_secs(3),
+                initial_cost: 0.0,
+                worktree: None,
+                max_worktree_bytes: 0,
+                active_state: "running",
+                reviewer: false,
+            },
+        )
+        .await;
+        // The busy session never goes idle inside the test window.
+        assert_eq!(outcome, WaitOutcome::TimedOut);
+        // Give the spawned (non-blocking) captures a moment to land.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Transcripts key off the internal agent-session id, not the OpenCode
+        // session id, so resolve the record before looking up the capture.
+        let session = state
+            .store
+            .find_agent_session("ses_incremental")
+            .unwrap()
+            .expect("agent session record");
+        assert!(
+            state
+                .store
+                .agent_transcript(&session.id)
+                .unwrap()
+                .is_some(),
+            "an in-flight session's transcript must be captured before the session ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn incremental_transcript_capture_fires_every_poll_and_is_cheap() {
+        // A busy session keeps the monitor polling roughly every two seconds,
+        // and every healthy poll spawns one incremental capture. The capture
+        // rides the existing loop and stays cheap, so it cannot slow the
+        // session down.
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = test_state_with_host(&host);
+        let (run, task) = setup_recovery_task(&state, "running");
+        state
+            .store
+            .create_agent_session(
+                &task.id,
+                "kongchi-implementer",
+                "ses_throttled",
+                Some(&host),
+            )
+            .unwrap();
+        let client =
+            OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
+        let outcome = wait_with_budget(
+            &state,
+            &client,
+            "ses_throttled",
+            &task,
+            &run,
+            WaitSpec {
+                timeout: Duration::from_secs(9),
+                initial_cost: 0.0,
+                worktree: None,
+                max_worktree_bytes: 0,
+                active_state: "running",
+                reviewer: false,
+            },
+        )
+        .await;
+        assert_eq!(outcome, WaitOutcome::TimedOut);
+        // The ~9s window polls about four to five times (two seconds between
+        // polls) and every healthy poll captures, so the fetch count tracks
+        // the poll rate with slack for timing jitter — proof the capture
+        // rides each poll without gating it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let fetches = *mock.message_fetches.lock().unwrap();
+        assert!(
+            (3..=6).contains(&fetches),
+            "incremental capture fired {fetches} times over a ~9s window; \
+             it must track the ~2s poll rate (one capture per poll, with \
+             slack for timing jitter)"
+        );
+        // A single capture must complete far below the ~2s poll interval, so
+        // a capture-per-poll cadence never becomes the session's bottleneck.
+        let start = std::time::Instant::now();
+        capture_agent_transcript(&state, &client, "ses_throttled").await;
+        let capture_latency = start.elapsed();
+        assert!(
+            capture_latency < Duration::from_millis(500),
+            "a single incremental capture took {capture_latency:?}; \
+             it must stay well under the ~2s poll interval"
+        );
+    }
+
+    #[tokio::test]
     async fn reviewer_wait_charges_reviewer_ledger_only() {
         let busy = json!({ "data": { "cost": 0.5, "time": { "idle": 20, "updated": 10 } } });
         let (_mock, host) = start_mock_host(Some(busy)).await;
@@ -16349,6 +18087,703 @@ mod tests {
             "awaiting_human_merge"
         );
         assert!(!mark_awaiting_human_merge(&state, &task.id, "again").unwrap());
+    }
+
+    #[tokio::test]
+    async fn merge_gate_serializes_merges_for_the_same_run() {
+        let run_id = format!("run_{}", Uuid::new_v4().simple());
+        let first = merge_operation_lock(&run_id);
+        let second = merge_operation_lock(&run_id);
+        assert!(Arc::ptr_eq(&first, &second));
+        let other = merge_operation_lock(&format!("{run_id}_other"));
+        assert!(!Arc::ptr_eq(&first, &other));
+
+        let guard = first.clone().lock_owned().await;
+        let acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_in_task = acquired.clone();
+        let waiting = tokio::spawn(async move {
+            let _guard = second.lock_owned().await;
+            acquired_in_task.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !acquired.load(std::sync::atomic::Ordering::SeqCst),
+            "second merge must wait for the first gate to finish"
+        );
+        drop(guard);
+        waiting.await.unwrap();
+        assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn merge_gate_finalizes_a_task_branch_already_in_the_run_branch() {
+        let dir = std::env::temp_dir().join(format!("kongchi-merge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("idempotent merge", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "already merged".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .create_changeset(&task.id, &base, &base, "work", "hash", &[])
+            .unwrap();
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "task work\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        store.update_task_state(&task.id, "approved").unwrap();
+
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let data_dir = dir.join("data");
+        let integration = data_dir.join("worktrees").join(&run.id).join("integration");
+        repo.create_worktree(&run_branch, &integration, &base)
+            .unwrap();
+        let merged_head = repo
+            .merge_no_ff(
+                &integration,
+                &task_branch,
+                &format!("Merge task {}: already merged", task.id),
+            )
+            .unwrap();
+        assert!(repo.is_ancestor(&task_branch, &run_branch).unwrap());
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir,
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        let result = merge_task_inner(&state, &task)
+            .await
+            .expect("already-merged branch finalizes cleanly");
+        assert_eq!(result.task.state, "merged");
+        assert_eq!(result.run_head, merged_head);
+        assert_eq!(repo.branch_head(&run_branch).unwrap(), merged_head);
+        assert_eq!(
+            repo.commit_parents(&merged_head).unwrap(),
+            vec![base.clone(), task_head]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_task_merge_finalizes_a_merging_task_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("kongchi-async-merge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("async merge", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "background merge".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .create_changeset(&task.id, &base, &base, "work", "hash", &[])
+            .unwrap();
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "task work\n").unwrap();
+        repo.commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        // The handler moves the task to `merging` before spawning the gate.
+        let merging = store.update_task_state(&task.id, "merging").unwrap();
+
+        let data_dir = dir.join("data");
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir,
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        spawn_task_merge(&state, &merging);
+
+        // The gate runs in the background: poll until the merge finalizes.
+        let mut merged = false;
+        for _ in 0..200 {
+            if let Ok(Some(current)) = state.store.get_task(&task.id) {
+                if current.state == "merged" {
+                    merged = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            merged,
+            "background merge should finalize the task as merged"
+        );
+        // The run branch must carry the merge commit, not sit at the base.
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let run_head = repo.branch_head(&run_branch).unwrap();
+        assert_ne!(run_head, base);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn documentation_only_changeset_passes_verification_without_checks() {
+        let dir = std::env::temp_dir().join(format!("kongchi-docs-verify-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("docs verify", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "docs only".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let task_id = task.id.clone();
+        let changeset = store
+            .create_changeset(
+                &task_id,
+                &base,
+                &base,
+                "docs",
+                "hash",
+                &["README.md".to_owned(), "docs/guide.md".to_owned()],
+            )
+            .unwrap();
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        verify_task(state, run, task, changeset).await;
+
+        // A docs-only changeset records a passing verify evidence row
+        // (exit_code 0) instead of the "unverified" outcome.
+        let evidence = store.list_evidence(&task_id).unwrap();
+        let verify: Vec<_> = evidence
+            .iter()
+            .filter(|item| item.kind == "verify")
+            .collect();
+        assert!(
+            !verify.is_empty(),
+            "docs-only change should record verify evidence"
+        );
+        assert!(
+            verify.iter().any(|item| item.exit_code == Some(0)),
+            "docs-only change should pass verification without checks: {verify:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn merge_gate_skips_integration_checks_when_tree_matches_verified() {
+        let dir = std::env::temp_dir().join(format!("kongchi-gate-skip-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("gate skip", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "skippable merge".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        // A check that would fail the gate if it actually ran, proving the
+        // skip is what lets the merge land.
+        store
+            .set_task_checks(&task.id, &["false".to_owned()])
+            .unwrap();
+        // Task work committed on its own branch; the changeset captures it.
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "task work\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        let changeset = store
+            .create_changeset(
+                &task.id,
+                &base,
+                &task_head,
+                "work",
+                "hash",
+                &["app.txt".to_owned()],
+            )
+            .unwrap();
+        // Verification already passed for this changeset.
+        store
+            .create_evidence(NewEvidence {
+                task_id: task.id.clone(),
+                changeset_id: Some(changeset.id.clone()),
+                kind: "verify".into(),
+                name: "check 1".into(),
+                command: None,
+                cwd: None,
+                exit_code: Some(0),
+                duration_ms: None,
+                output_sha256: None,
+                output_tail: None,
+                attestation: serde_json::json!({}),
+            })
+            .unwrap();
+        let merging = store.update_task_state(&task.id, "merging").unwrap();
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Run branch at the task's base + task branch at the changeset head +
+        // verification passed => the gate skips (the "false" check never runs)
+        // and the merge lands.
+        let result = merge_task_inner(&state, &merging).await.unwrap();
+        assert_eq!(result.task.state, "merged");
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let run_head = repo.branch_head(&run_branch).unwrap();
+        assert_ne!(run_head, base, "run branch must advance past the base");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_stranded_merges_resumes_a_task_with_no_live_merge() {
+        // Same harness as the gate-skip test, but the task is stranded in
+        // `merging` with no merge in flight (a daemon restart mid-gate): the
+        // tick's recovery must resume it without a human re-POST.
+        let dir = std::env::temp_dir().join(format!("kongchi-resume-merge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("resume merge", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "stranded in merging".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        // A check that would fail the gate if it actually ran: the resumed
+        // merge completes through the skip path instead.
+        store
+            .set_task_checks(&task.id, &["false".to_owned()])
+            .unwrap();
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "task work\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        let changeset = store
+            .create_changeset(
+                &task.id,
+                &base,
+                &task_head,
+                "work",
+                "hash",
+                &["app.txt".to_owned()],
+            )
+            .unwrap();
+        // Verification already passed for this changeset.
+        store
+            .create_evidence(NewEvidence {
+                task_id: task.id.clone(),
+                changeset_id: Some(changeset.id.clone()),
+                kind: "verify".into(),
+                name: "check 1".into(),
+                command: None,
+                cwd: None,
+                exit_code: Some(0),
+                duration_ms: None,
+                output_sha256: None,
+                output_tail: None,
+                attestation: serde_json::json!({}),
+            })
+            .unwrap();
+        // Stranded: the task sits in `merging` with no merge in flight.
+        store.update_task_state(&task.id, "merging").unwrap();
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        resume_stranded_merges(&state, &run).unwrap();
+
+        // The resumed merge runs in the background; wait for it to land.
+        let mut landed = false;
+        for _ in 0..10_000 {
+            if let Ok(Some(current)) = store.get_task(&task.id) {
+                if current.state == "merged" {
+                    landed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            landed,
+            "a stranded merge must resume and land without a human re-POST"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn merge_gate_self_heals_a_worktree_left_mid_merge() {
+        let dir = std::env::temp_dir().join(format!("kongchi-stale-merge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("stale merge self-heal", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "recover from interrupted merge".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .create_changeset(&task.id, &base, &base, "work", "hash", &[])
+            .unwrap();
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "task work\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        store.update_task_state(&task.id, "approved").unwrap();
+
+        // Integration worktree left mid-merge: a trial merge was staged but
+        // never committed (as if the process was interrupted before commit).
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let data_dir = dir.join("data");
+        let integration = data_dir.join("worktrees").join(&run.id).join("integration");
+        repo.create_worktree(&run_branch, &integration, &base)
+            .unwrap();
+        repo.merge_stage(&integration, &task_branch).unwrap();
+        assert!(
+            repo.merge_in_progress(&integration).unwrap(),
+            "precondition: the worktree must be mid-merge"
+        );
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir,
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Without the self-heal, merge_stage would fail here on the stale
+        // MERGE_HEAD; with it, the gate clears the unfinished merge and lands a
+        // fresh one.
+        let result = merge_task_inner(&state, &task)
+            .await
+            .expect("stale mid-merge worktree self-heals and merges cleanly");
+        assert_eq!(result.task.state, "merged");
+        assert_eq!(repo.branch_head(&run_branch).unwrap(), result.run_head);
+        assert_eq!(
+            repo.commit_parents(&result.run_head).unwrap(),
+            vec![base.clone(), task_head]
+        );
+        assert!(
+            !repo.merge_in_progress(&integration).unwrap(),
+            "the worktree must be left clean after the merge"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advance_target_branch_keeps_landing_despite_local_changes() {
+        let dir = std::env::temp_dir().join(format!("kongchi-land-dirty-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Two tracked files so the run and the local edit touch different files.
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        std::fs::write(dir.join("readme.txt"), "readme\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        // A run branch that diverges from main, so landing needs a merge commit.
+        let run_branch = "kongchi/run/test-land-dirty";
+        let run_wt = dir.join("run-wt");
+        repo.create_worktree(run_branch, &run_wt, &base).unwrap();
+        std::fs::write(run_wt.join("app.txt"), "run work\n").unwrap();
+        repo.commit_all(&run_wt, "run work", "Kongchi-Task: test").unwrap();
+        let landed_head = repo.branch_head(run_branch).unwrap();
+
+        // Mainline moves on, then leaves an uncommitted local edit behind.
+        std::fs::write(dir.join("mainline.txt"), "mainline\n").unwrap();
+        let previous_head = repo.commit_all(&dir, "mainline move", "").unwrap();
+        std::fs::write(dir.join("readme.txt"), "readme edited locally\n").unwrap();
+        assert!(
+            repo.has_tracked_changes(&dir).unwrap(),
+            "precondition: the target worktree must have local changes"
+        );
+
+        // Landing must not be blocked by the local changes, and must restore them.
+        advance_target_branch(&repo, "main", &previous_head, &landed_head)
+            .expect("landing proceeds despite uncommitted local changes");
+
+        let main_head = repo.branch_head("main").unwrap();
+        assert!(
+            repo.is_ancestor(&landed_head, &main_head).unwrap(),
+            "the target branch must contain the run head after landing"
+        );
+        // The uncommitted edit was stashed and popped back, so it is still there.
+        let status = repo.status_porcelain(&dir).unwrap();
+        assert!(
+            status.contains("readme.txt"),
+            "the local edit must survive the landing, got: {status}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

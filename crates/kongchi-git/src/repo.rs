@@ -156,11 +156,93 @@ impl Repo {
         &self.root
     }
 
+    /// Initialize a new git repository at `path`, creating the directory (and
+    /// any parents) when it does not exist. Idempotent: re-initializing an
+    /// existing repository leaves its history and remotes untouched.
+    pub fn init(path: impl AsRef<Path>, default_branch: &str) -> Result<Self> {
+        let path = path.as_ref();
+        let branch = require_simple_token("default branch", default_branch)?;
+        std::fs::create_dir_all(path)?;
+        git_command(path, &["init", "-q", "-b", branch])
+            .output()
+            .map_err(GitError::Io)?;
+        // Re-discover so the returned repo points at the canonical root even
+        // when the caller passed a path containing symlinks or `..`.
+        Self::discover(path)
+    }
+
+    /// Attach a named remote to the repository. Idempotent: adds the remote
+    /// when missing, updates its URL in place when it already exists.
+    pub fn set_remote(&self, name: &str, url: &str) -> Result<()> {
+        let name = require_simple_token("remote name", name)?;
+        let url = require_simple_token("remote url", url)?;
+        if self.run(&["remote", "get-url", name]).is_ok() {
+            self.run(&["remote", "set-url", name, url]).map(|_| ())
+        } else {
+            self.run(&["remote", "add", name, url]).map(|_| ())
+        }
+    }
+
+    /// The URL a named remote points at; errors when the remote is missing.
+    pub fn remote_url(&self, name: &str) -> Result<String> {
+        let name = require_simple_token("remote name", name)?;
+        Ok(self.run(&["remote", "get-url", name])?.trim().to_owned())
+    }
+
+    /// Push the given branches to `remote`. `ssh_command` optionally sets
+    /// `GIT_SSH_COMMAND` so the push authenticates with a specific SSH key;
+    /// it is ignored by transports that do not use SSH. Returns the combined
+    /// git output (git reports push progress on stderr, not stdout).
+    pub fn push(
+        &self,
+        remote: &str,
+        branches: &[String],
+        ssh_command: Option<&str>,
+    ) -> Result<String> {
+        let remote = require_simple_token("remote", remote)?;
+        if branches.is_empty() {
+            return Err(GitError::Command("no branches to push".into()));
+        }
+        let mut args = vec!["push".to_string(), remote.to_string()];
+        args.extend(branches.iter().cloned());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut command = git_command(&self.root, &refs);
+        if let Some(ssh_command) = ssh_command {
+            command.env("GIT_SSH_COMMAND", ssh_command);
+        }
+        let output = command.output().map_err(GitError::Io)?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if output.status.success() {
+            Ok(format!("{stdout}{stderr}").trim().to_owned())
+        } else {
+            let message = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            Err(GitError::Command(message.to_owned()))
+        }
+    }
+
     pub fn current_branch(&self) -> Result<String> {
-        Ok(self
-            .run(&["rev-parse", "--abbrev-ref", "HEAD"])?
-            .trim()
-            .to_owned())
+        match self.run(&["rev-parse", "--abbrev-ref", "HEAD"]) {
+            Ok(name) => Ok(name.trim().to_owned()),
+            Err(error) => {
+                // A brand-new repository has an unborn HEAD, which rev-parse
+                // cannot resolve; fall back to the symbolic ref so the branch
+                // name still reads before the first commit.
+                match error {
+                    GitError::Command(_) => {
+                        Ok(self
+                            .run(&["symbolic-ref", "--short", "HEAD"])?
+                            .trim()
+                            .to_owned())
+                    }
+                    other => Err(other),
+                }
+            }
+        }
     }
 
     /// Local branches with their tips and upstream names for the Git console.
@@ -336,6 +418,16 @@ impl Repo {
             .to_owned())
     }
 
+    /// Head of a remote-tracking ref (e.g. `origin/main`), or `None` when the
+    /// remote branch has not been fetched or pushed to yet.
+    pub fn remote_ref_head(&self, remote: &str, branch: &str) -> Result<Option<String>> {
+        let reference = format!("refs/remotes/{remote}/{branch}");
+        match self.run(&["rev-parse", "--verify", &reference]) {
+            Ok(sha) => Ok(Some(sha.trim().to_owned())),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Compare-and-swap a branch ref. Protects against concurrent target moves.
     pub fn update_ref(&self, branch: &str, new: &str, old: &str) -> Result<()> {
         validate_branch_name(branch)?;
@@ -425,6 +517,18 @@ impl Repo {
     pub fn merge_abort(&self, worktree: &Path) -> Result<()> {
         self.run_in(worktree, &["merge", "--abort"])?;
         Ok(())
+    }
+
+    /// Whether the worktree has an unfinished merge in progress (a `MERGE_HEAD`
+    /// is present), i.e. a merge was staged but never committed. Callers use
+    /// this to detect — and recover from — a worktree left mid-merge by an
+    /// interrupted process (daemon crash or restart) before staging a fresh
+    /// merge.
+    pub fn merge_in_progress(&self, worktree: &Path) -> Result<bool> {
+        let output = git_command(worktree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .output()
+            .map_err(GitError::Io)?;
+        Ok(output.status.success())
     }
 
     pub fn delete_branch(&self, branch: &str) -> Result<()> {
@@ -592,6 +696,42 @@ impl Repo {
         self.head_sha_in(worktree)
     }
 
+    /// Stage a no-ff merge into the branch checked out at `worktree` *without*
+    /// committing it, so the caller can run integration checks against the
+    /// merged tree before deciding whether to keep or abort. A clean merge
+    /// leaves the result staged in the index; a conflict surfaces as a
+    /// non-zero exit with the markers left in the worktree for
+    /// [`Repo::merge_abort`] to clean up.
+    pub fn merge_stage(&self, worktree: &Path, branch: &str) -> Result<()> {
+        self.run_in(worktree, &["merge", "--no-ff", "--no-commit", branch])?;
+        Ok(())
+    }
+
+    /// Commit whatever is staged in `worktree` (for example a merge staged by
+    /// [`Repo::merge_stage`]) with the given message, returning the new head
+    /// sha. Untracked scratch left by the checks is not part of the commit.
+    pub fn commit_staged(&self, worktree: &Path, message: &str) -> Result<String> {
+        self.run_in(worktree, &["commit", "-m", message])?;
+        self.head_sha_in(worktree)
+    }
+
+    /// Stash the worktree's local changes (tracked and untracked, but not
+    /// ignored files) so an operation can proceed on a clean tree. Used to keep
+    /// landings from being blocked by transient edits that were never committed.
+    pub fn stash_push(&self, worktree: &Path, message: &str) -> Result<()> {
+        self.run_in(
+            worktree,
+            &["stash", "push", "--include-untracked", "-m", message],
+        )?;
+        Ok(())
+    }
+
+    /// Restore the most recent stash into `worktree`, dropping it on success.
+    pub fn stash_pop(&self, worktree: &Path) -> Result<()> {
+        self.run_in(worktree, &["stash", "pop"])?;
+        Ok(())
+    }
+
     /// Merge `branch` into the branch checked out at `worktree`, always creating
     /// a merge commit (never fast-forwards). `strategy` is a merge strategy
     /// option such as "ours" (prefer the current branch when hunks conflict) or
@@ -677,6 +817,21 @@ fn remove_agent_temp_dirs(worktree: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reject empty or whitespace-laden values before they reach a git command,
+/// so a malformed remote name or URL fails with a clear message instead of a
+/// confusing git error.
+fn require_simple_token<'a>(field: &str, value: &'a str) -> Result<&'a str> {
+    if value.trim().is_empty() {
+        return Err(GitError::Command(format!("{field} must not be empty")));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(GitError::Command(format!(
+            "{field} must not contain whitespace"
+        )));
+    }
+    Ok(value)
 }
 
 fn git_command(directory: &Path, args: &[&str]) -> Command {
@@ -870,6 +1025,38 @@ mod tests {
     }
 
     #[test]
+    fn merge_stage_then_commit_staged_lands_a_two_parent_merge() {
+        let (repo, dir) = test_repo();
+        // A feature branch with one commit on top of main.
+        let feature = dir.join("feature-wt");
+        repo.create_worktree("kongchi/feature", &feature, "main").unwrap();
+        std::fs::write(feature.join("feature.txt"), "feature\n").unwrap();
+        repo.commit_all(&feature, "add feature", "Kongchi-Task: tsk_f").unwrap();
+
+        // The integration worktree tracks a fresh run branch off main.
+        let run_wt = dir.join("run-wt");
+        repo.ensure_worktree("kongchi/run/test", &run_wt, "main").unwrap();
+        let base_head = repo.head_sha_in(&run_wt).unwrap();
+
+        // Stage the merge without committing: HEAD must not move yet, but the
+        // feature's files are present in the staged (uncommitted) tree.
+        repo.merge_stage(&run_wt, "kongchi/feature").unwrap();
+        assert_eq!(repo.head_sha_in(&run_wt).unwrap(), base_head);
+        assert!(run_wt.join("feature.txt").exists());
+
+        // Commit the staged merge: HEAD advances to a two-parent merge commit.
+        let merge_head = repo.commit_staged(&run_wt, "Merge feature").unwrap();
+        assert_ne!(merge_head, base_head);
+        let parents = repo.commit_parents(&merge_head).unwrap();
+        assert_eq!(parents.len(), 2, "a merge commit must have two parents");
+        assert!(run_wt.join("feature.txt").exists());
+
+        repo.remove_worktree(&feature, true).unwrap();
+        repo.remove_worktree(&run_wt, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn reads_branches_logs_and_commit_diffs() {
         let (repo, dir) = test_repo();
         let worktree = dir.join("wt-read");
@@ -974,6 +1161,109 @@ mod tests {
         assert!(error.to_string().contains("invalid revision"), "{error}");
         let error = repo.diff_files_between("main", "--bogus").unwrap_err();
         assert!(error.to_string().contains("invalid revision"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn init_creates_a_git_repository_in_a_new_folder() {
+        let dir = std::env::temp_dir().join(format!("kongchi-git-init-{}", Uuid::new_v4()));
+        let target = dir.join("nested").join("project");
+        let repo = Repo::init(&target, "main").unwrap();
+        assert!(target.join(".git").is_dir());
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        // Initializing the same folder again is safe and keeps the branch.
+        let again = Repo::init(&target, "trunk").unwrap();
+        assert_eq!(again.current_branch().unwrap(), "main");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn set_remote_adds_and_updates_without_duplicates() {
+        let (repo, dir) = test_repo();
+        repo.set_remote("origin", "git@github.com:example/repo.git").unwrap();
+        assert_eq!(
+            repo.run(&["remote", "get-url", "origin"]).unwrap().trim(),
+            "git@github.com:example/repo.git"
+        );
+        // Setting the same remote again updates the URL instead of failing.
+        repo.set_remote("origin", "https://github.com/example/repo.git").unwrap();
+        assert_eq!(
+            repo.run(&["remote", "get-url", "origin"]).unwrap().trim(),
+            "https://github.com/example/repo.git"
+        );
+        // Whitespace-laden values are rejected before they reach git.
+        assert!(repo.set_remote("or ign", "url").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn push_sends_named_branches_to_the_remote() {
+        let dir = std::env::temp_dir().join(format!("kongchi-git-push-{}", Uuid::new_v4()));
+        let origin = dir.join("origin.git");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        // A bare repository stands in for the GitHub remote; a file:// URL
+        // exercises the same push plumbing without network or SSH.
+        let status = Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&origin)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = Repo::init(&work, "main").unwrap();
+        std::fs::write(work.join("README.md"), "# push test\n").unwrap();
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "add",
+                "README.md",
+            ])
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ])
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        repo.run(&["branch", "kongchi/run/test1"]).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        assert_eq!(
+            repo.remote_url("origin").unwrap(),
+            origin.to_string_lossy().to_string()
+        );
+
+        // The SSH command env is accepted even when the transport ignores it.
+        let output = repo
+            .push(
+                "origin",
+                &["main".to_string(), "kongchi/run/test1".to_string()],
+                Some("true"),
+            )
+            .unwrap();
+        assert!(output.contains("main") || output.contains("test1"), "push output: {output}");
+        let remote_branches = repo
+            .run_in(&origin, &["branch", "--format=%(refname:short)"])
+            .unwrap();
+        assert!(remote_branches.contains("kongchi/run/test1"), "origin branches: {remote_branches}");
+        assert!(remote_branches.contains("main"), "origin branches: {remote_branches}");
+
+        // An empty branch list is rejected before git runs.
+        assert!(repo.push("origin", &[], None).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

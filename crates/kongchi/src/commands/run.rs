@@ -157,7 +157,14 @@ async fn request(
     url: &str,
     body: Option<&Value>,
 ) -> anyhow::Result<Value> {
-    let mut builder = reqwest::Client::new().request(method, url);
+    // The console's CSRF guard expects a browser-style signal plus a JSON
+    // content type on every mutation; the CLI is a same-origin machine
+    // client, so declare both on every request (the guard only enforces
+    // them on mutations, and they are harmless elsewhere).
+    let mut builder = reqwest::Client::new()
+        .request(method, url)
+        .header("sec-fetch-site", "same-origin")
+        .header("content-type", "application/json");
     if let Some(token) = crate::commands::local_control_token() {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
@@ -189,6 +196,8 @@ fn daemon_url(bind: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use axum::Json;
+
     use super::*;
 
     #[test]
@@ -203,5 +212,48 @@ mod tests {
         assert_eq!(daemon_url("0.0.0.0:8787"), "http://127.0.0.1:8787");
         assert_eq!(daemon_url("[::]:8787"), "http://127.0.0.1:8787");
         assert_eq!(daemon_url("127.0.0.1:9"), "http://127.0.0.1:9");
+    }
+
+    #[tokio::test]
+    async fn console_mutations_carry_csrf_and_json_content_type() {
+        // The console's mutation guard requires a CSRF signal and a JSON
+        // content type; echo the received headers back so the CLI request
+        // builder is checked end to end.
+        let app = axum::Router::new().route(
+            "/api/v1/runs",
+            axum::routing::post(|headers: axum::http::HeaderMap| async move {
+                Json(json!({
+                    "sec-fetch-site": headers
+                        .get("sec-fetch-site")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default(),
+                    "content-type": headers
+                        .get("content-type")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default(),
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let value = request(
+            reqwest::Method::POST,
+            &format!("http://127.0.0.1:{port}/api/v1/runs"),
+            Some(&json!({ "goal": "header check" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(value["sec-fetch-site"], "same-origin");
+        assert!(
+            value["content-type"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("application/json"),
+            "{}",
+            value["content-type"]
+        );
     }
 }

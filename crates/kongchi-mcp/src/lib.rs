@@ -453,17 +453,12 @@ impl KongchiMcp {
     }
 
     fn reject_read_only_role(&self, ctx: &RequestContext<RoleServer>) -> Result<(), McpError> {
-        match self.session_role(ctx).as_deref() {
-            Some("architect") => Err(McpError::invalid_params(
-                "architect sessions are read-only; write the plan to a note with note_write",
-                None,
-            )),
-            Some("reviewer") => Err(McpError::invalid_params(
-                "reviewer sessions are read-only; report findings in the review JSON",
-                None,
-            )),
-            _ => Ok(()),
+        if let Some(role) = self.session_role(ctx) {
+            if let Some(message) = read_only_role_message(&role) {
+                return Err(McpError::invalid_params(message, None));
+            }
         }
+        Ok(())
     }
 
     async fn write_workspace(
@@ -503,14 +498,11 @@ impl KongchiMcp {
             .get(SESSION_META_KEY)
             .and_then(|value| value.as_str());
         if let Some(session_id) = session_id {
-            if let Some(store) = &self.store {
-                if store.is_operator_session(session_id).unwrap_or(false) {
-                    return Err(McpError::invalid_params(
-                        "file and shell tools are not available to the operator bridge",
-                        None,
-                    ));
-                }
-            }
+            // Every role resolves to its registered workspace: task sessions
+            // get the task worktree, the operator bridge gets the repository
+            // root so it can inspect the repo while planning. Read-only roles
+            // are rejected on the write and shell surfaces by
+            // `reject_read_only_role`.
             if let Some(workspace) = self.workspaces.get(session_id).await {
                 return Ok(workspace);
             }
@@ -870,6 +862,14 @@ pub struct TaskCreateArgs {
     /// Task ids in the same run that must be merged before this task can dispatch.
     #[serde(default)]
     pub depends_on: Option<Vec<String>>,
+    /// Per-task verification commands. Verification runs the union of
+    /// task, repo-configured, and autodetected checks (exact-match
+    /// deduplicated) and every member must pass before auto-merge. Pass
+    /// checks only for commands the repo baseline does not already run,
+    /// or when nothing is configured or detectable; do not repeat
+    /// baseline commands.
+    #[serde(default)]
+    pub checks: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1008,6 +1008,26 @@ fn default_sandbox_binary() -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from("kongchi-sandbox")
+}
+
+/// The read-only guidance message for a role, if the role may only inspect
+/// the workspace. Read-only roles get the read tools (`file_read`,
+/// `file_list`) but are rejected on the file-write and shell surfaces: the
+/// architect shapes the plan, the reviewer judges, and the operator bridges —
+/// none of them edit code.
+fn read_only_role_message(role: &str) -> Option<&'static str> {
+    match role {
+        "architect" => Some(
+            "architect sessions are read-only; write the plan to a note with note_write",
+        ),
+        "reviewer" => Some(
+            "reviewer sessions are read-only; report findings in the review JSON",
+        ),
+        "operator" => Some(
+            "operator sessions are read-only; inspect the repository with file_read and file_list, and shape the plan with note_write",
+        ),
+        _ => None,
+    }
 }
 
 #[tool_router]
@@ -1677,7 +1697,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Search the captured transcripts of agent sessions for this run or repository. Transcripts are the raw message streams; each result carries the producing role, task, timestamp, and a bounded excerpt around the first match. Use it to see how peers approached similar work before re-deriving it."
+        description = "Search the captured transcripts of agent sessions for this run or repository. Transcripts are the raw message streams; each result carries the producing role, task, timestamp, and a bounded excerpt around the first match. Use it to see how peers approached similar work before re-deriving it. Results respect role visibility: operators see every transcript, reviewers see other reviewers' transcripts, and other agents see agent-authored transcripts."
     )]
     async fn search_transcripts(
         &self,
@@ -1693,6 +1713,7 @@ impl KongchiMcp {
                 scope: args.scope.as_deref(),
                 query: args.query.as_deref().unwrap_or(""),
                 limit: args.limit.unwrap_or(10),
+                caller_role: scope.role.as_deref(),
             })
             .map_err(store_failure)?;
         ok_json(&json!({
@@ -2425,7 +2446,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters); pass files for the exact paths the task owns so overlapping active tasks are rejected; pass depends_on with task ids in the same run that must merge first; put the spec in a tasks/<task-id>/spec note. Operator bridge only."
+        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters); pass files for the exact paths the task owns so overlapping active tasks are rejected; pass depends_on with task ids in the same run that must merge first; pass checks with per-task verification commands (verification runs the union of task, configured, and detected checks and all must pass); put the spec in a tasks/<task-id>/spec note. Operator bridge only."
     )]
     async fn task_create(
         &self,
@@ -2495,6 +2516,12 @@ impl KongchiMcp {
                 &files,
             )
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        let checks = args.checks.unwrap_or_default();
+        if !checks.is_empty() {
+            store
+                .set_task_checks(&task.id, &checks)
+                .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        }
         let depends_on = args.depends_on.unwrap_or_default();
         if !depends_on.is_empty() {
             store
@@ -2816,7 +2843,6 @@ pub async fn serve_stdio(root: std::path::PathBuf) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read as _;
     use std::path::Path;
     use uuid::Uuid;
 
@@ -2832,6 +2858,22 @@ mod tests {
             "implementer"
         );
         assert_eq!(KongchiMcp::normalized_role("reviewer"), "reviewer");
+    }
+
+    #[test]
+    fn read_only_roles_keep_read_tools_and_get_write_guidance() {
+        // The read-only roles (architect, reviewer, operator) keep the read
+        // tools but are pointed at the surface their job needs; edit-heavy
+        // roles get no restriction.
+        assert!(read_only_role_message("architect").is_some());
+        assert!(read_only_role_message("reviewer").is_some());
+        assert!(read_only_role_message("operator").is_some());
+        assert!(read_only_role_message("implementer").is_none());
+        assert!(read_only_role_message("integrator").is_none());
+        // The operator guidance names the read tools it gains.
+        let operator = read_only_role_message("operator").unwrap_or_default();
+        assert!(operator.contains("file_read"), "{operator}");
+        assert!(operator.contains("file_list"), "{operator}");
     }
 
     #[test]
@@ -3185,5 +3227,29 @@ mod tests {
             args.depends_on,
             Some(vec!["tsk_1".to_owned(), "tsk_2".to_owned()])
         );
+    }
+
+    #[test]
+    fn task_create_args_accept_per_task_checks() {
+        let args: TaskCreateArgs = serde_json::from_value(serde_json::json!({
+            "run_id": "run_1",
+            "title": "checked task",
+            "checks": ["uv run python -m unittest discover -s tests", "uv run pytest"]
+        }))
+        .expect("task_create args");
+        assert_eq!(
+            args.checks,
+            Some(vec![
+                "uv run python -m unittest discover -s tests".to_owned(),
+                "uv run pytest".to_owned()
+            ])
+        );
+        // Checks are optional: omitting the key keeps the default plan.
+        let args: TaskCreateArgs = serde_json::from_value(serde_json::json!({
+            "run_id": "run_1",
+            "title": "plain task"
+        }))
+        .expect("task_create args");
+        assert_eq!(args.checks, None);
     }
 }
