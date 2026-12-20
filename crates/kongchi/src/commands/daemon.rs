@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Path as AxumPath, Query, Request, State};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -585,11 +585,33 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
     // The console guard is the request-level boundary for the whole control
     // plane, not only the /ui routes. MCP also passes through it. The V2-15
     // hardening middleware (per-peer in-flight cap + request timeout) wraps
-    // everything; peer identity comes from the connect-info serve call.
+    // everything; peer identity comes from the connect-info serve call, with
+    // `ensure_connect_info` guaranteeing the extension even when the router
+    // is exercised directly (WEB-001 per-source login attribution).
     transport_hardening::console_router(router, transport_hardening::TransportLimits::default())
         .layer(middleware::from_fn(web::guard_console))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(middleware::from_fn(ensure_connect_info))
         .with_state(state)
+}
+
+/// WEB-001: guarantee every request carries a peer address so the per-source
+/// login budget can attribute attempts. Production serving injects the real
+/// socket address via `Router::into_make_service_with_connect_info`; this
+/// layer only fires when the extension is missing (e.g. direct `oneshot`
+/// calls in tests), so the auth handlers can keep requiring
+/// `ConnectInfo<SocketAddr>`.
+async fn ensure_connect_info(mut request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .is_none()
+    {
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))));
+    }
+    next.run(request).await
 }
 
 async fn require_bearer(State(token): State<String>, request: Request, next: Next) -> Response {
