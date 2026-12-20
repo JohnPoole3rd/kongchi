@@ -363,7 +363,10 @@ function updateScrollFades() {
 
 document.addEventListener("scroll", (event) => {
   const el = event.target === document ? document.documentElement : event.target;
-  if (el instanceof Element) markScrollFade(el);
+  if (el instanceof Element) {
+    markScrollFade(el);
+    trackLiveScroll(el);
+  }
 }, true);
 window.addEventListener("resize", updateScrollFades);
 new MutationObserver(updateScrollFades).observe($("view"), { childList: true, subtree: true });
@@ -394,6 +397,11 @@ function isScrollRegion(el) {
 
 function captureScrollRegions() {
   const positions = new Map();
+  const now = performance.now();
+  // Drop live-tracked entries for regions that stopped scrolling a while ago.
+  for (const [key, entry] of liveScroll) {
+    if (now - entry.t > 5000) liveScroll.delete(key);
+  }
   for (const el of document.querySelectorAll("*")) {
     if (!isScrollRegion(el)) continue;
     const overflow = el.scrollHeight - el.clientHeight;
@@ -401,6 +409,7 @@ function captureScrollRegions() {
       top: el.scrollTop,
       left: el.scrollLeft,
       atBottom: overflow > 1 && el.scrollTop >= overflow - SCROLL_BOTTOM_SLACK,
+      t: now,
     });
   }
   return positions;
@@ -409,13 +418,104 @@ function captureScrollRegions() {
 function restoreScrollRegions(positions) {
   for (const el of document.querySelectorAll("*")) {
     if (!isScrollRegion(el)) continue;
-    const saved = positions.get(scrollRegionKey(el));
+    const key = scrollRegionKey(el);
+    const saved = positions.get(key);
     if (!saved) continue;
-    el.scrollTop = saved.atBottom
+    // If the region kept moving while the new DOM was being built (scroll or
+    // momentum events fired after the snapshot), land on the latest live
+    // position instead of the stale snapshot, and keep coasting if it still
+    // has velocity so a flick flows through the re-render instead of snapping.
+    const live = liveScroll.get(key);
+    const src = live && live.t > saved.t ? live : saved;
+    el.scrollTop = src.atBottom
       ? el.scrollHeight
-      : Math.min(saved.top, el.scrollHeight - el.clientHeight);
-    el.scrollLeft = Math.min(saved.left, el.scrollWidth - el.clientWidth);
+      : Math.min(src.top, el.scrollHeight - el.clientHeight);
+    el.scrollLeft = Math.min(src.left, el.scrollWidth - el.clientWidth);
+    if (live && live.t > saved.t &&
+        (Math.abs(live.vTop) > 0.05 || Math.abs(live.vLeft) > 0.05)) {
+      coastScrollRegion(el, live.vTop, live.vLeft);
+    }
   }
+}
+
+/* Live scroll tracking: the polling render window spans an async fetch, so a
+   snapshot taken before it can go stale mid-flight. The scroll listener keeps
+   the latest position and velocity of every scrolling region in liveScroll;
+   restore prefers those when they are newer than the snapshot. */
+const liveScroll = new Map();
+
+function trackLiveScroll(el) {
+  const key = scrollRegionKey(el);
+  const now = performance.now();
+  const overflow = el.scrollHeight - el.clientHeight;
+  const entry = {
+    top: el.scrollTop,
+    left: el.scrollLeft,
+    atBottom: overflow > 1 && el.scrollTop >= overflow - SCROLL_BOTTOM_SLACK,
+    t: now,
+    vTop: 0,
+    vLeft: 0,
+  };
+  const prev = liveScroll.get(key);
+  if (prev) {
+    const dt = now - prev.t;
+    // Only treat continuous movement as velocity; large jumps are programmatic
+    // (restore/coast) and a long gap means the gesture already ended.
+    if (dt > 0 && dt < 150) {
+      const dTop = entry.top - prev.top;
+      const dLeft = entry.left - prev.left;
+      if (Math.abs(dTop) <= 300) entry.vTop = dTop / dt;
+      if (Math.abs(dLeft) <= 300) entry.vLeft = dLeft / dt;
+      if (prev.vTop) entry.vTop = 0.6 * entry.vTop + 0.4 * prev.vTop;
+      if (prev.vLeft) entry.vLeft = 0.6 * entry.vLeft + 0.4 * prev.vLeft;
+    }
+  }
+  liveScroll.set(key, entry);
+}
+
+/* Momentum carry-over: replacing the DOM kills the in-flight flick with it.
+   Continue the region's motion on the new element with a decaying velocity so
+   the gesture feels uninterrupted. Cancelled as soon as the user touches it. */
+const coasts = new Map();
+
+function coastScrollRegion(el, vTop, vLeft) {
+  const key = scrollRegionKey(el);
+  const existing = coasts.get(key);
+  if (existing) cancelAnimationFrame(existing.raf);
+  const state = { el, raf: 0 };
+  coasts.set(key, state);
+  const start = performance.now();
+  let last = start;
+  const velocity = { top: vTop, left: vLeft };
+  function step(now) {
+    const dt = Math.min(now - last, 50);
+    last = now;
+    const decay = Math.pow(0.92, dt / 16.7);
+    velocity.top *= decay;
+    velocity.left *= decay;
+    let active = false;
+    if (Math.abs(velocity.top) > 0.02) { el.scrollTop += velocity.top * dt; active = true; }
+    if (Math.abs(velocity.left) > 0.02) { el.scrollLeft += velocity.left * dt; active = true; }
+    if (active && now - start < 800) {
+      state.raf = requestAnimationFrame(step);
+    } else {
+      coasts.delete(key);
+    }
+  }
+  state.raf = requestAnimationFrame(step);
+}
+
+// A coast yields the moment the operator takes over the region.
+for (const evt of ["wheel", "touchstart", "pointerdown"]) {
+  document.addEventListener(evt, (event) => {
+    if (!(event.target instanceof Element)) return;
+    for (const [key, coast] of coasts) {
+      if (coast.el === event.target || coast.el.contains(event.target)) {
+        cancelAnimationFrame(coast.raf);
+        coasts.delete(key);
+      }
+    }
+  }, true);
 }
 
 /* Rail popover cards: compact cards anchored beside the rail, next to the
