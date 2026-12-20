@@ -2756,6 +2756,31 @@ async fn restore_archive(
 
 /* ----------------------------------------------------------------- settings */
 
+/// WEB-005: mask a secret for the settings GET. Returns whether the secret
+/// is set plus a masked tail (`••••` + the last 4 characters); secrets of 4
+/// characters or fewer are masked entirely so no tail leaks. Follows the
+/// S-04 redaction policy in `secrets_config.rs`. The write path is unchanged:
+/// PUT still accepts raw values and treats an empty value as "clear".
+fn masked_secret(secret: Option<&str>) -> (bool, Option<String>) {
+    match secret.map(str::trim).filter(|value| !value.is_empty()) {
+        None => (false, None),
+        Some(value) => {
+            let chars: Vec<char> = value.chars().collect();
+            let tail = if chars.len() > 4 {
+                chars[chars.len() - 4..].iter().collect::<String>()
+            } else {
+                String::new()
+            };
+            let masked = if tail.is_empty() {
+                "••••".to_owned()
+            } else {
+                format!("••••{tail}")
+            };
+            (true, Some(masked))
+        }
+    }
+}
+
 async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let config_path = state.paths.config_file();
     // Show the saved configuration. The console persists changes to disk and
@@ -2777,6 +2802,16 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             format!("configured but unavailable · {}", probe.cgroup_limits_detail)
         },
     });
+    // WEB-005: secrets are masked on read (the PUT write path is unchanged).
+    let (topic_set, topic_masked) = masked_secret(config.notify.ntfy_topic.as_deref());
+    let (token_set, token_masked) = masked_secret(config.notify.ntfy_token.as_deref());
+    let opencode_password = host_settings(&state)
+        .and_then(|(_, password)| password)
+        .or_else(|| config.opencode.password.clone());
+    let (password_set, password_masked) = masked_secret(opencode_password.as_deref());
+    let mut opencode_view = opencode_status(&state);
+    opencode_view["password_set"] = json!(password_set);
+    opencode_view["password_masked"] = json!(password_masked);
     Ok(Json(json!({
         "config_path": config_path,
         "restart_required": false,
@@ -2786,7 +2821,14 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "agents": config.agents,
             "sandbox": sandbox,
             "nix": config.nix,
-            "notify": config.notify,
+            "notify": json!({
+                "ntfy_topic_set": topic_set,
+                "ntfy_topic_masked": topic_masked,
+                "ntfy_server": config.notify.ntfy_server,
+                "ntfy_token_set": token_set,
+                "ntfy_token_masked": token_masked,
+                "ntfy_reminder_secs": config.notify.ntfy_reminder_secs,
+            }),
             "git": {
                 "ssh_key_path": config.git.ssh_key_path,
                 "registered": config
@@ -2809,7 +2851,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
                 "provider_rate_limits": config.broker.provider_rate_limits,
                 "admin_token_set": config.broker.admin_token.as_deref().is_some_and(|token| !token.is_empty()),
             },
-            "opencode": opencode_status(&state),
+            "opencode": opencode_view,
             "paths": {
                 "config_dir": state.paths.config_dir,
                 "data_dir": state.paths.data_dir,
@@ -4420,6 +4462,104 @@ mod tests {
                 .as_deref(),
             Some("2026-01-02T01:04:05.000Z")
         );
+    }
+
+    #[test]
+    fn masked_secret_masks_to_set_flag_and_tail() {
+        // Unset or whitespace-only secrets report set=false with no tail.
+        assert_eq!(masked_secret(None), (false, None));
+        assert_eq!(masked_secret(Some("")), (false, None));
+        assert_eq!(masked_secret(Some("   ")), (false, None));
+        // Short secrets are masked entirely: no tail leaks.
+        assert_eq!(masked_secret(Some("abc")), (true, Some("••••".to_owned())));
+        // Exactly five characters leave a one-character tail.
+        assert_eq!(
+            masked_secret(Some("abcde")),
+            (true, Some("••••bcde".to_owned()))
+        );
+        // Longer secrets keep only the last four characters.
+        assert_eq!(
+            masked_secret(Some("sk-live-abcdef1234")),
+            (true, Some("••••1234".to_owned()))
+        );
+        // Surrounding whitespace is trimmed before masking.
+        assert_eq!(
+            masked_secret(Some("  topic-name-999  ")),
+            (true, Some("••••-999".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn get_settings_masks_secrets_but_leaves_the_write_contract_alone() {
+        let dir = std::env::temp_dir().join(format!("kongchi-settings-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = KongchiConfig::default();
+        config.notify.ntfy_topic = Some("my-secret-topic-99".to_owned());
+        config.notify.ntfy_token = Some("tk_live_abcdef".to_owned());
+        config.notify.ntfy_server = Some("https://ntfy.example.com".to_owned());
+        config.notify.ntfy_reminder_secs = 1800;
+        config.opencode.server = Some("http://127.0.0.1:39999".to_owned());
+        config.opencode.password = Some("opencode-password-42".to_owned());
+        std::fs::write(dir.join("kongchi.toml"), config.to_toml().unwrap()).unwrap();
+
+        let mut state = web_test_state();
+        state.paths.config_dir = dir.clone();
+        state.config = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(config.clone()));
+
+        let response = get_settings(State(state))
+            .await
+            .expect("get_settings renders");
+        let settings = &response.0["settings"];
+        let notify = &settings["notify"];
+        // ntfy topic and token: set flag + masked tail, no raw values.
+        assert_eq!(notify["ntfy_topic_set"], json!(true));
+        assert_eq!(notify["ntfy_topic_masked"], json!("••••c-99"));
+        assert_eq!(notify["ntfy_token_set"], json!(true));
+        assert_eq!(notify["ntfy_token_masked"], json!("••••cdef"));
+        // Non-secret fields pass through unchanged.
+        assert_eq!(notify["ntfy_server"], json!("https://ntfy.example.com"));
+        assert_eq!(notify["ntfy_reminder_secs"], json!(1800));
+        // OpenCode password is masked the same way.
+        let opencode = &settings["opencode"];
+        assert_eq!(opencode["password_set"], json!(true));
+        assert_eq!(opencode["password_masked"], json!("••••d-42"));
+        // The raw secrets must not appear anywhere in the response body.
+        let serialized = serde_json::to_string(&response.0).unwrap();
+        for secret in [
+            "my-secret-topic-99",
+            "tk_live_abcdef",
+            "opencode-password-42",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "raw secret leaked into settings GET: {secret}"
+            );
+        }
+
+        // Unset secrets render as set=false with a null tail. Use a fresh
+        // empty config dir so the defaults come from KongchiConfig::default.
+        let bare_dir =
+            std::env::temp_dir().join(format!("kongchi-settings-bare-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        let mut bare = web_test_state();
+        bare.paths.config_dir = bare_dir.clone();
+        let response = get_settings(State(bare)).await.expect("defaults render");
+        let notify = &response.0["settings"]["notify"];
+        assert_eq!(notify["ntfy_topic_set"], json!(false));
+        assert_eq!(notify["ntfy_topic_masked"], json!(null));
+        assert_eq!(notify["ntfy_token_set"], json!(false));
+        assert_eq!(notify["ntfy_token_masked"], json!(null));
+        assert_eq!(
+            response.0["settings"]["opencode"]["password_set"],
+            json!(false)
+        );
+        assert_eq!(
+            response.0["settings"]["opencode"]["password_masked"],
+            json!(null)
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&bare_dir).ok();
     }
 
     fn web_test_state() -> AppState {
