@@ -136,8 +136,10 @@ struct AppState {
     nudged_runs: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     /// Serialized build queue over the shared per-repo build cache. Builds
     /// (the resource-contending part of a run) acquire a slot here; agents
-    /// keep working in parallel. Sized by `[build] queue_concurrency`.
-    build_queue: Arc<BuildQueue>,
+    /// keep working in parallel. Sized by `[build] queue_concurrency`; the
+    /// settings UI swaps in a fresh queue when that value changes, so this
+    /// is an `ArcSwap` rather than a plain `Arc`.
+    build_queue: Arc<ArcSwap<BuildQueue>>,
     chat_locks: Arc<transport_hardening::RepoChatLocks>,
     broker: Option<crate::broker::BrokerState>,
     managed_host: Arc<std::sync::RwLock<Option<Arc<ManagedHost>>>>,
@@ -267,7 +269,9 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        build_queue: Arc::new(BuildQueue::new(build_concurrency)),
+        build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(
+            build_concurrency,
+        ))),
         chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
         broker: Some(broker),
         managed_host: managed_host.clone(),
@@ -4082,16 +4086,220 @@ fn redteam_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
     ))
 }
 
+/// Response for an accepted merge. The integration gate runs in the
+/// background, so the request returns as soon as the task reaches `merging`
+/// instead of blocking for the full check suite (which can run for minutes).
+#[derive(Debug, serde::Serialize)]
+struct MergeAccepted {
+    task: Task,
+    run_branch: String,
+    status: &'static str,
+}
+
 async fn merge_task(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<MergeResult>, ApiError> {
+) -> Result<(StatusCode, Json<MergeAccepted>), ApiError> {
     let task = state
         .store
         .get_task(&id)?
         .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
-    let result = merge_task_inner(&state, &task).await?;
-    Ok(Json(result))
+    let run_branch = format!("kongchi/run/{}", task.run_id);
+    match task.state.as_str() {
+        // A merge may already be in flight, or a previous one may have been
+        // interrupted (daemon restart, panic). merge_task_inner is idempotent
+        // and serialized per run, so spawning is safe either way: it resumes
+        // an interrupted merge instead of stranding the task in `merging`.
+        "merging" => spawn_task_merge(&state, &task),
+        "approved" | "awaiting_human_merge" => {
+            if state.store.get_changeset(&task.id)?.is_none() {
+                return Err(ApiError::conflict(format!(
+                    "task {} has no change set",
+                    task.id
+                )));
+            }
+            let merging = state.store.update_task_state(&task.id, "merging")?;
+            spawn_task_merge(&state, &merging);
+        }
+        other => {
+            return Err(ApiError::conflict(format!(
+                "task {id} is {other}, expected approved, awaiting_human_merge, or merging"
+            )))
+        }
+    }
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(MergeAccepted {
+            task,
+            run_branch,
+            status: "merging",
+        }),
+    ))
+}
+
+/// Run the merge gate in the background and record the outcome. The gate can
+/// run for minutes (the full union of integration checks on the merged
+/// tree), so it must not block the HTTP request or the scheduler tick; a
+/// failed merge parks the task for a human instead of leaving it stranded
+/// in `merging`.
+fn spawn_task_merge(state: &AppState, task: &Task) {
+    let state = state.clone();
+    let task = task.clone();
+    tokio::spawn(async move {
+        // Run the gate in an inner task so a panic inside it still records an
+        // outcome (parking the task for a human) instead of stranding it in
+        // `merging` with no state update.
+        let gate_state = state.clone();
+        let gate_task = task.clone();
+        let gate =
+            tokio::spawn(async move { merge_task_inner(&gate_state, &gate_task).await });
+        let result = match gate.await {
+            Ok(result) => result,
+            Err(join_error) => Err(ApiError::internal(format!(
+                "merge gate panicked: {join_error}"
+            ))),
+        };
+        merge_outcome(&state, &task, result).await;
+    });
+}
+
+/// Resume tasks left in `merging` with no merge actually in flight — a daemon
+/// restart or a crashed gate can strand them there forever. `merge_task_inner`
+/// is idempotent and serialized per run, and the per-task operation lock
+/// keeps a live merge from being resumed twice, so spawning is safe: the
+/// scheduler tick calls this each pass, the same way it recovers stranded
+/// `assigned` tasks.
+fn resume_stranded_merges(state: &AppState, run: &Run) -> Result<(), ApiError> {
+    for task in state.store.list_tasks_by_state(&run.id, "merging")? {
+        let operation = task_operation_lock(&task.id);
+        let Ok(_guard) = operation.try_lock() else {
+            // A merge is genuinely in flight; leave it alone.
+            continue;
+        };
+        drop(_guard);
+        tracing::info!(task = %task.id, "resuming stranded merge (none in flight)");
+        spawn_task_merge(state, &task);
+    }
+    Ok(())
+}
+
+/// Record the outcome of a background merge: success finalizes any linked
+/// conflict resolution; failure falls back to the same human/conflict paths
+/// the scheduler's inline auto-merge used to run.
+async fn merge_outcome(state: &AppState, task: &Task, result: Result<MergeResult, ApiError>) {
+    match result {
+        Ok(result) => {
+            if let Ok(Some(conflict)) = state.store.merge_conflict_for_resolution(&task.id) {
+                let _ = state.store.update_task_state(&conflict.task_id, "merged");
+                let _ = state
+                    .store
+                    .set_merge_conflict_status(&conflict.id, "resolved");
+                tracing::info!(
+                    conflict = %conflict.id,
+                    original = %conflict.task_id,
+                    resolution = %task.id,
+                    "conflict resolution merged"
+                );
+            }
+            tracing::info!(
+                task = %task.id,
+                run_head = %result.run_head,
+                "task merge completed"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                task = %task.id,
+                error = %error.message,
+                "task merge failed"
+            );
+            if !error.message.contains("merge conflict") {
+                let _ = mark_awaiting_human_merge(
+                    state,
+                    &task.id,
+                    &format!("merge_failed: {}", error.message),
+                );
+                return;
+            }
+            // Merge conflict: a conflict-role task that conflicts again
+            // becomes a manual decision instead of spawning another
+            // resolver; otherwise one automatic resolution attempt.
+            if task.role == "conflict" {
+                if let Ok(Some(conflict)) = state.store.merge_conflict_for_resolution(&task.id) {
+                    let _ = state.store.set_merge_conflict_status(&conflict.id, "manual");
+                    let _ = state.store.update_task_state(&conflict.task_id, "blocked");
+                }
+                let _ = state.store.update_task_state(&task.id, "blocked");
+                return;
+            }
+            if state
+                .store
+                .active_merge_conflict_for_task(&task.id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return;
+            }
+            let Some(run) = state.store.get_run(&task.run_id).ok().flatten() else {
+                let _ = mark_awaiting_human_merge(state, &task.id, "merge_failed: run_missing");
+                return;
+            };
+            let worktree = state.store.get_worktree(&task.id).ok().flatten();
+            let repo = Repo::discover(&run.repo);
+            match (worktree, repo) {
+                (Some(worktree), Ok(repo)) => {
+                    let run_branch = format!("kongchi/run/{}", run.id);
+                    let run_head = repo.branch_head(&run_branch).unwrap_or_default();
+                    let task_head = repo.branch_head(&worktree.branch).unwrap_or_default();
+                    match create_conflict_resolution(
+                        state,
+                        &run,
+                        task,
+                        &run_head,
+                        &task_head,
+                        &worktree.branch,
+                    ) {
+                        Ok(conflict) => {
+                            tracing::info!(
+                                task = %task.id,
+                                conflict = %conflict.id,
+                                "created conflict resolution task"
+                            );
+                            // Move the original task out of `merging` while
+                            // the resolver works; when the resolver's merge
+                            // lands, merge_outcome's success path finalizes
+                            // this task as merged.
+                            let _ = state.store.update_task_state(&task.id, "blocked");
+                        }
+                        Err(create_error) => {
+                            tracing::warn!(
+                                task = %task.id,
+                                error = %create_error.message,
+                                "could not create conflict resolution task"
+                            );
+                            let _ = mark_awaiting_human_merge(
+                                state,
+                                &task.id,
+                                "merge_failed: conflict_resolution_unavailable",
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    let _ = mark_awaiting_human_merge(
+                        state,
+                        &task.id,
+                        "merge_failed: missing_worktree_or_repo",
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The union of task, configured, and detected check commands for a
@@ -4126,10 +4334,17 @@ fn check_union_for(
             Vec::new()
         }
     };
+    let changed = state
+        .store
+        .get_changeset(task_id)
+        .ok()
+        .flatten()
+        .map(|changeset| changeset.files)
+        .unwrap_or_default();
     let mut detected = Repo::discover(&run.repo)
         .ok()
         .and_then(|repo| repo.list_files(worktree).ok())
-        .map(|files| detect_checks_for_files(&files))
+        .map(|files| detect_checks_for_files(&files, &changed))
         .unwrap_or_default();
     if drop_vacuous_flake_check(worktree, &mut detected) {
         tracing::warn!(
@@ -4228,7 +4443,7 @@ async fn run_integration_checks(
         } else {
             // Serialize through the shared build queue, warm the cache if it is
             // cold/stale, then run the check offline against the shared cache.
-            let _permit = state.build_queue.acquire(&run.repo, &run.id).await;
+            let _permit = state.build_queue.load().acquire(&run.repo, &run.id).await;
             sandbox_check_ran = true;
             let ecosystem = crate::check_commands::ecosystem_for_command(check);
             if cache.needs_warm {
@@ -4324,18 +4539,19 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
         .store
         .get_task(&task.id)?
         .ok_or_else(|| ApiError::not_found(format!("task {} not found", task.id)))?;
-    if !matches!(current.state.as_str(), "approved" | "awaiting_human_merge") {
+    if !matches!(
+        current.state.as_str(),
+        "approved" | "awaiting_human_merge" | "merging"
+    ) {
         return Err(ApiError::conflict(format!(
-            "task {} is {}, expected approved or awaiting_human_merge",
+            "task {} is {}, expected approved, awaiting_human_merge, or merging",
             current.id, current.state
         )));
     }
-    if state.store.get_changeset(&task.id)?.is_none() {
-        return Err(ApiError::conflict(format!(
-            "task {} has no change set",
-            task.id
-        )));
-    }
+    let changeset = state
+        .store
+        .get_changeset(&task.id)?
+        .ok_or_else(|| ApiError::conflict(format!("task {} has no change set", task.id)))?;
     let worktree = state
         .store
         .get_worktree(&task.id)?
@@ -4416,12 +4632,35 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
     // same union of checks verification uses against the merged tree, and only
     // land the merge if they all pass; otherwise roll the trial merge back so
     // the run branch is left untouched.
-    let checks = check_union_for(&state, &run, &run_worktree, &task.id);
-    if let Err(detail) = run_integration_checks(&state, &run, &run_worktree, &checks).await {
-        let _ = repo.merge_abort(&run_worktree);
-        return Err(ApiError::conflict(format!(
-            "integration checks failed on the merged tree; the merge was rolled back: {detail}"
-        )));
+    //
+    // The gate is skipped when the merged tree would be identical to the tree
+    // verification already passed: the run branch has not moved since the
+    // task's base (so the merge is a fast-forward in effect) and the task
+    // branch still matches the verified changeset. Re-running the same checks
+    // on the same tree would be pure waste.
+    let run_head_before = repo
+        .branch_head(&run_branch)
+        .map_err(|error| ApiError::internal(format!("reading run branch head: {error}")))?;
+    let task_head = repo
+        .branch_head(&worktree.branch)
+        .map_err(|error| ApiError::internal(format!("reading task branch head: {error}")))?;
+    let gate_skippable = run_head_before == changeset.base_sha
+        && task_head == changeset.head_sha
+        && verification_state(&state.store.list_evidence(&task.id)?, &changeset.id)
+            == VerifyState::Passed;
+    if gate_skippable {
+        tracing::info!(
+            task = %task.id,
+            "merge gate: skipping integration checks; merged tree matches the verified task tree"
+        );
+    } else {
+        let checks = check_union_for(&state, &run, &run_worktree, &task.id);
+        if let Err(detail) = run_integration_checks(&state, &run, &run_worktree, &checks).await {
+            let _ = repo.merge_abort(&run_worktree);
+            return Err(ApiError::conflict(format!(
+                "integration checks failed on the merged tree; the merge was rolled back: {detail}"
+            )));
+        }
     }
 
     // Every integration check passed: commit the staged merge.
@@ -6805,6 +7044,11 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
             }
         }
 
+        // A daemon restart (or a crashed gate) can leave a task in `merging`
+        // with no merge actually in flight. Resume it instead of stranding it
+        // until a human re-POSTs the merge.
+        resume_stranded_merges(state, &run)?;
+
         // A blocked task is a dead end unless something revisits it: an
         // unattended run (a persistent run with ends_at, or a run whose
         // operator is away) would otherwise stall forever on a no-change
@@ -7017,113 +7261,12 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     )?;
                     continue;
                 }
-                match merge_task_inner(state, &task).await {
-                    Ok(result) => {
-                        if let Some(conflict) =
-                            state.store.merge_conflict_for_resolution(&task.id)?
-                        {
-                            let _ = state.store.update_task_state(&conflict.task_id, "merged");
-                            let _ = state
-                                .store
-                                .set_merge_conflict_status(&conflict.id, "resolved");
-                            tracing::info!(
-                                conflict = %conflict.id,
-                                original = %conflict.task_id,
-                                resolution = %task.id,
-                                "conflict resolution merged"
-                            );
-                        }
-                        tracing::info!(
-                            task = %task.id,
-                            run = %run.id,
-                            run_head = %result.run_head,
-                            "scheduler auto-merged task"
-                        );
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            task = %task.id,
-                            error = %error.message,
-                            "scheduler auto-merge failed"
-                        );
-                        if !error.message.contains("merge conflict") {
-                            mark_awaiting_human_merge(
-                                state,
-                                &task.id,
-                                &format!("auto_merge_failed: {}", error.message),
-                            )?;
-                            continue;
-                        }
-                        if error.message.contains("merge conflict") {
-                            if task.role == "conflict" {
-                                // One automatic resolution attempt: a resolver that
-                                // conflicts again becomes a manual decision instead of
-                                // spawning another resolver.
-                                if let Some(conflict) =
-                                    state.store.merge_conflict_for_resolution(&task.id)?
-                                {
-                                    let _ = state
-                                        .store
-                                        .set_merge_conflict_status(&conflict.id, "manual");
-                                    let _ =
-                                        state.store.update_task_state(&conflict.task_id, "blocked");
-                                }
-                                let _ = state.store.update_task_state(&task.id, "blocked");
-                                continue;
-                            }
-                            if state
-                                .store
-                                .active_merge_conflict_for_task(&task.id)?
-                                .is_some()
-                            {
-                                continue;
-                            }
-                            let worktree = state.store.get_worktree(&task.id)?;
-                            let repo = Repo::discover(&run.repo);
-                            if let (Some(worktree), Ok(repo)) = (worktree, repo) {
-                                let run_branch = format!("kongchi/run/{}", run.id);
-                                let run_head = repo.branch_head(&run_branch).unwrap_or_default();
-                                let task_head =
-                                    repo.branch_head(&worktree.branch).unwrap_or_default();
-                                match create_conflict_resolution(
-                                    state,
-                                    &run,
-                                    &task,
-                                    &run_head,
-                                    &task_head,
-                                    &worktree.branch,
-                                ) {
-                                    Ok(conflict) => {
-                                        tracing::info!(
-                                            task = %task.id,
-                                            conflict = %conflict.id,
-                                            resolution = ?conflict.resolution_task_id,
-                                            "created conflict resolution task"
-                                        );
-                                    }
-                                    Err(create_error) => {
-                                        tracing::warn!(
-                                            task = %task.id,
-                                            error = %create_error.message,
-                                            "could not create conflict resolution task"
-                                        );
-                                        mark_awaiting_human_merge(
-                                            state,
-                                            &task.id,
-                                            "auto_merge_failed: conflict_resolution_unavailable",
-                                        )?;
-                                    }
-                                }
-                            } else {
-                                mark_awaiting_human_merge(
-                                    state,
-                                    &task.id,
-                                    "auto_merge_failed: missing_worktree_or_repo",
-                                )?;
-                            }
-                        }
-                    }
-                }
+                // Move the task out of the approved queue so the next tick
+                // does not re-pick it, then run the gate in the background:
+                // the check suite can take minutes and must not block the
+                // scheduler tick. Failures park the task via merge_outcome.
+                let merging = state.store.update_task_state(&task.id, "merging")?;
+                spawn_task_merge(state, &merging);
             }
         }
 
@@ -7982,14 +8125,122 @@ fn dep_approval_gate(
 /// checks always run; a root `flake.nix` adds `nix flake check` instead of
 /// replacing them. A nested flake is ignored because a bare `nix flake check`
 /// from the worktree root would check the wrong flake (or fail outright).
-fn detect_checks_for_files(files: &[String]) -> Vec<String> {
+/// File kinds a changeset can touch, used to scope detected checks to the
+/// part of the repo the changeset actually exercises.
+#[derive(Debug, Default)]
+struct ChangesetKinds {
+    /// Every changed file is documentation (markdown/rst/txt/adoc): no
+    /// checks are required.
+    docs_only: bool,
+    rust: bool,
+    node: bool,
+    python: bool,
+    go: bool,
+    ruby: bool,
+    nix: bool,
+    /// A file that is neither documentation nor clearly source or build for
+    /// a known ecosystem (config, data, CI, build scripts, ...). Such files
+    /// can affect code in ways detection cannot see, so they trigger the
+    /// full detected suite instead of a scoped subset (fail closed).
+    other: bool,
+}
+
+/// Classify a changeset's files into ecosystem buckets. An empty changeset
+/// yields no kinds (and `docs_only == false`), which callers treat as
+/// "unknown" and fail closed with the full detected suite.
+fn classify_changed_files(changed: &[String]) -> ChangesetKinds {
+    let mut kinds = ChangesetKinds::default();
+    for path in changed {
+        let normalized = path.replace('\\', "/").to_ascii_lowercase();
+        let file_name = normalized.rsplit('/').next().unwrap_or("");
+        let extension = file_name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+        // Build/config markers name their ecosystem directly; otherwise fall
+        // back to the file extension.
+        let kind = match file_name {
+            "cargo.toml" | "cargo.lock" => "rust",
+            "package.json" => "node",
+            "pyproject.toml" | "setup.py" | "setup.cfg" => "python",
+            "go.mod" | "go.sum" => "go",
+            "gemfile" | "rakefile" => "ruby",
+            "flake.lock" => "nix",
+            _ => match extension {
+                "rs" => "rust",
+                "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" => "node",
+                "py" | "pyi" => "python",
+                "go" => "go",
+                "rb" | "gemspec" => "ruby",
+                "nix" => "nix",
+                "md" | "markdown" | "rst" | "txt" | "adoc" => "docs",
+                // Config, data, CI, build scripts, and anything else:
+                // potentially code-affecting, so fail closed.
+                _ => "other",
+            },
+        };
+        match kind {
+            "rust" => kinds.rust = true,
+            "node" => kinds.node = true,
+            "python" => kinds.python = true,
+            "go" => kinds.go = true,
+            "ruby" => kinds.ruby = true,
+            "nix" => kinds.nix = true,
+            "docs" => {}
+            _ => kinds.other = true,
+        }
+    }
+    kinds.docs_only = !changed.is_empty()
+        && !kinds.rust
+        && !kinds.node
+        && !kinds.python
+        && !kinds.go
+        && !kinds.ruby
+        && !kinds.nix
+        && !kinds.other;
+    kinds
+}
+
+fn detect_checks_for_files(files: &[String], changed: &[String]) -> Vec<String> {
     let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-    let mut checks = crate::check_commands::detect_check_commands(&refs);
+    let full = crate::check_commands::detect_check_commands(&refs);
     let has_root_flake = files.iter().any(|path| {
         let normalized = path.replace('\\', "/");
         normalized == "flake.nix"
     });
-    if has_root_flake && !checks.iter().any(|check| check == "nix flake check") {
+    let kinds = classify_changed_files(changed);
+    let mut checks = if changed.is_empty() {
+        // No changeset information: fail closed with the full detected suite.
+        full
+    } else if kinds.docs_only {
+        // A documentation-only changeset cannot break the build or the tests,
+        // so it needs no checks at all.
+        Vec::new()
+    } else if kinds.other {
+        // Config/data/unknown files can affect code in ways detection cannot
+        // see, so run the full detected suite (fail closed).
+        full
+    } else {
+        // Scope the detected suite to the ecosystems the changeset touches.
+        full.into_iter()
+            .filter(|command| {
+                match crate::check_commands::ecosystem_for_command(command) {
+                    Some(crate::check_commands::Ecosystem::Cargo) => kinds.rust,
+                    Some(crate::check_commands::Ecosystem::Npm) => kinds.node,
+                    Some(crate::check_commands::Ecosystem::Pip) => kinds.python,
+                    Some(crate::check_commands::Ecosystem::Go) => kinds.go,
+                    Some(crate::check_commands::Ecosystem::Bundle) => kinds.ruby,
+                    // Unclassifiable commands are kept (fail closed).
+                    None => true,
+                }
+            })
+            .collect()
+    };
+    // `nix flake check` rebuilds the workspace inside the Nix sandbox and is
+    // the slowest member of the check union, so it runs when the changeset
+    // touches Nix files — or when the changeset is unknown and we must fail
+    // closed.
+    if has_root_flake
+        && (changed.is_empty() || kinds.nix)
+        && !checks.iter().any(|check| check == "nix flake check")
+    {
         checks.push("nix flake check".to_owned());
     }
     checks
@@ -8301,7 +8552,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     let mut detected = Repo::discover(&run.repo)
         .ok()
         .and_then(|repo| repo.list_files(&worktree).ok())
-        .map(|files| detect_checks_for_files(&files))
+        .map(|files| detect_checks_for_files(&files, &changeset.files))
         .unwrap_or_default();
     // A root flake with no `checks` output makes `nix flake check` a
     // no-op. Do not let that alone turn verification green.
@@ -8314,22 +8565,45 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     // than being silently dropped.
     let checks = crate::check_commands::union_checks(vec![task_checks, configured, detected]);
     if checks.is_empty() {
+        // A documentation-only changeset needs no verification: markdown and
+        // friends cannot break the build or the tests, so it passes without
+        // running any check. Anything else with no checks is unverified until
+        // a human merges it.
+        let docs_only = classify_changed_files(&changeset.files).docs_only;
         let _ = record_verify_evidence(
             &state,
             VerifyEvidence {
                 task: &task,
                 changeset_id: &changeset.id,
-                name: "unverified: no checks configured or detected",
+                name: if docs_only {
+                    "documentation-only change"
+                } else {
+                    "unverified: no checks configured or detected"
+                },
                 command: None,
                 cwd: Some(&worktree_display),
                 timeout_secs: None,
                 executor: "kongchi",
-                exit_code: None,
+                exit_code: if docs_only { Some(0) } else { None },
                 duration_ms: None,
-                output: "Pass per-task checks when creating the task, add [checks] entries to .kongchi/repo.toml, or add a supported project marker (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile) or Python test files (tests/test_*.py). Review may continue, but automatic merging is blocked until a human merges it.",
+                output: if docs_only {
+                    "The changeset touches only documentation files (markdown/rst/txt); no code checks are required."
+                } else {
+                    "Pass per-task checks when creating the task, add [checks] entries to .kongchi/repo.toml, or add a supported project marker (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile) or Python test files (tests/test_*.py). Review may continue, but automatic merging is blocked until a human merges it."
+                },
             },
         );
-        tracing::warn!(task = %task.id, "verification is unverified: no checks configured or detected");
+        if docs_only {
+            tracing::info!(
+                task = %task.id,
+                "documentation-only changeset passes verification without checks"
+            );
+        } else {
+            tracing::warn!(
+                task = %task.id,
+                "verification is unverified: no checks configured or detected"
+            );
+        }
         return;
     }
     tracing::info!(task = %task.id, checks = ?checks, "verification runs the union of task, configured, and detected checks");
@@ -8433,7 +8707,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
         cache = %cache.root.display(),
         cache_key = %cache.key,
         needs_warm = cache.needs_warm,
-        running_builds = state.build_queue.running_count(),
+        running_builds = state.build_queue.load().running_count(),
         "prepared shared build cache"
     );
     let mut blocked = false;
@@ -8468,7 +8742,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             // Serialize this build through the shared queue, warm the cache if
             // it is cold/stale, then run the check offline against the shared
             // cache mounted at /cache.
-            let _permit = state.build_queue.acquire(&run.repo, &task.id).await;
+            let _permit = state.build_queue.load().acquire(&run.repo, &task.id).await;
             sandbox_check_ran = true;
             let ecosystem = crate::check_commands::ecosystem_for_command(check);
             if cache.needs_warm {
@@ -10213,7 +10487,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -11688,6 +11962,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_update_applies_build_queue_concurrency() {
+        let mut state = test_state();
+        let dir = std::env::temp_dir().join(format!("kongchi-build-settings-{}", Uuid::new_v4()));
+        state.paths.config_dir = dir.clone();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            "/api/v1/ui/settings",
+            Some(json!({"build": {"queue_concurrency": 3}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["saved"], true);
+        assert_eq!(state.config.load().build.queue_concurrency, 3);
+        // The value lands in kongchi.toml so the next restart keeps it.
+        let text = std::fs::read_to_string(dir.join("kongchi.toml")).unwrap();
+        assert!(text.contains("queue_concurrency = 3"));
+        // Applied immediately: the live queue is swapped for the new cap.
+        assert_eq!(state.build_queue.load().concurrency(), 3);
+        // An implausibly small value clamps to the 1-build floor.
+        let (_, value) = request_json(
+            state.clone(),
+            Method::PUT,
+            "/api/v1/ui/settings",
+            Some(json!({"build": {"queue_concurrency": 0}})),
+        )
+        .await;
+        assert_eq!(value["saved"], true);
+        assert_eq!(state.config.load().build.queue_concurrency, 1);
+        assert_eq!(state.build_queue.load().concurrency(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn push_endpoint_requires_a_key_then_pushes_run_branches() {
         let state = test_state();
         let repo_dir = test_git_repo("push");
@@ -12145,7 +12453,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -12245,7 +12553,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -12339,7 +12647,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -12557,7 +12865,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -14153,25 +14461,95 @@ mod tests {
 
     #[test]
     fn flake_detection_adds_the_root_flake_without_suppressing_markers() {
+        // A root flake touched by the changeset adds `nix flake check`.
         assert_eq!(
-            detect_checks_for_files(&["flake.nix".to_owned()]),
+            detect_checks_for_files(&["flake.nix".to_owned()], &["flake.nix".to_owned()]),
             vec!["nix flake check".to_owned()]
         );
         // A nested flake must not produce a root-level `nix flake check`.
-        assert!(detect_checks_for_files(&["crates/app/flake.nix".to_owned()]).is_empty());
+        assert!(detect_checks_for_files(
+            &["crates/app/flake.nix".to_owned()],
+            &["crates/app/flake.nix".to_owned()]
+        )
+        .is_empty());
+        // Other markers still drive their ecosystem's check.
         assert_eq!(
-            detect_checks_for_files(&["Cargo.toml".to_owned()]),
+            detect_checks_for_files(&["Cargo.toml".to_owned()], &["Cargo.toml".to_owned()]),
             vec!["cargo test --workspace".to_owned()]
         );
+        // Root flake + Cargo marker, both touched: both checks run, markers
+        // are not suppressed by the flake rule.
         assert_eq!(
-            detect_checks_for_files(&["Cargo.toml".to_owned(), "flake.nix".to_owned()]),
+            detect_checks_for_files(
+                &["Cargo.toml".to_owned(), "flake.nix".to_owned()],
+                &["Cargo.toml".to_owned(), "flake.nix".to_owned()]
+            ),
             vec!["cargo test --workspace".to_owned(), "nix flake check".to_owned()]
         );
+        // A nested flake alongside a root flake: only the root-level check.
         assert_eq!(
-            detect_checks_for_files(&["flake.nix".to_owned(), "crates/app/flake.nix".to_owned()]),
+            detect_checks_for_files(
+                &["flake.nix".to_owned(), "crates/app/flake.nix".to_owned()],
+                &["flake.nix".to_owned()]
+            ),
             vec!["nix flake check".to_owned()]
         );
-        assert!(detect_checks_for_files(&[]).is_empty());
+        assert!(detect_checks_for_files(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn detected_checks_scope_to_changeset_file_kinds() {
+        let repo = [
+            "Cargo.toml".to_owned(),
+            "package.json".to_owned(),
+            "flake.nix".to_owned(),
+        ];
+        // A documentation-only changeset needs no checks at all.
+        assert!(detect_checks_for_files(
+            &repo,
+            &["README.md".to_owned(), "docs/guide.md".to_owned()]
+        )
+        .is_empty());
+        // A Rust-only changeset runs only the Rust check, not npm or the
+        // slow sandboxed flake build.
+        assert_eq!(
+            detect_checks_for_files(&repo, &["src/main.rs".to_owned()]),
+            vec!["cargo test --workspace".to_owned()]
+        );
+        // A Nix-only changeset runs the flake check (which builds and tests
+        // the package) rather than the standalone ecosystem checks.
+        assert_eq!(
+            detect_checks_for_files(&repo, &["flake.nix".to_owned()]),
+            vec!["nix flake check".to_owned()]
+        );
+        // A nested .nix file or a lock bump also triggers the flake check.
+        assert!(detect_checks_for_files(&repo, &["nix/module.nix".to_owned()])
+            .iter()
+            .any(|check| check == "nix flake check"));
+        assert!(detect_checks_for_files(&repo, &["flake.lock".to_owned()])
+            .iter()
+            .any(|check| check == "nix flake check"));
+        // A config/data change could affect code in ways detection cannot
+        // see, so it runs the repo's full detected ecosystem suite (fail
+        // closed); the flake check stays scoped to Nix files.
+        let mut config = detect_checks_for_files(&repo, &["config.json".to_owned()]);
+        config.sort();
+        assert_eq!(
+            config,
+            vec!["cargo test --workspace".to_owned(), "npm test".to_owned()]
+        );
+        // Without changeset information the full suite, flake included, is
+        // assumed (fail closed).
+        let mut unknown = detect_checks_for_files(&repo, &[]);
+        unknown.sort();
+        assert_eq!(
+            unknown,
+            vec![
+                "cargo test --workspace".to_owned(),
+                "nix flake check".to_owned(),
+                "npm test".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -14854,7 +15232,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -14966,7 +15344,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -16901,7 +17279,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -17581,7 +17959,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
@@ -17598,6 +17976,423 @@ mod tests {
         assert_eq!(
             repo.commit_parents(&merged_head).unwrap(),
             vec![base.clone(), task_head]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_task_merge_finalizes_a_merging_task_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("kongchi-async-merge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("async merge", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "background merge".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .create_changeset(&task.id, &base, &base, "work", "hash", &[])
+            .unwrap();
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "task work\n").unwrap();
+        repo.commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        // The handler moves the task to `merging` before spawning the gate.
+        let merging = store.update_task_state(&task.id, "merging").unwrap();
+
+        let data_dir = dir.join("data");
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir,
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        spawn_task_merge(&state, &merging);
+
+        // The gate runs in the background: poll until the merge finalizes.
+        let mut merged = false;
+        for _ in 0..200 {
+            if let Ok(Some(current)) = state.store.get_task(&task.id) {
+                if current.state == "merged" {
+                    merged = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            merged,
+            "background merge should finalize the task as merged"
+        );
+        // The run branch must carry the merge commit, not sit at the base.
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let run_head = repo.branch_head(&run_branch).unwrap();
+        assert_ne!(run_head, base);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn documentation_only_changeset_passes_verification_without_checks() {
+        let dir = std::env::temp_dir().join(format!("kongchi-docs-verify-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("docs verify", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "docs only".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let task_id = task.id.clone();
+        let changeset = store
+            .create_changeset(
+                &task_id,
+                &base,
+                &base,
+                "docs",
+                "hash",
+                &["README.md".to_owned(), "docs/guide.md".to_owned()],
+            )
+            .unwrap();
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        verify_task(state, run, task, changeset).await;
+
+        // A docs-only changeset records a passing verify evidence row
+        // (exit_code 0) instead of the "unverified" outcome.
+        let evidence = store.list_evidence(&task_id).unwrap();
+        let verify: Vec<_> = evidence
+            .iter()
+            .filter(|item| item.kind == "verify")
+            .collect();
+        assert!(
+            !verify.is_empty(),
+            "docs-only change should record verify evidence"
+        );
+        assert!(
+            verify.iter().any(|item| item.exit_code == Some(0)),
+            "docs-only change should pass verification without checks: {verify:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn merge_gate_skips_integration_checks_when_tree_matches_verified() {
+        let dir = std::env::temp_dir().join(format!("kongchi-gate-skip-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("gate skip", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "skippable merge".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        // A check that would fail the gate if it actually ran, proving the
+        // skip is what lets the merge land.
+        store
+            .set_task_checks(&task.id, &["false".to_owned()])
+            .unwrap();
+        // Task work committed on its own branch; the changeset captures it.
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "task work\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        let changeset = store
+            .create_changeset(
+                &task.id,
+                &base,
+                &task_head,
+                "work",
+                "hash",
+                &["app.txt".to_owned()],
+            )
+            .unwrap();
+        // Verification already passed for this changeset.
+        store
+            .create_evidence(NewEvidence {
+                task_id: task.id.clone(),
+                changeset_id: Some(changeset.id.clone()),
+                kind: "verify".into(),
+                name: "check 1".into(),
+                command: None,
+                cwd: None,
+                exit_code: Some(0),
+                duration_ms: None,
+                output_sha256: None,
+                output_tail: None,
+                attestation: serde_json::json!({}),
+            })
+            .unwrap();
+        let merging = store.update_task_state(&task.id, "merging").unwrap();
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Run branch at the task's base + task branch at the changeset head +
+        // verification passed => the gate skips (the "false" check never runs)
+        // and the merge lands.
+        let result = merge_task_inner(&state, &merging).await.unwrap();
+        assert_eq!(result.task.state, "merged");
+        let run_branch = format!("kongchi/run/{}", run.id);
+        let run_head = repo.branch_head(&run_branch).unwrap();
+        assert_ne!(run_head, base, "run branch must advance past the base");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_stranded_merges_resumes_a_task_with_no_live_merge() {
+        // Same harness as the gate-skip test, but the task is stranded in
+        // `merging` with no merge in flight (a daemon restart mid-gate): the
+        // tick's recovery must resume it without a human re-POST.
+        let dir = std::env::temp_dir().join(format!("kongchi-resume-merge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("resume merge", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "stranded in merging".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        // A check that would fail the gate if it actually ran: the resumed
+        // merge completes through the skip path instead.
+        store
+            .set_task_checks(&task.id, &["false".to_owned()])
+            .unwrap();
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "task work\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        let changeset = store
+            .create_changeset(
+                &task.id,
+                &base,
+                &task_head,
+                "work",
+                "hash",
+                &["app.txt".to_owned()],
+            )
+            .unwrap();
+        // Verification already passed for this changeset.
+        store
+            .create_evidence(NewEvidence {
+                task_id: task.id.clone(),
+                changeset_id: Some(changeset.id.clone()),
+                kind: "verify".into(),
+                name: "check 1".into(),
+                command: None,
+                cwd: None,
+                exit_code: Some(0),
+                duration_ms: None,
+                output_sha256: None,
+                output_tail: None,
+                attestation: serde_json::json!({}),
+            })
+            .unwrap();
+        // Stranded: the task sits in `merging` with no merge in flight.
+        store.update_task_state(&task.id, "merging").unwrap();
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        resume_stranded_merges(&state, &run).unwrap();
+
+        // The resumed merge runs in the background; wait for it to land.
+        let mut landed = false;
+        for _ in 0..10_000 {
+            if let Ok(Some(current)) = store.get_task(&task.id) {
+                if current.state == "merged" {
+                    landed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            landed,
+            "a stranded merge must resume and land without a human re-POST"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -17679,7 +18474,7 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            build_queue: Arc::new(BuildQueue::new(1)),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),

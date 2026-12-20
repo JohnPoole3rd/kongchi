@@ -41,6 +41,11 @@ pub struct BuildQueue {
     /// to start. The console reads this to show a queue position instead of
     /// claiming a queued verification is already running.
     waiting: Mutex<Vec<String>>,
+    /// The global concurrency cap this queue was built with. A settings
+    /// change swaps in a fresh queue rather than mutating this one, so
+    /// in-flight permits keep the old cap's queue alive through their own
+    /// [`BuildPermit`] handle.
+    concurrency: usize,
 }
 
 impl BuildQueue {
@@ -53,7 +58,14 @@ impl BuildQueue {
             per_repo: Mutex::new(HashMap::new()),
             running: AtomicUsize::new(0),
             waiting: Mutex::new(Vec::new()),
+            concurrency: concurrency.max(1) as usize,
         }
+    }
+
+    /// The global concurrency cap this queue admits at once. The settings
+    /// UI reads this back to confirm a change was applied live.
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
     }
 
     /// Acquire a build slot for `repo`/`task_id`, waiting (FIFO) until both

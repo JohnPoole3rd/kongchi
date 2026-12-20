@@ -4230,6 +4230,7 @@ function nextStep(stateName) {
     submitted: "Submitted. Verification and review run automatically.",
     reviewing: "A reviewer is working on this change.",
     approved: "Approved. Merge it into the run branch.",
+    merging: "The merge gate is running integration checks on the merged tree. The run branch updates when they pass.",
     awaiting_human_merge: "The reviewer raised no actionable in-scope change. Merge it, or cancel the task.",
     review_error: "The reviewer did not produce a usable review after one correction. Retry the review, or cancel the task.",
     merged: "Merged into the run branch.",
@@ -4438,13 +4439,13 @@ async function taskAction(taskId, action, head, buttonNode) {
       });
       if (action === "approve-merge") {
         await api(`/api/v1/tasks/${taskId}/merge`, { method: "POST" });
-        toast("Approved and merged");
+        toast("Approved; merge started");
       } else {
         toast("Approved");
       }
     } else if (action === "merge") {
       await api(`/api/v1/tasks/${taskId}/merge`, { method: "POST" });
-      toast("Merged into the run branch");
+      toast("Merge started; integration checks run in the background");
     }
     ok = true;
   } catch (error) {
@@ -6376,6 +6377,11 @@ function generalPanel(settings) {
         settingsSection("Automation", [
           fieldText("scheduler-enabled", "Scheduler active", scheduler.enabled, "checkbox"),
           fieldText("scheduler-max", "Parallel agents", scheduler.max_concurrent, "number"),
+          fieldText("build-queue-concurrency", "Parallel builds", (settings.build || {}).queue_concurrency, "number"),
+          h("p", {
+            class: "hint",
+            text: "Checks run through a build queue; 1 keeps builds from swamping the box. Raise it only when builds target different repos.",
+          }),
           fieldText("scheduler-auto-review", "Automatic review", scheduler.auto_review, "checkbox"),
           fieldText("scheduler-auto-merge", "Automatic merge into run branch", scheduler.auto_merge, "checkbox"),
           fieldText("scheduler-redteam", "Require red-team before landing", scheduler.require_redteam_for_landing, "checkbox"),
@@ -6803,6 +6809,7 @@ async function generateGitKey(regenerate) {
 async function saveGeneralSettings() {
   if (!requireNumbers([
     ["scheduler-max", "Parallel agents"],
+    ["build-queue-concurrency", "Parallel builds"],
     ["scheduler-implementer-timeout", "Implementer session timeout"],
     ["notify-reminder-secs", "Notification reminder interval"],
   ])) return;
@@ -6815,6 +6822,9 @@ async function saveGeneralSettings() {
       require_redteam_for_landing: checked("scheduler-redteam"),
       require_integration_for_landing: checked("scheduler-integration"),
       implementer_timeout_secs: num("scheduler-implementer-timeout"),
+    },
+    build: {
+      queue_concurrency: num("build-queue-concurrency"),
     },
     agents: {
       web_search: checked("agents-web-search"),

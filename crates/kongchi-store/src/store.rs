@@ -2616,7 +2616,7 @@ impl Store {
         ensure_task_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE tasks SET state = ?1, updated_at = ?2
-             WHERE id = ?3 AND state = 'approved'",
+             WHERE id = ?3 AND state IN ('approved', 'merging')",
             params![task_states::AWAITING_HUMAN_MERGE, now(), id],
         )?;
         drop(conn);
@@ -2628,8 +2628,9 @@ impl Store {
 
     /// Finish an approved merge only if the task is still awaiting a merge.
     ///
-    /// Both `approved` (the normal auto-merge path) and
-    /// `awaiting_human_merge` (the explicit human path) are mergeable. A
+    /// Both `approved` (the normal auto-merge path),
+    /// `awaiting_human_merge` (the explicit human path), and `merging` (the
+    /// background gate in flight) are mergeable. A
     /// cancellation that wins the race leaves the row `cancelled`, so this
     /// returns `None` instead of resurrecting a cancelled task as merged.
     pub fn finalize_task_merge(&self, id: &str) -> Result<Option<Task>> {
@@ -2637,7 +2638,7 @@ impl Store {
         ensure_task_mutable(&conn, id)?;
         let changed = conn.execute(
             "UPDATE tasks SET state = 'merged', updated_at = ?1
-             WHERE id = ?2 AND state IN ('approved', 'awaiting_human_merge')",
+             WHERE id = ?2 AND state IN ('approved', 'awaiting_human_merge', 'merging')",
             params![now(), id],
         )?;
         drop(conn);

@@ -2054,7 +2054,7 @@ fn task_items(
             // 1-based place in the serialized build queue, when this task is
             // waiting for a slot. The console shows this instead of claiming
             // a queued verification is already running.
-            "build_queue_position": state.build_queue.queue_position(&task.id),
+            "build_queue_position": state.build_queue.load().queue_position(&task.id),
             "attachments": attachments,
         }));
     }
@@ -2785,6 +2785,9 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "models": config.models,
             "agents": config.agents,
             "sandbox": sandbox,
+            "build": {
+                "queue_concurrency": config.build.queue_concurrency,
+            },
             "nix": config.nix,
             "notify": config.notify,
             "git": {
@@ -2829,6 +2832,8 @@ struct SettingsUpdate {
     #[serde(default)]
     sandbox: Option<SandboxSettings>,
     #[serde(default)]
+    build: Option<BuildSettings>,
+    #[serde(default)]
     broker: Option<BrokerSettings>,
     #[serde(default)]
     opencode: Option<OpenCodeSettings>,
@@ -2836,6 +2841,14 @@ struct SettingsUpdate {
     notify: Option<NotifySettings>,
     #[serde(default)]
     git: Option<GitSettings>,
+}
+
+#[derive(Deserialize, Default)]
+struct BuildSettings {
+    /// Maximum number of builds running at once across the daemon. `1` is
+    /// the intended setting (one build at a time); higher values only help
+    /// when builds target different repos. Clamped to at least 1 on apply.
+    queue_concurrency: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -3019,6 +3032,18 @@ async fn put_settings(
         }
         if let Some(value) = sandbox.tmpfs_shm_mb {
             config.sandbox.tmpfs_shm_mb = value;
+        }
+    }
+    if let Some(build) = update.build {
+        if let Some(value) = build.queue_concurrency {
+            let value = value.max(1);
+            config.build.queue_concurrency = value;
+            // Apply immediately: swap in a queue with the new cap. Builds
+            // already in flight keep their permits on the old queue (it
+            // stays alive through their permits) and finish there.
+            state.build_queue.store(std::sync::Arc::new(
+                crate::build_queue::BuildQueue::new(value),
+            ));
         }
     }
     if let Some(broker) = update.broker {
@@ -4439,7 +4464,9 @@ mod tests {
             verifying: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
             injected_notes: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             nudged_runs: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            build_queue: std::sync::Arc::new(crate::build_queue::BuildQueue::new(1)),
+            build_queue: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::build_queue::BuildQueue::new(1),
+            )),
             chat_locks: std::sync::Arc::new(super::transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: std::sync::Arc::new(std::sync::RwLock::new(None)),
@@ -4723,17 +4750,17 @@ mod tests {
         state.store.update_task_state(&task.id, "submitted").unwrap();
 
         // Hold the only build slot, then queue this task behind it.
-        let held = state.build_queue.acquire("/repo", "task-holding-slot").await;
-        let queue = state.build_queue.clone();
+        let held = state.build_queue.load().acquire("/repo", "task-holding-slot").await;
+        let queue = state.build_queue.load();
         let task_id = task.id.clone();
         let waiter = tokio::spawn(async move { queue.acquire("/repo", &task_id).await });
         for _ in 0..10_000 {
-            if state.build_queue.queue_position(&task.id) == Some(1) {
+            if state.build_queue.load().queue_position(&task.id) == Some(1) {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(state.build_queue.queue_position(&task.id), Some(1));
+        assert_eq!(state.build_queue.load().queue_position(&task.id), Some(1));
 
         let items = task_items(&state, None, None, 10).unwrap();
         assert_eq!(items[0]["build_queue_position"].as_u64(), Some(1));

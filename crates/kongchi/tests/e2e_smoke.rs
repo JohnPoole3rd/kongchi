@@ -1069,14 +1069,21 @@ fn approve_and_merge(base: &str, task_id: &str) {
         &format!("/api/v1/tasks/{task_id}/merge"),
         None,
     );
-    assert_eq!(merge_status, 200, "merge {task_id}: {merge:?}");
+    // The merge is accepted immediately and the integration gate runs in the
+    // background; the task must end up merged once the gate finishes.
+    assert_eq!(merge_status, 202, "merge {task_id}: {merge:?}");
     assert_eq!(
         merge
             .get("task")
             .and_then(|task| task.get("state"))
             .and_then(Json::as_str),
-        Some("merged"),
+        Some("merging"),
         "merge response"
+    );
+    wait_for(
+        "task to finish merging",
+        Duration::from_secs(120),
+        || task_state(base, task_id) == "merged",
     );
 }
 
