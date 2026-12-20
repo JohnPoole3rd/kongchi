@@ -6323,6 +6323,12 @@ function generalPanel(settings) {
   const opencode = settings.opencode || {};
   const notify = settings.notify || {};
   const git = settings.git || {};
+  // WEB-005: the settings GET masks secrets; remember the masked display
+  // values so saveGeneralSettings can tell "untouched" from "replaced".
+  state.settingsSecrets = {
+    "notify-ntfy-topic": (notify.ntfy_topic_masked || "").trim(),
+    "notify-ntfy-token": (notify.ntfy_token_masked || "").trim(),
+  };
   const push = state.pushStatus || {};
   const pushAvailable = pushSupported();
   const pushSubscribed = Boolean(push.subscribed);
@@ -6358,6 +6364,14 @@ function generalPanel(settings) {
           opencode.last_error
             ? h("div", { class: "settings-action-note below", text: `Last OpenCode error: ${opencode.last_error}` })
             : null,
+          h("div", { class: "settings-action-row" },
+            h("span", { class: "settings-action-name", text: "OpenCode password" }),
+            h("span", {
+              class: `pill ${opencode.password_set ? "ok" : "warn"}`,
+              text: opencode.password_set ? `set (${opencode.password_masked})` : "not set",
+            }),
+            h("span", { class: "settings-action-note", text: "Masked on read; the settings API still accepts the raw value." }),
+          ),
           h("div", { class: "settings-action-row" },
             h("span", { class: "settings-action-name", text: "Kongchi" }),
             button("Restart Kongchi", restartKongchi, "btn small danger", state.actionBusy || (state.overview?.counts?.active_agents ?? 0) > 0),
@@ -6432,11 +6446,11 @@ function generalPanel(settings) {
         settingsSection("Notifications", [
           h("p", {
             class: "hint",
-            text: "Push things that need you to ntfy.sh. The topic works like a password: pick an unguessable one and subscribe to it in the ntfy app. Clear the topic to disable pushes.",
+            text: "Push things that need you to ntfy.sh. The topic works like a password: pick an unguessable one and subscribe to it in the ntfy app. Secrets are masked here — leave a masked value untouched to keep it, type a new value to replace it, or clear the field to remove it.",
           }),
-          fieldText("notify-ntfy-topic", "ntfy topic", notify.ntfy_topic),
+          fieldText("notify-ntfy-topic", "ntfy topic", notify.ntfy_topic_masked || "", "text", undefined, undefined, "pick an unguessable topic"),
           fieldText("notify-ntfy-server", "ntfy server", notify.ntfy_server || "https://ntfy.sh"),
-          fieldText("notify-ntfy-token", "ntfy token (optional)", notify.ntfy_token),
+          fieldText("notify-ntfy-token", "ntfy token (optional)", notify.ntfy_token_masked || "", "text", undefined, undefined, "optional bearer token"),
           fieldText("notify-reminder-secs", "Re-push unresolved items every (seconds, 0 = once)", notify.ntfy_reminder_secs ?? 3600, "number"),
         ]),
         settingsSection("Push notifications (PWA)", [
@@ -6655,7 +6669,7 @@ function settingsSection(title, fields, wide = false) {
   );
 }
 
-function fieldText(id, label, value, type = "text", step = type === "number" ? "1" : undefined, maxlength = undefined) {
+function fieldText(id, label, value, type = "text", step = type === "number" ? "1" : undefined, maxlength = undefined, placeholder = undefined) {
   if (type === "checkbox") {
     return h("label", { class: "check field check-field" },
       h("input", { id, type: "checkbox", checked: Boolean(value) }),
@@ -6677,6 +6691,7 @@ function fieldText(id, label, value, type = "text", step = type === "number" ? "
       min: type === "number" ? "0" : undefined,
       step: type === "number" ? step : undefined,
       maxlength: maxlength,
+      placeholder: placeholder || undefined,
     }),
   );
 }
@@ -6806,6 +6821,28 @@ async function generateGitKey(regenerate) {
   }
 }
 
+/* WEB-005: the settings GET masks secrets. A secret field is sent only when
+ * the user changed it: untouched keeps the masked display value (omitted →
+ * the backend keeps the current secret), an empty field clears it, anything
+ * else replaces it. The PUT contract itself is unchanged. */
+function notifySettingsPayload() {
+  const secrets = state.settingsSecrets || {};
+  const payload = {
+    ntfy_server: val("notify-ntfy-server"),
+    ntfy_reminder_secs: num("notify-reminder-secs"),
+  };
+  for (const [field, id] of [
+    ["ntfy_topic", "notify-ntfy-topic"],
+    ["ntfy_token", "notify-ntfy-token"],
+  ]) {
+    const value = val(id).trim();
+    const masked = (secrets[id] || "").trim();
+    if (!value) payload[field] = "";
+    else if (value !== masked) payload[field] = value;
+  }
+  return payload;
+}
+
 async function saveGeneralSettings() {
   if (!requireNumbers([
     ["scheduler-max", "Parallel agents"],
@@ -6829,12 +6866,7 @@ async function saveGeneralSettings() {
     agents: {
       web_search: checked("agents-web-search"),
     },
-    notify: {
-      ntfy_topic: val("notify-ntfy-topic"),
-      ntfy_server: val("notify-ntfy-server"),
-      ntfy_token: val("notify-ntfy-token"),
-      ntfy_reminder_secs: num("notify-reminder-secs"),
-    },
+    notify: notifySettingsPayload(),
     git: {
       ssh_key_path: val("git-ssh-key-path").trim(),
     },

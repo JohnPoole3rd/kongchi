@@ -364,6 +364,17 @@ fn normalize_timestamp(raw: &str, field: &str) -> Result<String> {
         .map_err(|_| StoreError::Invalid(format!("{field} must be an RFC3339 timestamp")))
 }
 
+/// Shift a timestamp by `delta_seconds` (negative goes back in time) and
+/// re-emit it in the canonical millis-`Z` form, so computed cutoffs (e.g. the
+/// session idle boundary) compare correctly against stored values.
+fn shift_timestamp(base: &str, delta_seconds: i64) -> Result<String> {
+    let parsed = DateTime::parse_from_rfc3339(base)
+        .map_err(|_| StoreError::Invalid(format!("timestamp {base} must be RFC3339")))?;
+    Ok((parsed + chrono::Duration::seconds(delta_seconds))
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
 /// Kind tags (`note`, `question`, `handoff`, evidence kinds, …) are stored
 /// verbatim and echoed into prompts; keep them short and prompt-safe.
 fn validate_kind(value: &str, field: &str) -> Result<()> {
@@ -4734,16 +4745,28 @@ impl Store {
         Ok(())
     }
 
-    pub fn console_session_user(&self, token_hash: &str) -> Result<Option<ConsoleUser>> {
+    /// WEB-004: session lookup with idle-window enforcement. A session is
+    /// valid only while `last_seen` is newer than `idle_timeout_seconds`
+    /// before now and `expires_at` is still in the future; every successful
+    /// use refreshes `last_seen` (the refresh never touches `expires_at`, so
+    /// the absolute TTL still bounds the session). Rejected (idle or expired)
+    /// rows are deleted so stale sessions do not accumulate.
+    pub fn console_session_user(
+        &self,
+        token_hash: &str,
+        idle_timeout_seconds: i64,
+    ) -> Result<Option<ConsoleUser>> {
         let conn = self.lock()?;
         let now = now();
+        let idle_cutoff = shift_timestamp(&now, -idle_timeout_seconds)?;
         let user = conn
             .query_row(
                 "SELECT u.id, u.name, u.color, u.is_admin, u.disabled, u.created_at, u.updated_at
                  FROM console_sessions s
                  JOIN console_users u ON u.id = s.user_id
-                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled = 0",
-                params![token_hash, now],
+                 WHERE s.token_hash = ?1 AND s.expires_at > ?2
+                   AND s.last_seen > ?3 AND u.disabled = 0",
+                params![token_hash, now, idle_cutoff],
                 map_console_user,
             )
             .optional()?;
@@ -4751,6 +4774,11 @@ impl Store {
             conn.execute(
                 "UPDATE console_sessions SET last_seen = ?1 WHERE token_hash = ?2",
                 params![now, token_hash],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM console_sessions WHERE token_hash = ?1",
+                params![token_hash],
             )?;
         }
         Ok(user)
@@ -4772,6 +4800,28 @@ impl Store {
             params![user_id],
         )?;
         Ok(())
+    }
+
+    /// WEB-004: "log out everywhere" admin action — delete every console
+    /// session for the user and return how many rows were invalidated. Unlike
+    /// the implicit delete inside `update_console_user` (password change or
+    /// disable), this leaves the user row, repo grants, and audit trail
+    /// untouched; unknown users are a `NotFound`, not a silent no-op.
+    pub fn invalidate_all_sessions(&self, user_id: &str) -> Result<u64> {
+        let conn = self.lock()?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM console_users WHERE id = ?1)",
+            params![user_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError::NotFound(format!("console user {user_id}")));
+        }
+        let deleted = conn.execute(
+            "DELETE FROM console_sessions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        Ok(deleted as u64)
     }
 
     pub fn record_console_audit(&self, input: NewConsoleAudit) -> Result<()> {
@@ -12115,7 +12165,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .console_session_user("token-hash")
+                .console_session_user("token-hash", 7200)
                 .unwrap()
                 .unwrap()
                 .id,
@@ -12125,7 +12175,7 @@ mod tests {
             .create_console_session(&admin.id, "expired-hash", "2000-01-01T00:00:00.000Z")
             .unwrap();
         assert!(store
-            .console_session_user("expired-hash")
+            .console_session_user("expired-hash", 7200)
             .unwrap()
             .is_none());
 
@@ -12163,7 +12213,92 @@ mod tests {
 
         store.delete_console_user(&user.id).unwrap();
         assert!(store.console_user(&user.id).unwrap().is_none());
-        assert!(store.console_session_user("token-hash").unwrap().is_none());
+        assert!(store
+            .console_session_user("token-hash", 7200)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn console_sessions_enforce_idle_window_and_invalidate_all() {
+        let store = Store::open_in_memory().unwrap();
+        let alice = store
+            .create_console_user(NewConsoleUser {
+                name: "Alice",
+                color: "#abcdef",
+                password_hash: "hash-alice",
+                is_admin: false,
+            })
+            .unwrap();
+        let bob = store
+            .create_console_user(NewConsoleUser {
+                name: "Bob",
+                color: "#123456",
+                password_hash: "hash-bob",
+                is_admin: false,
+            })
+            .unwrap();
+
+        // WEB-004: a session whose last_seen is older than the idle window is
+        // rejected (and pruned) even though its absolute expiry is far in the
+        // future. A negative window pushes the cutoff past `now`, which is
+        // hermetic — no sleeping required.
+        store
+            .create_console_session(&alice.id, "stale-hash", "2999-01-01T00:00:00.000Z")
+            .unwrap();
+        assert!(store
+            .console_session_user("stale-hash", -3600)
+            .unwrap()
+            .is_none());
+        // The stale row was deleted, not merely hidden.
+        assert!(store
+            .console_session_user("stale-hash", 7200)
+            .unwrap()
+            .is_none());
+
+        // WEB-004: a fresh session is accepted, and every successful use
+        // refreshes last_seen, so repeated lookups stay valid without
+        // touching expires_at.
+        store
+            .create_console_session(&alice.id, "fresh-hash", "2999-01-01T00:00:00.000Z")
+            .unwrap();
+        assert_eq!(
+            store
+                .console_session_user("fresh-hash", 7200)
+                .unwrap()
+                .unwrap()
+                .id,
+            alice.id
+        );
+        assert!(store
+            .console_session_user("fresh-hash", 7200)
+            .unwrap()
+            .is_some());
+
+        // WEB-004: invalidate_all_sessions is user-scoped — every session of
+        // the user goes, other users' sessions survive.
+        store
+            .create_console_session(&bob.id, "bob-hash", "2999-01-01T00:00:00.000Z")
+            .unwrap();
+        assert_eq!(store.invalidate_all_sessions(&alice.id).unwrap(), 1);
+        assert!(store
+            .console_session_user("fresh-hash", 7200)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .console_session_user("bob-hash", 7200)
+                .unwrap()
+                .unwrap()
+                .id,
+            bob.id
+        );
+
+        // An unknown user is a NotFound, not a silent no-op.
+        assert!(matches!(
+            store.invalidate_all_sessions("missing-user"),
+            Err(StoreError::NotFound(_))
+        ));
     }
 
     #[test]
