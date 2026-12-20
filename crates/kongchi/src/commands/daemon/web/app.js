@@ -368,6 +368,56 @@ document.addEventListener("scroll", (event) => {
 window.addEventListener("resize", updateScrollFades);
 new MutationObserver(updateScrollFades).observe($("view"), { childList: true, subtree: true });
 
+/* Polling re-renders replace the DOM of every scrolling region, which would
+   silently reset each one to the top. Snapshot the positions before the render
+   and restore them after. A region is matched by its id when it has one, else
+   by its structural path from <body>, so a rebuilt region lines up with the one
+   the operator was reading. A region read at the very bottom counts as
+   "following" and re-pins to the bottom of the new content, so live logs and
+   the chat keep flowing instead of freezing at a stale offset. */
+const SCROLL_BOTTOM_SLACK = 32;
+
+function scrollRegionKey(el) {
+  if (el.id) return `#${el.id}`;
+  const parts = [];
+  for (let node = el; node && node !== document.body; node = node.parentElement) {
+    const parent = node.parentElement;
+    const index = parent ? Array.prototype.indexOf.call(parent.children, node) : 0;
+    parts.unshift(`${node.tagName.toLowerCase()}[${index}]`);
+  }
+  return parts.join(">");
+}
+
+function isScrollRegion(el) {
+  return el.scrollHeight - el.clientHeight > 1 || el.scrollWidth - el.clientWidth > 1;
+}
+
+function captureScrollRegions() {
+  const positions = new Map();
+  for (const el of document.querySelectorAll("*")) {
+    if (!isScrollRegion(el)) continue;
+    const overflow = el.scrollHeight - el.clientHeight;
+    positions.set(scrollRegionKey(el), {
+      top: el.scrollTop,
+      left: el.scrollLeft,
+      atBottom: overflow > 1 && el.scrollTop >= overflow - SCROLL_BOTTOM_SLACK,
+    });
+  }
+  return positions;
+}
+
+function restoreScrollRegions(positions) {
+  for (const el of document.querySelectorAll("*")) {
+    if (!isScrollRegion(el)) continue;
+    const saved = positions.get(scrollRegionKey(el));
+    if (!saved) continue;
+    el.scrollTop = saved.atBottom
+      ? el.scrollHeight
+      : Math.min(saved.top, el.scrollHeight - el.clientHeight);
+    el.scrollLeft = Math.min(saved.left, el.scrollWidth - el.clientWidth);
+  }
+}
+
 /* Rail popover cards: compact cards anchored beside the rail, next to the
    button that opened them. The brand, service status, and account triggers
    share one card style: header (icon + title + subtitle), label/value rows,
@@ -494,6 +544,7 @@ async function refresh({ silent = false } = {}) {
   document.body.classList.toggle("operator-mode", tab === "operator");
   document.body.classList.toggle("git-tab", tab === "git");
   const scroll = window.scrollY;
+  const scrollRegions = captureScrollRegions();
   const focused = document.activeElement?.dataset?.focus;
   try {
     const overview = await api(`/api/v1/ui/overview${repoQuery()}`);
@@ -543,6 +594,7 @@ async function refresh({ silent = false } = {}) {
     state.loading = false;
     requestAnimationFrame(() => {
       window.scrollTo(0, scroll);
+      restoreScrollRegions(scrollRegions);
       if (focused) document.querySelector(`[data-focus="${focused}"]`)?.focus({ preventScroll: true });
     });
   } catch (error) {
