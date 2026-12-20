@@ -2756,6 +2756,28 @@ async fn restore_archive(
 
 /* ----------------------------------------------------------------- settings */
 
+/// WEB-005: merge convention for secret fields on the settings write path,
+/// so a client that echoes the masked GET response back does not clobber the
+/// stored secret. Absent → keep stored; empty (or whitespace-only) → clear;
+/// starts with the masked prefix `••••` → keep stored; otherwise → replace
+/// with the trimmed value. Shared by ntfy_topic, ntfy_token, and the
+/// OpenCode password.
+fn merge_secret_field(current: Option<String>, incoming: Option<String>) -> Option<String> {
+    match incoming {
+        None => current,
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.starts_with("••••") {
+                current
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+    }
+}
+
 /// WEB-005: mask a secret for the settings GET. Returns whether the secret
 /// is set plus a masked tail (`••••` + the last 4 characters); secrets of 4
 /// characters or fewer are masked entirely so no tail leaks. Follows the
@@ -3082,12 +3104,8 @@ async fn put_settings(
     }
     if let Some(notify) = update.notify {
         if let Some(topic) = notify.ntfy_topic {
-            let topic = topic.trim();
-            config.notify.ntfy_topic = if topic.is_empty() {
-                None
-            } else {
-                Some(topic.to_owned())
-            };
+            // WEB-005: a masked `••••` echo keeps the stored topic.
+            config.notify.ntfy_topic = merge_secret_field(config.notify.ntfy_topic, Some(topic));
         }
         if let Some(server) = notify.ntfy_server {
             let server = server.trim();
@@ -3103,12 +3121,8 @@ async fn put_settings(
             };
         }
         if let Some(token) = notify.ntfy_token {
-            let token = token.trim();
-            config.notify.ntfy_token = if token.is_empty() {
-                None
-            } else {
-                Some(token.to_owned())
-            };
+            // WEB-005: a masked `••••` echo keeps the stored token.
+            config.notify.ntfy_token = merge_secret_field(config.notify.ntfy_token, Some(token));
         }
         if let Some(reminder) = notify.ntfy_reminder_secs {
             config.notify.ntfy_reminder_secs = reminder;
@@ -3156,8 +3170,11 @@ async fn put_settings(
             if let Some(value) = opencode.server.filter(|v| !v.trim().is_empty()) {
                 config.opencode.server = Some(value);
             }
-            if let Some(value) = opencode.password.filter(|v| !v.is_empty()) {
-                config.opencode.password = Some(value);
+            if let Some(password) = opencode.password {
+                // WEB-005: empty clears; a masked `••••` echo keeps the
+                // stored password; anything else replaces it (trimmed).
+                config.opencode.password =
+                    merge_secret_field(config.opencode.password, Some(password));
             }
         }
     }
@@ -4560,6 +4577,103 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&bare_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn settings_secret_merge_round_trips_masks() {
+        let dir =
+            std::env::temp_dir().join(format!("kongchi-settings-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = KongchiConfig::default();
+        config.notify.ntfy_topic = Some("stored-topic-99".to_owned());
+        config.notify.ntfy_token = Some("stored-token-abcdef".to_owned());
+        config.opencode.server = Some("http://127.0.0.1:39999".to_owned());
+        config.opencode.password = Some("stored-password-42".to_owned());
+        std::fs::write(dir.join("kongchi.toml"), config.to_toml().unwrap()).unwrap();
+
+        let state = web_test_state();
+        let seeded = AppState {
+            paths: Paths {
+                config_dir: dir.clone(),
+                ..state.paths.clone()
+            },
+            ..state
+        };
+        let put = |body: Value| {
+            let update: SettingsUpdate = serde_json::from_value(body).unwrap();
+            put_settings(State(seeded.clone()), Json(update))
+        };
+
+        // 1. A client echoing the masked GET response: the `••••` sentinels
+        //    keep the stored secrets instead of clobbering them.
+        put(json!({
+            "notify": { "ntfy_topic": "••••y-99", "ntfy_token": "••••cdef" },
+            "opencode": { "password": "••••d-42" },
+        }))
+        .await
+        .expect("masked echo merges");
+        let saved = KongchiConfig::load_or_default(&dir.join("kongchi.toml"))
+            .unwrap()
+            .0;
+        assert_eq!(saved.notify.ntfy_topic.as_deref(), Some("stored-topic-99"));
+        assert_eq!(
+            saved.notify.ntfy_token.as_deref(),
+            Some("stored-token-abcdef")
+        );
+        assert_eq!(
+            saved.opencode.password.as_deref(),
+            Some("stored-password-42")
+        );
+
+        // 2. An empty string clears each secret.
+        put(json!({
+            "notify": { "ntfy_topic": "", "ntfy_token": "" },
+            "opencode": { "password": "" },
+        }))
+        .await
+        .expect("empty clears");
+        let saved = KongchiConfig::load_or_default(&dir.join("kongchi.toml"))
+            .unwrap()
+            .0;
+        assert_eq!(saved.notify.ntfy_topic, None);
+        assert_eq!(saved.notify.ntfy_token, None);
+        assert_eq!(saved.opencode.password, None);
+
+        // 3. A plain value replaces the secret, stored trimmed.
+        put(json!({
+            "notify": { "ntfy_topic": "  fresh-topic-7  ", "ntfy_token": "tk_fresh_123456" },
+            "opencode": { "password": "  fresh-pass  " },
+        }))
+        .await
+        .expect("plain value replaces");
+        let saved = KongchiConfig::load_or_default(&dir.join("kongchi.toml"))
+            .unwrap()
+            .0;
+        assert_eq!(saved.notify.ntfy_topic.as_deref(), Some("fresh-topic-7"));
+        assert_eq!(saved.notify.ntfy_token.as_deref(), Some("tk_fresh_123456"));
+        assert_eq!(saved.opencode.password.as_deref(), Some("fresh-pass"));
+
+        // 4. Absent secret fields keep what is stored while non-secret
+        //    fields still update.
+        put(json!({
+            "notify": { "ntfy_reminder_secs": 900 },
+            "opencode": { "server": "http://127.0.0.1:39998" },
+        }))
+        .await
+        .expect("absent keeps");
+        let saved = KongchiConfig::load_or_default(&dir.join("kongchi.toml"))
+            .unwrap()
+            .0;
+        assert_eq!(saved.notify.ntfy_topic.as_deref(), Some("fresh-topic-7"));
+        assert_eq!(saved.notify.ntfy_token.as_deref(), Some("tk_fresh_123456"));
+        assert_eq!(saved.opencode.password.as_deref(), Some("fresh-pass"));
+        assert_eq!(saved.notify.ntfy_reminder_secs, 900);
+        assert_eq!(
+            saved.opencode.server.as_deref(),
+            Some("http://127.0.0.1:39998")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn web_test_state() -> AppState {
