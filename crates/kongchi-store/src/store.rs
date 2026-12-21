@@ -6321,7 +6321,8 @@ impl Store {
 
     /// Conflict-prone files: counts of merge-conflict file entries across
     /// all recorded conflicts, grouped by path. `since` bounds
-    /// `merge_conflicts.created_at`; archived runs are excluded.
+    /// `merge_conflicts.created_at`; archived tasks and runs are excluded,
+    /// matching the sibling analytics aggregates.
     pub fn conflict_file_counts(
         &self,
         repo: Option<&str>,
@@ -6339,6 +6340,9 @@ impl Store {
                AND (?2 IS NULL OR julianday(mc.created_at) >= julianday(?2))
                AND NOT EXISTS (
                    SELECT 1 FROM archived_runs a WHERE a.run_id = mc.run_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_tasks a WHERE a.task_id = mc.task_id
                )
              GROUP BY j.value
              ORDER BY conflicts DESC, j.value ASC
@@ -13542,6 +13546,27 @@ mod tests {
                 &["src/a.rs".to_owned()],
             )
             .unwrap();
+        // A conflict belonging to an archived task drops out of the counts.
+        let archived_task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "archived".into(),
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        store
+            .create_merge_conflict(
+                &run.id,
+                &archived_task.id,
+                "run-head-3",
+                "task-head-3",
+                &["src/archived.rs".to_owned()],
+            )
+            .unwrap();
+        store.archive_task(&archived_task.id, "operator").unwrap();
         let counts = store.conflict_file_counts(None, None, 10).unwrap();
         assert_eq!(
             counts,
@@ -13549,7 +13574,7 @@ mod tests {
                 ("src/a.rs".to_owned(), 2),
                 ("src/b.rs".to_owned(), 1),
             ],
-            "conflict file entries counted across conflicts"
+            "conflict file entries counted across conflicts; archived task excluded"
         );
         let filtered = store.conflict_file_counts(Some("/other"), None, 10).unwrap();
         assert!(filtered.is_empty(), "repo filter excludes other repositories");

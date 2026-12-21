@@ -1395,6 +1395,12 @@ async fn landing_resolve(
         .get_run(&id)?
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
     ensure_details_repo(&query, &run)?;
+    // Serialize resolver dispatches per run: the "one active resolver"
+    // check below is check-then-act, so concurrent requests must not both
+    // pass it. The same lock guards the merge gate and rebase-reverify,
+    // which touch this run's branches and worktrees.
+    let gate = merge_operation_lock(&run.id);
+    let _guard = gate.lock().await;
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
     let run_branch = format!("kongchi/run/{}", run.id);
@@ -1579,9 +1585,43 @@ async fn rebase_reverify(
         repo.merge_abort(&run_worktree)
             .map_err(|error| ApiError::internal(format!("clearing stale merge: {error}")))?;
     }
+    // The integration worktree can carry transient edits — a check that
+    // reformatted files never gets committed, since commit_staged commits
+    // only the index. Stash them so the trial merge is never blocked by
+    // local changes, matching how the land flow handles the target
+    // worktree; restore_stash puts them back on every exit path.
+    let stashed = !repo
+        .status_porcelain(&run_worktree)
+        .map_err(|error| {
+            ApiError::internal(format!("checking integration worktree: {error}"))
+        })?
+        .trim()
+        .is_empty();
+    if stashed {
+        repo.stash_push(
+            &run_worktree,
+            "kongchi: auto-stash before rebase & re-verify",
+        )
+        .map_err(|error| {
+            ApiError::internal(format!("stashing integration worktree edits: {error}"))
+        })?;
+    }
+    let restore_stash = || {
+        if stashed && repo.stash_pop(&run_worktree).is_err() {
+            // The edits clash with the synced result: commit them on top so
+            // nothing is lost. A failed pop leaves the stash in place, so
+            // the edits survive either way.
+            let _ = repo.commit_all(
+                &run_worktree,
+                "Restore local changes after rebase & re-verify",
+                "",
+            );
+        }
+    };
     if let Err(error) = repo.merge_stage(&run_worktree, &run.base_branch) {
         let conflicted = repo.conflicted_files(&run_worktree).unwrap_or_default();
         let _ = repo.merge_abort(&run_worktree);
+        restore_stash();
         if conflicted.is_empty() {
             return Err(ApiError::internal(format!(
                 "staging the target merge: {error}"
@@ -1612,8 +1652,10 @@ async fn rebase_reverify(
                 )
                 .map_err(|error| {
                     let _ = repo.merge_abort(&run_worktree);
+                    restore_stash();
                     ApiError::internal(format!("committing the sync merge: {error}"))
                 })?;
+            restore_stash();
             response["synced"] = json!(true);
             response["checks_passed"] = json!(true);
             response["failed_checks"] = json!([]);
@@ -1625,6 +1667,7 @@ async fn rebase_reverify(
         Err(detail) => {
             // Roll the trial merge back so the run branch is left untouched.
             let _ = repo.merge_abort(&run_worktree);
+            restore_stash();
             // The gate reports failures as "`<check>` exited <code>: <tail>",
             // so match each union check against the detail instead of
             // parsing free text (a tail may contain backticks itself).
@@ -20373,6 +20416,56 @@ mod tests {
             true,
         )
         .unwrap();
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn rebase_reverify_preserves_uncommitted_integration_edits() {
+        let repo_dir = test_git_repo("rebase-reverify-dirty");
+        let repo_text = Repo::discover(&repo_dir)
+            .unwrap()
+            .root()
+            .to_string_lossy()
+            .into_owned();
+        let state = test_state();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "rebase reverify dirty",
+                "repo": repo_text,
+                "base_branch": "main",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let run_id = value["id"].as_str().unwrap().to_owned();
+        create_run_branch(&state, &repo_dir, &run_id);
+        // Leave uncommitted edits in the integration worktree: a check that
+        // modified tracked files leaves them behind, because commit_staged
+        // commits only the index. The sync merge must not be blocked by them.
+        let repo = Repo::discover(&repo_dir).unwrap();
+        let integration =
+            state.paths.worktrees_dir().join(&run_id).join("integration");
+        repo.ensure_worktree(&format!("kongchi/run/{run_id}"), &integration, "main")
+            .unwrap();
+        std::fs::write(integration.join("WIP.md"), "work in progress\n").unwrap();
+        // Drift the target so the sync merge actually runs.
+        std::fs::write(repo_dir.join("TARGET.md"), "target moved\n").unwrap();
+        Repo::discover(&repo_dir)
+            .unwrap()
+            .commit_all(&repo_dir, "target moves", "")
+            .unwrap();
+        let uri = format!("/api/v1/runs/{run_id}/rebase-reverify");
+        let (status, value) = request_json(state.clone(), Method::POST, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["synced"], true, "{value}");
+        assert_eq!(value["checks_passed"], true, "{value}");
+        // The uncommitted edit survived the sync merge (stash popped back).
+        assert!(integration.join("WIP.md").exists());
+        // Clean up the integration worktree the handler left in place.
+        repo.remove_worktree(&integration, true).unwrap();
         let _ = std::fs::remove_dir_all(&repo_dir);
     }
 }
