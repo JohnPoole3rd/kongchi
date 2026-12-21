@@ -669,7 +669,7 @@ async fn runs(
 ) -> Result<Json<Value>, ApiError> {
     seed_repos(&state)?;
     let all_runs = user_runs(&user, state.store.list_runs()?);
-    // Named runs branch under their name (`kongchi/run/<name>`), so both the
+    // Named runs branch under their name (`kongchi/<name>/…`), so both the
     // generated id and the operator-chosen name identify a live run.
     let known: HashSet<String> = all_runs
         .iter()
@@ -760,9 +760,22 @@ async fn runs(
         let mut value = json!(run);
         value["pending_devshell"] = json!(pending_devshell_repos.contains(run.repo.as_str()));
         let landing_mode = super::repo_landing_mode(&run);
+        // The repo handle backs the integration-branch resolution and the
+        // push-sync check below; discovery is cached per repo path.
+        if !repo_cache.contains_key(&run.repo) {
+            if let Ok(repo) = Repo::discover(std::path::Path::new(&run.repo)) {
+                repo_cache.insert(run.repo.clone(), repo);
+            }
+        }
+        let run_branch = match repo_cache.get(&run.repo) {
+            Some(repo) => {
+                super::resolve_run_integration_branch(repo, super::run_slug(&run))
+            }
+            None => super::run_branch_name(super::run_slug(&run)),
+        };
         value["landing"] = json!({
             "target_branch": run.base_branch,
-            "run_branch": super::run_branch_name(super::run_slug(&run)),
+            "run_branch": run_branch,
             "landing_mode": landing_mode,
             "ready": ready,
             "landed": landed,
@@ -778,17 +791,9 @@ async fn runs(
         });
         // Push-sync state, compared against remote-tracking refs so the
         // check stays local: the console colors the Push button from this.
-        value["push"] = if let Some(repo) = repo_cache.get(&run.repo) {
-            super::run_push_state(repo, &run, &landing_mode)
-        } else {
-            match Repo::discover(std::path::Path::new(&run.repo)) {
-                Ok(repo) => {
-                    let push = super::run_push_state(&repo, &run, &landing_mode);
-                    repo_cache.insert(run.repo.clone(), repo);
-                    push
-                }
-                Err(_) => json!({ "state": "unknown", "branches": 0, "stale": 0 }),
-            }
+        value["push"] = match repo_cache.get(&run.repo) {
+            Some(repo) => super::run_push_state(repo, &run, &landing_mode),
+            None => json!({ "state": "unknown", "branches": 0, "stale": 0 }),
         };
         values.push(value);
     }

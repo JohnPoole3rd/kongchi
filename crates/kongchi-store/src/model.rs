@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub struct Run {
     pub id: String,
     /// Short, git-style name chosen by the operator (e.g. `fix-login-bug`).
-    /// It names the run's git branches (`kongchi/run/<name>`); when unset the
+    /// It names the run's git branches (`kongchi/<name>/…`); when unset the
     /// generated `id` is used instead. Unique within the repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,

@@ -994,16 +994,29 @@ fn cleanup_run_branches(state: &AppState, run: &Run, keep_run_branch: bool) -> C
     // otherwise git refuses to delete branches still recorded there.
     let _ = repo.prune_worktrees();
     // Delete every branch this run owns, including orphans that no longer have
-    // a worktree record.
-    if let Ok(branches) = repo.branches_with_prefix(&format!("kongchi/{}/", run_slug(&run))) {
+    // a worktree record. In the current scheme the integration branch lives
+    // inside the run's prefix; it survives only when the run branch is kept
+    // (PR mode uses it as the pull request head).
+    let slug = run_slug(&run);
+    let current = run_branch_name(slug);
+    if let Ok(branches) = repo.branches_with_prefix(&format!("kongchi/{}/", slug)) {
         for branch in branches {
+            if keep_run_branch && branch == current {
+                continue;
+            }
             if repo.delete_branch(&branch).is_ok() {
                 report.branches_deleted += 1;
+                if branch == current {
+                    report.run_branch_deleted = true;
+                }
             }
         }
     }
-    if !keep_run_branch {
-        if repo.delete_branch(&run_branch_name(run_slug(&run))).is_ok() {
+    // A legacy-scheme run's integration branch sits outside the run's prefix
+    // at `kongchi/run/<slug>`; delete it too unless the run branch is kept.
+    let legacy = legacy_run_branch_name(slug);
+    if !keep_run_branch && repo.branch_exists(&legacy).unwrap_or(false) {
+        if repo.delete_branch(&legacy).is_ok() {
             report.run_branch_deleted = true;
             report.branches_deleted += 1;
         }
@@ -1023,9 +1036,34 @@ fn run_slug(run: &Run) -> &str {
         .unwrap_or(run.id.as_str())
 }
 
-/// The run's integration branch: `kongchi/run/<slug>`.
+/// The run's integration branch: `kongchi/<slug>/integration`. The run slug
+/// is the namespace directory; `integration` is its reserved leaf (task
+/// slugs cannot claim it), so every branch a run owns — integration, tasks,
+/// scratch — lives under `kongchi/<slug>/`.
 fn run_branch_name(slug: &str) -> String {
+    format!("kongchi/{slug}/integration")
+}
+
+/// The integration branch name used before runs kept everything under one
+/// namespace: `kongchi/run/<slug>`. Only in-flight runs created before the
+/// flattened scheme still carry it; new runs use [`run_branch_name`].
+fn legacy_run_branch_name(slug: &str) -> String {
     format!("kongchi/run/{slug}")
+}
+
+/// The integration branch a run actually uses: the legacy `kongchi/run/<slug>`
+/// branch when an in-flight run was started with it and the current name does
+/// not exist yet, otherwise the current-scheme name (which also covers runs
+/// that have not created their integration branch yet).
+fn resolve_run_integration_branch(repo: &Repo, slug: &str) -> String {
+    let current = run_branch_name(slug);
+    let legacy = legacy_run_branch_name(slug);
+    if repo.branch_exists(&legacy).unwrap_or(false) && !repo.branch_exists(&current).unwrap_or(false)
+    {
+        legacy
+    } else {
+        current
+    }
 }
 
 /// A run-scoped branch (task, land-check, resolver): `kongchi/<slug>/<suffix>`.
@@ -1053,6 +1091,9 @@ fn repo_landing_mode(run: &Run) -> String {
     .unwrap_or_else(|_| "land".to_owned())
 }
 
+/// The run slug a Kongchi branch belongs to. Two shapes are understood:
+/// the current `kongchi/<slug>/<leaf>` (integration, task, or scratch), and
+/// the legacy integration-only `kongchi/run/<slug>`.
 fn branch_run_id(branch: &str) -> Option<&str> {
     let rest = branch.strip_prefix("kongchi/")?;
     if let Some(run_id) = rest.strip_prefix("run/") {
@@ -1066,7 +1107,7 @@ fn branch_run_id(branch: &str) -> Option<&str> {
 fn cleanup_orphan_branches(state: &AppState, repo_path: &str) -> Result<CleanupReport, ApiError> {
     let repo = Repo::discover(repo_path)
         .map_err(|error| ApiError::internal(format!("opening repo {repo_path}: {error}")))?;
-    // Named runs branch under their name (`kongchi/run/<name>`), so both the
+    // Named runs branch under their name (`kongchi/<name>/…`), so both the
     // generated id and the operator-chosen name identify a live run.
     let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
     for run in state.store.list_runs()? {
@@ -1383,7 +1424,7 @@ async fn landing_check(
     ensure_details_repo(&query, &run)?;
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
-    let run_branch = run_branch_name(run_slug(&run));
+    let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let target_head = repo.branch_head(&run.base_branch).map_err(|error| {
         ApiError::conflict(format!(
             "target branch {} is not readable: {error}",
@@ -1453,7 +1494,7 @@ async fn landing_resolve(
     let _guard = gate.lock().await;
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
-    let run_branch = run_branch_name(run_slug(&run));
+    let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let target_head = repo
         .branch_head(&run.base_branch)
         .map_err(|error| {
@@ -1570,7 +1611,7 @@ async fn rebase_reverify(
     let _guard = gate.lock().await;
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
-    let run_branch = run_branch_name(run_slug(&run));
+    let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let target_head = repo
         .branch_head(&run.base_branch)
         .map_err(|error| {
@@ -1750,7 +1791,7 @@ fn shell_quote(value: &str) -> String {
 /// forge, and the operator may lack push rights on the target.
 fn run_push_branches(repo: &Repo, run: &Run, landing_mode: &str) -> Vec<String> {
     let mut branches = Vec::new();
-    let run_branch = run_branch_name(run_slug(&run));
+    let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     if repo.branch_exists(&run_branch).unwrap_or(false) {
         branches.push(run_branch);
     }
@@ -1915,7 +1956,7 @@ async fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, Ap
     }
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
-    let run_branch = run_branch_name(run_slug(&run));
+    let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let landed_head = repo
         .branch_head(&run_branch)
         .map_err(|error| ApiError::conflict(format!("run branch has no commits: {error}")))?;
@@ -2164,31 +2205,44 @@ fn run_landing_value(state: &AppState, run: &Run, tasks: &[Task]) -> Value {
     // Cheap landing facts for the run card: how many run branches remain and
     // whether the target has drifted from the run branch. The heavy conflict
     // prediction lives in GET /runs/{id}/landing-check.
-    let (branches_remaining, target_head, run_head, up_to_date) = Repo::discover(&run.repo)
-        .map(|repo| {
-            let run_branch = run_branch_name(run_slug(&run));
-            let branches_remaining = repo
-                .branches_with_prefix("kongchi/")
-                .ok()
-                .map(|branches| {
-                    branches
-                        .iter()
-                        .filter(|branch| branch_run_id(branch) == Some(run_slug(&run)))
-                        .count()
-                })
-                .unwrap_or(0);
-            let target_head = repo.branch_head(&run.base_branch).ok();
-            let run_head = repo.branch_head(&run_branch).ok();
-            let up_to_date = match (&target_head, &run_head) {
-                (Some(target), Some(head)) => repo.is_ancestor(target, head).ok(),
-                _ => None,
-            };
-            (branches_remaining, target_head, run_head, up_to_date)
-        })
-        .unwrap_or((0, None, None, None));
+    let (branches_remaining, target_head, run_head, up_to_date, run_branch) =
+        Repo::discover(&run.repo)
+            .map(|repo| {
+                let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
+                let branches_remaining = repo
+                    .branches_with_prefix("kongchi/")
+                    .ok()
+                    .map(|branches| {
+                        branches
+                            .iter()
+                            .filter(|branch| branch_run_id(branch) == Some(run_slug(&run)))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let target_head = repo.branch_head(&run.base_branch).ok();
+                let run_head = repo.branch_head(&run_branch).ok();
+                let up_to_date = match (&target_head, &run_head) {
+                    (Some(target), Some(head)) => repo.is_ancestor(target, head).ok(),
+                    _ => None,
+                };
+                (
+                    branches_remaining,
+                    target_head,
+                    run_head,
+                    up_to_date,
+                    run_branch,
+                )
+            })
+            .unwrap_or((
+                0,
+                None,
+                None,
+                None,
+                run_branch_name(run_slug(&run)),
+            ));
     json!({
         "target_branch": run.base_branch,
-        "run_branch": run_branch_name(run_slug(&run)),
+        "run_branch": run_branch,
         "landing_mode": repo_landing_mode(run),
         "ready": ready,
         "landed": landed,
@@ -3933,7 +3987,7 @@ async fn ensure_task_worktree(
             )));
         }
     };
-    let run_branch = run_branch_name(run_slug(&run));
+    let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     // A task must start from the current integration branch, not the run's
     // original base. Otherwise a task dispatched after earlier work merged
     // gets a checkout of the old base and cannot see any merged modules.
@@ -4878,7 +4932,7 @@ async fn merge_outcome(state: &AppState, task: &Task, result: Result<MergeResult
             let repo = Repo::discover(&run.repo);
             match (worktree, repo) {
                 (Some(worktree), Ok(repo)) => {
-                    let run_branch = run_branch_name(run_slug(&run));
+                    let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
                     let run_head = repo.branch_head(&run_branch).unwrap_or_default();
                     let task_head = repo.branch_head(&worktree.branch).unwrap_or_default();
                     match create_conflict_resolution(
@@ -5196,7 +5250,7 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
         .base_sha
         .clone()
         .unwrap_or_else(|| run.base_branch.clone());
-    let run_branch = run_branch_name(run_slug(&run));
+    let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let run_worktree = state
         .paths
         .worktrees_dir()
@@ -5341,7 +5395,7 @@ fn prepare_conflict_resolver(
 ) -> Result<PreparedResolver, ApiError> {
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
-    let run_branch = run_branch_name(run_slug(&run));
+    let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let token = Uuid::new_v4().simple().to_string();
     let branch = run_scoped_branch(run_slug(&run), &format!("resolve_{token}"));
     let path = state
@@ -6045,8 +6099,8 @@ async fn dispatch_inner(
         .prompt
         .unwrap_or_else(|| implementer_prompt(&task, &run));
     let snapshot = format!(
-        "\n\nWorktree snapshot: run branch kongchi/run/{} · base {} · HEAD {} · captured {}. Re-probe before trusting any file list; if files this task expects are missing, report that instead of writing against a guessed layout.",
-        run.id,
+        "\n\nWorktree snapshot: run branch {} · base {} · HEAD {} · captured {}. Re-probe before trusting any file list; if files this task expects are missing, report that instead of writing against a guessed layout.",
+        resolve_run_integration_branch(&repo, run_slug(&run)),
         worktree
             .base_sha
             .as_deref()
@@ -7198,7 +7252,7 @@ fn respawn_conflict_resolver(state: &AppState, conflict: &kongchi_store::MergeCo
         Repo::discover(&run.repo),
     ) {
         (Ok(Some(worktree)), Ok(repo)) => {
-            let run_branch = run_branch_name(run_slug(&run));
+            let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
             let run_head = repo.branch_head(&run_branch).unwrap_or_default();
             let task_head = repo.branch_head(&worktree.branch).unwrap_or_default();
             prepare_conflict_resolver(state, &run, &task, &run_head, &task_head, &worktree.branch)
@@ -13231,7 +13285,7 @@ mod tests {
             .commit_all(&task_wt, "task change", "Kongchi-Task: test")
             .unwrap();
 
-        let run_branch = run_branch_name(run_slug(&run));
+        let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
         let run_wt = dir.join("run-wt");
         repo.create_worktree(&run_branch, &run_wt, &base).unwrap();
         std::fs::write(run_wt.join("conflict.txt"), "run\n").unwrap();
@@ -13332,7 +13386,7 @@ mod tests {
         // The lane task reaches a conflict at merge time, i.e. once approved.
         store.update_task_state(&task.id, "approved").unwrap();
 
-        let run_branch = run_branch_name(run_slug(&run));
+        let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
         let run_wt = dir.join("run-wt");
         repo.create_worktree(&run_branch, &run_wt, &base).unwrap();
         std::fs::write(run_wt.join("conflict.txt"), "run\n").unwrap();
@@ -13696,7 +13750,7 @@ mod tests {
             })
             .unwrap();
 
-        let run_branch = run_branch_name(run_slug(&run));
+        let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
         let integration = state
             .paths
             .worktrees_dir()
@@ -16152,7 +16206,7 @@ mod tests {
             )
             .unwrap();
 
-        let run_branch = run_branch_name(run_slug(&run));
+        let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
         let integration = state
             .paths
             .worktrees_dir()
@@ -16260,7 +16314,7 @@ mod tests {
         // A stub forge: one 201 response carrying a pull request.
         let (api_base, api_server) = stub_forge_server(vec![(
             201,
-            r#"{"number":7,"html_url":"https://github.com/kongchi-test/repo/pull/7","title":"Fix the login bug","head":{"ref":"kongchi/run/fix-login-bug"},"base":{"ref":"main"}}"#,
+            r#"{"number":7,"html_url":"https://github.com/kongchi-test/repo/pull/7","title":"Fix the login bug","head":{"ref":"kongchi/fix-login-bug/integration"},"base":{"ref":"main"}}"#,
         )]);
 
         // PR landing needs a registered SSH key for the push plumbing, a
@@ -16308,14 +16362,14 @@ mod tests {
         let pr = result.pr.expect("PR mode opens a pull request");
         assert_eq!(pr["number"], 7);
         assert_eq!(pr["url"], "https://github.com/kongchi-test/repo/pull/7");
-        assert_eq!(pr["head"], "kongchi/run/fix-login-bug");
+        assert_eq!(pr["head"], "kongchi/fix-login-bug/integration");
         assert_eq!(pr["base"], "main");
         assert_eq!(result.run.state, "done");
         // The target branch is NOT advanced locally: the merge happens on
         // the forge, so landing leaves `main` where it was.
         assert_eq!(repo.branch_head("main").unwrap(), main_before);
         // The run branch survives as the PR head, and the push landed.
-        assert!(repo.branch_exists("kongchi/run/fix-login-bug").unwrap());
+        assert!(repo.branch_exists("kongchi/fix-login-bug/integration").unwrap());
         let pushed = std::process::Command::new("git")
             .args(["branch", "--list", "--format=%(refname:short)"])
             .current_dir(&origin)
@@ -16323,7 +16377,7 @@ mod tests {
             .unwrap();
         let pushed = String::from_utf8_lossy(&pushed.stdout).into_owned();
         assert!(
-            pushed.contains("kongchi/run/fix-login-bug"),
+            pushed.contains("kongchi/fix-login-bug/integration"),
             "origin branches: {pushed}"
         );
         // The landing bundle records the mode and the PR.
@@ -16360,7 +16414,7 @@ mod tests {
         let tasks = state.store.list_tasks(&run.id).unwrap();
         let landing = run_landing_value(&state, &run, &tasks);
         assert_eq!(landing["landing_mode"], "pr");
-        assert_eq!(landing["run_branch"], "kongchi/run/pr-mode-run");
+        assert_eq!(landing["run_branch"], "kongchi/pr-mode-run/integration");
         // Without an explicit mode the repo falls back to local landing.
         std::fs::write(
             dir.join(".kongchi/repo.toml"),
@@ -16373,9 +16427,22 @@ mod tests {
 
     #[test]
     fn branch_run_id_parses_run_and_task_branches() {
+        // Current scheme: the run slug is the namespace directory, and every
+        // leaf of the run — integration, task, scratch — hangs under it.
+        assert_eq!(
+            branch_run_id("kongchi/fix-login-bug/integration"),
+            Some("fix-login-bug")
+        );
+        assert_eq!(
+            branch_run_id("kongchi/fix-login-bug/add-the-login-form"),
+            Some("fix-login-bug")
+        );
+        assert_eq!(
+            branch_run_id("kongchi/fix-login-bug/resolve_abc"),
+            Some("fix-login-bug")
+        );
+        // The legacy integration-only shape still parses.
         assert_eq!(branch_run_id("kongchi/run/run_1"), Some("run_1"));
-        assert_eq!(branch_run_id("kongchi/run_1/tsk_1"), Some("run_1"));
-        assert_eq!(branch_run_id("kongchi/run_1/resolve_abc"), Some("run_1"));
         assert_eq!(branch_run_id("main"), None);
         assert_eq!(branch_run_id("kongchi/"), None);
         assert_eq!(branch_run_id("kongchi/run/"), None);
@@ -16433,7 +16500,7 @@ mod tests {
             assert!(status.success());
         }
 
-        let orphan_run_branch = "kongchi/run/run_orphan".to_owned();
+        let orphan_run_branch = "kongchi/run_orphan/integration".to_owned();
         let status = std::process::Command::new("git")
             .args(["branch", &orphan_run_branch, "main"])
             .current_dir(&dir)
@@ -16473,7 +16540,7 @@ mod tests {
 
         // The run branch forks from the base commit and gains one commit.
         let run_path = dir.join("run-wt");
-        repo.create_worktree("kongchi/run/run_moved", &run_path, &base)
+        repo.create_worktree("kongchi/run-moved/integration", &run_path, &base)
             .unwrap();
         std::fs::write(run_path.join("README.md"), "run\n").unwrap();
         let landed = repo.commit_all(&run_path, "run work", "").unwrap();
@@ -16533,7 +16600,7 @@ mod tests {
         // adds a new file, so the target (checked out at `dir`) and the run
         // have diverged.
         let run_path = dir.join("run-wt");
-        repo.create_worktree("kongchi/run/run_wt_diverged", &run_path, &base)
+        repo.create_worktree("kongchi/run-wt-diverged/integration", &run_path, &base)
             .unwrap();
         std::fs::write(run_path.join("README.md"), "run version\n").unwrap();
         std::fs::write(run_path.join("FEATURE.md"), "feature\n").unwrap();
@@ -19019,7 +19086,7 @@ mod tests {
             .unwrap();
         store.update_task_state(&task.id, "approved").unwrap();
 
-        let run_branch = run_branch_name(run_slug(&run));
+        let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
         let data_dir = dir.join("data");
         let integration = data_dir.join("worktrees").join(&run.id).join("integration");
         repo.create_worktree(&run_branch, &integration, &base)
@@ -19162,7 +19229,7 @@ mod tests {
             "background merge should finalize the task as merged"
         );
         // The run branch must carry the merge commit, not sit at the base.
-        let run_branch = run_branch_name(run_slug(&run));
+        let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
         let run_head = repo.branch_head(&run_branch).unwrap();
         assert_ne!(run_head, base);
         let _ = std::fs::remove_dir_all(&dir);
@@ -19360,7 +19427,7 @@ mod tests {
         // and the merge lands.
         let result = merge_task_inner(&state, &merging).await.unwrap();
         assert_eq!(result.task.state, "merged");
-        let run_branch = run_branch_name(run_slug(&run));
+        let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
         let run_head = repo.branch_head(&run_branch).unwrap();
         assert_ne!(run_head, base, "run branch must advance past the base");
         let _ = std::fs::remove_dir_all(&dir);
@@ -19542,7 +19609,7 @@ mod tests {
 
         // Integration worktree left mid-merge: a trial merge was staged but
         // never committed (as if the process was interrupted before commit).
-        let run_branch = run_branch_name(run_slug(&run));
+        let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
         let data_dir = dir.join("data");
         let integration = data_dir.join("worktrees").join(&run.id).join("integration");
         repo.create_worktree(&run_branch, &integration, &base)
@@ -19613,7 +19680,7 @@ mod tests {
         let base = repo.commit_all(&dir, "base", "").unwrap();
 
         // A run branch that diverges from main, so landing needs a merge commit.
-        let run_branch = "kongchi/run/test-land-dirty";
+        let run_branch = "kongchi/test-land-dirty/integration";
         let run_wt = dir.join("run-wt");
         repo.create_worktree(run_branch, &run_wt, &base).unwrap();
         std::fs::write(run_wt.join("app.txt"), "run work\n").unwrap();
@@ -20721,7 +20788,7 @@ mod tests {
         assert!(cancel_task_atomic(&state, &merged.id).await.is_err());
     }
 
-    /// Give a run a `kongchi/run/<slug>` branch carrying a run-side commit, so
+    /// Give a run its `kongchi/<slug>/integration` branch carrying a run-side commit, so
     /// the landing flow has something to land. `slug` is the run's name (the
     /// branch identity). The helper worktree is removed after committing; the
     /// branch stays.

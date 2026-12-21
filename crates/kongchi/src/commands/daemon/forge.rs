@@ -307,7 +307,7 @@ mod tests {
     async fn create_pull_request_parses_github_response() {
         let (base, server) = stub_server(vec![(
             201,
-            r#"{"number":7,"html_url":"https://github.com/o/r/pull/7","title":"Fix login","head":{"ref":"kongchi/run/fix-login"},"base":{"ref":"main"}}"#,
+            r#"{"number":7,"html_url":"https://github.com/o/r/pull/7","title":"Fix login","head":{"ref":"kongchi/fix-login/integration"},"base":{"ref":"main"}}"#,
         )]);
         let pr = create_pull_request(
             "tok",
@@ -315,7 +315,7 @@ mod tests {
             "o",
             "r",
             "Fix login",
-            "kongchi/run/fix-login",
+            "kongchi/fix-login/integration",
             "main",
             "body",
         )
@@ -325,7 +325,7 @@ mod tests {
         assert_eq!(pr.number, 7);
         assert_eq!(pr.url, "https://github.com/o/r/pull/7");
         assert_eq!(pr.title, "Fix login");
-        assert_eq!(pr.head, "kongchi/run/fix-login");
+        assert_eq!(pr.head, "kongchi/fix-login/integration");
         assert_eq!(pr.base, "main");
     }
 
@@ -335,7 +335,7 @@ mod tests {
             (422, r#"{"message":"Validation Failed"}"#),
             (
                 200,
-                r#"[{"number":9,"html_url":"https://github.com/o/r/pull/9","title":"Existing","head":{"ref":"kongchi/run/x"},"base":{"ref":"main"}}]"#,
+                r#"[{"number":9,"html_url":"https://github.com/o/r/pull/9","title":"Existing","head":{"ref":"kongchi/x/integration"},"base":{"ref":"main"}}]"#,
             ),
         ]);
         let pr = create_pull_request(
@@ -344,7 +344,7 @@ mod tests {
             "o",
             "r",
             "T",
-            "kongchi/run/x",
+            "kongchi/x/integration",
             "main",
             "b",
         )

@@ -1438,7 +1438,7 @@ impl Store {
             ));
         }
         // The run name is operator-facing and names the run's git branches
-        // (`kongchi/run/<name>`). Resolve it at the store boundary so every
+        // (`kongchi/<name>/…`). Resolve it at the store boundary so every
         // caller (API, MCP, tests) gets the same normalized, de-duplicated
         // git-style slug.
         let state = if matches!(mode.as_str(), "auto" | "persistent") {
@@ -8334,7 +8334,7 @@ fn normalize_run_name(raw: &str) -> Option<String> {
 /// Resolve the name persisted for a new run: the normalized operator-
 /// supplied name, or a slug derived from the goal when none is given. The
 /// name is de-duplicated within the repo because it becomes part of the
-/// run's git branch names (`kongchi/run/<name>`); a taken name gets a
+/// run's git branch names (`kongchi/<name>/…`); a taken name gets a
 /// `-2`, `-3`, … suffix.
 fn resolve_run_name(
     conn: &Connection,
@@ -8401,11 +8401,11 @@ fn resolve_task_name(
 }
 
 /// Whether the name is already taken by another task in the same run, or is
-/// one of the bare scratch-branch names the daemon reserves in the run's
-/// branch namespace. The name becomes part of git branch names, so it must
-/// be unique there.
+/// one of the reserved branch-leaf names the daemon uses in the run's
+/// namespace (`integration`, `resolve`, `landcheck`). The name becomes part
+/// of git branch names, so it must be unique there.
 fn task_name_taken(conn: &Connection, run_id: &str, name: &str) -> Result<bool> {
-    if matches!(name, "resolve" | "landcheck") {
+    if matches!(name, "integration" | "resolve" | "landcheck") {
         return Ok(true);
     }
     let taken: bool = conn.query_row(
@@ -8439,9 +8439,15 @@ fn truncate_run_name(name: &str, budget: usize) -> String {
     truncated
 }
 
-/// Whether the name is already taken by another run in the same repo. The
-/// name becomes part of git branch names, so it must be unique there.
+/// Whether the name is already taken by another run in the same repo, or is
+/// the reserved `run` namespace word (legacy integration branches live at
+/// `kongchi/run/<slug>`, so a run named `run` would collide with them and
+/// defeat branch parsing). The name becomes part of git branch names, so it
+/// must be unique there.
 fn run_name_taken(conn: &Connection, repo: &str, name: &str) -> Result<bool> {
+    if name == "run" {
+        return Ok(true);
+    }
     let taken: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE repo = ?1 AND name = ?2)",
         params![repo, name],
@@ -9604,6 +9610,12 @@ mod tests {
             .create_run(NewRun::new("Fix the Login Bug!", "/other"))
             .unwrap();
         assert_eq!(other_repo.name.as_deref(), Some("fix-the-login-bug"));
+        // The bare `run` namespace word is reserved: legacy integration
+        // branches live at `kongchi/run/<slug>`.
+        let reserved = store
+            .create_run(NewRun::new("Run!", "/repo"))
+            .unwrap();
+        assert_eq!(reserved.name.as_deref(), Some("run-2"));
     }
 
     #[test]
@@ -9674,6 +9686,10 @@ mod tests {
         // The bare scratch-branch names stay reserved in the run's namespace.
         let reserved = create(None, "Resolve");
         assert_eq!(reserved.name.as_deref(), Some("resolve-2"));
+        // The integration leaf is reserved too: a task named "Integration"
+        // would otherwise collide with the run's integration branch.
+        let reserved_leaf = create(None, "Integration");
+        assert_eq!(reserved_leaf.name.as_deref(), Some("integration-2"));
     }
 
     #[test]
@@ -9929,7 +9945,7 @@ mod tests {
             .create_worktree_record(
                 &task.id,
                 "/tmp/worktree",
-                "kongchi/run/task",
+                "kongchi/add-rate-limiting/add-limiter",
                 Some("abc123"),
             )
             .unwrap();

@@ -959,7 +959,7 @@ mod tests {
     fn commit_all_drops_agent_temp_directories() {
         let (repo, dir) = test_repo();
         let worktree = dir.join("wt-temp");
-        repo.create_worktree("kongchi/test-temp", &worktree, "main")
+        repo.create_worktree("kongchi/test-temp/wt", &worktree, "main")
             .unwrap();
         std::fs::create_dir_all(worktree.join(".tmp-cargo-home/registry")).unwrap();
         std::fs::write(worktree.join(".tmp-cargo-home/registry/cache"), "cache").unwrap();
@@ -994,7 +994,7 @@ mod tests {
     fn creates_commits_diffs_and_removes_worktree() {
         let (repo, dir) = test_repo();
         let worktree = dir.join("wt");
-        repo.create_worktree("kongchi/test", &worktree, "main")
+        repo.create_worktree("kongchi/test/task-one", &worktree, "main")
             .unwrap();
         assert!(worktree.join("README.md").exists());
 
@@ -1010,10 +1010,10 @@ mod tests {
         assert!(repo.diff(&worktree, "main").unwrap().contains("+hello"));
 
         let run_worktree = dir.join("run-wt");
-        repo.ensure_worktree("kongchi/run/test", &run_worktree, "main")
+        repo.ensure_worktree("kongchi/test/integration", &run_worktree, "main")
             .unwrap();
         let run_head = repo
-            .merge_no_ff(&run_worktree, "kongchi/test", "merge task")
+            .merge_no_ff(&run_worktree, "kongchi/test/task-one", "merge task")
             .unwrap();
         assert_eq!(run_head.len(), 40);
         assert!(run_worktree.join("new.txt").exists());
@@ -1029,18 +1029,18 @@ mod tests {
         let (repo, dir) = test_repo();
         // A feature branch with one commit on top of main.
         let feature = dir.join("feature-wt");
-        repo.create_worktree("kongchi/feature", &feature, "main").unwrap();
+        repo.create_worktree("kongchi/test/feature", &feature, "main").unwrap();
         std::fs::write(feature.join("feature.txt"), "feature\n").unwrap();
         repo.commit_all(&feature, "add feature", "Kongchi-Task: tsk_f").unwrap();
 
         // The integration worktree tracks a fresh run branch off main.
         let run_wt = dir.join("run-wt");
-        repo.ensure_worktree("kongchi/run/test", &run_wt, "main").unwrap();
+        repo.ensure_worktree("kongchi/test/integration", &run_wt, "main").unwrap();
         let base_head = repo.head_sha_in(&run_wt).unwrap();
 
         // Stage the merge without committing: HEAD must not move yet, but the
         // feature's files are present in the staged (uncommitted) tree.
-        repo.merge_stage(&run_wt, "kongchi/feature").unwrap();
+        repo.merge_stage(&run_wt, "kongchi/test/feature").unwrap();
         assert_eq!(repo.head_sha_in(&run_wt).unwrap(), base_head);
         assert!(run_wt.join("feature.txt").exists());
 
@@ -1060,7 +1060,7 @@ mod tests {
     fn reads_branches_logs_and_commit_diffs() {
         let (repo, dir) = test_repo();
         let worktree = dir.join("wt-read");
-        repo.create_worktree("kongchi/read-test", &worktree, "main")
+        repo.create_worktree("kongchi/read-test/files", &worktree, "main")
             .unwrap();
         std::fs::write(worktree.join("new.txt"), "hello\n").unwrap();
         let sha = repo
@@ -1070,7 +1070,7 @@ mod tests {
         let branches = repo.branches().unwrap();
         assert!(branches
             .iter()
-            .any(|branch| branch.name == "kongchi/read-test"));
+            .any(|branch| branch.name == "kongchi/read-test/files"));
         let commits = repo.log_commits(20).unwrap();
         assert!(commits.iter().any(|commit| commit.sha == sha));
         assert!(repo.commit_diff(&sha, None).unwrap().contains("+hello"));
@@ -1090,7 +1090,7 @@ mod tests {
     fn no_op_commit_is_rejected() {
         let (repo, dir) = test_repo();
         let worktree = dir.join("wt2");
-        repo.create_worktree("kongchi/test2", &worktree, "main")
+        repo.create_worktree("kongchi/test2/wt", &worktree, "main")
             .unwrap();
         assert!(matches!(
             repo.commit_all(&worktree, "nothing", ""),
@@ -1106,7 +1106,7 @@ mod tests {
         // blocks shell injection; these rules additionally reject names
         // git would misparse as options or refs.
         assert!(validate_branch_name("main").is_ok());
-        assert!(validate_branch_name("kongchi/run/run_1").is_ok());
+        assert!(validate_branch_name("kongchi/fix-login-bug/integration").is_ok());
         assert!(validate_branch_name("feature/v2.1-rc_1").is_ok());
         assert!(validate_branch_name("").is_err());
         assert!(validate_branch_name("-force").is_err());
@@ -1240,7 +1240,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        repo.run(&["branch", "kongchi/run/test1"]).unwrap();
+        repo.run(&["branch", "kongchi/test1/integration"]).unwrap();
         repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
         assert_eq!(
             repo.remote_url("origin").unwrap(),
@@ -1251,7 +1251,7 @@ mod tests {
         let output = repo
             .push(
                 "origin",
-                &["main".to_string(), "kongchi/run/test1".to_string()],
+                &["main".to_string(), "kongchi/test1/integration".to_string()],
                 Some("true"),
             )
             .unwrap();
@@ -1259,7 +1259,10 @@ mod tests {
         let remote_branches = repo
             .run_in(&origin, &["branch", "--format=%(refname:short)"])
             .unwrap();
-        assert!(remote_branches.contains("kongchi/run/test1"), "origin branches: {remote_branches}");
+        assert!(
+            remote_branches.contains("kongchi/test1/integration"),
+            "origin branches: {remote_branches}"
+        );
         assert!(remote_branches.contains("main"), "origin branches: {remote_branches}");
 
         // An empty branch list is rejected before git runs.
