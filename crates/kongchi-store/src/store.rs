@@ -6280,6 +6280,131 @@ impl Store {
         Ok(churn)
     }
 
+    /// Most-failed verification checks: counts of `verify` evidence with a
+    /// non-zero exit code, grouped by the check command (falling back to the
+    /// evidence name when no command was recorded). `since` is an inclusive
+    /// RFC 3339 lower bound on `created_at`; archived tasks and runs are
+    /// excluded.
+    pub fn failed_check_counts(
+        &self,
+        repo: Option<&str>,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, i64)>> {
+        let conn = self.lock()?;
+        let limit = limit.clamp(1, 100);
+        let mut statement = conn.prepare(
+            "SELECT COALESCE(e.command, e.name) AS label, COUNT(*) AS failures
+             FROM evidence e
+             JOIN tasks t ON t.id = e.task_id
+             JOIN runs r ON r.id = t.run_id
+             WHERE e.kind = 'verify'
+               AND e.exit_code IS NOT NULL
+               AND e.exit_code <> 0
+               AND (?1 IS NULL OR r.repo = ?1)
+               AND (?2 IS NULL OR julianday(e.created_at) >= julianday(?2))
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_tasks a WHERE a.task_id = t.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_runs a WHERE a.run_id = t.run_id
+               )
+             GROUP BY label
+             ORDER BY failures DESC, label ASC
+             LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![repo, since, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    /// Conflict-prone files: counts of merge-conflict file entries across
+    /// all recorded conflicts, grouped by path. `since` bounds
+    /// `merge_conflicts.created_at`; archived runs are excluded.
+    pub fn conflict_file_counts(
+        &self,
+        repo: Option<&str>,
+        since: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, i64)>> {
+        let conn = self.lock()?;
+        let limit = limit.clamp(1, 100);
+        let mut statement = conn.prepare(
+            "SELECT j.value AS file, COUNT(*) AS conflicts
+             FROM merge_conflicts mc
+             JOIN runs r ON r.id = mc.run_id
+             JOIN json_each(mc.files) AS j
+             WHERE (?1 IS NULL OR r.repo = ?1)
+               AND (?2 IS NULL OR julianday(mc.created_at) >= julianday(?2))
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_runs a WHERE a.run_id = mc.run_id
+               )
+             GROUP BY j.value
+             ORDER BY conflicts DESC, j.value ASC
+             LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![repo, since, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    /// Failure-class summary of the circuit-breaker state table: how many
+    /// tasks carry each failure class, and how many of those tripped the
+    /// breaker. Archived tasks and runs are excluded.
+    pub fn failure_class_counts(&self, repo: Option<&str>) -> Result<Vec<(String, i64, i64)>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT tfs.failure_class, COUNT(*) AS tasks,
+                    COALESCE(SUM(tfs.tripped), 0) AS tripped
+             FROM task_failure_state tfs
+             JOIN tasks t ON t.id = tfs.task_id
+             JOIN runs r ON r.id = t.run_id
+             WHERE (?1 IS NULL OR r.repo = ?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_tasks a WHERE a.task_id = t.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_runs a WHERE a.run_id = t.run_id
+               )
+             GROUP BY tfs.failure_class
+             ORDER BY tasks DESC, tfs.failure_class ASC",
+        )?;
+        let rows = statement.query_map(params![repo], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    /// Abandoned spend (cancelled or blocked tasks) grouped by repository,
+    /// so the Usage tab can show where dropped work concentrates. Mirrors
+    /// `abandoned_spend_usd`'s state and archive filters.
+    pub fn abandoned_spend_by_repo(&self) -> Result<Vec<(String, f64)>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT r.repo, SUM(t.spent_usd) AS spend
+             FROM tasks t JOIN runs r ON r.id = t.run_id
+             WHERE t.state IN ('cancelled', 'blocked')
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_tasks a WHERE a.task_id = t.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM archived_runs a WHERE a.run_id = t.run_id
+               )
+             GROUP BY r.repo
+             ORDER BY spend DESC, r.repo ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
     pub fn create_worktree_record(
         &self,
         task_id: &str,
@@ -13301,5 +13426,223 @@ mod tests {
             .finish_agent_session(&agent.session_id, "completed")
             .unwrap();
         assert!(store.archive_run(&run.id, "operator").is_ok());
+    }
+
+    #[test]
+    fn failed_check_counts_groups_verify_failures() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("checks analytics", "/repo-a"))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "implement".into(),
+                role: "implementer".into(),
+                risk: "medium".into(),
+                priority: 50,
+                budget_usd: 0.2,
+            })
+            .unwrap();
+        for (command, code) in [
+            ("cargo test --workspace", 1),
+            ("cargo test --workspace", 1),
+            ("npm test", 1),
+            ("cargo test --workspace", 0),
+        ] {
+            store
+                .create_evidence(NewEvidence {
+                    task_id: task.id.clone(),
+                    changeset_id: None,
+                    kind: "verify".into(),
+                    name: "check 1".into(),
+                    command: Some(command.into()),
+                    cwd: None,
+                    exit_code: Some(code),
+                    duration_ms: None,
+                    output_sha256: None,
+                    output_tail: None,
+                    attestation: serde_json::json!({}),
+                })
+                .unwrap();
+        }
+        let counts = store.failed_check_counts(None, None, 10).unwrap();
+        assert_eq!(
+            counts,
+            vec![
+                ("cargo test --workspace".to_owned(), 2),
+                ("npm test".to_owned(), 1),
+            ],
+            "passing checks excluded, failures grouped by command"
+        );
+        // The repo filter narrows to one repository.
+        let other = store
+            .create_run(NewRun::new("other repo", "/repo-b"))
+            .unwrap();
+        let other_task = store
+            .create_task(NewTask {
+                run_id: other.id.clone(),
+                title: "implement".into(),
+                role: "implementer".into(),
+                risk: "medium".into(),
+                priority: 50,
+                budget_usd: 0.2,
+            })
+            .unwrap();
+        store
+            .create_evidence(NewEvidence {
+                task_id: other_task.id,
+                changeset_id: None,
+                kind: "verify".into(),
+                name: "check 1".into(),
+                command: Some("go test ./...".into()),
+                cwd: None,
+                exit_code: Some(1),
+                duration_ms: None,
+                output_sha256: None,
+                output_tail: None,
+                attestation: serde_json::json!({}),
+            })
+            .unwrap();
+        let filtered = store.failed_check_counts(Some("/repo-b"), None, 10).unwrap();
+        assert_eq!(filtered, vec![("go test ./...".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn conflict_file_counts_groups_conflict_paths() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("conflict analytics", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "implement".into(),
+                role: "implementer".into(),
+                risk: "medium".into(),
+                priority: 50,
+                budget_usd: 0.2,
+            })
+            .unwrap();
+        store
+            .create_merge_conflict(
+                &run.id,
+                &task.id,
+                "run-head-1",
+                "task-head-1",
+                &["src/a.rs".to_owned(), "src/b.rs".to_owned()],
+            )
+            .unwrap();
+        store
+            .create_merge_conflict(
+                &run.id,
+                &task.id,
+                "run-head-2",
+                "task-head-2",
+                &["src/a.rs".to_owned()],
+            )
+            .unwrap();
+        let counts = store.conflict_file_counts(None, None, 10).unwrap();
+        assert_eq!(
+            counts,
+            vec![
+                ("src/a.rs".to_owned(), 2),
+                ("src/b.rs".to_owned(), 1),
+            ],
+            "conflict file entries counted across conflicts"
+        );
+        let filtered = store.conflict_file_counts(Some("/other"), None, 10).unwrap();
+        assert!(filtered.is_empty(), "repo filter excludes other repositories");
+    }
+
+    #[test]
+    fn failure_class_counts_summarizes_breaker_state() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("failure analytics", "/repo"))
+            .unwrap();
+        let a = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "a".into(),
+                role: "implementer".into(),
+                risk: "medium".into(),
+                priority: 50,
+                budget_usd: 0.2,
+            })
+            .unwrap();
+        let b = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "b".into(),
+                role: "implementer".into(),
+                risk: "medium".into(),
+                priority: 50,
+                budget_usd: 0.2,
+            })
+            .unwrap();
+        // Task a trips the breaker after three identical failures; task b
+        // fails once.
+        for _ in 0..3 {
+            store
+                .record_task_failure(&a.id, failure_classes::NO_OP_SUBMIT, "fp-a", 3)
+                .unwrap();
+        }
+        store
+            .record_task_failure(&b.id, failure_classes::EMPTY_WORKTREE, "fp-b", 3)
+            .unwrap();
+        let counts = store.failure_class_counts(None).unwrap();
+        assert_eq!(
+            counts,
+            vec![
+                ("empty_worktree".to_owned(), 1, 0),
+                ("no_op_submit".to_owned(), 1, 1),
+            ],
+            "one tripped no_op_submit task, one empty_worktree task"
+        );
+        let filtered = store.failure_class_counts(Some("/repo-b")).unwrap();
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn abandoned_spend_by_repo_groups_dropped_work() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store.create_run(NewRun::new("repo a", "/repo-a")).unwrap();
+        let b = store.create_run(NewRun::new("repo b", "/repo-b")).unwrap();
+        let task = |run_id: String, title: &str| {
+            store
+                .create_task(NewTask {
+                    run_id,
+                    title: title.into(),
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 2.0,
+                })
+                .unwrap()
+        };
+        let cancelled = task(a.id.clone(), "dropped in a");
+        store.update_task_state(&cancelled.id, "cancelled").unwrap();
+        store.add_task_spend(&cancelled.id, 1.25).unwrap();
+        let blocked = task(a.id.clone(), "blocked in a");
+        store.update_task_state(&blocked.id, "blocked").unwrap();
+        store.add_task_spend(&blocked.id, 0.75).unwrap();
+        let dropped = task(b.id.clone(), "dropped in b");
+        store.update_task_state(&dropped.id, "cancelled").unwrap();
+        store.add_task_spend(&dropped.id, 3.5).unwrap();
+        // Merged tasks are not abandoned spend.
+        let merged = task(b.id.clone(), "merged in b");
+        store.update_task_state(&merged.id, "merged").unwrap();
+        store.add_task_spend(&merged.id, 9.0).unwrap();
+
+        let counts = store.abandoned_spend_by_repo().unwrap();
+        assert_eq!(
+            counts,
+            vec![
+                ("/repo-b".to_owned(), 3.5),
+                ("/repo-a".to_owned(), 2.0),
+            ],
+            "cancelled/blocked spend grouped by repo, merged excluded"
+        );
     }
 }

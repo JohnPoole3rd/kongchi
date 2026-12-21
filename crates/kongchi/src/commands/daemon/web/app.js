@@ -250,7 +250,7 @@ function table(headers, rows, empty = "Nothing here yet.") {
       h("p", { text: empty }),
     );
   }
-  const numeric = new Set(["Spend", "Runs", "Tasks", "Requests", "Errors"]);
+  const numeric = new Set(["Spend", "Runs", "Tasks", "Requests", "Errors", "Failures", "Conflicts", "Tripped"]);
   return h("div", { class: "table-wrap" },
     h("table", { class: "data" },
       h("thead", {}, h("tr", {}, ...headers.map((header) =>
@@ -1094,6 +1094,128 @@ async function pushRun(run) {
   await refresh({ silent: true });
 }
 
+/* Predict whether landing this run will conflict with its target branch
+ * (a throwaway trial merge, nothing persists), and offer to dispatch a
+ * conflict resolver when files would conflict. */
+async function checkLanding(run) {
+  const generation = openLoadingModal(`Landing check ${short(run.id, 18)}`);
+  try {
+    const data = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/landing-check${repoQuery()}`);
+    if (generation !== modalGeneration || !$("modal").open) return;
+    $("modal").close();
+    const conflictFiles = data.conflicted_files || [];
+    openInfoModal(`Landing check ${short(run.id, 18)}`, [
+      diagRows([
+        ["Target", `${data.target_branch} @ ${short(data.target_head, 12)}`],
+        ["Run branch", `${short(data.run_branch, 44)} @ ${short(data.run_head, 12)}`],
+        ["Drift", data.up_to_date ? "none — target contained in run branch" : "target has moved past the run branch"],
+        ["Result", data.clean ? "clean — landing will not conflict" : `${conflictFiles.length} file${conflictFiles.length === 1 ? "" : "s"} will conflict`],
+      ]),
+      data.clean
+        ? null
+        : h("div", {},
+            h("div", { class: "label", text: "Predicted conflict files" }),
+            table(["File"], conflictFiles.map((file) => [h("span", { class: "mono", text: file })])),
+          ),
+    ], data.clean ? null : [
+      button("Dispatch resolver", () => {
+        $("modal").close();
+        dispatchLandingResolver(run);
+      }, "btn orange"),
+    ]);
+  } catch (error) {
+    if (generation === modalGeneration) {
+      $("modal").close();
+      toast(error.message, true);
+    }
+  }
+}
+
+/* Dispatch a conflict-resolution task for a landing conflict: a resolver
+ * worktree pre-loaded with the target←run merge markers. */
+async function dispatchLandingResolver(run) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  state.actionBusy = true;
+  try {
+    const data = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/landing-resolve${repoQuery()}`, {
+      method: "POST",
+    });
+    toast(`Conflict resolver dispatched: ${short(data.resolution_task_id, 18)}`);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  await refresh({ silent: true });
+}
+
+/* Re-sync a drifted run: merge the target into the run branch and re-run the
+ * integration checks against the synced tree. On conflict or failing checks
+ * the trial merge is rolled back and the run branch is left untouched. */
+async function rebaseReverify(run) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  state.actionBusy = true;
+  let data = null;
+  try {
+    data = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/rebase-reverify${repoQuery()}`, {
+      method: "POST",
+    });
+  } catch (error) {
+    toast(error.message, true);
+    state.actionBusy = false;
+    await refresh({ silent: true });
+    return;
+  }
+  state.actionBusy = false;
+  if (data.up_to_date) {
+    toast("Target already contained in the run branch — nothing to rebase");
+  } else if ((data.conflicted_files || []).length) {
+    const conflicts = data.conflicted_files || [];
+    openInfoModal(`Rebase & re-verify ${short(run.id, 18)}`, [
+      diagRows([
+        ["Target", data.target_branch],
+        ["Result", `conflict in ${conflicts.length} file${conflicts.length === 1 ? "" : "s"}`],
+        ["State", "trial merge rolled back — run branch untouched"],
+      ]),
+      h("div", {},
+        h("div", { class: "label", text: "Conflicting files" }),
+        table(["File"], conflicts.map((file) => [h("span", { class: "mono", text: file })])),
+      ),
+    ], [
+      button("Dispatch resolver", () => {
+        $("modal").close();
+        dispatchLandingResolver(run);
+      }, "btn orange"),
+    ]);
+  } else if (data.checks_passed === false) {
+    const failed = data.failed_checks || [];
+    openInfoModal(`Rebase & re-verify ${short(run.id, 18)}`, [
+      diagRows([
+        ["Target", data.target_branch],
+        ["Result", failed.length ? `${failed.length} check${failed.length === 1 ? "" : "s"} failed` : "checks could not run"],
+        ["State", "sync merge rolled back — run branch untouched"],
+      ]),
+      failed.length
+        ? h("div", {},
+            h("div", { class: "label", text: "Failed checks" }),
+            table(["Check"], failed.map((check) => [h("span", { class: "mono", text: check })])),
+          )
+        : h("div", { class: "dim", text: data.detail || "" }),
+    ]);
+  } else if (data.synced) {
+    toast(`Run branch synced with ${data.target_branch}; checks passed`);
+  } else {
+    toast(data.detail || "Rebase & re-verify finished");
+  }
+  await refresh({ silent: true });
+}
+
 async function deleteRun(run) {
   if (state.actionBusy) {
     toast("Another action is still running");
@@ -1207,6 +1329,9 @@ function renderRunCard(item) {
   const children = [
     h("div", { class: "run-meta" },
       h("span", { class: `chip ${status.key}`, text: status.label }),
+      !landed && landing.up_to_date === false
+        ? h("span", { class: "chip running", title: "Target branch has moved past the run branch — use Rebase & re-verify in the run workspace", text: "target moved" })
+        : null,
       showDeadline ? h("span", { class: "chip deadline", text: deadlineLabel }) : null,
       item.pending_devshell
         ? h("span", { class: "chip env", title: "This run's repository has a devshell revision awaiting approval — see the inbox.", text: "env approval" })
@@ -2755,6 +2880,12 @@ function renderRunWorkspaceView() {
     run.state === "plan_review" ? button("Open planner", () => openPlanner(run.id), "btn small") : null,
     run.state === "plan_review" ? button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small") : null,
     landing.ready ? button("Land", () => runAction(run.id, "land"), "btn orange") : null,
+    !["done", "cancelled", "deleting"].includes(run.state)
+      ? button("Check landing", () => checkLanding(run), "btn small ghost")
+      : null,
+    !["done", "cancelled", "deleting"].includes(run.state)
+      ? button("Rebase & re-verify", () => rebaseReverify(run), "btn small ghost")
+      : null,
     isAdmin()
       ? button(state.schedulerPaused ? "Resume automation" : "Pause automation", toggleSchedulerPause, "btn small ghost")
       : null,
@@ -5184,6 +5315,7 @@ async function renderUsage(seq) {
     state.usageRendered = true;
     const telemetry = data.telemetry || {};
     const totals = telemetry.totals || {};
+    const analytics = data.analytics || {};
     const windowSelect = h("select", {
       id: "usage-window",
       "aria-label": "Telemetry window",
@@ -5302,6 +5434,39 @@ async function renderUsage(seq) {
         }),
         "No per-run telemetry yet.",
       ), null, `${runUsage.length} run${runUsage.length === 1 ? "" : "s"} with retained events`),
+      section("Failed checks", table(
+        ["Check", "Failures"],
+        (analytics.failed_checks || []).map((row) => [
+          h("span", { class: "mono truncate", title: row.name, text: row.name }),
+          h("span", { class: "num", text: row.failures }),
+        ]),
+        "No check failures recorded in this window.",
+      ), null, "Verification evidence with a non-zero exit"),
+      section("Conflict-prone files", table(
+        ["File", "Conflicts"],
+        (analytics.conflict_files || []).map((row) => [
+          h("span", { class: "mono truncate", title: row.file, text: row.file }),
+          h("span", { class: "num", text: row.conflicts }),
+        ]),
+        "No merge conflicts recorded.",
+      ), null, "Across all recorded merge conflicts"),
+      section("Failure classes", table(
+        ["Class", "Tasks", "Tripped"],
+        (analytics.failure_classes || []).map((row) => [
+          h("span", { class: "mono", text: row.class }),
+          h("span", { class: "num", text: row.tasks }),
+          h("span", { class: "num", text: row.tripped }),
+        ]),
+        "No circuit-breaker failures recorded.",
+      ), null, "Circuit-breaker failure classes across tasks"),
+      section("Abandoned spend by repo", table(
+        ["Repo", "Spend"],
+        (analytics.abandoned_by_repo || []).map((row) => [
+          h("span", { class: "truncate", title: row.repo, text: row.repo }),
+          h("span", { class: "num", text: fmtUSD(row.spend_usd) }),
+        ]),
+        "No abandoned spend recorded.",
+      ), null, "Cancelled or blocked task spend"),
       section("Archive", archiveBody,
         button(state.archiveLoading ? "Loading…" : "Refresh archive", () => loadArchive(), "btn small", state.archiveLoading),
         `${archiveCounts.runs ?? 0} runs · ${archiveCounts.tasks ?? 0} tasks · ${archiveCounts.usage_events ?? 0} usage events${archiveData?.usage_truncated ? " · newest 200 usage events" : ""}`),

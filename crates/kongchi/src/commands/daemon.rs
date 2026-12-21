@@ -496,6 +496,9 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         .route("/api/v1/runs/{id}/report", get(get_run_report))
         .route("/api/v1/runs/{id}/duplicate", post(duplicate_run))
         .route("/api/v1/runs/{id}/land", post(land_run))
+        .route("/api/v1/runs/{id}/landing-check", get(landing_check))
+        .route("/api/v1/runs/{id}/landing-resolve", post(landing_resolve))
+        .route("/api/v1/runs/{id}/rebase-reverify", post(rebase_reverify))
         .route("/api/v1/runs/{id}/push", post(push_run))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route("/api/v1/runs/{id}/wrap-up", post(wrap_up_run))
@@ -1314,6 +1317,333 @@ async fn land_run(
     Ok(Json(land_run_inner(&state, &run)?))
 }
 
+/// Predict whether landing a run will conflict with its target branch, and
+/// which files would need a decision. The trial merge runs in a throwaway
+/// worktree (the run branch staged into the target head with `merge_stage`),
+/// so the real branches are never touched and nothing persists.
+async fn landing_check(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let run_branch = format!("kongchi/run/{}", run.id);
+    let target_head = repo.branch_head(&run.base_branch).map_err(|error| {
+        ApiError::conflict(format!(
+            "target branch {} is not readable: {error}",
+            run.base_branch
+        ))
+    })?;
+    let run_head = repo.branch_head(&run_branch).map_err(|_| {
+        ApiError::conflict(format!(
+            "run branch {run_branch} does not exist yet; merge a task first"
+        ))
+    })?;
+    let token = Uuid::new_v4().simple().to_string();
+    let branch = format!("kongchi/{}/landcheck_{token}", run.id);
+    let path = state
+        .paths
+        .worktrees_dir()
+        .join(&run.id)
+        .join(format!("landcheck_{token}"));
+    repo.ensure_worktree(&branch, &path, &target_head)
+        .map_err(|error| ApiError::internal(format!("creating landing-check worktree: {error}")))?;
+    let trial = repo.merge_stage(&path, &run_branch);
+    let conflicted = repo.conflicted_files(&path).unwrap_or_default();
+    // Clean up the throwaway worktree whatever the trial merge found: abort
+    // any staged merge, remove the worktree, and delete the scratch branch.
+    let _ = repo.merge_abort(&path);
+    let _ = repo.remove_worktree(&path, true);
+    let _ = repo.delete_branch(&branch);
+    if trial.is_err() && conflicted.is_empty() {
+        return Err(ApiError::internal(format!(
+            "landing-check trial merge failed: {}",
+            trial.unwrap_err()
+        )));
+    }
+    // `up_to_date` means the target is already contained in the run branch's
+    // history, so landing would not drag target commits back into the run.
+    let up_to_date = repo.is_ancestor(&target_head, &run_head).unwrap_or(false);
+    Ok(Json(json!({
+        "clean": conflicted.is_empty(),
+        "conflicted_files": conflicted,
+        "target_branch": run.base_branch,
+        "target_head": target_head,
+        "run_branch": run_branch,
+        "run_head": run_head,
+        "up_to_date": up_to_date,
+    })))
+}
+
+/// Dispatch a conflict-resolution task for a landing conflict: a resolver
+/// worktree pre-loaded with the target←run merge markers, mirroring the
+/// per-task resolver flow. The resolver task drives the normal
+/// submit → review → merge lifecycle.
+async fn landing_resolve(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let run_branch = format!("kongchi/run/{}", run.id);
+    let target_head = repo
+        .branch_head(&run.base_branch)
+        .map_err(|error| {
+            ApiError::conflict(format!(
+                "target branch {} is not readable: {error}",
+                run.base_branch
+            ))
+        })?;
+    let run_head = repo.branch_head(&run_branch).map_err(|_| {
+        ApiError::conflict(format!(
+            "run branch {run_branch} does not exist yet; merge a task first"
+        ))
+    })?;
+    // One resolver at a time: an active conflict task already covers this run.
+    let tasks = state.store.list_tasks(&run.id)?;
+    if let Some(existing) = tasks
+        .iter()
+        .filter(|task| task.role == "conflict")
+        .find(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
+    {
+        return Err(ApiError::conflict(format!(
+            "run {} already has an active conflict resolver task {}",
+            run.id, existing.id
+        )));
+    }
+    let token = Uuid::new_v4().simple().to_string();
+    let branch = format!("kongchi/{}/resolve_{token}", run.id);
+    let path = state
+        .paths
+        .worktrees_dir()
+        .join(&run.id)
+        .join(format!("resolve_{token}"));
+    repo.ensure_worktree(&branch, &path, &target_head)
+        .map_err(|error| ApiError::internal(format!("creating resolver worktree: {error}")))?;
+    let merge_result = repo.merge_no_ff(
+        &path,
+        &run_branch,
+        &format!("Merge {run_branch} into {} for landing", run.base_branch),
+    );
+    let conflicted = repo.conflicted_files(&path).map_err(|error| {
+        ApiError::internal(format!("reading conflict files: {error}"))
+    })?;
+    if conflicted.is_empty() {
+        // Clean merge: no resolver needed. Tear the scratch worktree down.
+        let _ = repo.merge_abort(&path);
+        let _ = repo.remove_worktree(&path, true);
+        let _ = repo.delete_branch(&branch);
+        return Err(ApiError::internal(match merge_result {
+            Ok(_) => "landing is clean; no resolver needed".to_owned(),
+            Err(error) => format!("preparing landing resolver worktree: {error}"),
+        }));
+    }
+    let resolution = state.store.create_task(NewTask {
+        run_id: run.id.clone(),
+        title: format!("Resolve landing conflict for {}", run.base_branch),
+        role: "conflict".into(),
+        risk: "medium".into(),
+        priority: 90,
+        budget_usd: 1.0,
+    })?;
+    let spec = format!(
+        "The worktree already contains conflict markers from merging {run_branch} into the target branch {} for landing. Conflict files: {}. Combine both changes correctly, remove every conflict marker, run the repository tests, and submit. Do not run git or commit; Kongchi handles commits.",
+        run.base_branch,
+        conflicted.join(", "),
+    );
+    let _ = state.store.write_repo_note(RepoNoteWrite {
+        repo: &run.repo,
+        path: &prompt_hardening::task_note_path(&resolution.id, "spec"),
+        title: Some("Landing conflict instructions"),
+        body: &spec,
+        tags: &[],
+        author_kind: "system",
+        author_task_id: None,
+        author_role: Some("operator"),
+        expected_revision: None,
+        pinned: Some(false),
+    });
+    state.store.create_worktree_record(
+        &resolution.id,
+        &path.to_string_lossy(),
+        &branch,
+        Some(target_head.as_str()),
+    )?;
+    state.store.update_task_state(&resolution.id, "ready")?;
+    Ok(Json(json!({
+        "resolution_task_id": resolution.id,
+        "conflicted_files": conflicted,
+        "target_branch": run.base_branch,
+        "target_head": target_head,
+        "run_branch": run_branch,
+        "run_head": run_head,
+    })))
+}
+
+/// Re-sync a run whose target branch has drifted: merge the target into the
+/// run branch in the integration worktree — a merge, not a rebase, so the run
+/// branch keeps its verified merge history — then re-run the integration
+/// check union against the synced tree. On conflict or failing checks the
+/// trial merge is rolled back and the run branch is left untouched.
+async fn rebase_reverify(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .store
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
+    ensure_details_repo(&query, &run)?;
+    // Serialize with the merge gate: the integration worktree is shared by
+    // every task in the run, from staging through commit.
+    let gate = merge_operation_lock(&run.id);
+    let _guard = gate.lock().await;
+    let repo = Repo::discover(&run.repo)
+        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let run_branch = format!("kongchi/run/{}", run.id);
+    let target_head = repo
+        .branch_head(&run.base_branch)
+        .map_err(|error| {
+            ApiError::conflict(format!(
+                "target branch {} is not readable: {error}",
+                run.base_branch
+            ))
+        })?;
+    let mut response = json!({
+        "target_branch": run.base_branch,
+        "target_head": target_head,
+        "run_branch": run_branch,
+    });
+    let Some(run_head) = repo.branch_head(&run_branch).ok() else {
+        // Nothing merged yet: the sync would be a no-op. Report it instead
+        // of failing.
+        response["up_to_date"] = json!(false);
+        response["synced"] = json!(false);
+        response["checks_passed"] = Value::Null;
+        response["failed_checks"] = json!([]);
+        response["conflicted_files"] = json!([]);
+        response["previous_run_head"] = Value::Null;
+        response["run_head"] = Value::Null;
+        response["detail"] = json!("the run branch does not exist yet; merge a task first");
+        return Ok(Json(response));
+    };
+    response["previous_run_head"] = json!(run_head);
+    if repo
+        .is_ancestor(&target_head, &run_head)
+        .map_err(|error| ApiError::internal(format!("checking target ancestry: {error}")))?
+    {
+        // The target is already contained in the run branch: nothing to do.
+        response["up_to_date"] = json!(true);
+        response["synced"] = json!(false);
+        response["checks_passed"] = Value::Null;
+        response["failed_checks"] = json!([]);
+        response["conflicted_files"] = json!([]);
+        response["run_head"] = json!(run_head);
+        response["detail"] =
+            json!("the target branch is already contained in the run branch; nothing to rebase");
+        return Ok(Json(response));
+    }
+    response["up_to_date"] = json!(false);
+    // Drifted: stage the target into the integration worktree exactly like
+    // the merge gate stages a task branch, then verify the synced tree.
+    let base = run
+        .base_sha
+        .clone()
+        .unwrap_or_else(|| run.base_branch.clone());
+    let run_worktree = state
+        .paths
+        .worktrees_dir()
+        .join(&run.id)
+        .join("integration");
+    repo.ensure_worktree(&run_branch, &run_worktree, &base).map_err(|error| {
+        ApiError::internal(format!("preparing integration worktree: {error}"))
+    })?;
+    // Self-heal a worktree left mid-merge by an interrupted process.
+    if repo
+        .merge_in_progress(&run_worktree)
+        .map_err(|error| ApiError::internal(format!("checking merge state: {error}")))?
+    {
+        repo.merge_abort(&run_worktree)
+            .map_err(|error| ApiError::internal(format!("clearing stale merge: {error}")))?;
+    }
+    if let Err(error) = repo.merge_stage(&run_worktree, &run.base_branch) {
+        let conflicted = repo.conflicted_files(&run_worktree).unwrap_or_default();
+        let _ = repo.merge_abort(&run_worktree);
+        if conflicted.is_empty() {
+            return Err(ApiError::internal(format!(
+                "staging the target merge: {error}"
+            )));
+        }
+        response["synced"] = json!(false);
+        response["checks_passed"] = Value::Null;
+        response["failed_checks"] = json!([]);
+        response["conflicted_files"] = json!(conflicted);
+        response["run_head"] = json!(run_head);
+        response["detail"] = json!(
+            "merge conflict; the trial merge was rolled back — dispatch a resolver or reconcile manually"
+        );
+        return Ok(Json(response));
+    }
+    // Run the whole-run check union (no task id: detection fails closed to
+    // the full suite) against the synced tree, exactly like the merge gate.
+    let checks = check_union_for(&state, &run, &run_worktree, "");
+    match run_integration_checks(&state, &run, &run_worktree, &checks).await {
+        Ok(()) => {
+            let new_head = repo
+                .commit_staged(
+                    &run_worktree,
+                    &format!(
+                        "Merge {} into {} to re-verify before landing",
+                        run.base_branch, run_branch
+                    ),
+                )
+                .map_err(|error| {
+                    let _ = repo.merge_abort(&run_worktree);
+                    ApiError::internal(format!("committing the sync merge: {error}"))
+                })?;
+            response["synced"] = json!(true);
+            response["checks_passed"] = json!(true);
+            response["failed_checks"] = json!([]);
+            response["conflicted_files"] = json!([]);
+            response["checks"] = json!(checks);
+            response["run_head"] = json!(new_head);
+            Ok(Json(response))
+        }
+        Err(detail) => {
+            // Roll the trial merge back so the run branch is left untouched.
+            let _ = repo.merge_abort(&run_worktree);
+            // The gate reports failures as "`<check>` exited <code>: <tail>",
+            // so match each union check against the detail instead of
+            // parsing free text (a tail may contain backticks itself).
+            let failed: Vec<String> = checks
+                .iter()
+                .filter(|check| detail.contains(&format!("`{check}` exited")))
+                .cloned()
+                .collect();
+            response["synced"] = json!(false);
+            response["checks_passed"] = json!(false);
+            response["failed_checks"] = json!(failed);
+            response["conflicted_files"] = json!([]);
+            response["run_head"] = json!(run_head);
+            response["detail"] = json!(detail);
+            Ok(Json(response))
+        }
+    }
+}
+
 /// Quote a value for inclusion in the shell-parsed `GIT_SSH_COMMAND` string.
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -1662,16 +1992,31 @@ fn run_landing_value(state: &AppState, run: &Run, tasks: &[Task]) -> Value {
     let integration_closed = run.state == "done"
         || run.state == "deleting"
         || integrator.is_some_and(|task| task.state != "cancelled");
-    let branches_remaining = Repo::discover(&run.repo)
-        .ok()
-        .and_then(|repo| repo.branches_with_prefix("kongchi/").ok())
-        .map(|branches| {
-            branches
-                .iter()
-                .filter(|branch| branch_run_id(branch) == Some(run.id.as_str()))
-                .count()
+    // Cheap landing facts for the run card: how many run branches remain and
+    // whether the target has drifted from the run branch. The heavy conflict
+    // prediction lives in GET /runs/{id}/landing-check.
+    let (branches_remaining, target_head, run_head, up_to_date) = Repo::discover(&run.repo)
+        .map(|repo| {
+            let run_branch = format!("kongchi/run/{}", run.id);
+            let branches_remaining = repo
+                .branches_with_prefix("kongchi/")
+                .ok()
+                .map(|branches| {
+                    branches
+                        .iter()
+                        .filter(|branch| branch_run_id(branch) == Some(run.id.as_str()))
+                        .count()
+                })
+                .unwrap_or(0);
+            let target_head = repo.branch_head(&run.base_branch).ok();
+            let run_head = repo.branch_head(&run_branch).ok();
+            let up_to_date = match (&target_head, &run_head) {
+                (Some(target), Some(head)) => repo.is_ancestor(target, head).ok(),
+                _ => None,
+            };
+            (branches_remaining, target_head, run_head, up_to_date)
         })
-        .unwrap_or(0);
+        .unwrap_or((0, None, None, None));
     json!({
         "target_branch": run.base_branch,
         "run_branch": format!("kongchi/run/{}", run.id),
@@ -1681,6 +2026,9 @@ fn run_landing_value(state: &AppState, run: &Run, tasks: &[Task]) -> Value {
         "counts": task_state_counts(tasks),
         "task_count": tasks.len(),
         "branches_remaining": branches_remaining,
+        "target_head": target_head,
+        "run_head": run_head,
+        "up_to_date": up_to_date,
         "integration": {
             "closed": integration_closed,
             "task_id": integrator.map(|task| task.id.clone()),
@@ -19844,5 +20192,187 @@ mod tests {
             .unwrap();
         state.store.update_task_state(&merged.id, "merged").unwrap();
         assert!(cancel_task_atomic(&state, &merged.id).await.is_err());
+    }
+
+    /// Give a run a `kongchi/run/{id}` branch carrying a run-side commit, so
+    /// the landing flow has something to land. The helper worktree is removed
+    /// after committing; the branch stays.
+    fn create_run_branch(state: &AppState, repo_dir: &std::path::Path, run_id: &str) {
+        let repo = Repo::discover(repo_dir).unwrap();
+        let diverge = state.paths.worktrees_dir().join(run_id).join("diverge");
+        repo.ensure_worktree(&format!("kongchi/run/{run_id}"), &diverge, "main")
+            .unwrap();
+        std::fs::write(diverge.join("README.md"), "base\nrun edit\n").unwrap();
+        std::fs::write(diverge.join("NOTES.md"), "run notes\n").unwrap();
+        repo.commit_all(&diverge, "run edit", "").unwrap();
+        repo.remove_worktree(&diverge, true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn landing_check_predicts_conflicts_before_landing() {
+        let repo_dir = test_git_repo("landing-check");
+        let repo_text = Repo::discover(&repo_dir)
+            .unwrap()
+            .root()
+            .to_string_lossy()
+            .into_owned();
+        let state = test_state();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "landing check",
+                "repo": repo_text,
+                "base_branch": "main",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let run_id = value["id"].as_str().unwrap().to_owned();
+        let uri = format!("/api/v1/runs/{run_id}/landing-check");
+        // No run branch yet: nothing to predict.
+        let (status, value) = request_json(state.clone(), Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        // Diverge both sides on the same README line so the trial merge
+        // conflicts.
+        create_run_branch(&state, &repo_dir, &run_id);
+        std::fs::write(repo_dir.join("README.md"), "base\ntarget edit\n").unwrap();
+        Repo::discover(&repo_dir)
+            .unwrap()
+            .commit_all(&repo_dir, "target edit", "")
+            .unwrap();
+        let (status, value) = request_json(state.clone(), Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["clean"], false, "{value}");
+        assert_eq!(value["conflicted_files"], json!(["README.md"]), "{value}");
+        assert_eq!(value["up_to_date"], false, "{value}");
+        assert_eq!(value["target_branch"], "main");
+        assert_eq!(value["run_branch"], format!("kongchi/run/{run_id}"));
+        // The throwaway worktree and scratch branch are cleaned up.
+        let branches = Repo::discover(&repo_dir)
+            .unwrap()
+            .branches_with_prefix("kongchi/")
+            .unwrap();
+        assert!(
+            !branches.iter().any(|branch| branch.contains("landcheck")),
+            "{branches:?}"
+        );
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn landing_resolve_dispatches_a_resolver_for_landing_conflicts() {
+        let repo_dir = test_git_repo("landing-resolve");
+        let repo_text = Repo::discover(&repo_dir)
+            .unwrap()
+            .root()
+            .to_string_lossy()
+            .into_owned();
+        let state = test_state();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "landing resolve",
+                "repo": repo_text,
+                "base_branch": "main",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let run_id = value["id"].as_str().unwrap().to_owned();
+        create_run_branch(&state, &repo_dir, &run_id);
+        std::fs::write(repo_dir.join("README.md"), "base\ntarget edit\n").unwrap();
+        Repo::discover(&repo_dir)
+            .unwrap()
+            .commit_all(&repo_dir, "target edit", "")
+            .unwrap();
+        let uri = format!("/api/v1/runs/{run_id}/landing-resolve");
+        let (status, value) = request_json(state.clone(), Method::POST, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["conflicted_files"], json!(["README.md"]), "{value}");
+        let resolution_id = value["resolution_task_id"].as_str().unwrap().to_owned();
+        let task = state.store.get_task(&resolution_id).unwrap().unwrap();
+        assert_eq!(task.role, "conflict");
+        assert_eq!(task.state, "ready");
+        let worktree = state.store.get_worktree(&resolution_id).unwrap().unwrap();
+        assert!(worktree.branch.starts_with(&format!("kongchi/{run_id}/resolve_")));
+        // A second dispatch while the resolver is active is rejected.
+        let (status, value) = request_json(state.clone(), Method::POST, &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        // Clean up the resolver worktree and branch.
+        let repo = Repo::discover(&repo_dir).unwrap();
+        repo.remove_worktree(std::path::Path::new(&worktree.path), true)
+            .unwrap();
+        repo.delete_branch(&worktree.branch).unwrap();
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn rebase_reverify_syncs_a_drifted_target_into_the_run_branch() {
+        let repo_dir = test_git_repo("rebase-reverify");
+        let repo_text = Repo::discover(&repo_dir)
+            .unwrap()
+            .root()
+            .to_string_lossy()
+            .into_owned();
+        let state = test_state();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "rebase reverify",
+                "repo": repo_text,
+                "base_branch": "main",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let run_id = value["id"].as_str().unwrap().to_owned();
+        let uri = format!("/api/v1/runs/{run_id}/rebase-reverify");
+        // No run branch yet: reported, not failed.
+        let (status, value) = request_json(state.clone(), Method::POST, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["up_to_date"], false, "{value}");
+        assert_eq!(value["synced"], false, "{value}");
+        // Run branch exists and the target has not moved: up to date.
+        create_run_branch(&state, &repo_dir, &run_id);
+        let (status, value) = request_json(state.clone(), Method::POST, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["up_to_date"], true, "{value}");
+        assert_eq!(value["synced"], false, "{value}");
+        // Target drifts: a new file on main that the run branch has never seen.
+        std::fs::write(repo_dir.join("TARGET.md"), "target moved\n").unwrap();
+        Repo::discover(&repo_dir)
+            .unwrap()
+            .commit_all(&repo_dir, "target moves", "")
+            .unwrap();
+        let (status, value) = request_json(state.clone(), Method::POST, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["up_to_date"], false, "{value}");
+        assert_eq!(value["synced"], true, "{value}");
+        assert_eq!(value["checks_passed"], true, "{value}");
+        let previous = value["previous_run_head"].as_str().unwrap().to_owned();
+        let new_head = value["run_head"].as_str().unwrap().to_owned();
+        assert_ne!(previous, new_head);
+        // The target is now contained in the run branch's history, and the
+        // run branch sits at the synced head.
+        let repo = Repo::discover(&repo_dir).unwrap();
+        let target_head = repo.branch_head("main").unwrap();
+        assert!(repo.is_ancestor(&target_head, &new_head).unwrap());
+        assert_eq!(
+            repo.branch_head(&format!("kongchi/run/{run_id}")).unwrap(),
+            new_head
+        );
+        // Clean up the integration worktree the handler left in place.
+        repo.remove_worktree(
+            &state.paths.worktrees_dir().join(&run_id).join("integration"),
+            true,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&repo_dir);
     }
 }

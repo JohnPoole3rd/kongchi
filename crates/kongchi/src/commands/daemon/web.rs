@@ -2605,6 +2605,13 @@ async fn usage(
     let telemetry = state.store.usage_report(since.as_deref(), repo, 20)?;
     let review_churn = state.store.review_churn(repo)?;
     let abandoned_spend_usd = state.store.abandoned_spend_usd(repo)?;
+    // Cross-run failure & churn analytics: which checks fail most, which
+    // files conflict most, the circuit-breaker failure classes, and where
+    // abandoned spend concentrates. Same repo/since window as the telemetry.
+    let failed_checks = state.store.failed_check_counts(repo, since.as_deref(), 10)?;
+    let conflict_files = state.store.conflict_file_counts(repo, since.as_deref(), 10)?;
+    let failure_classes = state.store.failure_class_counts(repo)?;
+    let abandoned_by_repo = state.store.abandoned_spend_by_repo()?;
     Ok(Json(json!({
         "total_spend_usd": runs.iter().map(|run| run.spent_usd).sum::<f64>(),
         "runs": runs.len(),
@@ -2620,6 +2627,12 @@ async fn usage(
         "telemetry": telemetry,
         "review_churn": review_churn,
         "abandoned_spend_usd": abandoned_spend_usd,
+        "analytics": {
+            "failed_checks": failed_checks.iter().map(|(name, failures)| json!({ "name": name, "failures": failures })).collect::<Vec<_>>(),
+            "conflict_files": conflict_files.iter().map(|(file, conflicts)| json!({ "file": file, "conflicts": conflicts })).collect::<Vec<_>>(),
+            "failure_classes": failure_classes.iter().map(|(class, tasks, tripped)| json!({ "class": class, "tasks": tasks, "tripped": tripped })).collect::<Vec<_>>(),
+            "abandoned_by_repo": abandoned_by_repo.iter().map(|(repo, usd)| json!({ "repo": repo, "spend_usd": usd })).collect::<Vec<_>>(),
+        },
     })))
 }
 
