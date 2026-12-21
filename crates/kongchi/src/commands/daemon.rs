@@ -1033,6 +1033,16 @@ fn run_scoped_branch(slug: &str, suffix: &str) -> String {
     format!("kongchi/{slug}/{suffix}")
 }
 
+/// The readable slug that names a task's git branch leaf: the
+/// operator-chosen name when set, otherwise the generated id.
+fn task_slug(task: &Task) -> &str {
+    task.name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(task.id.as_str())
+}
+
 /// The repo's landing mode (`land` or `pr`) from its repo-local config.
 /// Falls back to `land` when the config cannot be read.
 fn repo_landing_mode(run: &Run) -> String {
@@ -1499,6 +1509,7 @@ async fn landing_resolve(
     let resolution = state.store.create_task(NewTask {
         run_id: run.id.clone(),
         title: format!("Resolve landing conflict for {}", run.base_branch),
+        name: None,
         role: "conflict".into(),
         risk: "medium".into(),
         priority: 90,
@@ -3067,6 +3078,7 @@ async fn duplicate_run(
             NewTask {
                 run_id: run.id.clone(),
                 title: task.title.clone(),
+                name: None,
                 role: task.role.clone(),
                 risk: task.risk.clone(),
                 priority: task.priority,
@@ -3380,6 +3392,7 @@ async fn create_task(
             NewTask {
                 run_id,
                 title: input.title,
+                name: None,
                 role: input.role,
                 risk: input.risk,
                 priority: input.priority,
@@ -3929,7 +3942,7 @@ async fn ensure_task_worktree(
         .clone()
         .unwrap_or_else(|| run.base_branch.clone());
     let base = repo.branch_head(&run_branch).unwrap_or(fallback);
-    let branch = run_scoped_branch(run_slug(&run), &task.id);
+    let branch = run_scoped_branch(run_slug(&run), task_slug(&task));
     // Sandbox hardening: the worktree is a staging directory the daemon
     // creates on the task's behalf. `unique_child` gives it an
     // unpredictable name so a local attacker cannot pre-create or symlink
@@ -4372,6 +4385,8 @@ async fn list_reviews(
 #[derive(Debug, serde::Serialize)]
 struct Packet {
     task: Task,
+    /// The git branch this task's work lands on: `kongchi/<run>/<task>`.
+    branch: String,
     files: Vec<String>,
     changeset: Option<ChangeSet>,
     evidence: Vec<Evidence>,
@@ -4398,8 +4413,10 @@ async fn get_packet(
     let evidence = state.store.list_evidence(&id)?;
     let reviews = state.store.list_reviews(&id)?;
     let messages = state.store.list_agent_messages(&id, false, 100)?;
+    let branch = run_scoped_branch(run_slug(&run), task_slug(&task));
     Ok(Json(Packet {
         task,
+        branch,
         files: state.store.task_files(&id)?,
         changeset,
         evidence,
@@ -4546,6 +4563,7 @@ fn queue_integration_task(state: &AppState, run: &Run) -> Result<Task, ApiError>
     let task = state.store.create_task(NewTask {
         run_id: run.id.clone(),
         title: "Final integration: wire entry points and verify the assembled run".into(),
+        name: None,
         role: "integrator".into(),
         risk: "medium".into(),
         priority: 95,
@@ -4670,6 +4688,7 @@ fn redteam_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
         let task = state.store.create_task(NewTask {
             run_id: run.id.clone(),
             title: "Release red-team sandbox check".into(),
+            name: None,
             role: "redteam".into(),
             risk: "low".into(),
             priority: 90,
@@ -5351,6 +5370,7 @@ fn prepare_conflict_resolver(
     let resolution = state.store.create_task(NewTask {
         run_id: run.id.clone(),
         title: format!("Resolve merge conflict for task {}", task.id),
+        name: None,
         role: "conflict".into(),
         risk: "medium".into(),
         priority: 90,
@@ -11426,6 +11446,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "before".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 10,
@@ -11495,6 +11516,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "context".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -11553,6 +11575,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "build api".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 20,
@@ -11567,6 +11590,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "build api entrypoint".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "medium".into(),
                     priority: 10,
@@ -11657,6 +11681,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: empty_run.id.clone(),
                 title: "cancelled plan task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -11691,6 +11716,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "paused task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -11745,6 +11771,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "planned work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -11768,6 +11795,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "first".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 20,
@@ -11782,6 +11810,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "dependent".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 10,
@@ -11796,6 +11825,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "overlapping".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 5,
@@ -11852,6 +11882,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "workspace task".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 20,
@@ -11866,6 +11897,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "workspace dependent".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 10,
@@ -11967,6 +11999,7 @@ mod tests {
                 NewTask {
                     run_id: source_id.clone(),
                     title: "first".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 20,
@@ -11981,6 +12014,7 @@ mod tests {
                 NewTask {
                     run_id: source_id.clone(),
                     title: "second".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 10,
@@ -11998,6 +12032,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: source_id.clone(),
                 title: "final integration".into(),
+                name: None,
                 role: "integrator".into(),
                 risk: "low".into(),
                 priority: 5,
@@ -12091,6 +12126,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "first".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12102,6 +12138,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "second".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 5,
@@ -12113,6 +12150,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "merged".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 1,
@@ -12165,6 +12203,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "message task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12216,6 +12255,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "transcript task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12272,6 +12312,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "transcript shapes task".into(),
+                name: None,
                 role: "reviewer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12339,6 +12380,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "search marker task".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 10,
@@ -12426,6 +12468,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "verify task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12936,6 +12979,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "open task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12980,6 +13024,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "archived task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13037,6 +13082,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "scoped task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13170,6 +13216,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "original work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -13260,6 +13307,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "original work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -13350,6 +13398,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "original work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -13360,6 +13409,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "resolve conflict".into(),
+                name: None,
                 role: "conflict".into(),
                 risk: "medium".into(),
                 priority: 90,
@@ -13453,6 +13503,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "finished work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13465,6 +13516,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "unfinished work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 20,
@@ -13566,6 +13618,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "running work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13635,6 +13688,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "dependent task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13653,7 +13707,7 @@ mod tests {
         std::fs::write(integration.join("merged.txt"), "from earlier task\n").unwrap();
         let run_head = repo.commit_all(&integration, "merged work", "").unwrap();
 
-        let task_branch = run_scoped_branch(run_slug(&run), &task.id);
+        let task_branch = run_scoped_branch(run_slug(&run), task_slug(&task));
         let task_path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
         repo.create_worktree(&task_branch, &task_path, "main")
             .unwrap();
@@ -13678,6 +13732,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn task_worktree_branches_carry_the_readable_task_name() {
+        // A task's branch is named by the task's (derived) name, not its id:
+        // `kongchi/<run-slug>/<task-slug>`, mirroring the run-level scheme.
+        let dir = std::env::temp_dir().join(format!("kongchi-task-branch-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+
+        let state = test_state();
+        let mut new_run = NewRun::new("Fix the login bug", dir.to_string_lossy());
+        new_run.name = Some("fix-login-bug".into());
+        let run = state.store.create_run(new_run).unwrap();
+        state
+            .store
+            .set_run_base_sha(&run.id, &repo.head_sha().unwrap())
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "Add the login form".into(),
+                name: None,
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+
+        let worktree = ensure_task_worktree(&state, &task, &run).await.unwrap();
+        assert_eq!(worktree.branch, "kongchi/fix-login-bug/add-the-login-form");
+
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&worktree.path));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn blocked_tasks_notify_the_operator_once() {
         let state = test_state();
@@ -13690,6 +13788,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "blocked work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13725,6 +13824,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "build it".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13736,6 +13836,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "test it".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13769,6 +13870,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13847,6 +13949,7 @@ mod tests {
                     .create_task(NewTask {
                         run_id: run.id.clone(),
                         title: format!("wave {wave} task {index}"),
+                        name: None,
                         role: "implementer".into(),
                         risk: "low".into(),
                         priority: 10,
@@ -13883,6 +13986,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: format!("round {round}"),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 10,
@@ -13945,6 +14049,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "spent work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13972,6 +14077,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "late work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13997,6 +14103,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -14024,6 +14131,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: blocked.id.clone(),
                 title: "running task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -14056,6 +14164,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id,
                 title: "review retry".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -14111,6 +14220,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id,
                 title: "cancel me".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -14170,6 +14280,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id,
                 title: "parked".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -14401,6 +14512,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "lane".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -14434,6 +14546,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: long_title,
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -14448,6 +14561,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id,
                 title: ok_title,
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -14520,6 +14634,7 @@ mod tests {
                     .create_task(NewTask {
                         run_id: run.id.clone(),
                         title: title.into(),
+                        name: None,
                         role: "implementer".into(),
                         risk: "low".into(),
                         priority: 50,
@@ -14571,6 +14686,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: title.into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -14688,6 +14804,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -14701,6 +14818,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "cancelled integration".into(),
+                name: None,
                 role: "integrator".into(),
                 risk: "medium".into(),
                 priority: 95,
@@ -14716,6 +14834,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "active integration".into(),
+                name: None,
                 role: "integrator".into(),
                 risk: "medium".into(),
                 priority: 95,
@@ -14742,6 +14861,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -15454,6 +15574,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "verify".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 1,
@@ -15504,6 +15625,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "architecture".into(),
+                name: None,
                 role: "architect".into(),
                 risk: "low".into(),
                 priority: 1,
@@ -15553,6 +15675,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "nix timeout".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 1,
@@ -15609,6 +15732,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -15649,6 +15773,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: format!("task {index}"),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -15741,6 +15866,7 @@ mod tests {
                 NewTask {
                     run_id: run.id,
                     title: "scoped task".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -15771,6 +15897,7 @@ mod tests {
                 NewTask {
                     run_id: run.id,
                     title: "wide scope".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -15805,6 +15932,7 @@ mod tests {
                     NewTask {
                         run_id: run.id.clone(),
                         title: title.into(),
+                        name: None,
                         role: "implementer".into(),
                         risk: "low".into(),
                         priority: 50,
@@ -15858,6 +15986,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "Final integration".into(),
+                name: None,
                 role: "integrator".into(),
                 risk: "low".into(),
                 priority: 90,
@@ -15892,6 +16021,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "not queued yet".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -15998,6 +16128,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -16005,7 +16136,7 @@ mod tests {
             })
             .unwrap();
 
-        let task_branch = run_scoped_branch(run_slug(&run), &task.id);
+        let task_branch = run_scoped_branch(run_slug(&run), task_slug(&task));
         let task_path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
         repo.create_worktree(&task_branch, &task_path, "main")
             .unwrap();
@@ -17063,6 +17194,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "unstarted".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -17078,6 +17210,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "in flight".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -17185,6 +17318,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "unstarted work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -17310,6 +17444,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run_a.id.clone(),
                 title: "merged work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -17322,6 +17457,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run_a.id.clone(),
                 title: "draft work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 20,
@@ -17333,6 +17469,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run_b.id.clone(),
                 title: "other repo work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -17375,6 +17512,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id,
                 title: "detail me".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -17406,6 +17544,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: format!("task {index}"),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 10,
@@ -17503,6 +17642,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "final integration".into(),
+                name: None,
                 role: "integrator".into(),
                 risk: "medium".into(),
                 priority: 95,
@@ -17575,6 +17715,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "scoped task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -17675,6 +17816,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "attack the sandbox".into(),
+                name: None,
                 role: "redteam".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -17753,6 +17895,7 @@ mod tests {
             id: "tsk_redteam".into(),
             run_id: "run_test".into(),
             title: "attack the sandbox".into(),
+            name: None,
             role: "redteam".into(),
             risk: "low".into(),
             state: "ready".into(),
@@ -17798,6 +17941,7 @@ mod tests {
             id: "tsk_prompt".into(),
             run_id: run.id.clone(),
             title: "trim prompt".into(),
+            name: None,
             role: "implementer".into(),
             risk: "low".into(),
             state: "ready".into(),
@@ -17935,6 +18079,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -17981,6 +18126,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -18265,6 +18411,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "recover me".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -18325,7 +18472,7 @@ mod tests {
             .create_worktree_record(
                 &task.id,
                 "/tmp/kongchi-recovery-worktree",
-                &run_scoped_branch(run_slug(&run), &task.id),
+                &run_scoped_branch(run_slug(&run), task_slug(&task)),
                 Some("base"),
             )
             .unwrap();
@@ -18444,6 +18591,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: format!("task {index}"),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -18469,6 +18617,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "review me".into(),
+                name: None,
                 role: "reviewer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -18652,6 +18801,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "review work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -18708,6 +18858,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "review work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -18765,6 +18916,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "merge me".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -18840,6 +18992,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "already merged".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -18939,6 +19092,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "background merge".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -19036,6 +19190,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "docs only".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -19120,6 +19275,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "skippable merge".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -19235,6 +19391,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "stranded in merging".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -19356,6 +19513,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "recover from interrupted merge".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -19501,6 +19659,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "review work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -19602,6 +19761,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "review work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -19705,6 +19865,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -19713,7 +19874,7 @@ mod tests {
                 &["src/game.js".into()],
             )
             .unwrap();
-        let branch = run_scoped_branch(run_slug(&run), &task.id);
+        let branch = run_scoped_branch(run_slug(&run), task_slug(&task));
         let path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
         repo.create_worktree(&branch, &path, &base).unwrap();
         state
@@ -19889,6 +20050,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -19957,6 +20119,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id,
                 title: "no base".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -19992,6 +20155,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "dependency".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 20,
@@ -20003,6 +20167,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "dependent".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -20206,6 +20371,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "lane".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -20272,6 +20438,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "confirm lane".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -20280,7 +20447,7 @@ mod tests {
                 &["src/lane.rs".into()],
             )
             .unwrap();
-        let branch = run_scoped_branch(run_slug(&run), &task.id);
+        let branch = run_scoped_branch(run_slug(&run), task_slug(&task));
         let path = state.paths.worktrees_dir().join(&run.id).join(&task.id);
         repo.create_worktree(&branch, &path, &base).unwrap();
         state
@@ -20354,6 +20521,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id,
                 title: "breaker".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -20462,6 +20630,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id,
                 title: "one session".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -20507,6 +20676,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id,
                     title: format!("cancel {task_state}"),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 10,
@@ -20540,6 +20710,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id,
                 title: "merged".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,

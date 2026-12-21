@@ -1624,6 +1624,7 @@ async function openTaskDetails(taskId) {
     const nodes = [
       h("div", { class: "detail-block" },
         row("Task", task.id),
+        row("Branch", packet.branch),
         h("div", { class: "detail-row" },
           h("span", { class: "label", text: "Title" }),
           h("div", { class: "task-title-box", title: task.title, text: task.title }),

@@ -848,6 +848,11 @@ pub struct TaskCreateArgs {
     pub run_id: String,
     /// Short directive (under 120 characters) naming the action, file scope, and acceptance.
     pub title: String,
+    /// Optional operator-chosen short git-style name for the task's branch
+    /// (`kongchi/<run>/<name>`). When absent, the store derives one from
+    /// `title` and de-duplicates it within the run.
+    #[serde(default)]
+    pub name: Option<String>,
     /// implementer, architect, reviewer, redteam, or integrator.
     #[serde(default)]
     pub role: Option<String>,
@@ -2515,6 +2520,7 @@ impl KongchiMcp {
                 NewTask {
                     run_id: args.run_id,
                     title: args.title,
+                    name: args.name,
                     role,
                     risk,
                     priority,

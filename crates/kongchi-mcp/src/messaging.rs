@@ -164,6 +164,7 @@ impl Messaging {
             .create_task(NewTask {
                 run_id: caller.run_id.clone(),
                 title,
+                name: None,
                 role: "redteam".into(),
                 risk: "low".into(),
                 priority: 80,
@@ -294,6 +295,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run_id.to_owned(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,

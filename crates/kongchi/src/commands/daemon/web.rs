@@ -4550,6 +4550,7 @@ mod tests {
             id: format!("tsk_{state}"),
             run_id: "run_1".into(),
             title: "Task".into(),
+            name: None,
             role: "implementer".into(),
             risk: "low".into(),
             state: state.into(),
@@ -5080,6 +5081,7 @@ mod tests {
             .create_task(kongchi_store::NewTask {
                 run_id: run.id.clone(),
                 title: "queued verification".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,

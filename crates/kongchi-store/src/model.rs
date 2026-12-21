@@ -88,6 +88,11 @@ impl NewRun {
 pub struct NewTask {
     pub run_id: String,
     pub title: String,
+    /// Optional operator-chosen short git-style name. When absent (or empty)
+    /// the store derives one from `title` and de-duplicates it per run, so
+    /// the task's branch gets a readable name (`kongchi/<run>/<name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default = "default_role")]
     pub role: String,
     #[serde(default = "default_risk")]
@@ -952,6 +957,11 @@ pub struct Task {
     pub id: String,
     pub run_id: String,
     pub title: String,
+    /// Short, git-style name chosen by the operator (e.g. `fix-api-key`), or
+    /// derived from `title` when unset. It names the task's git branch
+    /// (`kongchi/<run>/<name>`); unique within the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub role: String,
     pub risk: String,
     pub state: String,

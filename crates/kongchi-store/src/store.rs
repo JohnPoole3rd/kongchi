@@ -39,6 +39,10 @@ const TRANSCRIPT_EXCERPT_MAX_CHARS: usize = 400;
 
 /// Task-title limit shared with task creation and the console edit form.
 pub const MAX_TASK_TITLE_CHARS: usize = 200;
+/// Task-name limit for the git-style slug a task's branch carries. Shorter
+/// than a run name: task slugs sit one level deeper
+/// (`kongchi/<run>/<name>`), so they get long fast.
+pub const MAX_TASK_NAME_CHARS: usize = 40;
 /// Upper bound for an editable task budget, matching run-level guard rails.
 pub const MAX_TASK_BUDGET_USD: f64 = 1000.0;
 /// Editable task priority range (higher runs first).
@@ -760,6 +764,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     title TEXT NOT NULL,
+    name TEXT,
     role TEXT NOT NULL,
     risk TEXT NOT NULL,
     state TEXT NOT NULL,
@@ -1338,6 +1343,7 @@ impl Store {
         tx.execute_batch(SCHEMA)?;
         ensure_column(&tx, "runs", "base_sha", "TEXT")?;
         ensure_column(&tx, "runs", "name", "TEXT")?;
+        ensure_column(&tx, "tasks", "name", "TEXT")?;
         ensure_column(&tx, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
         ensure_column(&tx, "runs", "plan_approved_at", "TEXT")?;
         ensure_column(&tx, "runs", "ends_at", "TEXT")?;
@@ -1901,7 +1907,7 @@ impl Store {
         let limit = limit.clamp(1, 1000) as i64;
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT t.id, t.run_id, t.title, t.role, t.risk, t.state, t.priority,
+            "SELECT t.id, t.run_id, t.title, t.name, t.role, t.risk, t.state, t.priority,
                     t.budget_usd, t.spent_usd, t.created_at, t.updated_at,
                     COALESCE(at.archived_at, ar.archived_at) AS archived_at,
                     COALESCE(at.archived_by, ar.archived_by) AS archived_by
@@ -1914,8 +1920,8 @@ impl Store {
         let rows = statement.query_map(params![limit], |row| {
             Ok(ArchivedTask {
                 task: map_task(row)?,
-                archived_at: row.get(11)?,
-                archived_by: row.get(12)?,
+                archived_at: row.get(12)?,
+                archived_by: row.get(13)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -2009,7 +2015,7 @@ impl Store {
     pub fn list_tasks_by_state(&self, run_id: &str, state: &str) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, run_id, title, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, risk, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE run_id = ?1 AND state = ?2
@@ -2029,7 +2035,7 @@ impl Store {
     pub fn ready_tasks(&self, run_id: &str) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, run_id, title, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, risk, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE run_id = ?1 AND state = 'ready'
@@ -2126,14 +2132,16 @@ impl Store {
         let now = now();
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        let name = resolve_task_name(&tx, &input.run_id, input.name.as_deref(), &input.title, &id)?;
         tx.execute(
             "INSERT INTO tasks
-             (id, run_id, title, role, risk, state, priority, budget_usd, spent_usd, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'draft', ?6, ?7, 0, ?8, ?8)",
+             (id, run_id, title, name, role, risk, state, priority, budget_usd, spent_usd, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'draft', ?7, ?8, 0, ?9, ?9)",
             params![
                 id,
                 input.run_id,
                 input.title,
+                name,
                 role,
                 risk,
                 input.priority,
@@ -2740,7 +2748,7 @@ impl Store {
         // edits cannot be reverted from a stale pre-lock snapshot.
         let task = tx
             .query_row(
-                "SELECT id, run_id, title, role, risk, state, priority,
+                "SELECT id, run_id, title, name, role, risk, state, priority,
                         budget_usd, spent_usd, created_at, updated_at
                  FROM tasks WHERE id = ?1",
                 params![task_id],
@@ -3040,7 +3048,7 @@ impl Store {
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, run_id, title, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, risk, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE id = ?1
@@ -3061,7 +3069,7 @@ impl Store {
     pub fn get_task_including_archived(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, run_id, title, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, risk, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks WHERE id = ?1",
             params![id],
@@ -3548,7 +3556,7 @@ impl Store {
                    AND r.repo NOT IN (SELECT path FROM removed_repos)
                    AND r.id NOT IN (SELECT run_id FROM archived_runs)
                    AND t.id NOT IN (SELECT task_id FROM archived_tasks)
-                   AND instr(lower(t.title || ' ' || t.id), ?2) > 0
+                   AND instr(lower(t.title || ' ' || t.id || ' ' || COALESCE(t.name, '')), ?2) > 0
                  ORDER BY t.updated_at DESC, t.id DESC LIMIT ?3",
             )?;
             let rows = statement.query_map(params![repo, &needle, limit], |row| {
@@ -7182,7 +7190,7 @@ impl Store {
     pub fn list_tasks(&self, run_id: &str) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, run_id, title, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, risk, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE run_id = ?1
@@ -7204,7 +7212,7 @@ impl Store {
     pub fn list_tasks_including_archived(&self, run_id: &str) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, run_id, title, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, risk, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE run_id = ?1
@@ -7225,7 +7233,7 @@ impl Store {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT id, run_id, title, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, risk, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE id IN ({placeholders})
@@ -7246,7 +7254,7 @@ impl Store {
     pub fn list_all_tasks(&self, limit: usize) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, run_id, title, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, risk, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE NOT EXISTS (
@@ -8357,8 +8365,59 @@ fn resolve_run_name(
     ))
 }
 
-/// Truncate a run name to `budget` characters, ideally at a `-` boundary,
-/// so slugs do not end mid-word.
+/// Resolve the name persisted for a new task: the normalized operator-
+/// supplied name, or a slug derived from the title when none is given. The
+/// name is de-duplicated within the run because it becomes part of the
+/// task's git branch names (`kongchi/<run>/<name>`); a taken name gets a
+/// `-2`, `-3`, … suffix. The bare `resolve`/`landcheck` slugs are reserved
+/// for the scratch branches the daemon creates in the run's namespace.
+fn resolve_task_name(
+    conn: &Connection,
+    run_id: &str,
+    supplied: Option<&str>,
+    title: &str,
+    id: &str,
+) -> Result<String> {
+    // Leave room for the longest de-dup suffix (`-99`, or a short random
+    // one) while keeping the base within MAX_TASK_NAME_CHARS.
+    let base = supplied
+        .and_then(normalize_run_name)
+        .or_else(|| normalize_run_name(title))
+        .unwrap_or_else(|| format!("task-{}", &id[4..12]));
+    let base = truncate_run_name(&base, MAX_TASK_NAME_CHARS - 5);
+    for suffix in std::iter::once(String::new())
+        .chain((2..=99).map(|n| format!("-{n}")))
+    {
+        let candidate = format!("{base}{suffix}");
+        if !task_name_taken(conn, run_id, &candidate)? {
+            return Ok(candidate);
+        }
+    }
+    // Vanishingly unlikely: 99 names already taken in this run.
+    Ok(format!(
+        "{base}-{}",
+        &Uuid::new_v4().simple().to_string()[..4]
+    ))
+}
+
+/// Whether the name is already taken by another task in the same run, or is
+/// one of the bare scratch-branch names the daemon reserves in the run's
+/// branch namespace. The name becomes part of git branch names, so it must
+/// be unique there.
+fn task_name_taken(conn: &Connection, run_id: &str, name: &str) -> Result<bool> {
+    if matches!(name, "resolve" | "landcheck") {
+        return Ok(true);
+    }
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE run_id = ?1 AND name = ?2)",
+        params![run_id, name],
+        |row| row.get(0),
+    )?;
+    Ok(taken)
+}
+
+/// Truncate a slug (run or task name) to `budget` characters, ideally at a
+/// `-` boundary, so slugs do not end mid-word.
 fn truncate_run_name(name: &str, budget: usize) -> String {
     if name.chars().count() <= budget {
         return name.to_owned();
@@ -9502,14 +9561,15 @@ fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         id: row.get(0)?,
         run_id: row.get(1)?,
         title: row.get(2)?,
-        role: row.get(3)?,
-        risk: row.get(4)?,
-        state: row.get(5)?,
-        priority: row.get(6)?,
-        budget_usd: row.get(7)?,
-        spent_usd: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        name: row.get(3)?,
+        role: row.get(4)?,
+        risk: row.get(5)?,
+        state: row.get(6)?,
+        priority: row.get(7)?,
+        budget_usd: row.get(8)?,
+        spent_usd: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -9568,6 +9628,55 @@ mod tests {
     }
 
     #[test]
+    fn task_names_normalize_derive_and_de_duplicate() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("name test", "/repo"))
+            .unwrap();
+        let create = |name: Option<&str>, title: &str| {
+            store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    name: name.map(str::to_owned),
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.25,
+                })
+                .unwrap()
+        };
+        // An explicit name normalizes to a git-style slug.
+        let named = create(Some("  Fix THE API Key!! "), "whatever");
+        assert_eq!(named.name.as_deref(), Some("fix-the-api-key"));
+        // An absent name derives from the title.
+        let derived = create(None, "Add the login form");
+        assert_eq!(derived.name.as_deref(), Some("add-the-login-form"));
+        // Names are unique per run: a second task with the same title gets a
+        // numeric suffix, while a different run may reuse the name.
+        let dup = create(None, "Add the login form");
+        assert_eq!(dup.name.as_deref(), Some("add-the-login-form-2"));
+        let other_run = store
+            .create_run(NewRun::new("other run", "/repo"))
+            .unwrap();
+        let other = store
+            .create_task(NewTask {
+                run_id: other_run.id.clone(),
+                title: "Add the login form".into(),
+                name: None,
+                role: "implementer".into(),
+                risk: "medium".into(),
+                priority: 50,
+                budget_usd: 0.25,
+            })
+            .unwrap();
+        assert_eq!(other.name.as_deref(), Some("add-the-login-form"));
+        // The bare scratch-branch names stay reserved in the run's namespace.
+        let reserved = create(None, "Resolve");
+        assert_eq!(reserved.name.as_deref(), Some("resolve-2"));
+    }
+
+    #[test]
     fn task_file_scopes_validate_and_serialize_overlaps() {
         let store = Store::open_in_memory().unwrap();
         let run = store
@@ -9579,6 +9688,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "medium".into(),
                     priority: 50,
@@ -9649,6 +9759,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "architect".into(),
+                    name: None,
                     role: "architect".into(),
                     risk: "medium".into(),
                     priority: 50,
@@ -9673,6 +9784,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "checked task".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "medium".into(),
                     priority: 50,
@@ -9732,6 +9844,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "validated task".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "medium".into(),
                     priority: 50,
@@ -9798,6 +9911,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "add limiter".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "medium".into(),
                 priority: 50,
@@ -10103,6 +10217,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "unstarted work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -10114,6 +10229,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "blocked work".into(),
+                name: None,
                 role: "architect".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -10125,6 +10241,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "running work".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -10136,6 +10253,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "integration".into(),
+                name: None,
                 role: "integrator".into(),
                 risk: "medium".into(),
                 priority: 95,
@@ -10147,6 +10265,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "red team".into(),
+                name: None,
                 role: "redteam".into(),
                 risk: "low".into(),
                 priority: 90,
@@ -10158,6 +10277,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "resolve conflict".into(),
+                name: None,
                 role: "conflict".into(),
                 risk: "medium".into(),
                 priority: 90,
@@ -10206,6 +10326,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "draft task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "medium".into(),
                 priority: 50,
@@ -10254,6 +10375,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "escalate".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -10370,6 +10492,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run_id.to_owned(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -10513,6 +10636,7 @@ mod tests {
                     NewTask {
                         run_id: run.id.clone(),
                         title: "persisted".into(),
+                        name: None,
                         role: "implementer".into(),
                         risk: "medium".into(),
                         priority: 50,
@@ -10762,6 +10886,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "guard".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -10806,6 +10931,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "before".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "medium".into(),
                     priority: 50,
@@ -10986,6 +11112,7 @@ mod tests {
                 NewTask {
                     run_id: run.id.clone(),
                     title: "keep".into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "medium".into(),
                     priority: 50,
@@ -11067,6 +11194,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "review".into(),
+                name: None,
                 role: "reviewer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11109,6 +11237,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "usage task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "medium".into(),
                 priority: 50,
@@ -11289,6 +11418,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "reviewed".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11329,6 +11459,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "cancelled".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11340,6 +11471,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "blocked".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11351,6 +11483,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "done".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11371,6 +11504,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: other_run.id.clone(),
                 title: "other cancelled".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11385,6 +11519,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "reviewed".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11428,6 +11563,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "breaker task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11471,6 +11607,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "distinct task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11527,6 +11664,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "cancel me".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11561,6 +11699,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run_id.into(),
                 title: title.into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 50,
@@ -11969,6 +12108,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: format!("task {session_id}"),
+                    name: None,
                     role: role.into(),
                     risk: "low".into(),
                     priority: 10,
@@ -12085,6 +12225,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: format!("task {session_id}"),
+                    name: None,
                     role: role.into(),
                     risk: "low".into(),
                     priority: 10,
@@ -12796,6 +12937,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id: run.id.clone(),
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 10,
@@ -12839,6 +12981,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12883,6 +13026,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "review failure".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12940,6 +13084,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "task".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12957,6 +13102,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "awaiting".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12979,6 +13125,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id,
                 title: "other".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -12997,6 +13144,7 @@ mod tests {
                 NewTask {
                     run_id: run_id.to_owned(),
                     title: title.to_owned(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "low".into(),
                     priority: 50,
@@ -13608,6 +13756,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "implement".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "medium".into(),
                 priority: 50,
@@ -13653,6 +13802,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: other.id.clone(),
                 title: "implement".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "medium".into(),
                 priority: 50,
@@ -13688,6 +13838,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "implement".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "medium".into(),
                 priority: 50,
@@ -13717,6 +13868,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "archived".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "low".into(),
                 priority: 10,
@@ -13756,6 +13908,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "a".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "medium".into(),
                 priority: 50,
@@ -13766,6 +13919,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "b".into(),
+                name: None,
                 role: "implementer".into(),
                 risk: "medium".into(),
                 priority: 50,
@@ -13805,6 +13959,7 @@ mod tests {
                 .create_task(NewTask {
                     run_id,
                     title: title.into(),
+                    name: None,
                     role: "implementer".into(),
                     risk: "medium".into(),
                     priority: 50,
