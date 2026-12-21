@@ -645,9 +645,10 @@ const MAX_PATHS: usize = 64;
 
 /// Validate `RepoSettingsInput` fields at write time (v1 B-04): bounded,
 /// control-char-free branch name; bounded list sizes; relative, traversal-
-/// free paths.
+/// free paths; a known landing mode.
 pub fn validate_repo_settings(
     base_branch: &str,
+    landing_mode: &str,
     checks: &[String],
     paths: &[String],
     deny_paths: &[String],
@@ -666,6 +667,9 @@ pub fn validate_repo_settings(
     }
     if branch.chars().any(char::is_control) {
         return Err("base branch must not contain control characters".to_string());
+    }
+    if !matches!(landing_mode, "land" | "pr") {
+        return Err("landing mode must be 'land' or 'pr'".to_string());
     }
     if checks.len() > MAX_CHECKS {
         return Err(format!("at most {MAX_CHECKS} checks per repository"));
@@ -939,19 +943,35 @@ mod tests {
     #[test]
     fn repo_settings_validation() {
         let empty: Vec<String> = Vec::new();
-        assert!(validate_repo_settings("main", &empty, &empty, &empty).is_ok());
-        assert!(validate_repo_settings("  ", &empty, &empty, &empty).is_err());
-        assert!(validate_repo_settings("feature/JIRA-1..x", &empty, &empty, &empty).is_err());
-        assert!(validate_repo_settings("refs/heads@{0}", &empty, &empty, &empty).is_err());
-        let long = "b".repeat(FIELD_MAX_LEN + 1);
-        assert!(validate_repo_settings(&long, &empty, &empty, &empty).is_err());
+        assert!(validate_repo_settings("main", "land", &empty, &empty, &empty).is_ok());
+        assert!(validate_repo_settings("main", "pr", &empty, &empty, &empty).is_ok());
+        assert!(validate_repo_settings("  ", "land", &empty, &empty, &empty).is_err());
         assert!(
-            validate_repo_settings("main", &empty, &["/absolute/path".to_string()], &empty)
-                .is_err()
+            validate_repo_settings("feature/JIRA-1..x", "land", &empty, &empty, &empty).is_err()
+        );
+        assert!(
+            validate_repo_settings("refs/heads@{0}", "land", &empty, &empty, &empty).is_err()
+        );
+        let long = "b".repeat(FIELD_MAX_LEN + 1);
+        assert!(validate_repo_settings(&long, "land", &empty, &empty, &empty).is_err());
+        assert!(
+            validate_repo_settings("main", "squash", &empty, &empty, &empty).is_err()
+        );
+        assert!(
+            validate_repo_settings(
+                "main",
+                "land",
+                &empty,
+                &["/absolute/path".to_string()],
+                &empty
+            )
+            .is_err()
         );
         let many: Vec<String> = (0..MAX_PATHS + 1).map(|i| format!("dir{i}")).collect();
-        assert!(validate_repo_settings("main", &empty, &many, &empty).is_err());
-        assert!(validate_repo_settings("main", &empty, &empty, &["".to_string()]).is_err());
+        assert!(validate_repo_settings("main", "land", &empty, &many, &empty).is_err());
+        assert!(
+            validate_repo_settings("main", "land", &empty, &empty, &["".to_string()]).is_err()
+        );
     }
 
     #[test]

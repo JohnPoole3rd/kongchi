@@ -113,6 +113,9 @@ const TELEMETRY_EVENT_KINDS: &[&str] = &[
 const MAX_FAILURE_CLASS_CHARS: usize = 64;
 /// Longest accepted git object id (SHA-1 or SHA-256, plus a safety margin).
 const MAX_BASE_SHA_CHARS: usize = 128;
+/// Longest accepted run name. Keeps the name a short, readable git-style
+/// slug; the name becomes part of the run's git branch names.
+const MAX_RUN_NAME_CHARS: usize = 64;
 const MAX_FAILURE_FINGERPRINT_CHARS: usize = 128;
 
 /* ------------------------------------------- v2 store remediation (2026-12-15)
@@ -728,6 +731,7 @@ const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
     goal TEXT NOT NULL,
+    name TEXT,
     repo TEXT NOT NULL,
     base_branch TEXT NOT NULL,
     base_sha TEXT,
@@ -1333,6 +1337,7 @@ impl Store {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
         ensure_column(&tx, "runs", "base_sha", "TEXT")?;
+        ensure_column(&tx, "runs", "name", "TEXT")?;
         ensure_column(&tx, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
         ensure_column(&tx, "runs", "plan_approved_at", "TEXT")?;
         ensure_column(&tx, "runs", "ends_at", "TEXT")?;
@@ -1426,6 +1431,10 @@ impl Store {
                 "run base_branch must be a non-empty branch name of at most 256 characters".into(),
             ));
         }
+        // The run name is operator-facing and names the run's git branches
+        // (`kongchi/run/<name>`). Resolve it at the store boundary so every
+        // caller (API, MCP, tests) gets the same normalized, de-duplicated
+        // git-style slug.
         let state = if matches!(mode.as_str(), "auto" | "persistent") {
             "running"
         } else {
@@ -1461,14 +1470,16 @@ impl Store {
             .filter(|value| !value.is_empty())
             .map(|value| normalize_timestamp(value, "run ends_at"))
             .transpose()?;
+        let name = resolve_run_name(&tx, repo, input.name.as_deref(), &input.goal, &id)?;
         tx.execute(
             "INSERT INTO runs
-             (id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
+             (id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
               risk, budget_usd, spent_usd, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, 0, ?11, ?11)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, 0, ?12, ?12)",
             params![
                 id,
                 input.goal,
+                name,
                 repo,
                 base_branch,
                 base_sha,
@@ -1500,7 +1511,7 @@ impl Store {
     pub fn get_run(&self, id: &str) -> Result<Option<Run>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
+            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE id = ?1
@@ -1518,7 +1529,7 @@ impl Store {
     pub fn get_run_including_archived(&self, id: &str) -> Result<Option<Run>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
+            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs WHERE id = ?1",
             params![id],
@@ -1613,7 +1624,7 @@ impl Store {
     pub fn list_runs(&self) -> Result<Vec<Run>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
+            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE NOT EXISTS (
@@ -1642,7 +1653,7 @@ impl Store {
     pub fn active_runs(&self) -> Result<Vec<Run>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
+            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE state = 'running'
@@ -1764,7 +1775,7 @@ impl Store {
         let limit = limit.clamp(1, 1000) as i64;
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT r.id, r.goal, r.repo, r.base_branch, r.base_sha, r.state, r.mode,
+            "SELECT r.id, r.goal, r.name, r.repo, r.base_branch, r.base_sha, r.state, r.mode,
                     r.plan_approved_at, r.ends_at, r.risk, r.budget_usd, r.spent_usd,
                     r.created_at, r.updated_at, a.archived_at, a.archived_by
              FROM archived_runs a JOIN runs r ON r.id = a.run_id
@@ -1773,8 +1784,10 @@ impl Store {
         let rows = statement.query_map(params![limit], |row| {
             Ok(ArchivedRun {
                 run: map_run(row)?,
-                archived_at: row.get(14)?,
-                archived_by: row.get(15)?,
+                // The run columns occupy 0..=14 (map_run); the archive
+                // metadata follows at 15 and 16.
+                archived_at: row.get(15)?,
+                archived_by: row.get(16)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1785,7 +1798,7 @@ impl Store {
     pub fn list_runs_including_archived(&self) -> Result<Vec<Run>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, goal, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
+            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs ORDER BY created_at DESC, id DESC LIMIT 200",
         )?;
@@ -3513,7 +3526,7 @@ impl Store {
                  WHERE (?1 IS NULL OR repo = ?1)
                    AND repo NOT IN (SELECT path FROM removed_repos)
                    AND id NOT IN (SELECT run_id FROM archived_runs)
-                   AND instr(lower(goal || ' ' || id), ?2) > 0
+                   AND instr(lower(goal || ' ' || id || ' ' || COALESCE(name, '')), ?2) > 0
                  ORDER BY updated_at DESC, id DESC LIMIT ?3",
             )?;
             let rows = statement.query_map(params![repo, &needle, limit], |row| {
@@ -8275,6 +8288,109 @@ pub fn now() -> String {
         .unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
+/// Normalize an arbitrary string (an operator-supplied name, or a goal)
+/// into a git-style slug: trimmed, lower-cased, whitespace collapsed to
+/// `-`, characters outside `[a-z0-9._-]` dropped, repeated dashes collapsed,
+/// and leading/trailing separators stripped. `None` when nothing usable is
+/// left.
+fn normalize_run_name(raw: &str) -> Option<String> {
+    let mut slug = String::new();
+    let mut last_was_separator = true; // strips leading separators
+    for ch in raw.chars() {
+        let ch = if ch.is_uppercase() {
+            ch.to_lowercase().next().unwrap_or(ch)
+        } else if ch.is_whitespace() {
+            '-'
+        } else {
+            ch
+        };
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')) {
+            continue;
+        }
+        if ch == '-' && last_was_separator {
+            continue;
+        }
+        last_was_separator = ch == '-';
+        slug.push(ch);
+    }
+    while slug.ends_with('-') || slug.ends_with('.') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        None
+    } else {
+        Some(slug)
+    }
+}
+
+/// Resolve the name persisted for a new run: the normalized operator-
+/// supplied name, or a slug derived from the goal when none is given. The
+/// name is de-duplicated within the repo because it becomes part of the
+/// run's git branch names (`kongchi/run/<name>`); a taken name gets a
+/// `-2`, `-3`, … suffix.
+fn resolve_run_name(
+    conn: &Connection,
+    repo: &str,
+    supplied: Option<&str>,
+    goal: &str,
+    id: &str,
+) -> Result<String> {
+    // Leave room for the longest de-dup suffix (`-99`, or a short random
+    // one) while keeping the base within MAX_RUN_NAME_CHARS.
+    let base = supplied
+        .and_then(normalize_run_name)
+        .or_else(|| normalize_run_name(goal))
+        .unwrap_or_else(|| format!("run-{}", &id[4..12]));
+    let base = truncate_run_name(&base, MAX_RUN_NAME_CHARS - 5);
+    for suffix in std::iter::once(String::new())
+        .chain((2..=99).map(|n| format!("-{n}")))
+    {
+        let candidate = format!("{base}{suffix}");
+        if !run_name_taken(conn, repo, &candidate)? {
+            return Ok(candidate);
+        }
+    }
+    // Vanishingly unlikely: 99 names already taken in this repo.
+    Ok(format!(
+        "{base}-{}",
+        &Uuid::new_v4().simple().to_string()[..4]
+    ))
+}
+
+/// Truncate a run name to `budget` characters, ideally at a `-` boundary,
+/// so slugs do not end mid-word.
+fn truncate_run_name(name: &str, budget: usize) -> String {
+    if name.chars().count() <= budget {
+        return name.to_owned();
+    }
+    let mut truncated: String = name.chars().take(budget).collect();
+    // When the budget cuts mid-word (the next original character continues
+    // the word), prefer ending at the last `-`.
+    let mid_word = name.chars().nth(budget).is_some_and(|ch| ch.is_alphanumeric());
+    if mid_word {
+        if let Some(cut) = truncated.rfind('-') {
+            if cut > 0 {
+                truncated.truncate(cut);
+            }
+        }
+    }
+    while truncated.ends_with('-') || truncated.ends_with('.') {
+        truncated.pop();
+    }
+    truncated
+}
+
+/// Whether the name is already taken by another run in the same repo. The
+/// name becomes part of git branch names, so it must be unique there.
+fn run_name_taken(conn: &Connection, repo: &str, name: &str) -> Result<bool> {
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE repo = ?1 AND name = ?2)",
+        params![repo, name],
+        |row| row.get(0),
+    )?;
+    Ok(taken)
+}
+
 fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
     let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let names: Vec<String> = statement
@@ -8292,18 +8408,19 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
         id: row.get(0)?,
         goal: row.get(1)?,
-        repo: row.get(2)?,
-        base_branch: row.get(3)?,
-        base_sha: row.get(4)?,
-        state: row.get(5)?,
-        mode: row.get(6)?,
-        plan_approved_at: row.get(7)?,
-        ends_at: row.get(8)?,
-        risk: row.get(9)?,
-        budget_usd: row.get(10)?,
-        spent_usd: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
+        name: row.get(2)?,
+        repo: row.get(3)?,
+        base_branch: row.get(4)?,
+        base_sha: row.get(5)?,
+        state: row.get(6)?,
+        mode: row.get(7)?,
+        plan_approved_at: row.get(8)?,
+        ends_at: row.get(9)?,
+        risk: row.get(10)?,
+        budget_usd: row.get(11)?,
+        spent_usd: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
     })
 }
 
@@ -9400,6 +9517,55 @@ fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
 mod tests {
     use super::*;
     use crate::model::{failure_classes, telemetry_kinds};
+
+    #[test]
+    fn run_names_normalize_derive_and_de_duplicate() {
+        let store = Store::open_in_memory().unwrap();
+        // An explicit name normalizes to a git-style slug.
+        let named = store
+            .create_run(NewRun {
+                name: Some("Dark Mode".into()),
+                ..NewRun::new("ship dark mode", "/repo")
+            })
+            .unwrap();
+        assert_eq!(named.name.as_deref(), Some("dark-mode"));
+        // An absent name derives from the goal.
+        let derived = store
+            .create_run(NewRun::new("Fix the Login Bug!", "/repo"))
+            .unwrap();
+        assert_eq!(derived.name.as_deref(), Some("fix-the-login-bug"));
+        // Names are unique per repo: the same goal in the same repo gets a
+        // numeric suffix, while a different repo may reuse the name.
+        let dup = store
+            .create_run(NewRun::new("Fix the Login Bug!", "/repo"))
+            .unwrap();
+        assert_eq!(dup.name.as_deref(), Some("fix-the-login-bug-2"));
+        let other_repo = store
+            .create_run(NewRun::new("Fix the Login Bug!", "/other"))
+            .unwrap();
+        assert_eq!(other_repo.name.as_deref(), Some("fix-the-login-bug"));
+    }
+
+    #[test]
+    fn run_name_helpers_slugify_and_truncate() {
+        assert_eq!(
+            normalize_run_name("  Fix THE Login Bug!! ").as_deref(),
+            Some("fix-the-login-bug")
+        );
+        assert_eq!(normalize_run_name("v1.2_release").as_deref(), Some("v1.2_release"));
+        assert_eq!(normalize_run_name("!!!"), None);
+        assert_eq!(normalize_run_name(""), None);
+        // Long names truncate at a word boundary, not mid-word.
+        assert_eq!(
+            truncate_run_name("fix-the-long-login-bug-name-here", 12),
+            "fix-the-long"
+        );
+        assert_eq!(truncate_run_name("fix-the-login", 10), "fix-the");
+        assert_eq!(
+            truncate_run_name("abcdefghijklmnop", 64),
+            "abcdefghijklmnop"
+        );
+    }
 
     #[test]
     fn task_file_scopes_validate_and_serialize_overlaps() {

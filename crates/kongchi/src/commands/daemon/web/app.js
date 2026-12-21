@@ -925,13 +925,14 @@ function repoQuery() {
 
 /* --------------------------------------------------------------- overview */
 
-function statusLabel(item, canLand = false) {
+function statusLabel(item, canLand = false, landingMode = "land") {
   if (item.state === "done") return "landed";
   if (item.state === "plan_review") return "plan review";
   if (item.state === "cancelled") return "cancelled";
-  if (canLand) return "ready to land";
+  const readyText = landingMode === "pr" ? "ready for PR" : "ready to land";
+  if (canLand) return readyText;
   const summary = item.summary || {};
-  if ((summary.tasks || 0) > 0 && (summary.open || 0) === 0) return "ready to land";
+  if ((summary.tasks || 0) > 0 && (summary.open || 0) === 0) return readyText;
   return "in progress";
 }
 
@@ -979,9 +980,9 @@ function renderOverview() {
       return [
         h("div", { class: "cell-stack" },
           h("span", { class: "truncate", title: item.goal, text: short(item.goal, 52) }),
-          h("span", { class: "mono dim", title: item.id, text: short(item.id, 18) }),
+          h("span", { class: "mono dim", title: item.name || item.id, text: short(item.name || item.id, 18) }),
         ),
-        chip(statusLabel(item, Boolean(full.can_land))),
+        chip(statusLabel(item, Boolean(full.can_land), full.landing_mode || item.landing_mode || "land")),
         h("span", { class: "num", text: summary.open ?? 0 }),
         h("span", { class: "num", text: summary.merged ?? 0 }),
         h("span", { class: "num", text: summary.tasks ?? 0 }),
@@ -996,7 +997,12 @@ function renderOverview() {
           item.state === "done"
             ? h("span", { class: "dim", text: "landed" })
             : full.can_land
-              ? button("Land run", () => runAction(item.id, "land"), "btn orange", state.actionBusy)
+              ? button(
+                  (full.landing_mode || "land") === "pr" ? "Open PR" : "Land run",
+                  () => runAction(item.id, "land"),
+                  "btn orange",
+                  state.actionBusy,
+                )
               : button("View blockers", () => { location.hash = "runs"; }, "btn small ghost"),
           item.state !== "done" && item.state !== "cancelled" && !full.can_land
             ? button("Cancel run", () => runAction(item.id, "cancel"), "btn small ghost", state.actionBusy)
@@ -1031,10 +1037,12 @@ async function runAction(runId, action) {
   let ok = false;
   let cleanup = null;
   let landedInto = null;
+  let landedPr = null;
   try {
     if (action === "land") {
       const result = await api(`/api/v1/runs/${runId}/land`, { method: "POST" });
       landedInto = result?.target_branch;
+      landedPr = result?.pr;
     }
     if (action === "cleanup") cleanup = await api(`/api/v1/runs/${runId}/cleanup`, { method: "POST" });
     if (action === "approve-plan") await api(`/api/v1/runs/${runId}/plan/approve`, { method: "POST" });
@@ -1055,7 +1063,9 @@ async function runAction(runId, action) {
     } else if (action === "wrap-up") {
       toast("Run is wrapping up");
     } else if (action === "land") {
-      toast(landedInto ? `Run landed into ${landedInto}` : "Run updated");
+      toast(landedPr
+        ? `PR #${landedPr.number} opened — ${landedPr.url}`
+        : landedInto ? `Run landed into ${landedInto}` : "Run updated");
     } else {
       toast("Run updated");
     }
@@ -1246,14 +1256,16 @@ function renderRunCard(item) {
   const landing = item.landing || {};
   const blockers = landing.blockers || [];
   const counts = landing.counts || {};
+  const landingMode = landing.landing_mode || "land";
+  const isPr = landingMode === "pr";
   const landed = Boolean(landing.landed) || run.state === "done";
   const ready = Boolean(landing.ready);
   const status = landed
-    ? { key: "done", label: `landed to ${landing.target_branch || run.base_branch || "main"}` }
+    ? { key: "done", label: isPr ? "PR opened" : `landed to ${landing.target_branch || run.base_branch || "main"}` }
     : run.state === "plan_review"
       ? { key: "reviewing", label: "plan review" }
       : ready
-        ? { key: "ready", label: "ready to land" }
+        ? { key: "ready", label: isPr ? "ready for PR" : "ready to land" }
         : { key: "blocked", label: blockers.length ? `${blockers.length} open task${blockers.length === 1 ? "" : "s"}` : "in progress" };
   const endsAt = run.ends_at || null;
   const showDeadline = Boolean(endsAt) && !landed;
@@ -1274,7 +1286,9 @@ function renderRunCard(item) {
     actions = h("div", { class: "actions" },
       h("span", {
         class: "chip done",
-        text: `on ${landing.target_branch || run.base_branch || "main"}`,
+        text: isPr
+          ? `PR to ${landing.target_branch || run.base_branch || "main"}`
+          : `on ${landing.target_branch || run.base_branch || "main"}`,
       }),
       remaining > 0
         ? button(`Clean up branches (${remaining})`, () => runAction(run.id, "cleanup"), "btn small")
@@ -1287,12 +1301,14 @@ function renderRunCard(item) {
     );
   } else {
     actions = h("div", { class: "actions" },
-      button("Land", () => runAction(run.id, "land"), "btn orange", !ready || state.actionBusy),
+      button(isPr ? "Open PR" : "Land", () => runAction(run.id, "land"), "btn orange", !ready || state.actionBusy),
       button("Wrap up", () => runAction(run.id, "wrap-up"), "btn small", state.actionBusy),
       h("span", {
         class: "dim",
         text: ready
-          ? `merges ${short(landing.run_branch || "the run branch", 34)} into ${landing.target_branch || run.base_branch || "main"}`
+          ? isPr
+            ? `opens a PR from ${short(landing.run_branch || "the run branch", 34)} to ${landing.target_branch || run.base_branch || "main"}`
+            : `merges ${short(landing.run_branch || "the run branch", 34)} into ${landing.target_branch || run.base_branch || "main"}`
           : blockers.length
             ? "resolve the blockers below first"
             : "no tasks yet",
@@ -1336,7 +1352,7 @@ function renderRunCard(item) {
       item.pending_devshell
         ? h("span", { class: "chip env", title: "This run's repository has a devshell revision awaiting approval — see the inbox.", text: "env approval" })
         : null,
-      h("span", { class: "mono dim", text: run.id }),
+      h("span", { class: "mono dim", title: run.id, text: run.name || run.id }),
       button("Open run", () => openRunWorkspace(run.id), "btn small"),
       button("Health", () => openRunHealth(run), "btn small ghost"),
       button("Report", () => openRunReport(run.id), "btn small ghost"),
@@ -1367,7 +1383,7 @@ function renderRunCard(item) {
       )),
     ));
   }
-  return section(run.goal, children, actions, short(run.id, 20));
+  return section(run.goal, children, actions, short(run.name || run.id, 20));
 }
 
 function preflightView(data) {
@@ -1383,6 +1399,24 @@ function preflightView(data) {
       h("span", { class: "dim preflight-detail", text: check.detail }),
     )),
   );
+}
+
+/* The git-style slug the store derives from a goal, kept in sync with
+ * normalize_run_name: lower-case, whitespace to dashes, only [a-z0-9._-],
+ * repeated dashes collapsed, leading dashes dropped, trailing separators
+ * stripped. Used to live-preview the run name as the goal is typed. */
+function slugifyGoal(goal) {
+  let slug = "";
+  let lastWasSeparator = true;
+  for (const ch of goal.toLowerCase()) {
+    const normalized = /\s/.test(ch) ? "-" : ch;
+    if (!/[a-z0-9._-]/.test(normalized)) continue;
+    if (normalized === "-" && lastWasSeparator) continue;
+    lastWasSeparator = normalized === "-";
+    slug += normalized;
+  }
+  while (slug.endsWith("-") || slug.endsWith(".")) slug = slug.slice(0, -1);
+  return slug.slice(0, 64);
 }
 
 async function openNewRun() {
@@ -1408,7 +1442,22 @@ async function openNewRun() {
       h("div", { class: "mono dim", text: state.repo }),
     ),
     preflightView(preflight),
-    fieldText("run-goal", "Goal (one short sentence)", "", "text", undefined, 600),
+    fieldText("run-goal", "Goal (one short sentence)", "", "text", undefined, 600, undefined, () => {
+      // Live-suggest a git-style name from the goal until the operator
+      // types their own.
+      const name = $("run-name");
+      if (name && !name.dataset.touched) name.value = slugifyGoal(val("run-goal"));
+    }),
+    h("div", { class: "field" },
+      h("label", { for: "run-name", text: "Name (git-style; names the run's branches)" }),
+      h("input", {
+        id: "run-name",
+        type: "text",
+        maxlength: 64,
+        placeholder: "e.g. fix-login-bug",
+        oninput: (event) => { event.target.dataset.touched = "1"; },
+      }),
+    ),
     fieldText("run-base", "Base branch", settings.base_branch || "main"),
     h("div", { class: "field" },
       h("label", { for: "run-mode", text: "Mode" }),
@@ -1444,12 +1493,14 @@ async function openNewRun() {
       risk: val("run-risk"),
       budget_usd: Number(val("run-budget")) || 0,
     };
+    const name = val("run-name").trim();
+    if (name) body.name = name;
     if (endsAt) body.ends_at = new Date(endsAt).toISOString();
     const run = await api(`/api/v1/runs?repo=${encodeURIComponent(state.repo)}`, {
       method: "POST",
       body: JSON.stringify(body),
     });
-    toast(`Run created: ${short(run.id, 18)}`);
+    toast(`Run created: ${run.name || short(run.id, 18)}`);
     state.renderedTab = "";
     await refresh({ silent: true });
   });
@@ -2865,11 +2916,16 @@ function renderRunWorkspaceView() {
   const run = data.run || {};
   const health = data.health || {};
   const landing = data.landing || {};
+  const isPr = landing.landing_mode === "pr";
   const counts = health.counts || {};
   const open = (data.tasks || []).filter((entry) => !["merged", "cancelled"].includes(entry.task.state)).length;
   const toolbar = h("div", { class: "view-toolbar" },
     button("← Runs", closeRunWorkspace, "btn small ghost"),
-    h("span", { class: "dim run-workspace-goal", title: run.goal || "Run", text: run.goal || "Run" }),
+    h("span", {
+      class: "dim run-workspace-goal",
+      title: run.name ? `${run.name} · ${run.goal || "Run"}` : run.goal || "Run",
+      text: run.name ? `${run.goal || "Run"} · ${run.name}` : run.goal || "Run",
+    }),
     button("Refresh", () => {
       state.runWorkspaceData = null;
       loadRunWorkspace();
@@ -2879,7 +2935,7 @@ function renderRunWorkspaceView() {
     button("Duplicate", () => duplicateRun(run), "btn small ghost"),
     run.state === "plan_review" ? button("Open planner", () => openPlanner(run.id), "btn small") : null,
     run.state === "plan_review" ? button("Approve plan", () => runAction(run.id, "approve-plan"), "btn small") : null,
-    landing.ready ? button("Land", () => runAction(run.id, "land"), "btn orange") : null,
+    landing.ready ? button(isPr ? "Open PR" : "Land", () => runAction(run.id, "land"), "btn orange") : null,
     !["done", "cancelled", "deleting"].includes(run.state)
       ? button("Check landing", () => checkLanding(run), "btn small ghost")
       : null,
@@ -2970,7 +3026,7 @@ async function openRunReport(runId) {
     const tasks = data.tasks || [];
     const nodes = [
       diagRows([
-        ["Run", data.run?.id || runId],
+        ["Run", data.run?.name || data.run?.id || runId],
         ["Goal", data.run?.goal],
         ["State", data.run?.state],
         ["Target", landing.target_branch],
@@ -2981,7 +3037,7 @@ async function openRunReport(runId) {
       h("div", { class: "actions" },
         button("Copy Markdown", () => copyText(data.markdown || ""), "btn small"),
         button("Download .md", () => downloadText(`kongchi-${data.run?.id || runId}.md`, data.markdown || ""), "btn small ghost"),
-        landing.ready ? button("Land", () => {
+        landing.ready ? button(landing.landing_mode === "pr" ? "Open PR" : "Land", () => {
           $("modal").close();
           runAction(data.run.id, "land");
         }, "btn orange") : null,
@@ -6788,6 +6844,12 @@ function generalPanel(settings) {
             }),
           ),
           fieldText("git-ssh-key-path", "Or register an existing SSH key path", git.ssh_key_path || ""),
+          h("p", {
+            class: "hint",
+            text: "Repos whose landing mode is 'pr' push the run branch and open a pull request through the GitHub API. The token lives here (global config, outside the repo tree) — secrets are masked: leave a masked value untouched to keep it, type a new value to replace it, or clear the field to remove it.",
+          }),
+          fieldText("git-github-token", "GitHub token for PR landing", git.github_token_masked || "", "text", undefined, undefined, "e.g. a personal access token with repo scope"),
+          fieldText("git-github-api-base", "GitHub API base (GitHub Enterprise only)", git.github_api_base || "", "text", undefined, undefined, "https://api.github.com"),
         ]),
         settingsSection("Notifications", [
           h("p", {
@@ -6989,6 +7051,10 @@ function repoSettingsPanel(repoSettings) {
   return section(`Repository settings · ${state.repos.find((repo) => repo.path === state.repo)?.name || state.repo}`, h("div", {},
     h("div", { class: "form-grid one" },
       fieldText("repo-base", "Base branch", current.base_branch),
+      fieldSelect("repo-landing-mode", "Landing mode", current.landing_mode || "land", [
+        ["land", "land — merge the run branch into the base branch locally"],
+        ["pr", "pr — push the run branch and open a pull request on GitHub"],
+      ]),
       fieldText("repo-checks", "Checks (one command per line)", toLines(current.checks), "textarea"),
       fieldText("repo-paths", "Writable paths (one per line)", toLines(current.paths), "textarea"),
       fieldText("repo-deny", "Denied paths (one per line)", toLines(current.deny_paths), "textarea"),
@@ -7015,7 +7081,7 @@ function settingsSection(title, fields, wide = false) {
   );
 }
 
-function fieldText(id, label, value, type = "text", step = type === "number" ? "1" : undefined, maxlength = undefined, placeholder = undefined) {
+function fieldText(id, label, value, type = "text", step = type === "number" ? "1" : undefined, maxlength = undefined, placeholder = undefined, oninput = undefined) {
   if (type === "checkbox") {
     return h("label", { class: "check field check-field" },
       h("input", { id, type: "checkbox", checked: Boolean(value) }),
@@ -7038,6 +7104,7 @@ function fieldText(id, label, value, type = "text", step = type === "number" ? "
       step: type === "number" ? step : undefined,
       maxlength: maxlength,
       placeholder: placeholder || undefined,
+      oninput,
     }),
   );
 }
@@ -7215,6 +7282,8 @@ async function saveGeneralSettings() {
     notify: notifySettingsPayload(),
     git: {
       ssh_key_path: val("git-ssh-key-path").trim(),
+      github_token: val("git-github-token").trim(),
+      github_api_base: val("git-github-api-base").trim(),
     },
   }, "General settings saved. Scheduler changes apply immediately; agent settings apply at the next OpenCode host start.");
 }
@@ -7270,6 +7339,7 @@ async function saveRepoSettings() {
   const payload = {
     path: state.repo,
     base_branch: val("repo-base"),
+    landing_mode: val("repo-landing-mode") || "land",
     checks: lines("repo-checks"),
     paths: lines("repo-paths"),
     deny_paths: lines("repo-deny"),

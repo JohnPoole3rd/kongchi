@@ -445,6 +445,15 @@ pub struct GitConfig {
     /// Path to the private SSH key used for `git push` over SSH. When unset,
     /// push requests are rejected until a key is registered.
     pub ssh_key_path: Option<PathBuf>,
+    /// GitHub personal access token used to open pull requests for repos
+    /// whose landing mode is `pr`. A secret lives here (global config,
+    /// outside the repo tree) rather than in the repo-local `repo.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_token: Option<String>,
+    /// GitHub API base URL. Defaults to `https://api.github.com` when unset;
+    /// set this for GitHub Enterprise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_api_base: Option<String>,
 }
 
 impl KongchiConfig {
@@ -529,6 +538,10 @@ impl KongchiConfig {
 #[serde(default)]
 pub struct RepoConfig {
     pub base_branch: String,
+    /// How a ready run lands: `land` merges the run branch into the base
+    /// branch locally; `pr` pushes the run branch and opens a pull request
+    /// on the forge (GitHub API, token in the global config).
+    pub landing_mode: String,
     /// Trusted check commands the verifier may request.
     pub checks: Vec<String>,
     /// Default writable scopes for tasks, relative to the repo root.
@@ -541,6 +554,7 @@ impl Default for RepoConfig {
     fn default() -> Self {
         Self {
             base_branch: "main".into(),
+            landing_mode: "land".into(),
             checks: Vec::new(),
             paths: vec!["**".into()],
             deny_paths: vec![
@@ -660,6 +674,48 @@ mod tests {
         let repo = RepoConfig::default();
         assert!(repo.deny_paths.iter().any(|p| p == ".git/**"));
         assert!(repo.deny_paths.iter().any(|p| p == ".kongchi/**"));
+        assert_eq!(repo.landing_mode, "land");
+    }
+
+    #[test]
+    fn landing_mode_defaults_to_land_and_parses_pr() {
+        // A legacy repo.toml without landing_mode must keep parsing.
+        let legacy: RepoConfig = toml::from_str(
+            r#"
+            base_branch = "trunk"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(legacy.landing_mode, "land");
+        let pr: RepoConfig = toml::from_str(
+            r#"
+            landing_mode = "pr"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(pr.landing_mode, "pr");
+        assert_eq!(pr.base_branch, "main");
+    }
+
+    #[test]
+    fn git_config_carries_github_forge_settings() {
+        let parsed: GitConfig = toml::from_str(
+            r#"
+            github_token = "ghp_example"
+            github_api_base = "https://ghe.example.com/api/v3"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.github_token.as_deref(), Some("ghp_example"));
+        assert_eq!(
+            parsed.github_api_base.as_deref(),
+            Some("https://ghe.example.com/api/v3")
+        );
+        assert!(parsed.ssh_key_path.is_none());
+        // A legacy [git] section without forge fields must keep parsing.
+        let legacy: GitConfig = toml::from_str(r#"ssh_key_path = "/tmp/key""#).unwrap();
+        assert!(legacy.github_token.is_none());
+        assert!(legacy.github_api_base.is_none());
     }
 
     #[test]

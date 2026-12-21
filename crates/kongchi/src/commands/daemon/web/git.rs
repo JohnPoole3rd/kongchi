@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::validate_repo;
-use crate::commands::daemon::{ApiError, AppState};
+use crate::commands::daemon::{run_branch_name, run_slug, ApiError, AppState};
 
 const GIT_LOG_LIMIT: usize = 160;
 const GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
@@ -79,7 +79,7 @@ async fn git_overview(
     let run_values: Vec<Value> = runs
         .iter()
         .map(|run| {
-            let branch = format!("kongchi/run/{}", run.id);
+            let branch = run_branch_name(run_slug(&run));
             let head = repo.branch_head(&branch).ok();
             json!({
                 "id": run.id,
@@ -179,7 +179,7 @@ async fn git_diff(
                     run.id
                 )));
             }
-            let branch = format!("kongchi/run/{}", run.id);
+            let branch = run_branch_name(run_slug(&run));
             let to = repo.branch_head(&branch).map_err(|error| {
                 ApiError::conflict(format!("run branch {branch} is not available: {error}"))
             })?;

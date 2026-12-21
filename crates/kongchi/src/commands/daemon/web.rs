@@ -669,7 +669,18 @@ async fn runs(
 ) -> Result<Json<Value>, ApiError> {
     seed_repos(&state)?;
     let all_runs = user_runs(&user, state.store.list_runs()?);
-    let known: HashSet<String> = all_runs.iter().map(|run| run.id.clone()).collect();
+    // Named runs branch under their name (`kongchi/run/<name>`), so both the
+    // generated id and the operator-chosen name identify a live run.
+    let known: HashSet<String> = all_runs
+        .iter()
+        .flat_map(|run| {
+            let mut ids = vec![run.id.clone()];
+            if let Some(name) = run.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+                ids.push(name.to_owned());
+            }
+            ids
+        })
+        .collect();
     let runs: Vec<_> = all_runs
         .into_iter()
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
@@ -715,7 +726,10 @@ async fn runs(
         }
         let landed = run.state == "done";
         let ready = !landed && !tasks.is_empty() && unfinished.is_empty();
-        let branches_remaining = branch_counts.get(&run.id).copied().unwrap_or(0);
+        let branches_remaining = branch_counts
+            .get(super::run_slug(&run))
+            .copied()
+            .unwrap_or(0);
         let blockers: Vec<Value> = unfinished
             .iter()
             .map(|task| {
@@ -745,9 +759,11 @@ async fn runs(
             || integrator.is_some_and(|task| task.state != "cancelled");
         let mut value = json!(run);
         value["pending_devshell"] = json!(pending_devshell_repos.contains(run.repo.as_str()));
+        let landing_mode = super::repo_landing_mode(&run);
         value["landing"] = json!({
             "target_branch": run.base_branch,
-            "run_branch": format!("kongchi/run/{}", run.id),
+            "run_branch": super::run_branch_name(super::run_slug(&run)),
+            "landing_mode": landing_mode,
             "ready": ready,
             "landed": landed,
             "blockers": blockers,
@@ -763,13 +779,13 @@ async fn runs(
         // Push-sync state, compared against remote-tracking refs so the
         // check stays local: the console colors the Push button from this.
         value["push"] = if let Some(repo) = repo_cache.get(&run.repo) {
-            super::run_push_state(repo, &run)
+            super::run_push_state(repo, &run, &landing_mode)
         } else {
             match Repo::discover(std::path::Path::new(&run.repo)) {
                 Ok(repo) => {
-                    let state = super::run_push_state(&repo, &run);
+                    let push = super::run_push_state(&repo, &run, &landing_mode);
                     repo_cache.insert(run.repo.clone(), repo);
-                    state
+                    push
                 }
                 Err(_) => json!({ "state": "unknown", "branches": 0, "stale": 0 }),
             }
@@ -1085,9 +1101,11 @@ async fn overview(
             let summary = task_summary(all_grouped.get(&run.id).unwrap_or(&empty));
             json!({
                 "id": run.id,
+                "name": run.name,
                 "goal": run.goal,
                 "state": run.state,
                 "spent_usd": run.spent_usd,
+                "landing_mode": super::repo_landing_mode(&run),
                 "summary": summary,
             })
         })
@@ -1101,6 +1119,7 @@ async fn overview(
                 .get(run.id.as_str())
                 .is_some_and(|(ready, count)| *ready && *count > 0);
             value["can_land"] = json!(can_land);
+            value["landing_mode"] = json!(super::repo_landing_mode(&run));
             value
         })
         .collect();
@@ -1726,6 +1745,10 @@ async fn repo_settings(Query(args): Query<RepoPathArgs>) -> Result<Json<Value>, 
 struct RepoSettingsInput {
     path: String,
     base_branch: String,
+    /// How a ready run lands: `land` (local merge) or `pr` (open a pull
+    /// request on the forge). Optional; defaults to `land`.
+    #[serde(default)]
+    landing_mode: Option<String>,
     #[serde(default)]
     checks: Vec<String>,
     #[serde(default)]
@@ -1741,8 +1764,10 @@ async fn save_repo(
     let repo = validate_repo(&args.path)?;
     // v1 B-04: bounded, control-char-free branch name and traversal-free
     // relative path lists at the write boundary.
+    let landing_mode = args.landing_mode.as_deref().unwrap_or("land");
     transport_hardening::validate_repo_settings(
         &args.base_branch,
+        landing_mode,
         &args.checks,
         &args.paths,
         &args.deny_paths,
@@ -1750,6 +1775,7 @@ async fn save_repo(
     .map_err(ApiError::bad_request)?;
     let config = RepoConfig {
         base_branch: args.base_branch,
+        landing_mode: landing_mode.to_owned(),
         checks: args.checks,
         paths: args.paths,
         deny_paths: args.deny_paths,
@@ -2856,6 +2882,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     // WEB-005: secrets are masked on read (the PUT write path is unchanged).
     let (topic_set, topic_masked) = masked_secret(config.notify.ntfy_topic.as_deref());
     let (token_set, token_masked) = masked_secret(config.notify.ntfy_token.as_deref());
+    let (github_token_set, github_token_masked) = masked_secret(config.git.github_token.as_deref());
     let opencode_password = host_settings(&state)
         .and_then(|(_, password)| password)
         .or_else(|| config.opencode.password.clone());
@@ -2898,6 +2925,11 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
                         .ok()
                         .map(|text| text.trim().to_owned())
                 }),
+                // Forge settings for PR-mode landing: the token is masked
+                // on read like the other secrets (WEB-005).
+                "github_token_set": github_token_set,
+                "github_token_masked": github_token_masked,
+                "github_api_base": config.git.github_api_base,
             },
             "broker": {
                 "always_on": true,
@@ -2957,6 +2989,11 @@ struct GitSettings {
     /// An empty value clears the registered key; a path must name an
     /// existing readable SSH private key.
     ssh_key_path: Option<String>,
+    /// GitHub token for PR-mode landing. An empty value clears it; a
+    /// masked `••••` echo keeps the stored token (WEB-005).
+    github_token: Option<String>,
+    /// GitHub API base URL for GitHub Enterprise; empty clears the default.
+    github_api_base: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -3207,6 +3244,24 @@ async fn put_settings(
                     )));
                 }
                 config.git.ssh_key_path = Some(expanded);
+            }
+        }
+        if let Some(token) = git.github_token {
+            // WEB-005: a masked `••••` echo keeps the stored token; empty
+            // clears it; anything else replaces it (trimmed).
+            config.git.github_token = merge_secret_field(config.git.github_token, Some(token));
+        }
+        if let Some(api_base) = git.github_api_base {
+            let api_base = api_base.trim();
+            if api_base.is_empty() {
+                config.git.github_api_base = None;
+            } else if !(api_base.starts_with("https://") || api_base.starts_with("http://")) {
+                return Err(ApiError::bad_request(
+                    "github api base must start with https:// (or http:// for a local GHE)",
+                ));
+            } else {
+                config.git.github_api_base =
+                    Some(api_base.trim_end_matches('/').to_owned());
             }
         }
     }
@@ -4987,6 +5042,7 @@ mod tests {
         // live graph after the run is no longer running.
         let run = |state: &str| kongchi_store::Run {
             id: format!("run_{state}"),
+            name: None,
             goal: "goal".into(),
             repo: "/repo".into(),
             base_branch: "main".into(),

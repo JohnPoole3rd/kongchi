@@ -814,6 +814,11 @@ pub struct RequestRedteamArgs {
 pub struct RunCreateArgs {
     /// Goal for the new run.
     pub goal: String,
+    /// Short git-style name for the run (e.g. `fix-login-bug`). It names
+    /// the run's git branches (`kongchi/run/<name>`); omitted or empty, a
+    /// name is derived from the goal and de-duplicated per repo.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Optional repository path; must match the operator's bound repository.
     #[serde(default)]
     pub repo: Option<String>,
@@ -2372,6 +2377,8 @@ impl KongchiMcp {
             ));
         }
         let mut input = NewRun::new(args.goal, repo.clone());
+        // The store owns name normalization and per-repo de-duplication.
+        input.name = args.name;
         input.mode = mode;
         input.risk = risk;
         match args

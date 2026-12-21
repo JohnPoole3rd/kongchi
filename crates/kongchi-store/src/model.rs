@@ -3,6 +3,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
+    /// Short, git-style name chosen by the operator (e.g. `fix-login-bug`).
+    /// It names the run's git branches (`kongchi/run/<name>`); when unset the
+    /// generated `id` is used instead. Unique within the repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub goal: String,
     pub repo: String,
     pub base_branch: String,
@@ -23,6 +28,11 @@ pub struct Run {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewRun {
     pub goal: String,
+    /// Optional operator-chosen short git-style name. When absent (or empty)
+    /// the store derives one from `goal` and de-duplicates it per repo, so
+    /// the run's branches get readable names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub repo: String,
     #[serde(default = "default_base_branch")]
     pub base_branch: String,
@@ -62,6 +72,7 @@ impl NewRun {
     pub fn new(goal: impl Into<String>, repo: impl Into<String>) -> Self {
         Self {
             goal: goal.into(),
+            name: None,
             repo: repo.into(),
             base_branch: "main".into(),
             base_sha: None,
