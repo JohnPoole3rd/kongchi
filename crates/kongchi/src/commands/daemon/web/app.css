@@ -1775,6 +1775,9 @@ body.operator-mode .chat-form {
 .auth-brand strong { display: block; letter-spacing: 0.16em; font-size: 13px; }
 .auth-brand small { display: block; color: var(--dim); letter-spacing: 0.14em; font-size: 9px; }
 .auth-card h1 { margin: 6px 0 0; font-size: 20px; font-weight: 600; }
+/* The shared .hint padding assumes a section body; inside the auth card the
+   grid gap already spaces it, so zero it out to keep the rhythm uniform. */
+.auth-card .hint { padding: 0; margin: 0; }
 .auth-field { display: grid; gap: 6px; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; }
 .auth-field input {
   width: 100%;

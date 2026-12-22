@@ -947,7 +947,11 @@ function renderOverview() {
   const digests = overview.run_summaries || [];
   const children = [
     h("div", { class: "view-toolbar" },
-      h("span", { class: "dim", text: state.schedulerPaused ? "Automation is paused" : "One batched poll · no per-run task queries" }),
+      h("span", { class: "dim", text: state.schedulerPaused
+        ? "Automation is paused"
+        : scheduler.enabled === false
+          ? "Scheduler is disabled — runs advance only through manual actions"
+          : "Automation is running" }),
       isAdmin()
         ? button(state.schedulerPaused ? "Resume automation" : "Pause automation", toggleSchedulerPause, "btn small", state.actionBusy)
         : null,
@@ -2966,7 +2970,11 @@ function renderRunWorkspaceView() {
       card("Checks", (data.checks || []).length ? String((data.checks || []).length) : "none",
         (data.checks || []).length ? "configured" : "changes stay unverified", (data.checks || []).length === 0),
     ),
-    section("Deadline", runDeadlineView(run)),
+    // Deadline is a persistent-run concept (the creation form only offers it
+    // there); auto/plan_approval runs only surface it once a deadline exists.
+    ...(run.mode === "persistent" || run.ends_at
+      ? [section("Deadline", runDeadlineView(run))]
+      : []),
     section("Run health", runHealthView(health)),
     section("Environment", runNixView(data.nix, run)),
     section("Dependency graph", taskGraph(
@@ -6831,6 +6839,7 @@ function generalPanel(settings) {
             )
             : null,
           h("div", { class: "settings-action-row" },
+            h("span", { class: "settings-action-name", text: "Key action" }),
             button(
               git.registered ? "Regenerate key" : "Generate SSH key",
               () => generateGitKey(Boolean(git.registered)),
@@ -6875,10 +6884,13 @@ function generalPanel(settings) {
               : "This browser lacks service worker / push support." }),
           ),
           h("div", { class: "settings-action-row" },
-            button(pushSubscribed ? "Disable notifications" : "Enable notifications",
-              pushSubscribed ? disablePushNotifications : enablePushNotifications,
-              "btn small", pushBusyNow || !pushAvailable),
-            button("Send test notification", sendTestPush, "btn small ghost", pushBusyNow || !pushAvailable || !pushSubscribed),
+            h("span", { class: "settings-action-name", text: "Subscription" }),
+            h("div", { class: "actions" },
+              button(pushSubscribed ? "Disable notifications" : "Enable notifications",
+                pushSubscribed ? disablePushNotifications : enablePushNotifications,
+                "btn small", pushBusyNow || !pushAvailable),
+              button("Send test notification", sendTestPush, "btn small ghost", pushBusyNow || !pushAvailable || !pushSubscribed),
+            ),
             h("span", { class: "settings-action-note", text: pushSubscribed
               ? "This device is subscribed; send a test to confirm delivery."
               : "Enable subscribes this device; the test button sends one notification." }),
@@ -8186,9 +8198,12 @@ function showAuth(message = "", setup = false) {
   if ($("modal").open) $("modal").close();
   $("auth-screen").classList.remove("hidden");
   $("auth-title").textContent = setup ? "Create administrator" : "Sign in";
+  // The hint only earns its space during first-run setup; the plain sign-in
+  // form needs no explanation above the fields.
   $("auth-hint").textContent = setup
     ? "This Kongchi console has no users yet. Create the first administrator."
-    : "Sign in with your Kongchi console account.";
+    : "";
+  $("auth-hint").classList.toggle("hidden", !setup);
   $("auth-color-row").classList.toggle("hidden", !setup);
   $("auth-code-row").classList.toggle("hidden", !setup);
   $("auth-submit").textContent = setup ? "Create administrator" : "Sign in";
