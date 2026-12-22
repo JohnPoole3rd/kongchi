@@ -2105,6 +2105,7 @@ async fn get_run_plan(
                 "body": clip_text(&note.body, 12_000),
             })
         });
+    let parallelism = state.store.plan_parallelism(&run.id)?;
     let planned: Vec<&Task> = tasks
         .iter()
         .filter(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
@@ -2126,6 +2127,18 @@ async fn get_run_plan(
             conflicts.len()
         ));
     }
+    if parallelism.task_count >= 3 && parallelism.max_width == 1 {
+        warnings.push(format!(
+            "the plan is a single serial chain of {} task(s); give independent work disjoint scopes so tasks can run concurrently",
+            parallelism.task_count
+        ));
+    }
+    if !parallelism.implicit_serial_pairs.is_empty() {
+        warnings.push(format!(
+            "{} task pair(s) share file scope without a dependency edge; add an explicit dependency or split the scope so the ordering is intentional",
+            parallelism.implicit_serial_pairs.len()
+        ));
+    }
     let task_budget: f64 = planned.iter().map(|task| task.budget_usd).sum();
     if run.budget_usd > 0.0 && task_budget > run.budget_usd {
         warnings.push(format!(
@@ -2138,6 +2151,7 @@ async fn get_run_plan(
         "run": run,
         "tasks": task_values,
         "conflicts": conflicts,
+        "parallelism": parallelism,
         "checks": repo_config.checks,
         "plan_note": plan_note,
         "validation": {
@@ -11754,6 +11768,87 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("at least one active task"));
+    }
+
+    #[tokio::test]
+    async fn run_plan_endpoint_surfaces_parallelism_feedback() {
+        let state = test_state();
+        let mut input = NewRun::new("parallel feedback", "/repo");
+        input.mode = "plan_approval".into();
+        let run = state.store.create_run(input).unwrap();
+        // A serial chain (foundation -> api -> polish) where polish reuses the
+        // foundation scope without a direct edge: exercises the width metric
+        // and both new plan warnings at once.
+        let foundation = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "foundation".into(),
+                    name: None,
+                    role: "implementer".into(),
+                    priority: 10,
+                    budget_usd: 0.2,
+                },
+                &["src/foundation/**".to_owned()],
+            )
+            .unwrap();
+        let api = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "api".into(),
+                    name: None,
+                    role: "implementer".into(),
+                    priority: 10,
+                    budget_usd: 0.2,
+                },
+                &["src/api/**".to_owned()],
+            )
+            .unwrap();
+        let polish = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "polish".into(),
+                    name: None,
+                    role: "implementer".into(),
+                    priority: 10,
+                    budget_usd: 0.2,
+                },
+                &["src/foundation/**".to_owned()],
+            )
+            .unwrap();
+        state
+            .store
+            .set_task_dependencies(&api.id, std::slice::from_ref(&foundation.id))
+            .unwrap();
+        state
+            .store
+            .set_task_dependencies(&polish.id, std::slice::from_ref(&api.id))
+            .unwrap();
+
+        let plan = get_json(state.clone(), &format!("/api/v1/runs/{}/plan?repo=/repo", run.id)).await;
+        let parallelism = &plan["parallelism"];
+        assert_eq!(parallelism["task_count"], 3);
+        // Levels 1/2/3 mean the widest level holds a single task.
+        assert_eq!(parallelism["max_width"], 1);
+        let implicit = parallelism["implicit_serial_pairs"].as_array().unwrap();
+        assert_eq!(implicit.len(), 1);
+        assert_eq!(implicit[0]["left_task_id"], foundation.id);
+        assert_eq!(implicit[0]["right_task_id"], polish.id);
+        assert_eq!(implicit[0]["file"], "src/foundation/**");
+
+        let warnings = plan["validation"]["warnings"].as_array().unwrap();
+        let joined = warnings
+            .iter()
+            .map(|warning| warning.as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("single serial chain"), "{joined}");
+        assert!(joined.contains("without a dependency edge"), "{joined}");
     }
 
     #[tokio::test]

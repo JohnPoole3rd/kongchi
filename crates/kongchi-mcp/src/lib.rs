@@ -2527,7 +2527,15 @@ impl KongchiMcp {
         let task = store
             .update_task_state(&task.id, "ready")
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
-        ok_json(&task)
+        // Split-advisor feedback: report how the new task shapes the plan's
+        // parallelism so the planner can adjust before adding more work.
+        let parallelism = store
+            .plan_parallelism(&task.run_id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        ok_json(&json!({
+            "task": task,
+            "parallelism": parallelism,
+        }))
     }
 
     #[tool(description = "List tasks by run or recent tasks across runs. Operator bridge only.")]

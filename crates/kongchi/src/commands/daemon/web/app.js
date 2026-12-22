@@ -2259,6 +2259,17 @@ function plannerEditor(planner) {
   );
 }
 
+function parallelismSummary(parallelism) {
+  if (!parallelism) return null;
+  const ratio = Math.round((parallelism.serial_ratio || 0) * 100);
+  const implicit = (parallelism.implicit_serial_pairs || []).length;
+  return h("div", {
+    class: "dim",
+    text: `Parallelism: width ${parallelism.max_width ?? 0} · ${ratio}% serial pairs` +
+      (implicit ? ` · ${implicit} scope pair(s) lack a dependency` : ""),
+  });
+}
+
 function plannerValidation(planner) {
   const validation = planner.validation || {};
   const errors = Array.isArray(validation.errors) ? validation.errors : [];
@@ -2360,6 +2371,7 @@ function renderPlannerView() {
           h("div", {},
             h("strong", { text: run.goal || "Task graph" }),
             h("div", { class: "dim", text: `${run.id} · ${run.state} · ${(planner.tasks || []).length} task(s)` }),
+            parallelismSummary(planner.parallelism),
           ),
           button("Add task", () => {
             state.plannerSelection = "__new__";

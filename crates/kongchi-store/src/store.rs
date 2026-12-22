@@ -11,10 +11,12 @@ use crate::model::{
     review_verdicts, task_states, telemetry_kinds, AgentContext, AgentContextSection, AgentMessage,
     AgentSession, AgentTranscript, ArchiveCounts, ArchivedRun, ArchivedTask, BrokerLease,
     BrokerRequest, ChangeSet, ConsoleAudit, ConsoleAuthEvent, ConsoleUser, ConsoleUserSecret,
-    ConsoleUserUpdate, Evidence, FileHit, Finding, MergeConflict, NewAgentContext, NewAgentMessage,
+    ConsoleUserUpdate, Evidence, FileHit, Finding, ImplicitSerialPair, MergeConflict,
+    NewAgentContext, NewAgentMessage,
     NewAgentTranscript, NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv,
     NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask, NewUsageEvent,
-    NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDepApproval, RepoDevshell,
+    NewUserMessage, NixEnv, OperatorMessage, PlanParallelism, PushSubscription, RepoDepApproval,
+    RepoDevshell,
     RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope,
     Review, ReviewChurn, ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote,
     SearchResults, SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState,
@@ -2290,6 +2292,125 @@ impl Store {
             }
         }
         Ok(conflicts)
+    }
+
+    /// Parallelism analysis of a run's plan — the deterministic core of the
+    /// split advisor. Merged and cancelled tasks are excluded, and dependency
+    /// edges pointing outside the active set are ignored so finished work does
+    /// not constrain what can still run concurrently.
+    ///
+    /// - `max_width` is the largest number of tasks sharing one topological
+    ///   level (1 = a single serial chain).
+    /// - `serial_ratio` is the fraction of active task pairs joined by a direct
+    ///   dependency edge (0.0 = fully parallel, 1.0 = fully serial).
+    /// - `implicit_serial_pairs` are overlapping-scope pairs with no dependency
+    ///   edge; they serialize at merge time, so an explicit dependency (or a
+    ///   scope split) makes the ordering intentional.
+    pub fn plan_parallelism(&self, run_id: &str) -> Result<PlanParallelism> {
+        let tasks: Vec<Task> = self
+            .list_tasks(run_id)?
+            .into_iter()
+            .filter(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
+            .collect();
+        let mut files = Vec::with_capacity(tasks.len());
+        for task in &tasks {
+            files.push(self.task_files(&task.id)?);
+        }
+        let active_ids: HashSet<String> = tasks.iter().map(|task| task.id.clone()).collect();
+        // Active-only dependency map: finished work should not shape levels.
+        let mut deps_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for task in &tasks {
+            let deps: Vec<String> = self
+                .task_dependency_ids(&task.id)?
+                .into_iter()
+                .filter(|dep| active_ids.contains(dep))
+                .collect();
+            deps_map.insert(task.id.clone(), deps);
+        }
+        let is_linked = |a: &str, b: &str| -> bool {
+            deps_map.get(a).map(|deps| deps.iter().any(|id| id == b)).unwrap_or(false)
+                || deps_map.get(b).map(|deps| deps.iter().any(|id| id == a)).unwrap_or(false)
+        };
+
+        let task_count = tasks.len();
+        let mut max_width = 0usize;
+        if task_count > 0 {
+            let mut level_memo: BTreeMap<String, usize> = BTreeMap::new();
+            let mut level_counts: BTreeMap<usize, usize> = BTreeMap::new();
+            for task in &tasks {
+                let level = Self::plan_level(&task.id, &deps_map, &mut level_memo);
+                *level_counts.entry(level).or_insert(0) += 1;
+            }
+            max_width = level_counts.values().copied().max().unwrap_or(0);
+        }
+
+        let serial_ratio = if task_count >= 2 {
+            let connected = (0..task_count)
+                .flat_map(|left| {
+                    (left + 1..task_count).map(move |right| (left, right))
+                })
+                .filter(|&(left, right)| {
+                    is_linked(&tasks[left].id, &tasks[right].id)
+                })
+                .count();
+            connected as f64 / (task_count * (task_count - 1) / 2) as f64
+        } else {
+            0.0
+        };
+
+        let mut implicit_serial_pairs = Vec::new();
+        for left in 0..task_count {
+            for right in (left + 1)..task_count {
+                if is_linked(&tasks[left].id, &tasks[right].id) {
+                    continue;
+                }
+                let shared = files[left].iter().find(|left_file| {
+                    files[right]
+                        .iter()
+                        .any(|right_file| task_files_overlap(left_file, right_file))
+                });
+                if let Some(file) = shared {
+                    implicit_serial_pairs.push(ImplicitSerialPair {
+                        left_task_id: tasks[left].id.clone(),
+                        right_task_id: tasks[right].id.clone(),
+                        file: file.clone(),
+                    });
+                }
+            }
+        }
+
+        Ok(PlanParallelism {
+            task_count,
+            max_width,
+            serial_ratio,
+            implicit_serial_pairs,
+        })
+    }
+
+    /// 1-based topological level of a task: tasks with no active dependencies
+    /// sit at level 1, and every other task one above its deepest dependency.
+    /// Dependencies are acyclic (enforced by [`Store::set_task_dependencies`]),
+    /// so this memoized recursion terminates.
+    fn plan_level(
+        task_id: &str,
+        deps_map: &BTreeMap<String, Vec<String>>,
+        memo: &mut BTreeMap<String, usize>,
+    ) -> usize {
+        if let Some(&level) = memo.get(task_id) {
+            return level;
+        }
+        let deps = deps_map.get(task_id).map(Vec::as_slice).unwrap_or(&[]);
+        let level = if deps.is_empty() {
+            1
+        } else {
+            deps.iter()
+                .map(|dep| Self::plan_level(dep, deps_map, memo))
+                .max()
+                .unwrap_or(0)
+                + 1
+        };
+        memo.insert(task_id.to_owned(), level);
+        level
     }
 
     /// Add an explicit dependency edge. Both tasks must exist in the same run,
@@ -10416,6 +10537,67 @@ mod tests {
         store.update_task_state(&narrow.id, "cancelled").unwrap();
         assert!(store.plan_scope_conflicts(&run.id).unwrap().is_empty());
         assert_eq!(store.task_files(&docs.id).unwrap(), vec!["docs/**"]);
+    }
+
+    #[test]
+    fn plan_parallelism_computes_levels_width_and_serial_ratio() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("parallel split", "/repo"))
+            .unwrap();
+        // A diamond: foundation feeds api and ui, which both feed polish.
+        let foundation = create_scoped_task(&store, &run.id, "foundation", &["src/foundation/**"]);
+        let api = create_scoped_task(&store, &run.id, "api", &["src/api/**"]);
+        let ui = create_scoped_task(&store, &run.id, "ui", &["src/ui/**"]);
+        let polish = create_scoped_task(&store, &run.id, "polish", &["src/polish/**"]);
+        store
+            .set_task_dependencies(&api.id, &[foundation.id.clone()])
+            .unwrap();
+        store
+            .set_task_dependencies(&ui.id, &[foundation.id.clone()])
+            .unwrap();
+        store
+            .set_task_dependencies(&polish.id, &[api.id.clone(), ui.id.clone()])
+            .unwrap();
+
+        let parallelism = store.plan_parallelism(&run.id).unwrap();
+        assert_eq!(parallelism.task_count, 4);
+        // Levels: foundation=1, api=ui=2, polish=3, so the widest level is 2.
+        assert_eq!(parallelism.max_width, 2);
+        // 4 direct edges over C(4,2)=6 pairs; disjoint scopes add no implicit
+        // serial pairs.
+        assert!((parallelism.serial_ratio - 4.0 / 6.0).abs() < 1e-9);
+        assert!(parallelism.implicit_serial_pairs.is_empty());
+    }
+
+    #[test]
+    fn plan_parallelism_flags_overlapping_pairs_without_dependencies() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("implicit serial", "/repo"))
+            .unwrap();
+        let a = create_scoped_task(&store, &run.id, "shared-core", &["src/shared/**"]);
+        let b = create_scoped_task(&store, &run.id, "shared-plugin", &["src/shared/**"]);
+        let c = create_scoped_task(&store, &run.id, "docs-only", &["src/docs/**"]);
+
+        // a and b claim the same scope with no edge between them; c keeps its
+        // own scope and never joins an implicit pair.
+        let parallelism = store.plan_parallelism(&run.id).unwrap();
+        assert_eq!(parallelism.implicit_serial_pairs.len(), 1);
+        let pair = &parallelism.implicit_serial_pairs[0];
+        assert_eq!(pair.left_task_id, a.id);
+        assert_eq!(pair.right_task_id, b.id);
+        assert_eq!(pair.file, "src/shared/**");
+        assert_eq!(parallelism.task_count, 3);
+        assert!(parallelism
+            .implicit_serial_pairs
+            .iter()
+            .all(|pair| pair.left_task_id != c.id && pair.right_task_id != c.id));
+
+        // Ordering them explicitly makes the serialization intentional.
+        store.set_task_dependencies(&b.id, &[a.id.clone()]).unwrap();
+        let parallelism = store.plan_parallelism(&run.id).unwrap();
+        assert!(parallelism.implicit_serial_pairs.is_empty());
     }
 
     #[test]

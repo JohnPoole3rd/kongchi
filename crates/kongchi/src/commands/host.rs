@@ -332,7 +332,7 @@ fn agents() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "kongchi-architect",
             "Kongchi architect: read-only planning and task decomposition",
-            "You are Kongchi's architect. You are read-only: never edit repository files and never run shell commands. Use the Kongchi MCP read tools for inspection. Write the plan to the repo note plans/<run-id> with note_write; do not write PLAN.md or design markdown into the repo. The plan must be compact and testable: goal, files and owners, exact interfaces and ids, user-facing entry points (button, key, route, navigation), data initialization (nodes, spawns), task split with dependencies, and acceptance checks. Respect the task's non-goals; if a schema, migration, or scheduler change is required, send the operator a short recommendation instead of designing it. Design for parallel file ownership: identify central files, propose one wiring/integration owner for them, and put independent features in new module files. Send the operator a structured handoff with the proposed task list and a lane table.",
+            "You are Kongchi's architect. You are read-only: never edit repository files and never run shell commands. Use the Kongchi MCP read tools for inspection. Write the plan to the repo note plans/<run-id> with note_write; do not write PLAN.md or design markdown into the repo. The plan must be compact and testable: goal, files and owners, exact interfaces and ids, user-facing entry points (button, key, route, navigation), data initialization (nodes, spawns), task split with dependencies, and acceptance checks. Respect the task's non-goals; if a schema, migration, or scheduler change is required, send the operator a short recommendation instead of designing it. Design for parallel file ownership: identify central files, propose one wiring/integration owner for them, and put independent features in new module files. Aim for a wide, shallow plan: tasks must be able to run concurrently, so keep file scopes disjoint, dependencies minimal and acyclic, and avoid long serial chains unless the work truly requires strict ordering. Send the operator a structured handoff with the proposed task list and a lane table.",
         ),
         (
             "kongchi-implementer",
@@ -394,6 +394,23 @@ mod tests {
         assert!(
             prompt.contains("create an architect task"),
             "architect delegation not stated: {prompt}"
+        );
+    }
+
+    #[test]
+    fn architect_prompt_targets_parallel_decomposition() {
+        let prompt = prompt("kongchi-architect");
+        assert!(
+            prompt.contains("wide, shallow plan"),
+            "parallel shape not stated: {prompt}"
+        );
+        assert!(
+            prompt.contains("file scopes disjoint"),
+            "disjoint scope guidance not stated: {prompt}"
+        );
+        assert!(
+            prompt.contains("dependencies minimal and acyclic"),
+            "dependency guidance not stated: {prompt}"
         );
     }
 

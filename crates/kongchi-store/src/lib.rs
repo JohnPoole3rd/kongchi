@@ -8,9 +8,10 @@ pub use error::{Result, StoreError};
 pub use model::{
     AgentMessage, AgentSession, AgentTranscript, BrokerLease, BrokerRequest, ChangeSet,
     ConsoleAudit, ConsoleAuthEvent, ConsoleUser, ConsoleUserSecret, ConsoleUserUpdate, Evidence,
-    FileHit, Finding, MergeConflict, NewAgentMessage, NewAgentTranscript, NewConsoleAudit,
-    NewConsoleUser, NewEvidence, NewNixEnv, NewOperatorMessage, NewPushSubscription, NewReview,
-    NewRun, NewTask, NewUserMessage, NixEnv, OperatorMessage, PushSubscription, RepoDevshell,
+    FileHit, Finding, ImplicitSerialPair, MergeConflict, NewAgentMessage, NewAgentTranscript,
+    NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv, NewOperatorMessage,
+    NewPushSubscription, NewReview, NewRun, NewTask, NewUserMessage, NixEnv, OperatorMessage,
+    PlanParallelism, PushSubscription, RepoDevshell,
     RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, Review, Run,
     RunActivity, ScopeConflict, SearchResults, Task, TaskEdit, TaskEditOutcome, TranscriptMatch,
     TranscriptSearch, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR,

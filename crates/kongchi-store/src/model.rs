@@ -913,6 +913,38 @@ pub struct ScopeConflict {
     pub right_file: String,
 }
 
+/// A pair of tasks whose file scopes overlap but that carry no dependency
+/// edge. They would serialize at merge time anyway, so an explicit dependency
+/// (or a scope split) makes the ordering intentional instead of accidental.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImplicitSerialPair {
+    pub left_task_id: String,
+    pub right_task_id: String,
+    /// The first file (deterministic scan order) the two scopes share.
+    pub file: String,
+}
+
+/// Parallelism analysis of a run's plan: how much of the work can proceed
+/// concurrently given dependency edges and file-scope overlaps. This is the
+/// deterministic core of the split advisor — the checkable rules the
+/// architect role's semantic decomposition is judged against.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanParallelism {
+    /// Active tasks (merged and cancelled tasks are excluded).
+    pub task_count: usize,
+    /// The largest number of tasks sharing one topological level — an upper
+    /// bound on how many tasks the scheduler can run concurrently. A value of
+    /// 1 means the plan is a single serial chain.
+    pub max_width: usize,
+    /// Fraction of active task pairs joined by a direct dependency edge
+    /// (0.0 = fully parallel, 1.0 = fully serial). Zero when fewer than two
+    /// tasks are active.
+    pub serial_ratio: f64,
+    /// Overlapping-scope pairs with no dependency edge; see
+    /// [`ImplicitSerialPair`].
+    pub implicit_serial_pairs: Vec<ImplicitSerialPair>,
+}
+
 /// Reviewer spend tracked separately from implementer task and run budgets.
 ///
 /// `budget_usd == 0` means uncapped, matching the run-budget convention. The
