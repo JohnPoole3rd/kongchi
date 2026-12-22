@@ -5480,11 +5480,46 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
     repo.clear_merge_state(&run_worktree)
         .map_err(|error| ApiError::internal(format!("clearing stale merge: {error}")))?;
 
+    // The integration worktree can carry transient edits — a check that ran
+    // there, or an integration edit never committed, since commit_staged
+    // commits only the index. Stash them so the trial merge is never blocked
+    // by local changes, matching the land and rebase-reverify flows;
+    // restore_stash puts them back on every exit path.
+    let stashed = !repo
+        .status_porcelain(&run_worktree)
+        .map_err(|error| {
+            ApiError::internal(format!("checking integration worktree: {error}"))
+        })?
+        .trim()
+        .is_empty();
+    if stashed {
+        repo.stash_push(
+            &run_worktree,
+            "kongchi: auto-stash before task merge",
+        )
+        .map_err(|error| {
+            ApiError::internal(format!("stashing integration worktree edits: {error}"))
+        })?;
+    }
+    let restore_stash = || {
+        if stashed && repo.stash_pop(&run_worktree).is_err() {
+            // The edits clash with the merge result: commit them on top so
+            // nothing is lost. A failed pop leaves the stash in place, so
+            // the edits survive either way.
+            let _ = repo.commit_all(
+                &run_worktree,
+                "Restore local changes after task merge",
+                "",
+            );
+        }
+    };
+
     // Trial merge: stage the task branch into the integration worktree
     // without committing, so the integration checks below run against the
     // *merged* tree. A conflict leaves markers for merge_abort to clean up.
     if let Err(error) = repo.merge_stage(&run_worktree, &worktree.branch) {
         let _ = repo.merge_abort(&run_worktree);
+        restore_stash();
         return Err(ApiError::conflict(format!("merge conflict: {error}")));
     }
 
@@ -5519,6 +5554,7 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
         let checks = check_union_for(&state, &run, &run_worktree, &task.id);
         if let Err(detail) = run_integration_checks(&state, &run, &run_worktree, &checks).await {
             let _ = repo.merge_abort(&run_worktree);
+            restore_stash();
             return Err(ApiError::conflict(format!(
                 "integration checks failed on the merged tree; the merge was rolled back: {detail}"
             )));
@@ -5533,18 +5569,21 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
         Ok(sha) => sha,
         Err(error) => {
             let _ = repo.merge_abort(&run_worktree);
+            restore_stash();
             return Err(ApiError::internal(format!(
                 "committing the merge: {error}"
             )));
         }
     };
     let Some(task) = state.store.finalize_task_merge(&task.id)? else {
+        restore_stash();
         return Err(ApiError::conflict(format!(
             "task {} was cancelled before the merge could finish",
             task.id
         )));
     };
     let _ = state.store.clear_task_dispatch_state(&task.id);
+    restore_stash();
     Ok(MergeResult {
         task,
         run_branch,
@@ -19699,6 +19738,102 @@ mod tests {
             repo.commit_parents(&merged_head).unwrap(),
             vec![base.clone(), task_head]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn task_merge_tolerates_uncommitted_integration_edits() {
+        let dir = std::env::temp_dir().join(format!("kongchi-merge-dirty-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("app.txt"), "line one\nline two\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let base = repo.commit_all(&dir, "base", "").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut input = NewRun::new("dirty merge", dir.to_string_lossy());
+        input.base_sha = Some(base.clone());
+        let run = store.create_run(input).unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "tolerate dirty integration".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        store
+            .create_changeset(&task.id, &base, &base, "work", "hash", &[])
+            .unwrap();
+        // The task branch updates line two.
+        let task_branch = format!("task-{}", task.id);
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree(&task_branch, &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("app.txt"), "line one\nline two (updated)\n").unwrap();
+        repo.commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                &task_branch,
+                Some(&base),
+            )
+            .unwrap();
+        store.update_task_state(&task.id, "approved").unwrap();
+
+        let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
+        let data_dir = dir.join("data");
+        let integration = data_dir.join("worktrees").join(&run.id).join("integration");
+        repo.create_worktree(&run_branch, &integration, &base)
+            .unwrap();
+        // Leave an uncommitted edit in the integration worktree (a check
+        // that ran there, never committed): the trial merge must not be
+        // blocked by it.
+        std::fs::write(integration.join("app.txt"), "line one (WIP)\nline two\n").unwrap();
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir,
+                cache_dir: dir.join("cache"),
+                runtime_dir: dir.join("run"),
+            },
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+
+        let result = merge_task_inner(&state, &task)
+            .await
+            .expect("dirty integration worktree must not block the merge");
+        assert_eq!(result.task.state, "merged");
+        // The merge commit landed on the run branch.
+        assert_ne!(result.run_head, base);
+        assert!(repo.is_ancestor(&task_branch, &run_branch).unwrap());
+        // The local edit survived: popped back on top of the merged result.
+        let merged_app = std::fs::read_to_string(integration.join("app.txt")).unwrap();
+        assert!(merged_app.contains("line one (WIP)"), "{merged_app}");
+        assert!(merged_app.contains("line two (updated)"), "{merged_app}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
