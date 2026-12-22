@@ -1665,14 +1665,11 @@ async fn rebase_reverify(
     repo.ensure_worktree(&run_branch, &run_worktree, &base).map_err(|error| {
         ApiError::internal(format!("preparing integration worktree: {error}"))
     })?;
-    // Self-heal a worktree left mid-merge by an interrupted process.
-    if repo
-        .merge_in_progress(&run_worktree)
-        .map_err(|error| ApiError::internal(format!("checking merge state: {error}")))?
-    {
-        repo.merge_abort(&run_worktree)
-            .map_err(|error| ApiError::internal(format!("clearing stale merge: {error}")))?;
-    }
+    // Self-heal a worktree left mid-merge by an interrupted process; the
+    // helper falls back to a hard reset when the index is too stale for
+    // `git merge --abort`.
+    repo.clear_merge_state(&run_worktree)
+        .map_err(|error| ApiError::internal(format!("clearing stale merge: {error}")))?;
     // The integration worktree can carry transient edits — a check that
     // reformatted files never gets committed, since commit_staged commits
     // only the index. Stash them so the trial merge is never blocked by
@@ -5302,15 +5299,12 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
 
     // Self-heal a worktree left mid-merge by an interrupted process (for
     // example a daemon crash or restart between staging a trial merge and
-    // committing it). Clear the unfinished merge so the gate stages a fresh
-    // one instead of failing on "MERGE_HEAD exists" and parking the task.
-    if repo
-        .merge_in_progress(&run_worktree)
-        .map_err(|error| ApiError::internal(format!("checking merge state: {error}")))?
-    {
-        repo.merge_abort(&run_worktree)
-            .map_err(|error| ApiError::internal(format!("clearing stale merge: {error}")))?;
-    }
+    // committing it). Clear the unfinished merge — with a hard-reset
+    // fallback when the index is too stale for `git merge --abort` — so the
+    // gate stages a fresh one instead of failing on "MERGE_HEAD exists" and
+    // parking the task.
+    repo.clear_merge_state(&run_worktree)
+        .map_err(|error| ApiError::internal(format!("clearing stale merge: {error}")))?;
 
     // Trial merge: stage the task branch into the integration worktree
     // without committing, so the integration checks below run against the

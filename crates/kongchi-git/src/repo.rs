@@ -531,6 +531,42 @@ impl Repo {
         Ok(output.status.success())
     }
 
+    /// Clear an unfinished merge so a fresh one can be staged. Tries the
+    /// graceful path first — `git merge --abort` preserves staged conflict
+    /// resolutions — and falls back to a hard reset when the index is too
+    /// stale for it (a killed process, or checks editing files mid-merge,
+    /// can leave entries whose stat data no longer matches the worktree,
+    /// which fails `merge --abort` with "Entry ... not uptodate"). A hard
+    /// reset rebuilds the index from HEAD, overwrites the worktree, and
+    /// clears the merge state, so transient uncommitted edits are dropped on
+    /// the fallback branch; the graceful path keeps them. A no-op when no
+    /// merge is in progress.
+    pub fn clear_merge_state(&self, worktree: &Path) -> Result<()> {
+        if !self.merge_in_progress(worktree)? {
+            return Ok(());
+        }
+        if self
+            .run_in(worktree, &["merge", "--abort"])
+            .is_ok()
+            && !self.merge_in_progress(worktree)?
+        {
+            return Ok(());
+        }
+        // Fallback for an index too stale for the graceful path: a hard
+        // reset does not depend on the index matching the worktree.
+        self.run_in(worktree, &["reset", "--hard"])?;
+        // Last resort: if merge state somehow survived the reset, remove the
+        // merge state files directly so the next trial merge stages cleanly.
+        if self.merge_in_progress(worktree)? {
+            let git_dir = self.run_in(worktree, &["rev-parse", "--absolute-git-dir"])?;
+            let git_dir = std::path::Path::new(git_dir.trim());
+            for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] {
+                let _ = std::fs::remove_file(git_dir.join(name));
+            }
+        }
+        Ok(())
+    }
+
     pub fn delete_branch(&self, branch: &str) -> Result<()> {
         validate_branch_name(branch)?;
         self.run(&["branch", "-D", branch])?;
@@ -1052,6 +1088,76 @@ mod tests {
         assert!(run_wt.join("feature.txt").exists());
 
         repo.remove_worktree(&feature, true).unwrap();
+        repo.remove_worktree(&run_wt, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clear_merge_state_recovers_a_mid_merge_worktree() {
+        let (repo, dir) = test_repo();
+        // The integration worktree tracks a fresh run branch off main.
+        let run_wt = dir.join("run-wt");
+        repo.ensure_worktree("kongchi/test/integration", &run_wt, "main")
+            .unwrap();
+        // A diverged branch edits the same file, so the trial merge
+        // conflicts and leaves the worktree mid-merge.
+        let feature = dir.join("feature-wt");
+        repo.create_worktree("kongchi/test/diverged", &feature, "main")
+            .unwrap();
+        std::fs::write(run_wt.join("app.txt"), "integration side\n").unwrap();
+        repo.commit_all(&run_wt, "integration side", "").unwrap();
+        std::fs::write(feature.join("app.txt"), "diverged side\n").unwrap();
+        repo.commit_all(&feature, "diverged side", "").unwrap();
+        let _ = repo.merge_stage(&run_wt, "kongchi/test/diverged");
+        assert!(repo.merge_in_progress(&run_wt).unwrap());
+
+        repo.clear_merge_state(&run_wt).unwrap();
+        assert!(!repo.merge_in_progress(&run_wt).unwrap());
+        // The recovered worktree accepts a fresh trial merge.
+        let _ = repo.merge_stage(&run_wt, "kongchi/test/diverged");
+        assert!(repo.merge_in_progress(&run_wt).unwrap());
+
+        repo.remove_worktree(&feature, true).unwrap();
+        repo.remove_worktree(&run_wt, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clear_merge_state_tolerates_uncommitted_edits_mid_merge() {
+        let (repo, dir) = test_repo();
+        let run_wt = dir.join("run-wt");
+        repo.ensure_worktree("kongchi/test/dirty-clear", &run_wt, "main")
+            .unwrap();
+        let feature = dir.join("feature-wt");
+        repo.create_worktree("kongchi/test/dirty-feature", &feature, "main")
+            .unwrap();
+        std::fs::write(feature.join("app.txt"), "feature side\n").unwrap();
+        repo.commit_all(&feature, "feature side", "").unwrap();
+        // Stage a merge, then dirty the worktree the way checks do: reformat
+        // a tracked file and leave scratch behind, without committing.
+        let _ = repo.merge_stage(&run_wt, "kongchi/test/dirty-feature");
+        std::fs::write(run_wt.join("README.md"), "reformatted by a check\n").unwrap();
+        std::fs::write(run_wt.join("scratch.txt"), "transient\n").unwrap();
+
+        repo.clear_merge_state(&run_wt).unwrap();
+        assert!(!repo.merge_in_progress(&run_wt).unwrap());
+
+        repo.remove_worktree(&feature, true).unwrap();
+        repo.remove_worktree(&run_wt, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clear_merge_state_is_a_noop_without_a_merge() {
+        let (repo, dir) = test_repo();
+        let run_wt = dir.join("run-wt");
+        repo.ensure_worktree("kongchi/test/no-merge", &run_wt, "main")
+            .unwrap();
+        assert!(!repo.merge_in_progress(&run_wt).unwrap());
+
+        repo.clear_merge_state(&run_wt).unwrap();
+        assert!(!repo.merge_in_progress(&run_wt).unwrap());
+
         repo.remove_worktree(&run_wt, true).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
