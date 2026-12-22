@@ -2143,6 +2143,21 @@ async fn get_run_plan(
             task_budget, run.budget_usd
         ));
     }
+    let unchecked = planned
+        .iter()
+        .filter(|task| {
+            state
+                .store
+                .task_checks(&task.id)
+                .map(|checks| checks.is_empty())
+                .unwrap_or(true)
+        })
+        .count();
+    if unchecked > 0 {
+        warnings.push(format!(
+            "{unchecked} task(s) have no verification checks configured; the merge gate will fall back to the repo's configured checks and the files each task touches"
+        ));
+    }
     let can_approve = errors.is_empty();
     Ok(Json(json!({
         "run": run,
@@ -11725,7 +11740,11 @@ mod tests {
         );
         assert_eq!(plan["validation"]["can_approve"], true);
         assert_eq!(plan["validation"]["errors"].as_array().unwrap().len(), 0);
-        assert_eq!(plan["validation"]["warnings"].as_array().unwrap().len(), 1);
+        let warnings = plan["validation"]["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|warning| warning
+            .as_str()
+            .unwrap()
+            .contains("overlapping file scope pair(s)")));
 
         let (status, _) = request_json(
             state.clone(),
@@ -13627,6 +13646,47 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plan_validation_warns_about_tasks_without_checks() {
+        let repo = test_git_repo("no-checks-warning");
+        let state = test_state();
+        let mut input = NewRun::new("unchecked plan", repo.to_string_lossy().into_owned());
+        input.mode = "plan_approval".into();
+        let run = state.store.create_run(input).unwrap();
+        let task = |title: &str| {
+            state
+                .store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    name: None,
+                    role: "implementer".into(),
+                    priority: 10,
+                    budget_usd: 1.0,
+                })
+                .unwrap()
+        };
+        task("build core");
+        task("build api");
+
+        let (status, plan) = request_json(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/runs/{}/plan", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        // The warning is non-blocking: the plan can still be approved.
+        assert_eq!(plan["validation"]["can_approve"], true);
+        let warnings = plan["validation"]["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|warning| warning
+            .as_str()
+            .unwrap()
+            .contains("no verification checks configured")));
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[tokio::test]
