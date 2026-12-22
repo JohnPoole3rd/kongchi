@@ -1405,6 +1405,53 @@ async fn land_run(
     Ok(Json(land_run_inner(&state, &run).await?))
 }
 
+/// Tear down a scratch worktree and its branch, logging each failure
+/// instead of swallowing it. The merge abort only runs when a merge is
+/// actually in progress, so a clean scratch tree never warns.
+fn teardown_scratch_worktree(repo: &Repo, path: &std::path::Path, branch: &str) {
+    if repo.merge_in_progress(path).unwrap_or(false) {
+        if let Err(error) = repo.merge_abort(path) {
+            tracing::warn!(
+                branch = %branch,
+                error = %error,
+                "scratch teardown: merge abort failed"
+            );
+        }
+    }
+    if let Err(error) = repo.remove_worktree(path, true) {
+        tracing::warn!(
+            branch = %branch,
+            error = %error,
+            "scratch teardown: worktree removal failed"
+        );
+    }
+    if let Err(error) = repo.delete_branch(branch) {
+        tracing::warn!(
+            branch = %branch,
+            error = %error,
+            "scratch teardown: branch deletion failed"
+        );
+    }
+}
+
+/// Undo resolver scaffolding after a partial failure so a failed
+/// landing_resolve leaves no half-created state: drop the worktree record
+/// and cancel the resolver task (when one exists), then tear the scratch
+/// worktree and branch down.
+fn undo_resolver_scaffolding(
+    state: &AppState,
+    repo: &Repo,
+    resolution: Option<&Task>,
+    path: &std::path::Path,
+    branch: &str,
+) {
+    if let Some(resolution) = resolution {
+        let _ = state.store.remove_worktree_record(&resolution.id);
+        let _ = state.store.cancel_task(&resolution.id);
+    }
+    teardown_scratch_worktree(repo, path, branch);
+}
+
 /// Predict whether landing a run will conflict with its target branch, and
 /// which files would need a decision. The trial merge runs in a throwaway
 /// worktree (the run branch staged into the target head with `merge_stage`),
@@ -1445,10 +1492,9 @@ async fn landing_check(
     let trial = repo.merge_stage(&path, &run_branch);
     let conflicted = repo.conflicted_files(&path).unwrap_or_default();
     // Clean up the throwaway worktree whatever the trial merge found: abort
-    // any staged merge, remove the worktree, and delete the scratch branch.
-    let _ = repo.merge_abort(&path);
-    let _ = repo.remove_worktree(&path, true);
-    let _ = repo.delete_branch(&branch);
+    // any staged merge, remove the worktree, and delete the scratch branch,
+    // logging any step that fails.
+    teardown_scratch_worktree(&repo, &path, &branch);
     if trial.is_err() && conflicted.is_empty() {
         return Err(ApiError::internal(format!(
             "landing-check trial merge failed: {}",
@@ -1531,27 +1577,42 @@ async fn landing_resolve(
         &run_branch,
         &format!("Merge {run_branch} into {} for landing", run.base_branch),
     );
-    let conflicted = repo.conflicted_files(&path).map_err(|error| {
-        ApiError::internal(format!("reading conflict files: {error}"))
-    })?;
+    let conflicted = match repo.conflicted_files(&path) {
+        Ok(files) => files,
+        Err(error) => {
+            // The scratch worktree exists; tear it down so a failed read
+            // does not orphan it.
+            teardown_scratch_worktree(&repo, &path, &branch);
+            return Err(ApiError::internal(format!(
+                "reading conflict files: {error}"
+            )));
+        }
+    };
     if conflicted.is_empty() {
         // Clean merge: no resolver needed. Tear the scratch worktree down.
-        let _ = repo.merge_abort(&path);
-        let _ = repo.remove_worktree(&path, true);
-        let _ = repo.delete_branch(&branch);
+        teardown_scratch_worktree(&repo, &path, &branch);
         return Err(ApiError::internal(match merge_result {
             Ok(_) => "landing is clean; no resolver needed".to_owned(),
             Err(error) => format!("preparing landing resolver worktree: {error}"),
         }));
     }
-    let resolution = state.store.create_task(NewTask {
+    let resolution = match state.store.create_task(NewTask {
         run_id: run.id.clone(),
         title: format!("Resolve landing conflict for {}", run.base_branch),
         name: None,
         role: "conflict".into(),
         priority: 90,
         budget_usd: 1.0,
-    })?;
+    }) {
+        Ok(task) => task,
+        Err(error) => {
+            // No task exists yet; only the scratch worktree and branch do.
+            teardown_scratch_worktree(&repo, &path, &branch);
+            return Err(ApiError::internal(format!(
+                "creating resolver task: {error}"
+            )));
+        }
+    };
     let spec = format!(
         "The worktree already contains conflict markers from merging {run_branch} into the target branch {} for landing. Conflict files: {}. Combine both changes correctly, remove every conflict marker, run the repository tests, and submit. Do not run git or commit; Kongchi handles commits.",
         run.base_branch,
@@ -1569,13 +1630,25 @@ async fn landing_resolve(
         expected_revision: None,
         pinned: Some(false),
     });
-    state.store.create_worktree_record(
+    // Each store mutation rolls the scaffolding back on failure, so a
+    // partial landing_resolve never leaves a half-created resolver behind.
+    if let Err(error) = state.store.create_worktree_record(
         &resolution.id,
         &path.to_string_lossy(),
         &branch,
         Some(target_head.as_str()),
-    )?;
-    state.store.update_task_state(&resolution.id, "ready")?;
+    ) {
+        undo_resolver_scaffolding(&state, &repo, Some(&resolution), &path, &branch);
+        return Err(ApiError::internal(format!(
+            "recording resolver worktree: {error}"
+        )));
+    }
+    if let Err(error) = state.store.update_task_state(&resolution.id, "ready") {
+        undo_resolver_scaffolding(&state, &repo, Some(&resolution), &path, &branch);
+        return Err(ApiError::internal(format!(
+            "activating resolver task: {error}"
+        )));
+    }
     Ok(Json(json!({
         "resolution_task_id": resolution.id,
         "conflicted_files": conflicted,
@@ -21572,6 +21645,58 @@ mod tests {
         repo.remove_worktree(std::path::Path::new(&worktree.path), true)
             .unwrap();
         repo.delete_branch(&worktree.branch).unwrap();
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn landing_resolve_reports_clean_without_a_resolver() {
+        let repo_dir = test_git_repo("landing-resolve-clean");
+        let repo_text = Repo::discover(&repo_dir)
+            .unwrap()
+            .root()
+            .to_string_lossy()
+            .into_owned();
+        let state = test_state();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "landing resolve clean",
+                "repo": repo_text,
+                "base_branch": "main",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let run_id = value["id"].as_str().unwrap().to_owned();
+        let run_name = value["name"].as_str().unwrap().to_owned();
+        // The run branch diverges from an unchanged target, so the trial
+        // merge is clean: no resolver is needed and the scratch scaffolding
+        // is torn down rather than left behind.
+        create_run_branch(&state, &repo_dir, &run_name);
+        let uri = format!("/api/v1/runs/{run_id}/landing-resolve");
+        let (status, value) = request_json(state.clone(), Method::POST, &uri, None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{value}");
+        assert_eq!(value["error"]["code"], "internal", "{value}");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("clean"),
+            "{value}"
+        );
+        // No conflict task was created, and no scratch branch lingered.
+        let tasks = state.store.list_tasks(&run_id).unwrap();
+        assert!(!tasks.iter().any(|task| task.role == "conflict"));
+        let branches = Repo::discover(&repo_dir)
+            .unwrap()
+            .branches_with_prefix("kongchi/")
+            .unwrap();
+        assert!(
+            !branches.iter().any(|branch| branch.contains("resolve_")),
+            "{branches:?}"
+        );
         let _ = std::fs::remove_dir_all(&repo_dir);
     }
 
