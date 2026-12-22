@@ -751,6 +751,19 @@ impl Repo {
         self.head_sha_in(worktree)
     }
 
+    /// Remove paths from the index while keeping the files on disk, so
+    /// generated artifacts can be untracked without deleting working
+    /// copies. Paths that are not tracked are ignored.
+    pub fn rm_cached(&self, worktree: &Path, paths: &[&str]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["rm", "--cached", "--quiet", "--ignore-unmatch", "--"];
+        args.extend(paths.iter().copied());
+        self.run_in(worktree, &args)?;
+        Ok(())
+    }
+
     /// Stash the worktree's local changes (tracked and untracked, but not
     /// ignored files) so an operation can proceed on a clean tree. Used to keep
     /// landings from being blocked by transient edits that were never committed.
@@ -1009,6 +1022,29 @@ mod tests {
             .unwrap();
         assert!(tree.contains("real.txt"));
         assert!(!tree.contains(".tmp-cargo-home"));
+        repo.remove_worktree(&worktree, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rm_cached_untracks_paths_but_keeps_files_on_disk() {
+        let (repo, dir) = test_repo();
+        let worktree = dir.join("wt-rm-cached");
+        repo.create_worktree("kongchi/test/rm-cached", &worktree, "main")
+            .unwrap();
+        std::fs::write(worktree.join("keep.txt"), "keep\n").unwrap();
+        std::fs::write(worktree.join("gen.pyc"), "bytecode\n").unwrap();
+        repo.commit_all(&worktree, "add files", "").unwrap();
+        // Untrack the generated file; the never-tracked path is ignored.
+        repo.rm_cached(&worktree, &["gen.pyc", "never-tracked.txt"])
+            .unwrap();
+        let files = repo.list_files(&worktree).unwrap();
+        assert!(files.contains(&"keep.txt".to_string()), "{files:?}");
+        assert!(!files.contains(&"gen.pyc".to_string()), "{files:?}");
+        // The working copy stays on disk.
+        assert!(worktree.join("gen.pyc").exists());
+        // An empty path list is a no-op, not an error.
+        repo.rm_cached(&worktree, &[]).unwrap();
         repo.remove_worktree(&worktree, true).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

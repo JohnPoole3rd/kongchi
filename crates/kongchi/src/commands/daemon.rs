@@ -698,6 +698,134 @@ async fn list_runs(
 const MAX_RUN_GOAL_CHARS: usize = 600;
 const MAX_TASK_TITLE_CHARS: usize = 200;
 
+/// The `.gitignore` seeded for repos that have none: the generated
+/// artifact classes the implementer prompt names (build output, bytecode,
+/// caches, logs, local data). Run-2 finding: committed `__pycache__`
+/// bytecode conflicted on every integrator merge.
+const SCAFFOLD_GITIGNORE: &str = "\
+# Build output
+target/
+dist/
+build/
+node_modules/
+*.egg-info/
+
+# Bytecode
+__pycache__/
+*.pyc
+*.pyo
+*.class
+
+# Caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+
+# Logs
+*.log
+
+# Local data
+.DS_Store
+Thumbs.db
+";
+
+/// Whether a repo-relative path is a generated artifact by convention:
+/// build-output directories at the repo root, bytecode/cache/log/local-data
+/// files at any depth. Drives the artifact-hygiene scaffold at run
+/// creation; source and docs paths never match.
+fn is_generated_artifact(path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    let name = segments[segments.len() - 1];
+    let file_match = name.ends_with(".pyc")
+        || name.ends_with(".pyo")
+        || name.ends_with(".class")
+        || name.ends_with(".log")
+        || matches!(name, ".DS_Store" | "Thumbs.db" | ".coverage");
+    if file_match {
+        return true;
+    }
+    // Build-output directories are conventional at the repo root.
+    if matches!(segments[0], "target" | "dist" | "build" | "node_modules") {
+        return true;
+    }
+    // Cache and vendored directories can appear at any depth.
+    segments.iter().any(|seg| {
+        *seg == "__pycache__"
+            || *seg == ".pytest_cache"
+            || *seg == ".mypy_cache"
+            || *seg == ".ruff_cache"
+            || seg.ends_with(".egg-info")
+    })
+}
+
+/// Scaffold artifact hygiene for a new run: seed a `.gitignore` when the
+/// base lacks one and untrack committed generated artifacts, in a scratch
+/// worktree, then advance the base branch to the scaffolding commit so the
+/// run's pinned base — and every task worktree cut from it — inherits the
+/// hygiene. Returns the sha to pin: the scaffolding commit, or the
+/// unchanged base when there is nothing to scaffold. Any failure tears
+/// the scratch worktree down and falls back to the base sha; hygiene
+/// never blocks run creation.
+fn scaffold_repo_hygiene(
+    repo: &Repo,
+    paths: &Paths,
+    base_branch: &str,
+    base_sha: &str,
+) -> Result<String, ApiError> {
+    let tracked = repo.list_files_at(base_sha).map_err(|error| {
+        ApiError::internal(format!("listing files at {base_sha}: {error}"))
+    })?;
+    let artifacts: Vec<String> = tracked
+        .iter()
+        .map(String::as_str)
+        .filter(|path| is_generated_artifact(path))
+        .map(str::to_owned)
+        .collect();
+    let has_ignore = repo
+        .show_file(base_sha, ".gitignore")
+        .map_err(|error| {
+            ApiError::internal(format!("reading .gitignore at {base_sha}: {error}"))
+        })?
+        .is_some();
+    if artifacts.is_empty() && has_ignore {
+        return Ok(base_sha.to_owned());
+    }
+
+    let token = Uuid::new_v4().simple().to_string();
+    let branch = format!("kongchi-scaffold-{token}");
+    let path = paths.worktrees_dir().join("scaffold").join(&token);
+    let scaffolded = (|| -> Result<String, ApiError> {
+        repo.ensure_worktree(&branch, &path, base_sha).map_err(|error| {
+            ApiError::internal(format!("creating scaffold worktree: {error}"))
+        })?;
+        if !has_ignore {
+            std::fs::write(path.join(".gitignore"), SCAFFOLD_GITIGNORE).map_err(|error| {
+                ApiError::internal(format!("writing .gitignore: {error}"))
+            })?;
+        }
+        let artifact_refs: Vec<&str> = artifacts.iter().map(String::as_str).collect();
+        repo.rm_cached(&path, &artifact_refs).map_err(|error| {
+            ApiError::internal(format!("untracking generated artifacts: {error}"))
+        })?;
+        let sha = repo
+            .commit_all(&path, "Scaffold repository hygiene", "")
+            .map_err(|error| {
+                ApiError::internal(format!("committing repository hygiene: {error}"))
+            })?;
+        // Advance the base branch so the scaffolding commit stays reachable
+        // and later runs see the hygiene already in place. CAS from the
+        // pinned base: if the branch moved meanwhile, skip the scaffold
+        // rather than race the operator.
+        if repo.update_ref(base_branch, &sha, base_sha).is_err() {
+            return Ok(base_sha.to_owned());
+        }
+        Ok(sha)
+    })();
+    teardown_scratch_worktree(repo, &path, &branch);
+    scaffolded
+}
+
 async fn create_run(
     State(state): State<AppState>,
     Extension(user): Extension<auth::AuthUser>,
@@ -770,10 +898,26 @@ async fn create_run(
             format!("base_branch {branch} resolved to an empty commit sha"),
         ));
     }
-    input.base_sha = Some(base_sha);
-    input.base_branch = branch;
     input.repo = repo.root().to_string_lossy().into_owned();
     user.require_repo(&input.repo)?;
+
+    // Scaffold artifact hygiene before the run exists so every task
+    // worktree cut from the pinned base inherits it (run-2 finding:
+    // committed bytecode conflicted on every integrator merge). A hygiene
+    // failure must not block run creation: fall back to the validated base.
+    let base_sha = match scaffold_repo_hygiene(&repo, &state.paths, &branch, &base_sha) {
+        Ok(sha) => sha,
+        Err(error) => {
+            tracing::warn!(
+                repo = %input.repo,
+                error = %error.message,
+                "artifact hygiene scaffold failed; creating the run without it"
+            );
+            base_sha
+        }
+    };
+    input.base_branch = branch;
+    input.base_sha = Some(base_sha);
 
     let run = state.store.create_run(input)?;
     Ok((StatusCode::CREATED, Json(run)))
@@ -17765,6 +17909,135 @@ mod tests {
         }
     }
 
+    #[test]
+    fn generated_artifact_matcher_covers_the_prompt_classes() {
+        // Build output, bytecode, caches, logs, and local data at any depth.
+        for path in [
+            "target/debug/kongchi",
+            "dist/bundle.js",
+            "build/out.o",
+            "node_modules/pkg/index.js",
+            "pkg-1.0.egg-info/PKG-INFO",
+            "__pycache__/app.cpython-312.pyc",
+            "src/deep/__pycache__/mod.pyc",
+            "src/app.pyc",
+            "Main.class",
+            ".pytest_cache/v/cache/lastfailed",
+            ".mypy_cache/3/main.json",
+            ".ruff_cache/CACHEDIR.TAG",
+            ".coverage",
+            "logs/app.log",
+            ".DS_Store",
+            "assets/Thumbs.db",
+        ] {
+            assert!(is_generated_artifact(path), "{path} should be an artifact");
+        }
+        // Source, docs, and similarly-named non-artifact paths are not.
+        for path in [
+            "src/main.rs",
+            "README.md",
+            "docs/guide.md",
+            "src/targeting/logic.rs",
+            "crates/build_tools/src/lib.rs",
+            "log/rotation.md",
+        ] {
+            assert!(!is_generated_artifact(path), "{path} should not be an artifact");
+        }
+    }
+
+    #[test]
+    fn scaffold_repo_hygiene_seeds_gitignore_and_untracks_artifacts() {
+        let dir = test_git_repo("scaffold-hygiene");
+        std::fs::create_dir_all(dir.join("__pycache__")).unwrap();
+        std::fs::write(dir.join("__pycache__/app.pyc"), "bytecode").unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.join("node_modules/pkg/index.js"), "module").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "add artifacts and source", "").unwrap();
+        let base_head = repo.branch_head("main").unwrap();
+
+        let data = std::env::temp_dir().join(format!("kongchi-scaffold-data-{}", Uuid::new_v4()));
+        let paths = Paths {
+            config_dir: data.join("config"),
+            data_dir: data.clone(),
+            cache_dir: data.join("cache"),
+            runtime_dir: data.join("run"),
+        };
+        let scaffolded = scaffold_repo_hygiene(&repo, &paths, "main", &base_head).unwrap();
+        // The scaffold advanced the base branch with a hygiene commit.
+        assert_ne!(scaffolded, base_head);
+        assert_eq!(repo.branch_head("main").unwrap(), scaffolded);
+        // .gitignore is seeded; artifacts are untracked; source stays.
+        let files = repo.list_files_at(&scaffolded).unwrap();
+        assert!(files.contains(&".gitignore".to_string()), "{files:?}");
+        assert!(files.contains(&"src/main.rs".to_string()), "{files:?}");
+        assert!(!files.iter().any(|f| f.contains("__pycache__")), "{files:?}");
+        assert!(!files.iter().any(|f| f.contains("node_modules")), "{files:?}");
+        // The scratch worktree is torn down.
+        let scaffold_dir = paths.worktrees_dir().join("scaffold");
+        assert!(
+            std::fs::read_dir(&scaffold_dir)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
+            "scratch worktree should be torn down"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn scaffold_repo_hygiene_is_a_noop_for_a_clean_repo() {
+        let dir = test_git_repo("scaffold-clean");
+        std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "add gitignore", "").unwrap();
+        let base_head = repo.branch_head("main").unwrap();
+
+        let data = std::env::temp_dir().join(format!("kongchi-scaffold-data-{}", Uuid::new_v4()));
+        let paths = Paths {
+            config_dir: data.join("config"),
+            data_dir: data.clone(),
+            cache_dir: data.join("cache"),
+            runtime_dir: data.join("run"),
+        };
+        // .gitignore exists and no artifacts are tracked: nothing changes.
+        let scaffolded = scaffold_repo_hygiene(&repo, &paths, "main", &base_head).unwrap();
+        assert_eq!(scaffolded, base_head);
+        assert_eq!(repo.branch_head("main").unwrap(), base_head);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn create_run_scaffolds_artifact_hygiene_into_the_pinned_base() {
+        let dir = test_git_repo("scaffold-create-run");
+        std::fs::create_dir_all(dir.join("__pycache__")).unwrap();
+        std::fs::write(dir.join("__pycache__/app.pyc"), "bytecode").unwrap();
+        let repo_path = dir.to_string_lossy().into_owned();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "add bytecode", "").unwrap();
+        let original_head = repo.branch_head("main").unwrap();
+
+        let (status, value) = request_json(
+            test_state(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({"goal": "scaffolded run", "repo": repo_path})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        // The run's pinned base is the hygiene commit, not the raw head.
+        let base_sha = value["base_sha"].as_str().unwrap();
+        assert_ne!(base_sha, original_head);
+        assert_eq!(repo.branch_head("main").unwrap(), base_sha);
+        let files = repo.list_files_at(base_sha).unwrap();
+        assert!(files.contains(&".gitignore".to_string()), "{files:?}");
+        assert!(!files.iter().any(|f| f.contains("__pycache__")), "{files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn wrap_up_run_cancels_unstarted_tasks_and_is_idempotent() {
         let state = test_state();
@@ -21038,7 +21311,6 @@ mod tests {
     async fn create_run_pins_the_base_sha_and_refuses_unresolved_bases() {
         let repo = test_git_repo("pinned-base");
         let state = test_state();
-        let expected = Repo::discover(&repo).unwrap().head_sha().unwrap();
         let (status, value) = request_json(
             state.clone(),
             Method::POST,
@@ -21047,7 +21319,14 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
-        assert_eq!(value["base_sha"], expected);
+        // The base is pinned to a concrete sha; artifact-hygiene
+        // scaffolding may advance the base branch with a hygiene commit,
+        // so the pinned sha is the base branch's current head rather than
+        // the pre-creation head.
+        let repo_obj = Repo::discover(&repo).unwrap();
+        let base_sha = value["base_sha"].as_str().unwrap();
+        assert_eq!(base_sha.len(), 40, "{value}");
+        assert_eq!(repo_obj.branch_head("main").unwrap(), base_sha);
 
         let before = state.store.count_runs().unwrap();
         let (status, value) = request_json(
