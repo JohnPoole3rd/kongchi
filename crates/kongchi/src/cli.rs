@@ -227,9 +227,6 @@ pub struct RunCreateArgs {
     /// Required for `persistent` mode; optional elsewhere.
     #[arg(long)]
     pub ends_at: Option<String>,
-    /// Risk level.
-    #[arg(long, default_value = "medium", value_parser = ["low", "medium", "high"])]
-    pub risk: String,
     /// Run budget in USD; 0 disables the cap.
     #[arg(long, default_value_t = 2.0)]
     pub budget: f64,
@@ -282,9 +279,6 @@ pub struct RunAddTaskArgs {
     /// Task role.
     #[arg(long, default_value = "implementer", value_parser = ["implementer", "architect", "reviewer", "redteam", "integrator"])]
     pub role: String,
-    /// Task risk.
-    #[arg(long, default_value = "medium", value_parser = ["low", "medium", "high"])]
-    pub risk: String,
     /// Scheduling priority; higher runs first.
     #[arg(long, default_value_t = 50)]
     pub priority: i64,

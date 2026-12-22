@@ -732,9 +732,6 @@ async fn create_run(
         ));
     }
     input.ends_at = normalize_ends_at(input.ends_at.as_deref(), input.mode == "persistent")?;
-    if !matches!(input.risk.as_str(), "low" | "medium" | "high") {
-        return Err(ApiError::bad_request("risk must be low, medium, or high"));
-    }
     if !input.budget_usd.is_finite() || input.budget_usd < 0.0 {
         return Err(ApiError::bad_request(
             "budget_usd must be a non-negative number",
@@ -1552,7 +1549,6 @@ async fn landing_resolve(
         title: format!("Resolve landing conflict for {}", run.base_branch),
         name: None,
         role: "conflict".into(),
-        risk: "medium".into(),
         priority: 90,
         budget_usd: 1.0,
     })?;
@@ -3125,7 +3121,6 @@ async fn duplicate_run(
         repo: repo.root().to_string_lossy().into_owned(),
         base_branch: branch,
         base_sha: Some(base_sha),
-        risk: source.risk.clone(),
         budget_usd: source.budget_usd,
         mode,
         ends_at,
@@ -3150,7 +3145,6 @@ async fn duplicate_run(
                 title: task.title.clone(),
                 name: None,
                 role: task.role.clone(),
-                risk: task.risk.clone(),
                 priority: task.priority,
                 budget_usd: task.budget_usd,
             },
@@ -3347,8 +3341,6 @@ struct CreateTaskRequest {
     title: String,
     #[serde(default = "default_task_role")]
     role: String,
-    #[serde(default = "default_task_risk")]
-    risk: String,
     #[serde(default = "default_task_priority")]
     priority: i64,
     #[serde(default = "default_task_budget")]
@@ -3369,10 +3361,6 @@ struct CreateTaskRequest {
 
 fn default_task_role() -> String {
     "implementer".into()
-}
-
-fn default_task_risk() -> String {
-    "medium".into()
 }
 
 fn default_task_priority() -> i64 {
@@ -3404,9 +3392,6 @@ async fn create_task(
         return Err(ApiError::bad_request(
             "role must be implementer, architect, reviewer, redteam, or integrator",
         ));
-    }
-    if !matches!(input.risk.as_str(), "low" | "medium" | "high") {
-        return Err(ApiError::bad_request("risk must be low, medium, or high"));
     }
     if !input.budget_usd.is_finite() || input.budget_usd < 0.0 {
         return Err(ApiError::bad_request(
@@ -3464,7 +3449,6 @@ async fn create_task(
                 title: input.title,
                 name: None,
                 role: input.role,
-                risk: input.risk,
                 priority: input.priority,
                 budget_usd: input.budget_usd,
             },
@@ -4638,7 +4622,6 @@ fn queue_integration_task(state: &AppState, run: &Run) -> Result<Task, ApiError>
         title: "Final integration: wire entry points and verify the assembled run".into(),
         name: None,
         role: "integrator".into(),
-        risk: "medium".into(),
         priority: 95,
         budget_usd: 0.5,
     })?;
@@ -4763,7 +4746,6 @@ fn redteam_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
             title: "Release red-team sandbox check".into(),
             name: None,
             role: "redteam".into(),
-            risk: "low".into(),
             priority: 90,
             budget_usd: 0.5,
         })?;
@@ -5445,7 +5427,6 @@ fn prepare_conflict_resolver(
         title: format!("Resolve merge conflict for task {}", task.id),
         name: None,
         role: "conflict".into(),
-        risk: "medium".into(),
         priority: 90,
         budget_usd: 1.0,
     })?;
@@ -11524,7 +11505,6 @@ mod tests {
                     title: "before".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 0.2,
                 },
@@ -11594,7 +11574,6 @@ mod tests {
                 title: "context".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -11653,7 +11632,6 @@ mod tests {
                     title: "build api".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 20,
                     budget_usd: 0.2,
                 },
@@ -11668,7 +11646,6 @@ mod tests {
                     title: "build api entrypoint".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "medium".into(),
                     priority: 10,
                     budget_usd: 0.2,
                 },
@@ -11759,7 +11736,6 @@ mod tests {
                 title: "cancelled plan task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -11794,7 +11770,6 @@ mod tests {
                 title: "paused task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -11849,7 +11824,6 @@ mod tests {
                 title: "planned work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -11873,7 +11847,6 @@ mod tests {
                     title: "first".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 20,
                     budget_usd: 0.1,
                 },
@@ -11888,7 +11861,6 @@ mod tests {
                     title: "dependent".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 0.1,
                 },
@@ -11903,7 +11875,6 @@ mod tests {
                     title: "overlapping".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 5,
                     budget_usd: 0.1,
                 },
@@ -11960,7 +11931,6 @@ mod tests {
                     title: "workspace task".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 20,
                     budget_usd: 0.2,
                 },
@@ -11975,7 +11945,6 @@ mod tests {
                     title: "workspace dependent".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 0.2,
                 },
@@ -12062,7 +12031,6 @@ mod tests {
                 "repo": repo.to_string_lossy(),
                 "base_branch": "main",
                 "mode": "auto",
-                "risk": "low",
                 "budget_usd": 1.0
             })),
         )
@@ -12077,7 +12045,6 @@ mod tests {
                     title: "first".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 20,
                     budget_usd: 0.1,
                 },
@@ -12092,7 +12059,6 @@ mod tests {
                     title: "second".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 0.1,
                 },
@@ -12110,7 +12076,6 @@ mod tests {
                 title: "final integration".into(),
                 name: None,
                 role: "integrator".into(),
-                risk: "low".into(),
                 priority: 5,
                 budget_usd: 0.1,
             })
@@ -12204,7 +12169,6 @@ mod tests {
                 title: "first".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -12216,7 +12180,6 @@ mod tests {
                 title: "second".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 5,
                 budget_usd: 0.1,
             })
@@ -12228,7 +12191,6 @@ mod tests {
                 title: "merged".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 1,
                 budget_usd: 0.1,
             })
@@ -12281,7 +12243,6 @@ mod tests {
                 title: "message task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -12333,7 +12294,6 @@ mod tests {
                 title: "transcript task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -12390,7 +12350,6 @@ mod tests {
                 title: "transcript shapes task".into(),
                 name: None,
                 role: "reviewer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -12458,7 +12417,6 @@ mod tests {
                     title: "search marker task".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 0.1,
                 },
@@ -12546,7 +12504,6 @@ mod tests {
                 title: "verify task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -13057,7 +13014,6 @@ mod tests {
                 title: "open task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13102,7 +13058,6 @@ mod tests {
                 title: "archived task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13160,7 +13115,6 @@ mod tests {
                 title: "scoped task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13294,7 +13248,6 @@ mod tests {
                 title: "original work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -13385,7 +13338,6 @@ mod tests {
                 title: "original work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -13476,7 +13428,6 @@ mod tests {
                 title: "original work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -13487,7 +13438,6 @@ mod tests {
                 title: "resolve conflict".into(),
                 name: None,
                 role: "conflict".into(),
-                risk: "medium".into(),
                 priority: 90,
                 budget_usd: 1.0,
             })
@@ -13581,7 +13531,6 @@ mod tests {
                 title: "finished work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13594,7 +13543,6 @@ mod tests {
                 title: "unfinished work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 20,
                 budget_usd: 1.0,
             })
@@ -13696,7 +13644,6 @@ mod tests {
                 title: "running work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13766,7 +13713,6 @@ mod tests {
                 title: "dependent task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13839,7 +13785,6 @@ mod tests {
                 title: "Add the login form".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13866,7 +13811,6 @@ mod tests {
                 title: "blocked work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13902,7 +13846,6 @@ mod tests {
                 title: "build it".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13914,7 +13857,6 @@ mod tests {
                 title: "test it".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13948,7 +13890,6 @@ mod tests {
                 title: "work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -14027,7 +13968,6 @@ mod tests {
                         title: format!("wave {wave} task {index}"),
                         name: None,
                         role: "implementer".into(),
-                        risk: "low".into(),
                         priority: 10,
                         budget_usd: 1.0,
                     })
@@ -14064,7 +14004,6 @@ mod tests {
                     title: format!("round {round}"),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 1.0,
                 })
@@ -14127,7 +14066,6 @@ mod tests {
                 title: "spent work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -14155,7 +14093,6 @@ mod tests {
                 title: "late work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -14181,7 +14118,6 @@ mod tests {
                 title: "task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -14209,7 +14145,6 @@ mod tests {
                 title: "running task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -14245,7 +14180,6 @@ mod tests {
                     title: "bounce a lot".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "medium".into(),
                     priority: 50,
                     budget_usd: 0.0,
                 },
@@ -14260,7 +14194,6 @@ mod tests {
                     title: "bounce once".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "medium".into(),
                     priority: 50,
                     budget_usd: 0.0,
                 },
@@ -14343,7 +14276,6 @@ mod tests {
                 title: "gated task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -14421,7 +14353,6 @@ mod tests {
                 title: "review retry".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -14477,7 +14408,6 @@ mod tests {
                 title: "cancel me".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -14537,7 +14467,6 @@ mod tests {
                 title: "parked".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -14769,7 +14698,6 @@ mod tests {
                 title: "lane".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -14803,7 +14731,6 @@ mod tests {
                 title: long_title,
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.1,
             })
@@ -14818,7 +14745,6 @@ mod tests {
                 title: ok_title,
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.1,
             })
@@ -14891,7 +14817,6 @@ mod tests {
                         title: title.into(),
                         name: None,
                         role: "implementer".into(),
-                        risk: "low".into(),
                         priority: 50,
                         budget_usd: 0.1,
                     })
@@ -14943,7 +14868,6 @@ mod tests {
                 title: title.into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.1,
             })
@@ -15061,7 +14985,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.1,
                 })
@@ -15075,7 +14998,6 @@ mod tests {
                 title: "cancelled integration".into(),
                 name: None,
                 role: "integrator".into(),
-                risk: "medium".into(),
                 priority: 95,
                 budget_usd: 0.5,
             })
@@ -15091,7 +15013,6 @@ mod tests {
                 title: "active integration".into(),
                 name: None,
                 role: "integrator".into(),
-                risk: "medium".into(),
                 priority: 95,
                 budget_usd: 0.5,
             })
@@ -15118,7 +15039,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.1,
                 })
@@ -15831,7 +15751,6 @@ mod tests {
                 title: "verify".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 1,
                 budget_usd: 1.0,
             })
@@ -15882,7 +15801,6 @@ mod tests {
                 title: "architecture".into(),
                 name: None,
                 role: "architect".into(),
-                risk: "low".into(),
                 priority: 1,
                 budget_usd: 1.0,
             })
@@ -15932,7 +15850,6 @@ mod tests {
                 title: "nix timeout".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 1,
                 budget_usd: 1.0,
             })
@@ -15989,7 +15906,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.1,
                 })
@@ -16030,7 +15946,6 @@ mod tests {
                     title: format!("task {index}"),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.1,
                 })
@@ -16123,7 +16038,6 @@ mod tests {
                     title: "scoped task".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.1,
                 },
@@ -16154,7 +16068,6 @@ mod tests {
                     title: "wide scope".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.1,
                 },
@@ -16189,7 +16102,6 @@ mod tests {
                         title: title.into(),
                         name: None,
                         role: "implementer".into(),
-                        risk: "low".into(),
                         priority: 50,
                         budget_usd: 0.1,
                     },
@@ -16243,7 +16155,6 @@ mod tests {
                 title: "Final integration".into(),
                 name: None,
                 role: "integrator".into(),
-                risk: "low".into(),
                 priority: 90,
                 budget_usd: 0.1,
             })
@@ -16278,7 +16189,6 @@ mod tests {
                 title: "not queued yet".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -16385,7 +16295,6 @@ mod tests {
                 title: "task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -17384,10 +17293,6 @@ mod tests {
                 json!({"goal": "test", "repo": "/repo", "mode": "sometimes"}),
             ),
             (
-                "unknown risk",
-                json!({"goal": "test", "repo": "/repo", "risk": "extreme"}),
-            ),
-            (
                 "negative budget",
                 json!({"goal": "test", "repo": "/repo", "budget_usd": -0.5}),
             ),
@@ -17464,7 +17369,6 @@ mod tests {
                 title: "unstarted".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.25,
             })
@@ -17480,7 +17384,6 @@ mod tests {
                 title: "in flight".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.25,
             })
@@ -17588,7 +17491,6 @@ mod tests {
                 title: "unstarted work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.25,
             })
@@ -17651,10 +17553,6 @@ mod tests {
                 json!({"title": "do work", "role": "wizard"}),
             ),
             (
-                "unknown risk",
-                json!({"title": "do work", "risk": "extreme"}),
-            ),
-            (
                 "negative budget",
                 json!({"title": "do work", "budget_usd": -1.0}),
             ),
@@ -17714,7 +17612,6 @@ mod tests {
                 title: "merged work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -17727,7 +17624,6 @@ mod tests {
                 title: "draft work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 20,
                 budget_usd: 1.0,
             })
@@ -17739,7 +17635,6 @@ mod tests {
                 title: "other repo work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -17782,7 +17677,6 @@ mod tests {
                 title: "detail me".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -17814,7 +17708,6 @@ mod tests {
                     title: format!("task {index}"),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 1.0,
                 })
@@ -17912,7 +17805,6 @@ mod tests {
                 title: "final integration".into(),
                 name: None,
                 role: "integrator".into(),
-                risk: "medium".into(),
                 priority: 95,
                 budget_usd: 0.5,
             })
@@ -17985,7 +17877,6 @@ mod tests {
                 title: "scoped task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -18031,7 +17922,6 @@ mod tests {
             mode: mode.into(),
             plan_approved_at: approved_at.map(str::to_owned),
             ends_at: None,
-            risk: "low".into(),
             budget_usd: 1.0,
             spent_usd: 0.0,
             created_at: "now".into(),
@@ -18086,7 +17976,6 @@ mod tests {
                 title: "attack the sandbox".into(),
                 name: None,
                 role: "redteam".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.5,
             })
@@ -18165,7 +18054,6 @@ mod tests {
             title: "attack the sandbox".into(),
             name: None,
             role: "redteam".into(),
-            risk: "low".into(),
             state: "ready".into(),
             priority: 50,
             budget_usd: 0.5,
@@ -18211,7 +18099,6 @@ mod tests {
             title: "trim prompt".into(),
             name: None,
             role: "implementer".into(),
-            risk: "low".into(),
             state: "ready".into(),
             priority: 10,
             budget_usd: 1.0,
@@ -18349,7 +18236,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.25,
                 })
@@ -18396,7 +18282,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.25,
                 })
@@ -18681,7 +18566,6 @@ mod tests {
                 title: "recover me".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -18861,7 +18745,6 @@ mod tests {
                     title: format!("task {index}"),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 1.0,
                 })
@@ -18887,7 +18770,6 @@ mod tests {
                 title: "review me".into(),
                 name: None,
                 role: "reviewer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -19071,7 +18953,6 @@ mod tests {
                 title: "review work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -19128,7 +19009,6 @@ mod tests {
                 title: "review work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -19186,7 +19066,6 @@ mod tests {
                 title: "merge me".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -19262,7 +19141,6 @@ mod tests {
                 title: "already merged".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -19362,7 +19240,6 @@ mod tests {
                 title: "background merge".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -19460,7 +19337,6 @@ mod tests {
                 title: "docs only".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -19545,7 +19421,6 @@ mod tests {
                 title: "skippable merge".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -19661,7 +19536,6 @@ mod tests {
                 title: "stranded in merging".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -19783,7 +19657,6 @@ mod tests {
                 title: "recover from interrupted merge".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -19929,7 +19802,6 @@ mod tests {
                 title: "review work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -20031,7 +19903,6 @@ mod tests {
                 title: "review work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -20135,7 +20006,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 1.0,
                 },
@@ -20320,7 +20190,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 1.0,
                 })
@@ -20389,7 +20258,6 @@ mod tests {
                 title: "no base".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -20425,7 +20293,6 @@ mod tests {
                 title: "dependency".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 20,
                 budget_usd: 1.0,
             })
@@ -20437,7 +20304,6 @@ mod tests {
                 title: "dependent".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -20492,7 +20358,6 @@ mod tests {
             mode: "auto".into(),
             plan_approved_at: None,
             ends_at: None,
-            risk: "low".into(),
             budget_usd: 1.0,
             spent_usd: 0.0,
             created_at: "now".into(),
@@ -20641,7 +20506,6 @@ mod tests {
                 title: "lane".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -20708,7 +20572,6 @@ mod tests {
                     title: "confirm lane".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 1.0,
                 },
@@ -20791,7 +20654,6 @@ mod tests {
                 title: "breaker".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -20900,7 +20762,6 @@ mod tests {
                 title: "one session".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -20946,7 +20807,6 @@ mod tests {
                     title: format!("cancel {task_state}"),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 1.0,
                 })
@@ -20980,7 +20840,6 @@ mod tests {
                 title: "merged".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })

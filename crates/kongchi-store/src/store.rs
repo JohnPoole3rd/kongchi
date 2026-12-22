@@ -176,8 +176,7 @@ pub const MAX_RUN_BUDGET_USD: f64 = 1_000_000.0;
 /// Valid create-time run modes (SD-05). Unknown modes are rejected at the
 /// store boundary instead of silently mapping to a fallback state.
 pub const RUN_MODES: &[&str] = &["auto", "plan_approval", "persistent"];
-/// Valid create-time risk levels (SD-05).
-pub const RISK_LEVELS: &[&str] = &["low", "medium", "high"];
+
 /// Valid task roles (SD-05). Roles are normalized (trim + lowercase) at the
 /// store boundary so case/whitespace variants cannot defeat the
 /// integrator-uniqueness index or the read-only-role scope rules.
@@ -456,9 +455,7 @@ fn normalize_role(role: &str) -> Result<String> {
     normalize_enum(role, TASK_ROLES, "task role")
 }
 
-fn normalize_risk(risk: &str) -> Result<String> {
-    normalize_enum(risk, RISK_LEVELS, "risk level")
-}
+
 
 fn normalize_run_mode(mode: &str) -> Result<String> {
     normalize_enum(mode, RUN_MODES, "run mode")
@@ -709,6 +706,22 @@ fn migrate_events_run_fk(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// (migration v4): the `risk` field was removed from runs and tasks — it
+/// was display-only and carried no scheduling or gating behaviour. Drop
+/// the column where it exists. Idempotent.
+fn migrate_drop_risk(conn: &Connection) -> Result<()> {
+    for table in ["runs", "tasks"] {
+        let columns: Vec<String> = conn
+            .prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<_, _>>()?;
+        if columns.iter().any(|name| name == "risk") {
+            conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN risk"))?;
+        }
+    }
+    Ok(())
+}
+
 const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     SchemaMigration {
         version: 2,
@@ -721,6 +734,12 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
         name: "events_run_fk",
         apply: migrate_events_run_fk,
         down: "rebuild events without the run_id FK (data-preserving reverse of migrate_events_run_fk)",
+    },
+    SchemaMigration {
+        version: 4,
+        name: "drop_risk",
+        apply: migrate_drop_risk,
+        down: "ADD COLUMN risk TEXT NOT NULL DEFAULT 'medium' to runs and tasks (per-row values cannot be restored)",
     },
 ];
 
@@ -747,7 +766,7 @@ CREATE TABLE IF NOT EXISTS runs (
     mode TEXT NOT NULL DEFAULT 'auto',
     plan_approved_at TEXT,
     ends_at TEXT,
-    risk TEXT NOT NULL,
+
     budget_usd REAL NOT NULL,
     spent_usd REAL NOT NULL DEFAULT 0,
     nix_packages_json TEXT NOT NULL DEFAULT '[]',
@@ -770,7 +789,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT NOT NULL,
     name TEXT,
     role TEXT NOT NULL,
-    risk TEXT NOT NULL,
+
     state TEXT NOT NULL,
     -- SD-05: schema-level bounds mirroring the store-boundary checks
     -- (`TASK_PRIORITY_MIN`/`TASK_PRIORITY_MAX`, finite non-negative budget).
@@ -1423,7 +1442,6 @@ impl Store {
         // variants ("REVIEWER ") or NaN/Inf budgets that make the spend gate
         // (`spent_usd >= budget_usd`) fail open.
         let mode = normalize_run_mode(&input.mode)?;
-        let risk = normalize_risk(&input.risk)?;
         validate_budget(input.budget_usd, MAX_RUN_BUDGET_USD, "run budget_usd")?;
         let repo = input.repo.trim();
         if repo.is_empty() || repo.len() > 4096 || has_unwanted_control_chars(repo) {
@@ -1484,8 +1502,8 @@ impl Store {
         tx.execute(
             "INSERT INTO runs
              (id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
-              risk, budget_usd, spent_usd, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, 0, ?12, ?12)",
+              budget_usd, spent_usd, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, 0, ?11, ?11)",
             params![
                 id,
                 input.goal,
@@ -1496,7 +1514,6 @@ impl Store {
                 state,
                 mode,
                 ends_at,
-                risk,
                 input.budget_usd,
                 now,
             ],
@@ -1521,7 +1538,7 @@ impl Store {
     pub fn get_run(&self, id: &str) -> Result<Option<Run>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
+            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE id = ?1
@@ -1539,7 +1556,7 @@ impl Store {
     pub fn get_run_including_archived(&self, id: &str) -> Result<Option<Run>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
+            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs WHERE id = ?1",
             params![id],
@@ -1634,7 +1651,7 @@ impl Store {
     pub fn list_runs(&self) -> Result<Vec<Run>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
+            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE NOT EXISTS (
@@ -1663,7 +1680,7 @@ impl Store {
     pub fn active_runs(&self) -> Result<Vec<Run>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
+            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE state = 'running'
@@ -1786,7 +1803,7 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT r.id, r.goal, r.name, r.repo, r.base_branch, r.base_sha, r.state, r.mode,
-                    r.plan_approved_at, r.ends_at, r.risk, r.budget_usd, r.spent_usd,
+                    r.plan_approved_at, r.ends_at, r.budget_usd, r.spent_usd,
                     r.created_at, r.updated_at, a.archived_at, a.archived_by
              FROM archived_runs a JOIN runs r ON r.id = a.run_id
              ORDER BY a.archived_at DESC, r.id DESC LIMIT ?1",
@@ -1794,10 +1811,10 @@ impl Store {
         let rows = statement.query_map(params![limit], |row| {
             Ok(ArchivedRun {
                 run: map_run(row)?,
-                // The run columns occupy 0..=14 (map_run); the archive
-                // metadata follows at 15 and 16.
-                archived_at: row.get(15)?,
-                archived_by: row.get(16)?,
+                // The run columns occupy 0..=13 (map_run); the archive
+                // metadata follows at 14 and 15.
+                archived_at: row.get(14)?,
+                archived_by: row.get(15)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1808,7 +1825,7 @@ impl Store {
     pub fn list_runs_including_archived(&self) -> Result<Vec<Run>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at, risk,
+            "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
                     budget_usd, spent_usd, created_at, updated_at
              FROM runs ORDER BY created_at DESC, id DESC LIMIT 200",
         )?;
@@ -1911,7 +1928,7 @@ impl Store {
         let limit = limit.clamp(1, 1000) as i64;
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT t.id, t.run_id, t.title, t.name, t.role, t.risk, t.state, t.priority,
+            "SELECT t.id, t.run_id, t.title, t.name, t.role, t.state, t.priority,
                     t.budget_usd, t.spent_usd, t.created_at, t.updated_at,
                     COALESCE(at.archived_at, ar.archived_at) AS archived_at,
                     COALESCE(at.archived_by, ar.archived_by) AS archived_by
@@ -1924,8 +1941,8 @@ impl Store {
         let rows = statement.query_map(params![limit], |row| {
             Ok(ArchivedTask {
                 task: map_task(row)?,
-                archived_at: row.get(12)?,
-                archived_by: row.get(13)?,
+                archived_at: row.get(11)?,
+                archived_by: row.get(12)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -2019,7 +2036,7 @@ impl Store {
     pub fn list_tasks_by_state(&self, run_id: &str, state: &str) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, run_id, title, name, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE run_id = ?1 AND state = ?2
@@ -2039,7 +2056,7 @@ impl Store {
     pub fn ready_tasks(&self, run_id: &str) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, run_id, title, name, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE run_id = ?1 AND state = 'ready'
@@ -2098,7 +2115,6 @@ impl Store {
         // silently defeat the integrator-uniqueness index and the
         // read-only-role scope rules below.
         let role = normalize_role(&input.role)?;
-        let risk = normalize_risk(&input.risk)?;
         if !(TASK_PRIORITY_MIN..=TASK_PRIORITY_MAX).contains(&input.priority) {
             return Err(StoreError::Invalid(format!(
                 "task priority must be between {TASK_PRIORITY_MIN} and {TASK_PRIORITY_MAX}"
@@ -2139,15 +2155,14 @@ impl Store {
         let name = resolve_task_name(&tx, &input.run_id, input.name.as_deref(), &input.title, &id)?;
         tx.execute(
             "INSERT INTO tasks
-             (id, run_id, title, name, role, risk, state, priority, budget_usd, spent_usd, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'draft', ?7, ?8, 0, ?9, ?9)",
+             (id, run_id, title, name, role, state, priority, budget_usd, spent_usd, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'draft', ?6, ?7, 0, ?8, ?8)",
             params![
                 id,
                 input.run_id,
                 input.title,
                 name,
                 role,
-                risk,
                 input.priority,
                 input.budget_usd,
                 now,
@@ -2752,7 +2767,7 @@ impl Store {
         // edits cannot be reverted from a stale pre-lock snapshot.
         let task = tx
             .query_row(
-                "SELECT id, run_id, title, name, role, risk, state, priority,
+                "SELECT id, run_id, title, name, role, state, priority,
                         budget_usd, spent_usd, created_at, updated_at
                  FROM tasks WHERE id = ?1",
                 params![task_id],
@@ -3052,7 +3067,7 @@ impl Store {
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, run_id, title, name, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE id = ?1
@@ -3073,7 +3088,7 @@ impl Store {
     pub fn get_task_including_archived(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, run_id, title, name, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks WHERE id = ?1",
             params![id],
@@ -7230,7 +7245,7 @@ impl Store {
     pub fn list_tasks(&self, run_id: &str) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, run_id, title, name, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE run_id = ?1
@@ -7252,7 +7267,7 @@ impl Store {
     pub fn list_tasks_including_archived(&self, run_id: &str) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, run_id, title, name, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE run_id = ?1
@@ -7273,7 +7288,7 @@ impl Store {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT id, run_id, title, name, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE id IN ({placeholders})
@@ -7294,7 +7309,7 @@ impl Store {
     pub fn list_all_tasks(&self, limit: usize) -> Result<Vec<Task>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, run_id, title, name, role, risk, state, priority,
+            "SELECT id, run_id, title, name, role, state, priority,
                     budget_usd, spent_usd, created_at, updated_at
              FROM tasks
              WHERE NOT EXISTS (
@@ -8521,11 +8536,10 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         mode: row.get(7)?,
         plan_approved_at: row.get(8)?,
         ends_at: row.get(9)?,
-        risk: row.get(10)?,
-        budget_usd: row.get(11)?,
-        spent_usd: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        budget_usd: row.get(10)?,
+        spent_usd: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
     })
 }
 
@@ -9609,13 +9623,12 @@ fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         title: row.get(2)?,
         name: row.get(3)?,
         role: row.get(4)?,
-        risk: row.get(5)?,
-        state: row.get(6)?,
-        priority: row.get(7)?,
-        budget_usd: row.get(8)?,
-        spent_usd: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        state: row.get(5)?,
+        priority: row.get(6)?,
+        budget_usd: row.get(7)?,
+        spent_usd: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
     })
 }
 
@@ -9623,6 +9636,43 @@ fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
 mod tests {
     use super::*;
     use crate::model::{failure_classes, telemetry_kinds};
+
+    #[test]
+    fn risk_is_gone_from_the_schema_and_dropped_on_upgrade() {
+        let store = Store::open_in_memory().unwrap();
+        let has_risk = |table: &str| -> bool {
+            let conn = store.lock().unwrap();
+            let mut statement = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let names: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            names.iter().any(|name| name == "risk")
+        };
+        // A fresh database never creates the risk column.
+        assert!(!has_risk("runs"));
+        assert!(!has_risk("tasks"));
+        // An older database that still carries it gets the column dropped.
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(
+                "ALTER TABLE runs ADD COLUMN risk TEXT NOT NULL DEFAULT 'medium';
+                 ALTER TABLE tasks ADD COLUMN risk TEXT NOT NULL DEFAULT 'medium';",
+            )
+            .unwrap();
+        }
+        assert!(has_risk("runs"));
+        assert!(has_risk("tasks"));
+        {
+            let conn = store.lock().unwrap();
+            migrate_drop_risk(&conn).unwrap();
+        }
+        assert!(!has_risk("runs"));
+        assert!(!has_risk("tasks"));
+    }
 
     #[test]
     fn run_names_normalize_derive_and_de_duplicate() {
@@ -9692,7 +9742,6 @@ mod tests {
                     title: title.into(),
                     name: name.map(str::to_owned),
                     role: "implementer".into(),
-                    risk: "medium".into(),
                     priority: 50,
                     budget_usd: 0.25,
                 })
@@ -9717,7 +9766,6 @@ mod tests {
                 title: "Add the login form".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "medium".into(),
                 priority: 50,
                 budget_usd: 0.25,
             })
@@ -9746,7 +9794,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "medium".into(),
                     priority: 50,
                     budget_usd: 0.2,
                 },
@@ -9817,7 +9864,6 @@ mod tests {
                     title: "architect".into(),
                     name: None,
                     role: "architect".into(),
-                    risk: "medium".into(),
                     priority: 50,
                     budget_usd: 0.2,
                 },
@@ -9842,7 +9888,6 @@ mod tests {
                     title: "checked task".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "medium".into(),
                     priority: 50,
                     budget_usd: 0.2,
                 },
@@ -9902,7 +9947,6 @@ mod tests {
                     title: "validated task".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "medium".into(),
                     priority: 50,
                     budget_usd: 0.2,
                 },
@@ -9969,7 +10013,6 @@ mod tests {
                 title: "add limiter".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "medium".into(),
                 priority: 50,
                 budget_usd: 8.0,
             })
@@ -10392,7 +10435,6 @@ mod tests {
                 title: "unstarted work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.25,
             })
@@ -10404,7 +10446,6 @@ mod tests {
                 title: "blocked work".into(),
                 name: None,
                 role: "architect".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.25,
             })
@@ -10416,7 +10457,6 @@ mod tests {
                 title: "running work".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.25,
             })
@@ -10428,7 +10468,6 @@ mod tests {
                 title: "integration".into(),
                 name: None,
                 role: "integrator".into(),
-                risk: "medium".into(),
                 priority: 95,
                 budget_usd: 0.5,
             })
@@ -10440,7 +10479,6 @@ mod tests {
                 title: "red team".into(),
                 name: None,
                 role: "redteam".into(),
-                risk: "low".into(),
                 priority: 90,
                 budget_usd: 0.5,
             })
@@ -10452,7 +10490,6 @@ mod tests {
                 title: "resolve conflict".into(),
                 name: None,
                 role: "conflict".into(),
-                risk: "medium".into(),
                 priority: 90,
                 budget_usd: 1.0,
             })
@@ -10501,7 +10538,6 @@ mod tests {
                 title: "draft task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "medium".into(),
                 priority: 50,
                 budget_usd: 0.25,
             })
@@ -10550,7 +10586,6 @@ mod tests {
                 title: "escalate".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -10667,7 +10702,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.25,
                 })
@@ -10811,7 +10845,6 @@ mod tests {
                         title: "persisted".into(),
                         name: None,
                         role: "implementer".into(),
-                        risk: "medium".into(),
                         priority: 50,
                         budget_usd: 0.25,
                     },
@@ -11061,7 +11094,6 @@ mod tests {
                 title: "guard".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -11106,7 +11138,6 @@ mod tests {
                     title: "before".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "medium".into(),
                     priority: 50,
                     budget_usd: 0.25,
                 },
@@ -11287,7 +11318,6 @@ mod tests {
                     title: "keep".into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "medium".into(),
                     priority: 50,
                     budget_usd: 0.25,
                 },
@@ -11369,7 +11399,6 @@ mod tests {
                 title: "review".into(),
                 name: None,
                 role: "reviewer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 0.1,
             })
@@ -11412,7 +11441,6 @@ mod tests {
                 title: "usage task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "medium".into(),
                 priority: 50,
                 budget_usd: 0.25,
             })
@@ -11593,7 +11621,6 @@ mod tests {
                 title: "reviewed".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -11634,7 +11661,6 @@ mod tests {
                 title: "cancelled".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -11646,7 +11672,6 @@ mod tests {
                 title: "blocked".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -11658,7 +11683,6 @@ mod tests {
                 title: "done".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -11679,7 +11703,6 @@ mod tests {
                 title: "other cancelled".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -11694,7 +11717,6 @@ mod tests {
                 title: "reviewed".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -11738,7 +11760,6 @@ mod tests {
                 title: "breaker task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -11782,7 +11803,6 @@ mod tests {
                 title: "distinct task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -11839,7 +11859,6 @@ mod tests {
                 title: "cancel me".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -11874,7 +11893,6 @@ mod tests {
                 title: title.into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 50,
                 budget_usd: 1.0,
             })
@@ -12283,7 +12301,6 @@ mod tests {
                     title: format!("task {session_id}"),
                     name: None,
                     role: role.into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 0.5,
                 })
@@ -12400,7 +12417,6 @@ mod tests {
                     title: format!("task {session_id}"),
                     name: None,
                     role: role.into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 0.5,
                 })
@@ -13112,7 +13128,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 10,
                     budget_usd: 1.0,
                 })
@@ -13156,7 +13171,6 @@ mod tests {
                 title: "task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13201,7 +13215,6 @@ mod tests {
                 title: "review failure".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13259,7 +13272,6 @@ mod tests {
                 title: "task".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13277,7 +13289,6 @@ mod tests {
                 title: "awaiting".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13300,7 +13311,6 @@ mod tests {
                 title: "other".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 1.0,
             })
@@ -13319,7 +13329,6 @@ mod tests {
                     title: title.to_owned(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.25,
                 },
@@ -13931,7 +13940,6 @@ mod tests {
                 title: "implement".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "medium".into(),
                 priority: 50,
                 budget_usd: 0.2,
             })
@@ -13977,7 +13985,6 @@ mod tests {
                 title: "implement".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "medium".into(),
                 priority: 50,
                 budget_usd: 0.2,
             })
@@ -14013,7 +14020,6 @@ mod tests {
                 title: "implement".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "medium".into(),
                 priority: 50,
                 budget_usd: 0.2,
             })
@@ -14043,7 +14049,6 @@ mod tests {
                 title: "archived".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })
@@ -14083,7 +14088,6 @@ mod tests {
                 title: "a".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "medium".into(),
                 priority: 50,
                 budget_usd: 0.2,
             })
@@ -14094,7 +14098,6 @@ mod tests {
                 title: "b".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "medium".into(),
                 priority: 50,
                 budget_usd: 0.2,
             })
@@ -14134,7 +14137,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "medium".into(),
                     priority: 50,
                     budget_usd: 2.0,
                 })

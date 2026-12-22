@@ -30,7 +30,6 @@ async fn create(config: &KongchiConfig, args: RunCreateArgs) -> anyhow::Result<E
         "repo": repo.to_string_lossy(),
         "base_branch": args.base_branch,
         "mode": args.mode,
-        "risk": args.risk,
         "budget_usd": args.budget,
     });
     if let Some(ends_at) = args.ends_at.filter(|value| !value.trim().is_empty()) {
@@ -98,7 +97,6 @@ async fn add_task(config: &KongchiConfig, args: RunAddTaskArgs) -> anyhow::Resul
     let body = json!({
         "title": args.title,
         "role": args.role,
-        "risk": args.risk,
         "priority": args.priority,
         "budget_usd": args.budget,
         "files": args.files,

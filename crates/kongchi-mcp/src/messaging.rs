@@ -166,7 +166,6 @@ impl Messaging {
                 title,
                 name: None,
                 role: "redteam".into(),
-                risk: "low".into(),
                 priority: 80,
                 budget_usd: 0.5,
             })
@@ -297,7 +296,6 @@ mod tests {
                     title: title.into(),
                     name: None,
                     role: "implementer".into(),
-                    risk: "low".into(),
                     priority: 50,
                     budget_usd: 0.25,
                 })

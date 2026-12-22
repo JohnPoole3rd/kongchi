@@ -69,7 +69,6 @@ fn print_task(task: &Task) {
     println!("  run:      {}", task.run_id);
     println!("  role:     {}", task.role);
     println!("  state:    {}", task.state);
-    println!("  risk:     {}", task.risk);
     println!("  priority: {}", task.priority);
     println!("  budget:   ${:.2}", task.budget_usd);
     println!("  spent:    ${:.2}", task.spent_usd);

@@ -834,9 +834,6 @@ pub struct RunCreateArgs {
     /// Required for `persistent` mode; optional elsewhere.
     #[serde(default)]
     pub ends_at: Option<String>,
-    /// low, medium, or high.
-    #[serde(default)]
-    pub risk: Option<String>,
     /// Run budget in USD; 0 disables the cap.
     #[serde(default)]
     pub budget_usd: Option<f64>,
@@ -856,9 +853,6 @@ pub struct TaskCreateArgs {
     /// implementer, architect, reviewer, redteam, or integrator.
     #[serde(default)]
     pub role: Option<String>,
-    /// low, medium, or high.
-    #[serde(default)]
-    pub risk: Option<String>,
     /// Scheduling priority; higher runs first.
     #[serde(default)]
     pub priority: Option<i64>,
@@ -2374,18 +2368,10 @@ impl KongchiMcp {
                 None,
             ));
         }
-        let risk = args.risk.unwrap_or_else(|| "medium".into());
-        if !matches!(risk.as_str(), "low" | "medium" | "high") {
-            return Err(McpError::invalid_params(
-                "risk must be low, medium, or high",
-                None,
-            ));
-        }
         let mut input = NewRun::new(args.goal, repo.clone());
         // The store owns name normalization and per-repo de-duplication.
         input.name = args.name;
         input.mode = mode;
-        input.risk = risk;
         match args
             .ends_at
             .as_deref()
@@ -2503,11 +2489,9 @@ impl KongchiMcp {
                 None,
             ));
         }
-        // MC-03/MC-04: validate risk, budget, and priority at the MCP
-        // boundary, matching the run_create allowlists and the daemon HTTP
-        // path, so garbage values cannot flow into listings or policy.
-        let risk = args.risk.unwrap_or_else(|| "medium".into());
-        validation::validate_risk(&risk).map_err(message_failure)?;
+        // MC-03/MC-04: validate budget and priority at the MCP boundary,
+        // matching the run_create allowlists and the daemon HTTP path, so
+        // garbage values cannot flow into listings or policy.
         let priority = args
             .priority
             .map(validation::validate_priority)
@@ -2522,7 +2506,6 @@ impl KongchiMcp {
                     title: args.title,
                     name: args.name,
                     role,
-                    risk,
                     priority,
                     budget_usd,
                 },

@@ -18,7 +18,6 @@ pub struct Run {
     /// End of the run's working window (RFC3339). Persistent runs require it;
     /// the scheduler wraps the run up once it passes.
     pub ends_at: Option<String>,
-    pub risk: String,
     pub budget_usd: f64,
     pub spent_usd: f64,
     pub created_at: String,
@@ -40,8 +39,6 @@ pub struct NewRun {
     /// worktrees and change sets share one immutable base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_sha: Option<String>,
-    #[serde(default = "default_risk")]
-    pub risk: String,
     #[serde(default = "default_budget")]
     pub budget_usd: f64,
     #[serde(default = "default_mode")]
@@ -60,10 +57,6 @@ fn default_base_branch() -> String {
     "main".into()
 }
 
-fn default_risk() -> String {
-    "medium".into()
-}
-
 fn default_budget() -> f64 {
     2.0
 }
@@ -76,7 +69,6 @@ impl NewRun {
             repo: repo.into(),
             base_branch: "main".into(),
             base_sha: None,
-            risk: "medium".into(),
             budget_usd: 2.0,
             mode: "auto".into(),
             ends_at: None,
@@ -95,8 +87,6 @@ pub struct NewTask {
     pub name: Option<String>,
     #[serde(default = "default_role")]
     pub role: String,
-    #[serde(default = "default_risk")]
-    pub risk: String,
     #[serde(default = "default_priority")]
     pub priority: i64,
     #[serde(default = "default_task_budget")]
@@ -963,7 +953,6 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub role: String,
-    pub risk: String,
     pub state: String,
     pub priority: i64,
     pub budget_usd: f64,

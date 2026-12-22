@@ -1477,7 +1477,6 @@ async function openNewRun() {
       h("label", { for: "run-ends", text: "Ends at" }),
       h("input", { id: "run-ends", type: "datetime-local" }),
     ),
-    fieldSelect("run-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
     fieldText("run-budget", "Budget (USD)", "2", "number", "any"),
   ], async () => {
     const mode = val("run-mode");
@@ -1490,7 +1489,6 @@ async function openNewRun() {
       goal: val("run-goal").trim(),
       base_branch: val("run-base").trim() || "main",
       mode,
-      risk: val("run-risk"),
       budget_usd: Number(val("run-budget")) || 0,
     };
     const name = val("run-name").trim();
@@ -1516,7 +1514,6 @@ function openAddTask(run) {
     fieldText("task-title", "Title (short directive, file scope, acceptance)", "", "text", undefined, 200),
     fieldText("task-files", "Files / scope (one per line)", "", "textarea"),
     fieldSelect("task-role", "Role", "implementer", [["implementer", "implementer"], ["architect", "architect"], ["integrator", "integrator"], ["redteam", "redteam"]]),
-    fieldSelect("task-risk", "Risk", "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]]),
     fieldText("task-priority", "Priority (higher first)", "50", "number"),
     fieldText("task-budget", "Budget (USD)", "0.25", "number", "any"),
     fieldText("task-queue", "Queue immediately", true, "checkbox"),
@@ -1528,7 +1525,6 @@ function openAddTask(run) {
           body: JSON.stringify({
             title: val("task-title").trim(),
             role: val("task-role"),
-            risk: val("task-risk"),
             priority: Number(val("task-priority")) || 50,
             budget_usd: Number(val("task-budget")) || 0,
             files: lines("task-files"),
@@ -1584,7 +1580,6 @@ async function openRunDetails(run) {
         row("State", info.state),
         row("Mode", info.mode),
         ...(info.ends_at ? [row("Ends at", fmtTime(info.ends_at))] : []),
-        row("Risk", info.risk),
         row("Spend", `${fmtUSD(info.spent_usd)} / ${fmtUSD(info.budget_usd)}`),
         row("Created", fmtTime(info.created_at)),
         row("Updated", fmtTime(info.updated_at)),
@@ -2183,7 +2178,6 @@ function plannerEditor(planner) {
     };
     if (isNew) {
       payload.role = val("planner-role");
-      payload.risk = val("planner-risk");
     }
     state.plannerBusy = true;
     renderPlannerView();
@@ -2243,13 +2237,8 @@ function plannerEditor(planner) {
         : h("div", { class: "planner-readonly" },
           h("span", { class: "label", text: "Role" }),
           h("span", { text: task.role }),
-          h("span", { class: "label", text: "Risk" }),
-          h("span", { text: task.risk }),
-          h("span", { class: "dim", text: "Role and risk are fixed after creation." }),
+          h("span", { class: "dim", text: "Role is fixed after creation." }),
         ),
-      isNew
-        ? fieldSelect("planner-risk", "Risk", task.risk || "medium", [["low", "low"], ["medium", "medium"], ["high", "high"]])
-        : null,
       fieldText("planner-priority", "Priority (higher first)", task.priority ?? 50, "number"),
       fieldText("planner-budget", "Budget (USD)", task.budget_usd ?? 0.25, "number", "any"),
       fieldText("planner-files", "Owned files / scope (one per line)", toLines(files), "textarea"),
@@ -3347,7 +3336,6 @@ function openFindingFollowUp(task, finding) {
       body: JSON.stringify({
         title: val("followup-title").trim(),
         role: "implementer",
-        risk: "low",
         priority: Number(val("followup-priority")) || 50,
         budget_usd: Number(val("followup-budget")) || 0,
         files: lines("followup-files"),

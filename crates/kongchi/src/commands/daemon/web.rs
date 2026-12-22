@@ -4557,7 +4557,6 @@ mod tests {
             title: "Task".into(),
             name: None,
             role: "implementer".into(),
-            risk: "low".into(),
             state: state.into(),
             priority: 50,
             budget_usd: 0.25,
@@ -5057,7 +5056,6 @@ mod tests {
             mode: "standard".into(),
             plan_approved_at: None,
             ends_at: None,
-            risk: "low".into(),
             budget_usd: 0.0,
             spent_usd: 0.0,
             created_at: "2026-12-15T00:00:00Z".into(),
@@ -5088,7 +5086,6 @@ mod tests {
                 title: "queued verification".into(),
                 name: None,
                 role: "implementer".into(),
-                risk: "low".into(),
                 priority: 10,
                 budget_usd: 0.1,
             })

@@ -888,7 +888,7 @@ fn url_encode(value: &str) -> String {
 
 fn create_run(base: &str, repo: &Path, goal: &str) -> Json {
     let body = format!(
-        "{{\"goal\":{},\"repo\":{},\"base_branch\":\"smoke-base\",\"mode\":\"auto\",\"risk\":\"low\",\"budget_usd\":1.0}}",
+        "{{\"goal\":{},\"repo\":{},\"base_branch\":\"smoke-base\",\"mode\":\"auto\",\"budget_usd\":1.0}}",
         json_quote(goal),
         json_quote(&repo.to_string_lossy())
     );
@@ -921,7 +921,7 @@ fn add_task_full(
         .collect::<Vec<_>>()
         .join(",");
     let body = format!(
-        "{{\"title\":{},\"role\":\"implementer\",\"risk\":\"low\",\"priority\":{priority},\"budget_usd\":{budget_usd},\"files\":[{files}],\"depends_on\":[{depends_on}]}}",
+        "{{\"title\":{},\"role\":\"implementer\",\"priority\":{priority},\"budget_usd\":{budget_usd},\"files\":[{files}],\"depends_on\":[{depends_on}]}}",
         json_quote(title)
     );
     let (status, value) = api_json(

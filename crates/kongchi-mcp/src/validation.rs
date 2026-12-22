@@ -88,14 +88,6 @@ pub fn validate_budget_usd(budget: f64) -> Result<(), String> {
     Ok(())
 }
 
-/// MC-04: risk allowlist, matching `run_create` and the daemon HTTP path.
-pub fn validate_risk(risk: &str) -> Result<(), String> {
-    match risk {
-        "low" | "medium" | "high" => Ok(()),
-        _ => Err("risk must be low, medium, or high".into()),
-    }
-}
-
 /// MC-04: bound scheduling priority to a sane range.
 pub fn validate_priority(priority: i64) -> i64 {
     priority.clamp(0, MAX_PRIORITY)
@@ -391,13 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn risk_and_kind_allowlists() {
-        assert!(validate_risk("low").is_ok());
-        assert!(validate_risk("medium").is_ok());
-        assert!(validate_risk("high").is_ok());
-        assert!(validate_risk("URGENT!!").is_err());
-        assert!(validate_risk("").is_err());
-
+    fn kind_allowlist() {
         for kind in MESSAGE_KINDS {
             assert!(validate_message_kind(kind).is_ok());
         }

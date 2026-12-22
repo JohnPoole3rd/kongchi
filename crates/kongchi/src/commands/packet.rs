@@ -41,8 +41,8 @@ pub fn run(args: PacketArgs) -> anyhow::Result<ExitCode> {
 fn print_packet(packet: &Packet) {
     println!("{}", packet.task.title);
     println!(
-        "  task:  {} [{}] role={} risk={}",
-        packet.task.id, packet.task.state, packet.task.role, packet.task.risk
+        "  task:  {} [{}] role={}",
+        packet.task.id, packet.task.state, packet.task.role
     );
     if let Some(changeset) = &packet.changeset {
         println!(
