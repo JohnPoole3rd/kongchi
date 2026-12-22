@@ -8449,7 +8449,7 @@ fn role_dispatch(task: &Task, run: &Run, config: &KongchiConfig) -> RoleDispatch
 // per-dispatch prompts task-specific so each new session does not repeat them.
 fn implementer_prompt(task: &Task, run: &Run) -> String {
     format!(
-        "You are implementing a Kongchi task.\n{}\n{}\n{}\n{}\n\nFollow your system instructions. Finish with a concise summary (at most 50 lines) of the change and anything the reviewer should check.",
+        "You are implementing a Kongchi task.\n{}\n{}\n{}\n{}\n\nAdd .gitignore entries for generated artifacts your work produces (build output, bytecode, caches, logs, local data), creating the file if the repo has none.\n\nFollow your system instructions. Finish with a concise summary (at most 50 lines) of the change and anything the reviewer should check.",
         prompt_field("task_id", &task.id),
         prompt_field("task_title", &task.title),
         prompt_field("run_id", &run.id),
@@ -18635,6 +18635,10 @@ mod tests {
         let implementer = implementer_prompt(&task, &run);
         assert!(implementer.contains(&task.id));
         assert!(implementer.contains(&run.goal));
+        // Artifact hygiene: implementers are told to keep generated files
+        // out of version control via .gitignore (run 2 finding: committed
+        // __pycache__ bytecode conflicted on every integrator merge).
+        assert!(implementer.contains(".gitignore"));
         assert!(!implementer.contains("Wire new code"));
         assert!(!implementer.contains("Use the Kongchi MCP file tools"));
         assert!(!implementer.contains("plans/"));
