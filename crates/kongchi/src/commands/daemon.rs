@@ -7799,10 +7799,30 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 );
                 continue;
             }
-            if !state.store.task_dispatch_due(&task.id, &now)? {
+            let dispatch = state.store.task_dispatch_state(&task.id)?;
+            // A non-retryable dispatch row (a permanent failure) is exactly
+            // what this rescue exists to reset — the requeue below re-arms
+            // it — so do not let the due-check strand such tasks in
+            // `blocked` forever.
+            let rescue_due = dispatch
+                .as_ref()
+                .is_none_or(|state| !state.retryable)
+                || state.store.task_dispatch_due(&task.id, &now)?;
+            if !rescue_due {
                 continue;
             }
-            let attempts = state.store.count_implementer_attempts(&task.id)?;
+            // Dispatch-only failures never create agent sessions, so count
+            // the dispatch attempts too: the retry ceiling must bound
+            // re-dispatch of a task that keeps failing preconditions.
+            let attempts = state
+                .store
+                .count_implementer_attempts(&task.id)?
+                .max(
+                    dispatch
+                        .as_ref()
+                        .map(|state| u32::try_from(state.attempts).unwrap_or(0))
+                        .unwrap_or(0),
+                );
             if attempts >= 2 {
                 // Same ceiling as the review-retry path: the first attempt
                 // plus one automatic retry before a human takes over.
@@ -20351,6 +20371,75 @@ mod tests {
                 .as_deref(),
             Some("blocked_retries_exhausted")
         );
+    }
+
+    #[tokio::test]
+    async fn scheduler_rescues_blocked_tasks_from_permanent_dispatch_failures() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 10);
+        let task = prepare_changes_requested(&state, "permanent dispatch failure");
+        // Simulate the Permanent branch of record_scheduler_dispatch_failure:
+        // a non-retryable dispatch row plus the task parked in `blocked`.
+        // The due-check alone would skip such a row forever, stranding the
+        // task; the rescue loop must requeue and dispatch it instead.
+        state
+            .store
+            .record_task_dispatch_failure(
+                &task.id,
+                "permanent",
+                "worktree_missing_git: worktree is gone",
+                None,
+                false,
+            )
+            .unwrap();
+        state.store.update_task_state(&task.id, "blocked").unwrap();
+
+        scheduler_tick(&state).await.expect("rescue tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "running");
+        assert_eq!(*mock.sessions.lock().unwrap(), 1);
+
+        // A second permanent failure is rescued the same way — repeated
+        // dispatch failures do not strand the task.
+        state
+            .store
+            .record_task_dispatch_failure(
+                &task.id,
+                "permanent",
+                "worktree_missing_git: worktree is gone",
+                None,
+                false,
+            )
+            .unwrap();
+        state.store.update_task_state(&task.id, "blocked").unwrap();
+
+        scheduler_tick(&state).await.expect("second rescue tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "running");
+        assert_eq!(*mock.sessions.lock().unwrap(), 2);
+
+        // A third failure exhausts the automatic-retry ceiling: the task
+        // goes to a human instead of cycling forever.
+        state
+            .store
+            .record_task_dispatch_failure(
+                &task.id,
+                "permanent",
+                "worktree_missing_git: worktree is gone",
+                None,
+                false,
+            )
+            .unwrap();
+        state.store.update_task_state(&task.id, "blocked").unwrap();
+
+        scheduler_tick(&state).await.expect("exhaustion tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "needs_rework");
+        assert_eq!(*mock.sessions.lock().unwrap(), 2);
     }
 
     #[test]
