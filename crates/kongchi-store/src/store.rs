@@ -7159,8 +7159,11 @@ impl Store {
     /// uses this to escalate tasks stuck in a rework loop.
     pub fn review_churn_count(&self, task_id: &str) -> Result<u32> {
         let conn = self.lock()?;
+        // Count from the append-only `review_history`, not `reviews`: a
+        // resubmit clears the `reviews` rows for a head, and those cleared
+        // bounces still count toward review-churn escalation.
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM reviews WHERE task_id = ?1 AND verdict = ?2",
+            "SELECT COUNT(*) FROM review_history WHERE task_id = ?1 AND verdict = ?2",
             params![task_id, review_verdicts::REQUEST_CHANGES],
             |row| row.get(0),
         )?;
@@ -10410,6 +10413,43 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.review_churn_count(&task.id).unwrap(), 2);
+    }
+
+    #[test]
+    fn review_churn_count_survives_resubmit_cleanup() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("churn survival", "/repo"))
+            .unwrap();
+        let task = create_scoped_task(&store, &run.id, "bounce then confirm", &["src/lib.rs"]);
+        let changeset = store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head-1",
+                "revision",
+                "author",
+                &["src/lib.rs".into()],
+            )
+            .unwrap();
+        store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: "head-1".into(),
+                reviewer: "reviewer".into(),
+                verdict: "request_changes".into(),
+                confidence: 0.8,
+                notes: None,
+                findings: vec![],
+            })
+            .unwrap();
+        assert_eq!(store.review_churn_count(&task.id).unwrap(), 1);
+        // The implementer confirms the intact worktree: the resubmit clears
+        // the `reviews` rows for the head, but the bounce still counts.
+        store
+            .resubmit_changeset(&task.id, &changeset.id, "head-1")
+            .unwrap();
+        assert_eq!(store.review_churn_count(&task.id).unwrap(), 1);
     }
 
     #[test]
