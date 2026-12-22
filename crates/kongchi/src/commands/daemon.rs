@@ -2307,6 +2307,7 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
         ));
     }
 
+    let churn_threshold = state.config.load().scheduler.churn_threshold;
     let task_values: Vec<Value> = tasks
         .iter()
         .map(|task| {
@@ -2333,6 +2334,13 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
             let next_attempt_at = dispatch
                 .as_ref()
                 .and_then(|value| value.next_attempt_at.clone());
+            // Review churn escalates: a task whose review has bounced enough
+            // times is spinning the rework loop, so the decomposition — not
+            // just the code — deserves a human look.
+            let review_churn = state.store.review_churn_count(&task.id)?;
+            let churned = churn_threshold > 0
+                && review_churn >= churn_threshold
+                && !matches!(task.state.as_str(), "merged" | "cancelled");
             let reason = match task.state.as_str() {
                 "merged" | "cancelled" => None,
                 "draft" => Some("draft: queue it to start".to_owned()),
@@ -2397,6 +2405,12 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
                 }
                 other => Some(format!("state {other}")),
             };
+            let reason = match (reason, churned) {
+                (Some(reason), true) => Some(format!(
+                    "{reason}; bounced {review_churn} times in review; consider re-scoping or splitting"
+                )),
+                (reason, _) => reason,
+            };
             Ok(json!({
                 "task": task,
                 "files": state.store.task_files(&task.id)?,
@@ -2410,6 +2424,8 @@ fn run_health_value(state: &AppState, run: &Run) -> Result<Value, ApiError> {
                 "dispatch": dispatch,
                 "next_attempt_at": next_attempt_at,
                 "active_agents": agents_by_task.get(&task.id).copied().unwrap_or(0),
+                "review_churn": review_churn,
+                "churned": churned,
                 "reason": reason,
             }))
         })
@@ -14204,6 +14220,104 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn health_escalates_a_task_that_churns_in_review() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("churn health", "/repo"))
+            .unwrap();
+        // One task bounces twice — at the default threshold of two that is
+        // churned; one bounces once and stays below it.
+        let churned = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "bounce a lot".into(),
+                    name: None,
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.0,
+                },
+                &["src/lib.rs".to_owned()],
+            )
+            .unwrap();
+        let calm = state
+            .store
+            .create_task_with_files(
+                NewTask {
+                    run_id: run.id.clone(),
+                    title: "bounce once".into(),
+                    name: None,
+                    role: "implementer".into(),
+                    risk: "medium".into(),
+                    priority: 50,
+                    budget_usd: 0.0,
+                },
+                &["src/lib.rs".to_owned()],
+            )
+            .unwrap();
+        for (task, heads) in [
+            (&churned, vec!["head-1", "head-2"]),
+            (&calm, vec!["head-1"]),
+        ] {
+            for head in heads {
+                state
+                    .store
+                    .create_changeset(
+                        &task.id,
+                        "base",
+                        head,
+                        "revision",
+                        "author",
+                        &["src/lib.rs".to_owned()],
+                    )
+                    .unwrap();
+                state
+                    .store
+                    .create_review(NewReview {
+                        task_id: task.id.clone(),
+                        head_sha: head.into(),
+                        reviewer: "reviewer".into(),
+                        verdict: "request_changes".into(),
+                        confidence: 0.8,
+                        notes: None,
+                        findings: vec![Finding {
+                            severity: "minor".into(),
+                            file: Some("src/lib.rs".into()),
+                            line: Some(1),
+                            title: "fix this".into(),
+                            detail: None,
+                            suggestion: None,
+                            confidence: Some(0.8),
+                        }],
+                    })
+                    .unwrap();
+            }
+        }
+        let health = run_health_value(&state, &run).unwrap();
+        let tasks = health["tasks"].as_array().unwrap();
+        let entry = |id: &str| {
+            tasks
+                .iter()
+                .find(|entry| entry["task"]["id"].as_str() == Some(id))
+                .unwrap()
+        };
+        let churned_entry = entry(&churned.id);
+        assert_eq!(churned_entry["review_churn"], 2);
+        assert_eq!(churned_entry["churned"], true);
+        let reason = churned_entry["reason"].as_str().unwrap();
+        assert!(reason.contains("bounced 2 times"), "{reason}");
+        // Below the threshold: the churn count is reported, but no escalation.
+        let calm_entry = entry(&calm.id);
+        assert_eq!(calm_entry["review_churn"], 1);
+        assert_eq!(calm_entry["churned"], false);
+        let calm_reason = calm_entry["reason"].as_str().unwrap();
+        assert!(!calm_reason.contains("bounced"), "{calm_reason}");
     }
 
     #[tokio::test]

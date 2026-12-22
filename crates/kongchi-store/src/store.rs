@@ -6890,6 +6890,19 @@ impl Store {
         Ok(changed)
     }
 
+    /// How many times a task's review has bounced: the count of
+    /// `request_changes` verdicts across all of its revisions. Run health
+    /// uses this to escalate tasks stuck in a rework loop.
+    pub fn review_churn_count(&self, task_id: &str) -> Result<u32> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM reviews WHERE task_id = ?1 AND verdict = ?2",
+            params![task_id, review_verdicts::REQUEST_CHANGES],
+            |row| row.get(0),
+        )?;
+        Ok(count as u32)
+    }
+
     pub fn list_reviews(&self, task_id: &str) -> Result<Vec<Review>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
@@ -10024,6 +10037,55 @@ mod tests {
             .unwrap();
         assert!(!store.has_active_agent(&task.id, "reviewer").unwrap());
         assert_eq!(store.count_active_agents().unwrap(), 0);
+    }
+
+    #[test]
+    fn review_churn_count_tracks_request_changes_bounces() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("churn count", "/repo"))
+            .unwrap();
+        let task = create_scoped_task(&store, &run.id, "bounce a lot", &["src/lib.rs"]);
+        // A fresh task has never bounced.
+        assert_eq!(store.review_churn_count(&task.id).unwrap(), 0);
+        // Two bounces across revisions, then an approval: only the
+        // request_changes verdicts count.
+        for (head, verdict) in [
+            ("head-1", "request_changes"),
+            ("head-2", "request_changes"),
+            ("head-3", "approve"),
+        ] {
+            store
+                .create_changeset(
+                    &task.id,
+                    "base",
+                    head,
+                    "revision",
+                    "author",
+                    &["src/lib.rs".into()],
+                )
+                .unwrap();
+            store
+                .create_review(NewReview {
+                    task_id: task.id.clone(),
+                    head_sha: head.into(),
+                    reviewer: "reviewer".into(),
+                    verdict: verdict.into(),
+                    confidence: 0.8,
+                    notes: None,
+                    findings: vec![Finding {
+                        severity: "minor".into(),
+                        file: Some("src/lib.rs".into()),
+                        line: Some(1),
+                        title: "fix this".into(),
+                        detail: None,
+                        suggestion: None,
+                        confidence: Some(0.8),
+                    }],
+                })
+                .unwrap();
+        }
+        assert_eq!(store.review_churn_count(&task.id).unwrap(), 2);
     }
 
     #[test]

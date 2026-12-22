@@ -110,6 +110,11 @@ pub struct SchedulerConfig {
     /// Maximum wall-clock time for one implementer session. The default is
     /// one hour; long tasks can raise it from the console's settings.
     pub implementer_timeout_secs: u64,
+    /// A task is churned once its review has bounced this many times (each
+    /// `request_changes` verdict counts). Churned tasks get an escalation in
+    /// run health: the rework loop has spun enough that the decomposition,
+    /// not just the code, is suspect. `0` disables churn escalation.
+    pub churn_threshold: u32,
 }
 
 impl Default for SchedulerConfig {
@@ -126,6 +131,7 @@ impl Default for SchedulerConfig {
             worktree_check_secs: 5,
             nix_timeout_secs: 1800,
             implementer_timeout_secs: 3600,
+            churn_threshold: 2,
         }
     }
 }
