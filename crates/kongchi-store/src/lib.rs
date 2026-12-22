@@ -12,8 +12,9 @@ pub use model::{
     NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv, NewOperatorMessage,
     NewPushSubscription, NewReview, NewRun, NewTask, NewUserMessage, NixEnv, OperatorMessage,
     PlanParallelism, PushSubscription, RepoDevshell,
-    RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, Review, Run,
-    RunActivity, ScopeConflict, SearchResults, Task, TaskEdit, TaskEditOutcome, TranscriptMatch,
+    RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, Review,
+    ReviewHistory, Run, RunActivity, ScopeConflict, SearchResults, Task, TaskEdit,
+    TaskEditOutcome, TranscriptMatch,
     TranscriptSearch, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR,
 };
 pub use store::{

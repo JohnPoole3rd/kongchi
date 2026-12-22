@@ -722,6 +722,24 @@ impl Review {
     }
 }
 
+/// One row of the append-only review trail (`review_history`). Mirrors
+/// [`Review`] plus the `round` counter for the head; rows are never updated
+/// or deleted, so the trail outlives the resubmit cleanup of `reviews`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewHistory {
+    pub id: String,
+    pub task_id: String,
+    pub changeset_id: String,
+    pub head_sha: String,
+    pub reviewer: String,
+    pub verdict: String,
+    pub confidence: f64,
+    pub notes: Option<String>,
+    pub findings_json: String,
+    pub round: i64,
+    pub recorded_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewReview {
     pub task_id: String,

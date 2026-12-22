@@ -18,7 +18,8 @@ use crate::model::{
     NewUserMessage, NixEnv, OperatorMessage, PlanParallelism, PushSubscription, RepoDepApproval,
     RepoDevshell,
     RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope,
-    Review, ReviewChurn, ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote,
+    Review, ReviewChurn, ReviewHistory, ReviewerSpend, Run, RunActivity, ScopeConflict,
+    SearchMessage, SearchNote,
     SearchResults, SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState,
     TaskEdit, TaskEditOutcome, TaskFailureState, TranscriptMatch, TranscriptSearch, UsageEvent,
     UsageReport, UsageRunSummary, UsageTotals, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR,
@@ -724,6 +725,32 @@ fn migrate_drop_risk(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// (migration v5): `resubmit_changeset` clears a head's reviews so
+/// verification and review run afresh, which loses the verdict trail. Add
+/// an append-only `review_history` table mirroring `reviews` plus a `round`
+/// counter per head; the store dual-writes every recorded review, so the
+/// trail survives the resubmit cleanup. Idempotent.
+fn migrate_review_history(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS review_history (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            changeset_id TEXT NOT NULL,
+            head_sha TEXT NOT NULL,
+            reviewer TEXT NOT NULL,
+            verdict TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            notes TEXT,
+            findings_json TEXT NOT NULL DEFAULT '[]',
+            round INTEGER NOT NULL,
+            recorded_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS review_history_task_idx
+            ON review_history(task_id, head_sha, round);",
+    )?;
+    Ok(())
+}
+
 const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     SchemaMigration {
         version: 2,
@@ -742,6 +769,12 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
         name: "drop_risk",
         apply: migrate_drop_risk,
         down: "ADD COLUMN risk TEXT NOT NULL DEFAULT 'medium' to runs and tasks (per-row values cannot be restored)",
+    },
+    SchemaMigration {
+        version: 5,
+        name: "review_history",
+        apply: migrate_review_history,
+        down: "DROP TABLE IF EXISTS review_history (the append-only trail cannot be restored)",
     },
 ];
 
@@ -917,6 +950,23 @@ CREATE TABLE IF NOT EXISTS reviews (
 );
 
 CREATE INDEX IF NOT EXISTS reviews_task_idx ON reviews(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS review_history (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    changeset_id TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    notes TEXT,
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    round INTEGER NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS review_history_task_idx
+    ON review_history(task_id, head_sha, round);
 
 CREATE TABLE IF NOT EXISTS agent_sessions (
     id TEXT PRIMARY KEY,
@@ -6909,6 +6959,34 @@ impl Store {
                 now,
             ],
         )?;
+        // Append-only trail: every recorded review is kept in
+        // `review_history` with its round for the head, so the resubmit
+        // cleanup (which clears `reviews` for a head) never loses the
+        // verdict trail.
+        let round: i64 = conn.query_row(
+            "SELECT COUNT(*) + 1 FROM review_history WHERE task_id = ?1 AND head_sha = ?2",
+            params![task.id, input.head_sha],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO review_history
+             (id, task_id, changeset_id, head_sha, reviewer, verdict, confidence,
+              notes, findings_json, round, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                task.id,
+                changeset.id,
+                input.head_sha,
+                input.reviewer,
+                input.verdict,
+                confidence,
+                input.notes,
+                findings_json,
+                round,
+                now,
+            ],
+        )?;
         let next_state = match input.verdict.as_str() {
             // An unsure approval is not a full pass: a human decides before
             // the change lands.
@@ -7035,6 +7113,29 @@ impl Store {
                 now,
             ],
         )?;
+        // The trail keeps the error verdict too (rounds are per head).
+        let round: i64 = tx.query_row(
+            "SELECT COUNT(*) + 1 FROM review_history WHERE task_id = ?1 AND head_sha = ?2",
+            params![task.id, head_sha],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO review_history
+             (id, task_id, changeset_id, head_sha, reviewer, verdict, confidence,
+              notes, findings_json, round, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, '[]', ?8, ?9)",
+            params![
+                id,
+                task.id,
+                changeset.id,
+                head_sha,
+                "kongchi-reviewer",
+                REVIEW_ERROR_VERDICT,
+                text,
+                round,
+                now,
+            ],
+        )?;
         tx.commit()?;
         drop(conn);
         self.list_reviews(&task.id)?
@@ -7074,6 +7175,22 @@ impl Store {
              FROM reviews WHERE task_id = ?1 ORDER BY created_at ASC, id ASC",
         )?;
         let rows = statement.query_map(params![task_id], map_review)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// The append-only review trail for a task: every review ever recorded,
+    /// oldest first, including rounds that `resubmit_changeset` cleared from
+    /// `reviews`. `round` counts the reviews recorded for a head.
+    pub fn list_review_history(&self, task_id: &str) -> Result<Vec<ReviewHistory>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, task_id, changeset_id, head_sha, reviewer, verdict,
+                    confidence, notes, findings_json, round, recorded_at
+             FROM review_history WHERE task_id = ?1
+             ORDER BY recorded_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map(params![task_id], map_review_history)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
@@ -9068,6 +9185,22 @@ fn map_review(row: &rusqlite::Row<'_>) -> rusqlite::Result<Review> {
     })
 }
 
+fn map_review_history(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewHistory> {
+    Ok(ReviewHistory {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        changeset_id: row.get(2)?,
+        head_sha: row.get(3)?,
+        reviewer: row.get(4)?,
+        verdict: row.get(5)?,
+        confidence: row.get(6)?,
+        notes: row.get(7)?,
+        findings_json: row.get(8)?,
+        round: row.get(9)?,
+        recorded_at: row.get(10)?,
+    })
+}
+
 fn map_changeset(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeSet> {
     let files_json: String = row.get(6)?;
     Ok(ChangeSet {
@@ -10277,6 +10410,71 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.review_churn_count(&task.id).unwrap(), 2);
+    }
+
+    #[test]
+    fn review_history_survives_resubmit_cleanup() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("review history", "/repo"))
+            .unwrap();
+        let task = create_scoped_task(&store, &run.id, "trail", &["src/lib.rs"]);
+        let changeset = store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head-1",
+                "work",
+                "author",
+                &["src/lib.rs".into()],
+            )
+            .unwrap();
+
+        // First review of the head, then a resubmit clears the head's
+        // reviews so verification and review run afresh.
+        store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: "head-1".into(),
+                reviewer: "reviewer-1".into(),
+                verdict: "approve".into(),
+                confidence: 0.85,
+                notes: None,
+                findings: vec![],
+            })
+            .unwrap();
+        store
+            .resubmit_changeset(&task.id, &changeset.id, "head-1")
+            .unwrap();
+        assert_eq!(store.list_reviews(&task.id).unwrap().len(), 0);
+
+        // The cleared verdicts live on in the append-only trail; later
+        // rounds (including a review error) keep appending.
+        store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: "head-1".into(),
+                reviewer: "reviewer-2".into(),
+                verdict: "abstain".into(),
+                confidence: 0.8,
+                notes: None,
+                findings: vec![],
+            })
+            .unwrap();
+        store
+            .record_review_error(&task.id, "head-1", "review_malformed", "not usable")
+            .unwrap();
+
+        let history = store.list_review_history(&task.id).unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].round, 1);
+        assert_eq!(history[0].verdict, "approve");
+        assert_eq!(history[1].round, 2);
+        assert_eq!(history[1].verdict, "abstain");
+        assert_eq!(history[2].round, 3);
+        assert_eq!(history[2].verdict, "review_error");
+        // The live reviews table keeps only the current rounds.
+        assert_eq!(store.list_reviews(&task.id).unwrap().len(), 2);
     }
 
     #[test]
