@@ -3386,7 +3386,7 @@ async fn create_task(
     State(state): State<AppState>,
     AxumPath(run_id): AxumPath<String>,
     payload: Result<Json<CreateTaskRequest>, JsonRejection>,
-) -> Result<(StatusCode, Json<Task>), ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let Json(input) = payload.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
     if input.title.trim().is_empty() {
         return Err(ApiError::bad_request("title must not be empty"));
@@ -3489,18 +3489,31 @@ async fn create_task(
         }
         task
     };
-    Ok((StatusCode::CREATED, Json(task)))
+    Ok((StatusCode::CREATED, task_with_checks(&state, task)?))
+}
+
+/// The task API response: the task row plus its verification checks, which
+/// live in their own table (the store owns them; the API surface exposes
+/// them together so clients see one task object).
+fn task_with_checks(state: &AppState, task: Task) -> Result<Json<Value>, ApiError> {
+    let mut value = serde_json::to_value(&task)
+        .map_err(|error| ApiError::internal(format!("serializing task: {error}")))?;
+    if let Some(object) = value.as_object_mut() {
+        let checks = state.store.task_checks(&task.id)?;
+        object.insert("checks".to_owned(), json!(checks));
+    }
+    Ok(Json(value))
 }
 
 async fn get_task(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<Task>, ApiError> {
-    state
+) -> Result<Json<Value>, ApiError> {
+    let task = state
         .store
         .get_task(&id)?
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    task_with_checks(&state, task)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3517,6 +3530,10 @@ struct UpdateTaskStateRequest {
     files: Option<Vec<String>>,
     #[serde(default)]
     depends_on: Option<Vec<String>>,
+    /// Verification checks to attach (replaces the task's current set).
+    /// Honored with or without a state change; the store normalizes them.
+    #[serde(default)]
+    checks: Option<Vec<String>>,
 }
 
 async fn update_task_state(
@@ -3524,14 +3541,14 @@ async fn update_task_state(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<DetailsQuery>,
     Json(input): Json<UpdateTaskStateRequest>,
-) -> Result<Json<Task>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let has_edit = input.title.is_some()
         || input.budget_usd.is_some()
         || input.priority.is_some()
         || input.files.is_some();
     let has_dependencies = input.depends_on.is_some();
     let Some(state_value) = input.state.as_deref() else {
-        if !has_edit && !has_dependencies {
+        if !has_edit && !has_dependencies && input.checks.is_none() {
             return Err(ApiError::bad_request(
                 "provide state or at least one editable task field",
             ));
@@ -3555,6 +3572,9 @@ async fn update_task_state(
                 .get_task(&id)?
                 .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?
         };
+        if let Some(checks) = input.checks {
+            state.store.set_task_checks(&id, &checks)?;
+        }
         if let Some(depends_on) = input.depends_on {
             state.store.set_task_dependencies(&id, &depends_on)?;
             task = state
@@ -3562,7 +3582,7 @@ async fn update_task_state(
                 .get_task(&id)?
                 .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
         }
-        return Ok(Json(task));
+        return task_with_checks(&state, task);
     };
     const ALLOWED: &[&str] = &["draft", "ready", "blocked", "cancelled"];
     if !ALLOWED.contains(&state_value) {
@@ -3577,7 +3597,7 @@ async fn update_task_state(
             ));
         }
         let task = cancel_task_atomic(&state, &id).await?;
-        return Ok(Json(task));
+        return task_with_checks(&state, task);
     }
     let task = state.store.update_task_state(&id, state_value)?;
     // Any explicit state change is an event: retry immediately and re-evaluate
@@ -3588,6 +3608,9 @@ async fn update_task_state(
         // streak state (mirrors CircuitBreaker::reset).
         let _ = state.store.reset_task_failure_state(&id);
     }
+    if let Some(checks) = input.checks {
+        state.store.set_task_checks(&id, &checks)?;
+    }
     if let Some(depends_on) = input.depends_on {
         state.store.set_task_dependencies(&id, &depends_on)?;
     }
@@ -3595,7 +3618,7 @@ async fn update_task_state(
         .store
         .get_task(&task.id)?
         .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
-    Ok(Json(task))
+    task_with_checks(&state, task)
 }
 #[derive(Debug, serde::Deserialize)]
 struct HostConfigQuery {
@@ -20301,6 +20324,72 @@ mod tests {
         let unfinished = unfinished_tasks(&tasks);
         assert_eq!(unfinished.len(), 1);
         assert_eq!(unfinished[0].id, submitted.id);
+    }
+
+    #[tokio::test]
+    async fn patch_task_attaches_verification_checks() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("checks on patch", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "wired checks".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+
+        // A fresh task has no checks; the detail response still carries the key.
+        let (status, value) = request_json(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/tasks/{}", task.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["checks"], json!([]));
+
+        // PATCH attaches checks without a state change; normalization trims
+        // and dedupes, and the response reflects the attached set.
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PATCH,
+            &format!("/api/v1/tasks/{}", task.id),
+            Some(json!({ "checks": ["cargo test --workspace", " cargo test --workspace "] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["checks"], json!(["cargo test --workspace"]));
+
+        // A state change plus checks applies both in one call.
+        let (status, value) = request_json(
+            state.clone(),
+            Method::PATCH,
+            &format!("/api/v1/tasks/{}", task.id),
+            Some(json!({ "state": "ready", "checks": ["clippy -D warnings"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["state"], "ready");
+        assert_eq!(value["checks"], json!(["clippy -D warnings"]));
+
+        // GET shows the replacement set (PATCH replaces, per the store).
+        let (status, value) = request_json(
+            state.clone(),
+            Method::GET,
+            &format!("/api/v1/tasks/{}", task.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["checks"], json!(["clippy -D warnings"]));
     }
 
     #[tokio::test]
