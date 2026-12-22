@@ -179,7 +179,7 @@ pub async fn create_pull_request(
         401 => Err(ForgeError::Unauthenticated),
         403 | 429 => Err(ForgeError::RateLimited),
         404 => Err(ForgeError::NotFound(clip(&text))),
-        422 => match find_open_pull_request(token, api_base, owner, repo, head).await? {
+        422 => match find_open_pull_request(token, api_base, owner, repo, head, base).await? {
             Some(existing) => Ok(existing),
             None => Err(ForgeError::Validation(clip(&text))),
         },
@@ -187,19 +187,22 @@ pub async fn create_pull_request(
     }
 }
 
-/// Find the open PR whose head branch matches, used when the forge refuses
-/// a duplicate creation (422). `head` is the bare branch name; the API
-/// wants `owner:branch`.
+/// Find the open PR whose head branch matches *and* targets `base`, used
+/// when the forge refuses a duplicate creation (422). `head` is the bare
+/// branch name; the API wants `owner:branch`. A head branch can carry open
+/// PRs against several bases, so the result is filtered to the base being
+/// landed into rather than returning whichever PR the forge lists first.
 pub async fn find_open_pull_request(
     token: &str,
     api_base: &str,
     owner: &str,
     repo: &str,
     head: &str,
+    base: &str,
 ) -> Result<Option<PullRequest>, ForgeError> {
     let client = reqwest::Client::new();
     let url = format!(
-        "{}/repos/{owner}/{repo}/pulls?head={owner}:{head}&state=open",
+        "{}/repos/{owner}/{repo}/pulls?head={owner}:{head}&base={base}&state=open",
         api_base.trim_end_matches('/')
     );
     let response = client
@@ -222,7 +225,13 @@ pub async fn find_open_pull_request(
     let pulls: Vec<PullRequestResponse> = serde_json::from_str(&text).map_err(|error| {
         ForgeError::Unexpected(status, format!("cannot parse PR list: {error}"))
     })?;
-    Ok(pulls.into_iter().next().map(PullRequest::from))
+    // Filter on the client as well as the query so a forge that ignores the
+    // `base` parameter still reuses the PR targeting the landing base.
+    Ok(pulls
+        .into_iter()
+        .filter(|pull| pull.base.r#ref == base)
+        .next()
+        .map(PullRequest::from))
 }
 
 /// Clip an API response body so error messages stay toast-sized.
@@ -352,5 +361,37 @@ mod tests {
         .unwrap();
         server.join().unwrap();
         assert_eq!(pr.number, 9);
+    }
+
+    #[tokio::test]
+    async fn find_open_pull_request_reuses_the_pr_for_the_landing_base() {
+        // The head branch carries two open PRs against different bases; the
+        // 422 fallback must reuse the one targeting the base we land into
+        // (`main`), not whichever PR the forge lists first (`develop`).
+        let (base, server) = stub_server(vec![
+            (422, r#"{"message":"Validation Failed"}"#),
+            (
+                200,
+                r#"[
+                    {"number":9,"html_url":"https://github.com/o/r/pull/9","title":"To develop","head":{"ref":"kongchi/x/integration"},"base":{"ref":"develop"}},
+                    {"number":11,"html_url":"https://github.com/o/r/pull/11","title":"To main","head":{"ref":"kongchi/x/integration"},"base":{"ref":"main"}}
+                ]"#,
+            ),
+        ]);
+        let pr = create_pull_request(
+            "tok",
+            Some(&base),
+            "o",
+            "r",
+            "T",
+            "kongchi/x/integration",
+            "main",
+            "b",
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(pr.number, 11);
+        assert_eq!(pr.base, "main");
     }
 }
