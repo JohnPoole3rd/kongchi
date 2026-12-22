@@ -54,6 +54,10 @@ pub const MAX_PUSH_ENDPOINT_CHARS: usize = 2048;
 pub const MAX_PUSH_KEY_CHARS: usize = 512;
 pub const MAX_TASK_FILE_CHARS: usize = 256;
 pub const MAX_TASK_FILES_BYTES: usize = 8192;
+/// Default approval-confidence floor for `create_review`: an approval below
+/// it is not treated as a full pass and goes to a human instead. Callers
+/// with a configured floor use `create_review_with_floor`.
+pub const DEFAULT_REVIEW_CONFIDENCE_FLOOR: f64 = 0.7;
 /// Per-task verification check limits (enforced by `set_task_checks`).
 pub const MAX_TASK_CHECKS: usize = 20;
 pub const MAX_TASK_CHECK_CHARS: usize = 500;
@@ -6696,7 +6700,19 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Record a review verdict with the default confidence floor. Approvals
+    /// below the floor go to a human instead of straight to approved; use
+    /// `create_review_with_floor` to supply a configured floor.
     pub fn create_review(&self, input: NewReview) -> Result<Review> {
+        self.create_review_with_floor(input, DEFAULT_REVIEW_CONFIDENCE_FLOOR)
+    }
+
+    /// Record a review verdict. `floor` is the minimum approval confidence
+    /// that counts as a full pass: an approval below the floor is routed to
+    /// a human (`awaiting_human_merge`) rather than straight to `approved`,
+    /// because a shaky yes deserves a second look before it lands. The
+    /// caller supplies the floor (scheduler config); the store owns the rule.
+    pub fn create_review_with_floor(&self, input: NewReview, floor: f64) -> Result<Review> {
         let task = self
             .get_task(&input.task_id)?
             .ok_or_else(|| StoreError::NotFound(format!("task {}", input.task_id)))?;
@@ -6737,6 +6753,7 @@ impl Store {
         check_byte_cap(&findings_json, MAX_LIST_JSON_BYTES, "review findings_json")?;
         let id = format!("rev_{}", Uuid::new_v4().simple());
         let now = now();
+        let confidence = input.confidence.clamp(0.0, 1.0);
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO reviews
@@ -6750,13 +6767,18 @@ impl Store {
                 input.head_sha,
                 input.reviewer,
                 input.verdict,
-                input.confidence.clamp(0.0, 1.0),
+                confidence,
                 input.notes,
                 findings_json,
                 now,
             ],
         )?;
         let next_state = match input.verdict.as_str() {
+            // An unsure approval is not a full pass: a human decides before
+            // the change lands.
+            review_verdicts::APPROVE if confidence < floor.clamp(0.0, 1.0) => {
+                task_states::AWAITING_HUMAN_MERGE
+            }
             review_verdicts::APPROVE => "approved",
             review_verdicts::REQUEST_CHANGES if actionable => "changes_requested",
             // No concrete in-scope finding: do not spend an implementer
@@ -6771,10 +6793,15 @@ impl Store {
         )?;
         drop(conn);
         if next_state == task_states::AWAITING_HUMAN_MERGE {
+            let reason = if input.verdict == review_verdicts::APPROVE {
+                "low_confidence_approval"
+            } else {
+                "review_no_actionable_finding"
+            };
             let _ = self.set_task_dispatch_reason(
                 &task.id,
                 task_states::AWAITING_HUMAN_MERGE,
-                "review_no_actionable_finding",
+                reason,
             );
         }
         self.list_reviews(&task.id)?
@@ -10086,6 +10113,74 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.review_churn_count(&task.id).unwrap(), 2);
+    }
+
+    #[test]
+    fn low_confidence_approvals_go_to_a_human() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("confidence gating", "/repo"))
+            .unwrap();
+        let task = create_scoped_task(&store, &run.id, "gated", &["src/lib.rs"]);
+        store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head-1",
+                "work",
+                "author",
+                &["src/lib.rs".into()],
+            )
+            .unwrap();
+        // An unsure approval is not a full pass: a human decides.
+        store
+            .create_review_with_floor(
+                NewReview {
+                    task_id: task.id.clone(),
+                    head_sha: "head-1".into(),
+                    reviewer: "reviewer".into(),
+                    verdict: "approve".into(),
+                    confidence: 0.5,
+                    notes: None,
+                    findings: vec![],
+                },
+                0.7,
+            )
+            .unwrap();
+        let gated = store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(gated.state, "awaiting_human_merge");
+        let dispatch = store.task_dispatch_state(&task.id).unwrap().unwrap();
+        assert_eq!(
+            dispatch.reason.as_deref(),
+            Some("low_confidence_approval")
+        );
+        // A confident approval passes straight through.
+        store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head-2",
+                "work",
+                "author",
+                &["src/lib.rs".into()],
+            )
+            .unwrap();
+        store
+            .create_review_with_floor(
+                NewReview {
+                    task_id: task.id.clone(),
+                    head_sha: "head-2".into(),
+                    reviewer: "reviewer".into(),
+                    verdict: "approve".into(),
+                    confidence: 0.9,
+                    notes: None,
+                    findings: vec![],
+                },
+                0.7,
+            )
+            .unwrap();
+        let passed = store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(passed.state, "approved");
     }
 
     #[test]

@@ -4372,15 +4372,18 @@ async fn create_review(
         .list_reviews(&task.id)?
         .last()
         .map(|review| review.verdict.clone());
-    let review = state.store.create_review(NewReview {
-        task_id: id,
-        head_sha: input.head_sha,
-        reviewer: input.reviewer,
-        verdict: input.verdict,
-        confidence: input.confidence,
-        notes: input.notes,
-        findings: input.findings,
-    })?;
+    let review = state.store.create_review_with_floor(
+        NewReview {
+            task_id: id,
+            head_sha: input.head_sha,
+            reviewer: input.reviewer,
+            verdict: input.verdict,
+            confidence: input.confidence,
+            notes: input.notes,
+            findings: input.findings,
+        },
+        state.config.load().scheduler.review_confidence_floor,
+    )?;
     record_telemetry(
         &state,
         crate::telemetry::TelemetryEvent::review_churn(
@@ -10724,15 +10727,18 @@ async fn monitor_review(
     } else {
         match text.as_deref().map(parse_review) {
             Some(Ok(output)) => {
-                match state.store.create_review(NewReview {
-                    task_id: task_id.clone(),
-                    head_sha: changeset.head_sha.clone(),
-                    reviewer: "kongchi-reviewer".into(),
-                    verdict: output.verdict,
-                    confidence: output.confidence,
-                    notes: output.notes,
-                    findings: output.findings,
-                }) {
+                match state.store.create_review_with_floor(
+                    NewReview {
+                        task_id: task_id.clone(),
+                        head_sha: changeset.head_sha.clone(),
+                        reviewer: "kongchi-reviewer".into(),
+                        verdict: output.verdict,
+                        confidence: output.confidence,
+                        notes: output.notes,
+                        findings: output.findings,
+                    },
+                    state.config.load().scheduler.review_confidence_floor,
+                ) {
                     Ok(review) => {
                         tracing::info!(task = %task_id, verdict = %review.verdict, "review recorded");
                     }
@@ -14318,6 +14324,87 @@ mod tests {
         assert_eq!(calm_entry["churned"], false);
         let calm_reason = calm_entry["reason"].as_str().unwrap();
         assert!(!calm_reason.contains("bounced"), "{calm_reason}");
+    }
+
+    #[tokio::test]
+    async fn review_endpoint_applies_the_configured_confidence_floor() {
+        let state = test_state();
+        let mut config = KongchiConfig::default();
+        config.scheduler.review_confidence_floor = 0.9;
+        state.config.store(Arc::new(config));
+        let run = state
+            .store
+            .create_run(NewRun::new("floor wiring", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id,
+                title: "gated task".into(),
+                name: None,
+                role: "implementer".into(),
+                risk: "low".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state
+            .store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head",
+                "work",
+                "hash",
+                &["src/lib.rs".into()],
+            )
+            .unwrap();
+
+        // Confidence 0.8 is below the configured floor of 0.9: the endpoint
+        // must gate on the configured floor, not the store default.
+        let (status, _value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/tasks/{}/reviews", task.id),
+            Some(json!({
+                "head_sha": "head",
+                "reviewer": "operator",
+                "verdict": "approve",
+                "confidence": 0.8,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let gated = state.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(gated.state, "awaiting_human_merge");
+
+        // Above the configured floor: straight to approved.
+        state
+            .store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head-2",
+                "work",
+                "hash",
+                &["src/lib.rs".into()],
+            )
+            .unwrap();
+        let (status, _value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/tasks/{}/reviews", task.id),
+            Some(json!({
+                "head_sha": "head-2",
+                "reviewer": "operator",
+                "verdict": "approve",
+                "confidence": 0.95,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let passed = state.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(passed.state, "approved");
     }
 
     #[tokio::test]

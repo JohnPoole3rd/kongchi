@@ -115,6 +115,11 @@ pub struct SchedulerConfig {
     /// run health: the rework loop has spun enough that the decomposition,
     /// not just the code, is suspect. `0` disables churn escalation.
     pub churn_threshold: u32,
+    /// Minimum approval confidence that counts as a full pass. An approval
+    /// below the floor is routed to a human (`awaiting_human_merge`) instead
+    /// of straight to `approved`: a shaky yes deserves a second look before
+    /// it lands. `0.0` disables confidence gating.
+    pub review_confidence_floor: f64,
 }
 
 impl Default for SchedulerConfig {
@@ -132,6 +137,7 @@ impl Default for SchedulerConfig {
             nix_timeout_secs: 1800,
             implementer_timeout_secs: 3600,
             churn_threshold: 2,
+            review_confidence_floor: 0.7,
         }
     }
 }
