@@ -2226,10 +2226,20 @@ fn run_landing_value(state: &AppState, run: &Run, tasks: &[Task]) -> Value {
             })
         })
         .collect();
-    let integrator = tasks.iter().find(|task| task.role == "integrator");
+    // Surface the *current* integration pass: the active integrator, or the
+    // last one when its pass is complete and no fresh one is queued yet.
+    let integrator = tasks
+        .iter()
+        .find(|task| {
+            task.role == "integrator"
+                && !matches!(task.state.as_str(), "cancelled" | "merged")
+        })
+        .or_else(|| tasks.iter().find(|task| task.role == "integrator"));
+    // A merged (or cancelled) integrator reopens the run: that integration
+    // pass is complete, so the run can accept new tasks again.
     let integration_closed = run.state == "done"
         || run.state == "deleting"
-        || integrator.is_some_and(|task| task.state != "cancelled");
+        || integrator.is_some_and(|task| !matches!(task.state.as_str(), "cancelled" | "merged"));
     // Cheap landing facts for the run card: how many run branches remain and
     // whether the target has drifted from the run branch. The heavy conflict
     // prediction lives in GET /runs/{id}/landing-check.
@@ -3432,8 +3442,10 @@ async fn create_task(
     }
 
     // The integration gate is exactly-once. Once a run is landed (or being
-    // deleted) or has an integrator that was not cancelled, new code would
-    // never be integrated, so refuse it instead of silently accepting it.
+    // deleted) or has an integrator that is still pending or in flight, new
+    // code would never be integrated, so refuse it instead of silently
+    // accepting it. A merged (or cancelled) integrator reopens the run:
+    // that integration pass is complete, so the run can grow again.
     let task = {
         let _admission = INTEGRATION_TASK_LOCK
             .lock()
@@ -3456,10 +3468,10 @@ async fn create_task(
             )));
         }
         let tasks = state.store.list_tasks(&run_id)?;
-        if let Some(integrator) = tasks
-            .iter()
-            .find(|task| task.role == "integrator" && task.state != "cancelled")
-        {
+        if let Some(integrator) = tasks.iter().find(|task| {
+            task.role == "integrator"
+                && !matches!(task.state.as_str(), "cancelled" | "merged")
+        }) {
             return Err(ApiError::integration_closed(format!(
                 "run {run_id} is closed for new tasks: final integration task {} is {}",
                 integrator.id, integrator.state
@@ -4659,7 +4671,9 @@ fn is_code_task(task: &Task) -> bool {
     )
 }
 
-/// Return the run's integration task, creating it only if none exists yet.
+/// Return the run's current integration task, creating it only if no active
+/// integrator exists. A merged integrator means that integration pass is
+/// complete, so a later batch of tasks queues a fresh integrator.
 fn queue_integration_task(state: &AppState, run: &Run) -> Result<Task, ApiError> {
     let _guard = INTEGRATION_TASK_LOCK
         .lock()
@@ -4668,7 +4682,10 @@ fn queue_integration_task(state: &AppState, run: &Run) -> Result<Task, ApiError>
         .store
         .list_tasks(&run.id)?
         .into_iter()
-        .find(|task| task.role == "integrator")
+        .find(|task| {
+            task.role == "integrator"
+                && !matches!(task.state.as_str(), "cancelled" | "merged")
+        })
     {
         return Ok(task);
     }
@@ -4685,13 +4702,19 @@ fn queue_integration_task(state: &AppState, run: &Run) -> Result<Task, ApiError>
     Ok(task)
 }
 
-/// Whether a multi-task run needs (or already has) its single integration pass.
+/// Whether a multi-task run needs (or already has) its current integration
+/// pass.
 ///
 /// The gate keys off the number of code tasks, not the merged count: a run
 /// created with two or more code tasks gets one integrator once every code
 /// task is resolved (`merged` or `cancelled`), even if only one merged. A run
 /// whose code tasks were all cancelled needs no integration pass, and a
 /// single-task run never gets one.
+///
+/// A completed pass (a merged or cancelled integrator) covers the code that
+/// existed when the integrator was created; code added strictly after it
+/// makes the next pass due, so incremental runs re-integrate new batches
+/// instead of freezing after the first integration.
 fn integration_due(tasks: &[Task]) -> bool {
     let code_tasks: Vec<&Task> = tasks.iter().filter(|task| is_code_task(task)).collect();
     if code_tasks.len() < 2 {
@@ -4703,7 +4726,23 @@ fn integration_due(tasks: &[Task]) -> bool {
     {
         return false;
     }
-    code_tasks.iter().any(|task| task.state == "merged")
+    if !code_tasks.iter().any(|task| task.state == "merged") {
+        return false;
+    }
+    // No active integrator (the gate handles those before calling this): a
+    // completed pass covers the code that existed when it was created, and
+    // code added strictly after it makes the next pass due. Lexicographic
+    // comparison is safe: `created_at` is canonical RFC3339 millis-`Z`.
+    let latest_pass = tasks
+        .iter()
+        .filter(|task| task.role == "integrator")
+        .max_by(|a, b| a.created_at.cmp(&b.created_at));
+    match latest_pass {
+        None => true,
+        Some(pass) => code_tasks
+            .iter()
+            .any(|task| task.created_at > pass.created_at),
+    }
 }
 
 fn integration_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
@@ -4716,33 +4755,26 @@ fn integration_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
         return Ok(());
     }
     let tasks = state.store.list_tasks(&run.id)?;
-    if !integration_due(&tasks) {
-        return Ok(());
-    }
-    let had_integrator = tasks.iter().any(|task| task.role == "integrator");
-    let task = queue_integration_task(state, run)?;
-    if !had_integrator {
-        return Err(ApiError::conflict(format!(
-            "final integration task queued as {}; retry landing after it merges",
-            task.id
-        )));
-    }
-    let integrators: Vec<_> = state
-        .store
-        .list_tasks(&run.id)?
-        .into_iter()
-        .filter(|task| task.role == "integrator")
-        .collect();
-    if let Some(active) = integrators
-        .iter()
-        .find(|task| !matches!(task.state.as_str(), "merged" | "cancelled"))
-    {
+    // An in-flight integration pass blocks landing until it completes.
+    if let Some(active) = tasks.iter().find(|task| {
+        task.role == "integrator"
+            && !matches!(task.state.as_str(), "cancelled" | "merged")
+    }) {
         return Err(ApiError::conflict(format!(
             "integration task {} is {}; finish it before landing",
             active.id, active.state
         )));
     }
-    Ok(())
+    // No active pass: queue a fresh one when the current code needs
+    // integration, then ask the operator to retry once it merges.
+    if !integration_due(&tasks) {
+        return Ok(());
+    }
+    let task = queue_integration_task(state, run)?;
+    Err(ApiError::conflict(format!(
+        "final integration task queued as {}; retry landing after it merges",
+        task.id
+    )))
 }
 
 fn ensure_integration_task(state: &AppState, run: &Run) -> Result<(), ApiError> {
@@ -4755,7 +4787,10 @@ fn ensure_integration_task(state: &AppState, run: &Run) -> Result<(), ApiError> 
         return Ok(());
     }
     let tasks = state.store.list_tasks(&run.id)?;
-    if tasks.iter().any(|task| task.role == "integrator") {
+    if tasks.iter().any(|task| {
+        task.role == "integrator"
+            && !matches!(task.state.as_str(), "cancelled" | "merged")
+    }) {
         return Ok(());
     }
     if !integration_due(&tasks) {
@@ -15264,6 +15299,49 @@ mod tests {
     }
 
     #[test]
+    fn integration_gate_queues_a_fresh_pass_for_code_added_after_a_merged_one() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("incremental integration", "/repo"))
+            .unwrap();
+        code_task_with_state(&state, &run, "first slice", "merged");
+        code_task_with_state(&state, &run, "second slice", "merged");
+
+        // The first landing attempt queues the integration pass.
+        let error = integration_gate(&state, &run).unwrap_err();
+        assert!(error.message.contains("integration task queued"));
+        let first = integrators(&state, &run.id).remove(0);
+        assert_eq!(first.state, "ready");
+
+        // The pass merges: landing is allowed while no new code exists.
+        state.store.update_task_state(&first.id, "merged").unwrap();
+        assert!(integration_gate(&state, &run).is_ok());
+
+        // A new batch reopens the run: once its code resolves, the next
+        // pass is queued instead of landing unintegrated code.
+        code_task_with_state(&state, &run, "third slice", "merged");
+        let error = integration_gate(&state, &run).unwrap_err();
+        assert!(error.message.contains("integration task queued"));
+        let passes = integrators(&state, &run.id);
+        assert_eq!(passes.len(), 2, "one integrator per pass");
+        assert!(passes.iter().any(|task| task.id == first.id));
+        let active: Vec<_> = passes
+            .iter()
+            .filter(|task| task.state != "merged")
+            .collect();
+        assert_eq!(active.len(), 1, "exactly one pass in flight");
+        assert_eq!(active[0].state, "ready");
+
+        // Once the second pass merges, landing is allowed again.
+        state
+            .store
+            .update_task_state(&active[0].id, "merged")
+            .unwrap();
+        assert!(integration_gate(&state, &run).is_ok());
+    }
+
+    #[test]
     fn run_context_injects_plan_and_task_spec_notes() {
         let state = test_state();
         state
@@ -18059,6 +18137,59 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{value}");
         assert_eq!(value["error"]["code"], "integration_closed");
+    }
+
+    #[tokio::test]
+    async fn add_task_reopens_after_the_integrator_merges() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("incremental integration", "/repo"))
+            .unwrap();
+        state.store.set_run_base_sha(&run.id, "base").unwrap();
+        let uri = format!("/api/v1/runs/{}/tasks", run.id);
+        let integrator = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "final integration".into(),
+                name: None,
+                role: "integrator".into(),
+                priority: 95,
+                budget_usd: 0.5,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&integrator.id, "ready")
+            .unwrap();
+
+        // While the integrator is in flight, the run is closed for new tasks.
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &uri,
+            Some(json!({ "title": "late code" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"]["code"], "integration_closed");
+
+        // Once the integration pass merges, the run reopens: incremental
+        // runs can grow again instead of being frozen after the first
+        // integration.
+        state
+            .store
+            .update_task_state(&integrator.id, "merged")
+            .unwrap();
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &uri,
+            Some(json!({ "title": "next batch" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
     }
 
     #[tokio::test]

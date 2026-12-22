@@ -751,6 +751,21 @@ fn migrate_review_history(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// (migration v6): a merged integrator means that integration pass is
+/// complete, so the run can grow again and queue a fresh integrator. The
+/// partial unique index only excluded `cancelled`, which would block the
+/// second integrator; widen it to exclude `merged` too. The new index
+/// covers a subset of the old one's rows, so existing data stays valid.
+/// Idempotent.
+fn migrate_integrator_unique_reopen(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS tasks_integrator_unique;
+         CREATE UNIQUE INDEX IF NOT EXISTS tasks_integrator_unique
+             ON tasks(run_id) WHERE role = 'integrator' AND state NOT IN ('cancelled', 'merged');",
+    )?;
+    Ok(())
+}
+
 const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     SchemaMigration {
         version: 2,
@@ -775,6 +790,12 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
         name: "review_history",
         apply: migrate_review_history,
         down: "DROP TABLE IF EXISTS review_history (the append-only trail cannot be restored)",
+    },
+    SchemaMigration {
+        version: 6,
+        name: "integrator_unique_reopen",
+        apply: migrate_integrator_unique_reopen,
+        down: "DROP INDEX IF EXISTS tasks_integrator_unique; CREATE UNIQUE INDEX ... WHERE role = 'integrator' AND state != 'cancelled' (merged integrators would collide)",
     },
 ];
 
@@ -837,7 +858,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS tasks_run_idx ON tasks(run_id, state);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_integrator_unique
-    ON tasks(run_id) WHERE role = 'integrator' AND state != 'cancelled';
+    ON tasks(run_id) WHERE role = 'integrator' AND state NOT IN ('cancelled', 'merged');
 
 CREATE TABLE IF NOT EXISTS task_files (
     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
@@ -2182,15 +2203,31 @@ impl Store {
                 run.id
             )));
         }
-        let integration_started = self
-            .list_tasks(&run.id)?
-            .iter()
-            .any(|task| task.role == "integrator" && task.state != "cancelled");
-        if integration_started && !matches!(role.as_str(), "conflict" | "redteam" | "red-team") {
+        // A merged integrator means that integration pass is complete, so
+        // the run can grow again; only pending or in-flight integrators
+        // close it for new tasks.
+        let run_tasks = self.list_tasks(&run.id)?;
+        let active_integrator = run_tasks.iter().find(|task| {
+            task.role == "integrator"
+                && !matches!(task.state.as_str(), "cancelled" | "merged")
+        });
+        if active_integrator.is_some() && !matches!(role.as_str(), "conflict" | "redteam" | "red-team")
+        {
             return Err(StoreError::Conflict(format!(
                 "run {} is closed for new tasks: final integration has started",
                 run.id
             )));
+        }
+        // One active integrator per run: the partial unique index enforces
+        // this, but surface a domain conflict instead of a raw constraint
+        // violation for callers.
+        if role == "integrator" {
+            if let Some(active) = active_integrator {
+                return Err(StoreError::Conflict(format!(
+                    "run {} already has an active integrator ({}); finish or cancel it before queueing another",
+                    run.id, active.id
+                )));
+            }
         }
         let files = if matches!(
             role.as_str(),
@@ -11526,6 +11563,71 @@ mod tests {
         );
         let ready = store.update_task_state(&task.id, "ready").unwrap();
         assert_eq!(ready.state, "ready");
+    }
+
+    #[test]
+    fn merged_integrator_reopens_the_run_for_new_tasks_and_a_new_pass() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("incremental integration", "/repo"))
+            .unwrap();
+        let add = |title: &str, role: &str| {
+            store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    name: None,
+                    role: role.into(),
+                    priority: 50,
+                    budget_usd: 0.5,
+                })
+                .unwrap()
+        };
+        add("core model", "implementer");
+        // One active integrator closes the run for new tasks.
+        add("first integration", "integrator");
+        let error = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "too late".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 50,
+                budget_usd: 0.5,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::Conflict(_)),
+            "an active integrator must close the run: {error:?}"
+        );
+        // A second active integrator collides with the unique index.
+        let error = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "second integration".into(),
+                name: None,
+                role: "integrator".into(),
+                priority: 95,
+                budget_usd: 0.5,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::Conflict(_)),
+            "two active integrators must collide: {error:?}"
+        );
+        // Once the integration pass merges, the run reopens and a fresh
+        // integrator is allowed for the next batch.
+        let first = store
+            .list_tasks(&run.id)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.role == "integrator")
+            .unwrap();
+        store.update_task_state(&first.id, "merged").unwrap();
+        let next = add("next batch", "implementer");
+        assert_eq!(next.state, "draft");
+        let second = add("second integration", "integrator");
+        assert_eq!(second.state, "draft");
     }
 
     #[test]
