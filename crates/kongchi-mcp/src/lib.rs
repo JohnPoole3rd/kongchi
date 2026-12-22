@@ -108,6 +108,42 @@ struct NoteScope {
     role: Option<String>,
 }
 
+/// True when final integration has started: an integrator task that is
+/// still pending or in flight closes the run for new tasks. Merged and
+/// cancelled integrators do not — a run that integrates incrementally can
+/// grow again once its integration task lands.
+fn integration_started(tasks: &[kongchi_store::model::Task]) -> bool {
+    tasks.iter().any(|task| {
+        task.role == "integrator"
+            && !matches!(task.state.as_str(), "cancelled" | "merged")
+    })
+}
+
+/// Task states the review inbox surfaces to a human: work the scheduler
+/// cannot finish on its own. Includes the stuck states (`review_error`,
+/// `needs_rework`, `awaiting_human_merge`) that most need attention.
+fn needs_human_states() -> [&'static str; 8] {
+    [
+        "changes_requested",
+        "blocked",
+        "submitted",
+        "reviewing",
+        "approved",
+        "review_error",
+        "needs_rework",
+        "awaiting_human_merge",
+    ]
+}
+
+/// True when the head already has a decisive review (approve,
+/// request_changes, or block). `abstain` and `review_error` never block a
+/// retry, so a failed or indecisive reviewer can always be requeued.
+fn head_has_decisive_review(reviews: &[kongchi_store::model::Review], head_sha: &str) -> bool {
+    reviews
+        .iter()
+        .any(|review| review.head_sha == head_sha && review.is_decisive())
+}
+
 #[derive(Clone)]
 pub struct KongchiMcp {
     workspaces: McpWorkspaces,
@@ -2467,10 +2503,7 @@ impl KongchiMcp {
         let tasks = store
             .list_tasks(&run.id)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-        let integration_started = tasks
-            .iter()
-            .any(|task| task.role == "integrator" && task.state != "cancelled");
-        if run.state == "done" || run.state == "deleting" || integration_started {
+        if run.state == "done" || run.state == "deleting" || integration_started(&tasks) {
             return Err(McpError::invalid_params(
                 format!(
                     "run {} is closed for new tasks: final integration has started",
@@ -2618,10 +2651,7 @@ impl KongchiMcp {
         let reviews = store
             .list_reviews(&task.id)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-        if reviews
-            .iter()
-            .any(|review| review.head_sha == changeset.head_sha && review.verdict != "abstain")
-        {
+        if head_has_decisive_review(&reviews, &changeset.head_sha) {
             return Err(McpError::invalid_params(
                 "the current change set already has a decisive review",
                 None,
@@ -2630,9 +2660,19 @@ impl KongchiMcp {
         store
             .discard_abstain_reviews(&task.id, &changeset.head_sha)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        // Conditional requeue through the store: state to `submitted` and
+        // the dispatch row cleared, so the reviewer is actually requeued
+        // (mirrors the HTTP retry path). A cancellation that wins the race
+        // is never resurrected.
         let task = store
-            .update_task_state(&task.id, "submitted")
-            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+            .requeue_for_review(&task.id)
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                McpError::invalid_params(
+                    "task changed state while retrying the review",
+                    None,
+                )
+            })?;
         ok_json(&task)
     }
 
@@ -2670,14 +2710,60 @@ impl KongchiMcp {
                 None,
             ));
         }
-        let task = store
-            .update_task_state(&args.task_id, &args.state)
-            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        let task = if args.state == "cancelled" {
+            // Mirror the HTTP cancel path at store scope: the state, the
+            // dispatch row, and any live agent sessions move together, so a
+            // cancelled task is not revived by a stale dispatch row or a
+            // running session. (cancel_task is idempotent; a repeat call
+            // still finishes orphaned sessions.) Git worktree cleanup is the
+            // daemon's job on landing, which reclaims the record either way.
+            let task = match store
+                .cancel_task(&args.task_id)
+                .map_err(|error| McpError::invalid_params(error.to_string(), None))?
+            {
+                Some(task) => task,
+                None => {
+                    let task = store
+                        .get_task(&args.task_id)
+                        .map_err(|error| McpError::internal_error(error.to_string(), None))?
+                        .ok_or_else(|| {
+                            McpError::invalid_params(
+                                format!("task {} not found", args.task_id),
+                                None,
+                            )
+                        })?;
+                    if task.state == "merged" {
+                        return Err(McpError::invalid_params(
+                            "merged tasks cannot be cancelled",
+                            None,
+                        ));
+                    }
+                    task
+                }
+            };
+            for session in store
+                .list_agents(&task.id)
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            {
+                if matches!(session.state.as_str(), "starting" | "running") {
+                    let _ = store.finish_agent_session(&session.session_id, "cancelled");
+                }
+            }
+            task
+        } else {
+            let task = store
+                .update_task_state(&args.task_id, &args.state)
+                .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+            // Restore dispatchability: the HTTP PATCH path clears the
+            // dispatch row so the scheduler can pick the task up again.
+            let _ = store.clear_task_dispatch_state(&args.task_id);
+            task
+        };
         ok_json(&task)
     }
 
     #[tool(
-        description = "List tasks that need a human: changes requested, blocked, submitted, reviewing, or approved. Includes the latest review."
+        description = "List tasks that need a human: changes requested, blocked, submitted, reviewing, approved, review errors, rework, or awaiting human merge. Includes the latest review."
     )]
     async fn review_inbox(
         &self,
@@ -2696,13 +2782,7 @@ impl KongchiMcp {
         let tasks = store
             .list_all_tasks(200)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-        let needs_human = [
-            "changes_requested",
-            "blocked",
-            "submitted",
-            "reviewing",
-            "approved",
-        ];
+        let needs_human = needs_human_states();
         let mut items = Vec::new();
         for task in tasks {
             if !runs.contains(&task.run_id) {
@@ -3255,5 +3335,150 @@ mod tests {
         }))
         .expect("task_create args");
         assert_eq!(args.checks, None);
+    }
+
+    #[test]
+    fn integration_started_ignores_merged_and_cancelled_integrators() {
+        use kongchi_store::{NewRun, NewTask, Store};
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("incremental integration", "/repo"))
+            .unwrap();
+        let add = |title: &str, role: &str| {
+            store
+                .create_task(NewTask {
+                    run_id: run.id.clone(),
+                    title: title.into(),
+                    name: None,
+                    role: role.into(),
+                    priority: 50,
+                    budget_usd: 0.5,
+                })
+                .unwrap()
+        };
+        // No integrator task yet: the run stays open for new tasks.
+        add("core model", "implementer");
+        let tasks = store.list_tasks(&run.id).unwrap();
+        assert!(!integration_started(&tasks));
+        // A pending integrator task closes the run for new tasks.
+        let integrator = add("final integration", "integrator");
+        let tasks = store.list_tasks(&run.id).unwrap();
+        assert!(integration_started(&tasks));
+        // Once the integration task merges, the run can grow again…
+        store
+            .update_task_state(&integrator.id, "merged")
+            .unwrap();
+        let tasks = store.list_tasks(&run.id).unwrap();
+        assert!(!integration_started(&tasks));
+        // …and a cancelled integrator never closes it.
+        let integrator = add("another integration", "integrator");
+        store
+            .update_task_state(&integrator.id, "cancelled")
+            .unwrap();
+        let tasks = store.list_tasks(&run.id).unwrap();
+        assert!(!integration_started(&tasks));
+    }
+
+    #[test]
+    fn needs_human_states_cover_the_stuck_states() {
+        let states = needs_human_states();
+        for expected in [
+            "changes_requested",
+            "blocked",
+            "submitted",
+            "reviewing",
+            "approved",
+            "review_error",
+            "needs_rework",
+            "awaiting_human_merge",
+        ] {
+            assert!(
+                states.contains(&expected),
+                "{expected} must surface in the inbox"
+            );
+        }
+    }
+
+    #[test]
+    fn head_has_decisive_review_treats_error_and_abstain_as_retryable() {
+        use kongchi_store::{Finding, NewReview, NewRun, NewTask, Store};
+        let store = Store::open_in_memory().unwrap();
+        let run = store
+            .create_run(NewRun::new("review retry", "/repo"))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "retryable review".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 50,
+                budget_usd: 0.5,
+            })
+            .unwrap();
+        let changeset = store
+            .create_changeset(
+                &task.id,
+                "base",
+                "head-1",
+                "revision",
+                "diff-sha",
+                &["src/a.rs".into()],
+            )
+            .unwrap();
+        // A failed reviewer never blocks a retry.
+        store
+            .record_review_error(&task.id, &changeset.head_sha, "reviewer_timeout", "host gone")
+            .unwrap();
+        assert!(!head_has_decisive_review(
+            &store.list_reviews(&task.id).unwrap(),
+            &changeset.head_sha
+        ));
+        // …nor does an abstention.
+        store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: changeset.head_sha.clone(),
+                reviewer: "reviewer".into(),
+                verdict: "abstain".into(),
+                confidence: 0.5,
+                notes: None,
+                findings: vec![],
+            })
+            .unwrap();
+        assert!(!head_has_decisive_review(
+            &store.list_reviews(&task.id).unwrap(),
+            &changeset.head_sha
+        ));
+        // A real verdict does.
+        store
+            .create_review(NewReview {
+                task_id: task.id.clone(),
+                head_sha: changeset.head_sha.clone(),
+                reviewer: "reviewer".into(),
+                verdict: "approve".into(),
+                confidence: 0.9,
+                notes: None,
+                findings: vec![Finding {
+                    severity: "minor".into(),
+                    file: Some("src/a.rs".into()),
+                    line: Some(1),
+                    title: "note".into(),
+                    detail: None,
+                    suggestion: None,
+                    confidence: Some(0.9),
+                }],
+            })
+            .unwrap();
+        assert!(head_has_decisive_review(
+            &store.list_reviews(&task.id).unwrap(),
+            &changeset.head_sha
+        ));
+        // A decisive review on a stale head does not block the current one.
+        let stale = "0000000000000000000000000000000000000000";
+        assert!(!head_has_decisive_review(
+            &store.list_reviews(&task.id).unwrap(),
+            stale
+        ));
     }
 }
