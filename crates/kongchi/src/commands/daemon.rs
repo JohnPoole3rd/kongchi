@@ -2048,6 +2048,12 @@ async fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, Ap
         let _ = std::fs::set_permissions(&bundle_path, std::fs::Permissions::from_mode(0o600));
     }
 
+    // A naturally landed run ends now: stamp `ends_at` so the record
+    // reports when it finished. Only run creation and early wrap-up set it
+    // today, so a landed run would otherwise keep `ends_at: null` despite
+    // `state: done`.
+    let ended_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let run = state.store.set_run_ends_at(&run.id, &ended_at)?;
     let run = state.store.update_run_state(&run.id, "done")?;
     // PR-mode landings keep the run branch: the open pull request is based
     // on it, so only task branches and worktrees are cleaned up.
@@ -20450,6 +20456,66 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["checks"], json!(["clippy -D warnings"]));
+    }
+
+    #[tokio::test]
+    async fn landing_a_run_stamps_its_end_time() {
+        let repo = test_git_repo("landing-ends-at");
+        let mut state = test_state();
+        // Keep paths (and the landing bundle) inside the test dir.
+        state.paths.config_dir = repo.join("config");
+        state.paths.data_dir = repo.join("data");
+        state.paths.cache_dir = repo.join("cache");
+        state.paths.runtime_dir = repo.join("run");
+        // Relaxed gates: a single merged task is enough to land.
+        let mut config = KongchiConfig::default();
+        config.scheduler.require_redteam_for_landing = false;
+        config.scheduler.require_integration_for_landing = false;
+        state.config.store(Arc::new(config));
+
+        let run = state
+            .store
+            .create_run(NewRun::new("end time", repo.to_string_lossy().into_owned()))
+            .unwrap();
+        // A fresh run has no end time.
+        assert!(run.ends_at.is_none());
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "only task".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 10,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        state.store.update_task_state(&task.id, "merged").unwrap();
+
+        // The run branch needs a head for the landing to advance the target.
+        let repo_handle = Repo::discover(&repo).unwrap();
+        let run_branch = resolve_run_integration_branch(&repo_handle, run_slug(&run));
+        let integration = state.paths.worktrees_dir().join(&run.id).join("integration");
+        repo_handle
+            .create_worktree(&run_branch, &integration, "main")
+            .unwrap();
+        std::fs::write(integration.join("landed.txt"), "landed\n").unwrap();
+        repo_handle
+            .commit_all(&integration, "land the run", "")
+            .unwrap();
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/land", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["run"]["state"], "done");
+        // The run's end time is stamped at landing, not left null.
+        assert!(value["run"]["ends_at"].is_string(), "{value}");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[tokio::test]
