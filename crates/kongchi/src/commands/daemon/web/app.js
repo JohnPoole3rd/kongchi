@@ -7052,6 +7052,39 @@ function clientsPanel(hostData, settings) {
   );
 }
 
+/* Segmented landing-mode toggle: radio-style buttons mirroring the
+ * settings-tab accent. saveRepoSettings reads the active button from the
+ * container id, so no hidden input or select is needed. */
+function landingModeToggle(current) {
+  const selected = current === "pr" ? "pr" : "land";
+  const options = [
+    ["land", "Merge the run branch into the base branch locally."],
+    ["pr", "Push the run branch and open a pull request."],
+  ];
+  return h("div", { class: "field" },
+    h("label", { text: "Landing mode" }),
+    h("div", { class: "landing-toggle", id: "repo-landing-mode", role: "radiogroup", "aria-label": "Landing mode" },
+      ...options.map(([mode, hint]) => h("button", {
+        type: "button",
+        class: `landing-option${selected === mode ? " active" : ""}`,
+        role: "radio",
+        "aria-checked": String(selected === mode),
+        "data-mode": mode,
+        title: hint,
+        text: mode,
+        onclick: (event) => {
+          for (const sibling of event.currentTarget.parentElement.children) {
+            const active = sibling === event.currentTarget;
+            sibling.classList.toggle("active", active);
+            sibling.setAttribute("aria-checked", String(active));
+          }
+        },
+      })),
+    ),
+    h("p", { class: "hint", text: "land merges the run branch into the base branch locally; pr pushes it and opens a pull request." }),
+  );
+}
+
 function repoSettingsPanel(repoSettings) {
   if (!state.repo || !repoSettings) {
     return section("Repository settings", h("div", { class: "empty" },
@@ -7064,10 +7097,7 @@ function repoSettingsPanel(repoSettings) {
   return section(`Repository settings · ${state.repos.find((repo) => repo.path === state.repo)?.name || state.repo}`, h("div", {},
     h("div", { class: "form-grid one" },
       fieldText("repo-base", "Base branch", current.base_branch),
-      fieldSelect("repo-landing-mode", "Landing mode", current.landing_mode || "land", [
-        ["land", "land — merge the run branch into the base branch locally"],
-        ["pr", "pr — push the run branch and open a pull request on GitHub"],
-      ]),
+      landingModeToggle(current.landing_mode),
       fieldText("repo-checks", "Checks (one command per line)", toLines(current.checks), "textarea"),
       fieldText("repo-paths", "Writable paths (one per line)", toLines(current.paths), "textarea"),
       fieldText("repo-deny", "Denied paths (one per line)", toLines(current.deny_paths), "textarea"),
@@ -7352,7 +7382,9 @@ async function saveRepoSettings() {
   const payload = {
     path: state.repo,
     base_branch: val("repo-base"),
-    landing_mode: val("repo-landing-mode") || "land",
+    // The landing-mode toggle is a radiogroup of buttons, not a form
+    // control: read the active button's data-mode.
+    landing_mode: $("repo-landing-mode")?.querySelector(".landing-option.active")?.dataset.mode || "land",
     checks: lines("repo-checks"),
     paths: lines("repo-paths"),
     deny_paths: lines("repo-deny"),

@@ -1093,6 +1093,22 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
   .settings-action-row { grid-template-columns: 1fr; gap: 5px; }
   .settings-action-note.below { padding-left: 0; }
 }
+/* Segmented landing-mode toggle: radio-style buttons; the active one
+   mirrors the settings-tab accent. */
+.landing-toggle { display: flex; gap: 6px; }
+.landing-option {
+  flex: 1;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.landing-option:hover { color: var(--text); border-color: var(--line-hot); }
+.landing-option.active { color: #0a0a0a; background: var(--orange); border-color: var(--orange); }
 .settings-group-head {
   padding: 8px 12px;
   border-bottom: 1px solid var(--line);
