@@ -2188,7 +2188,7 @@ async fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, Ap
         ))?;
         let Some((owner, name)) = forge::parse_github_repo(&remote) else {
             return Err(ApiError::conflict(format!(
-                "origin remote {remote} is not a GitHub repository URL; PR landing needs a GitHub origin (e.g. git@github.com:owner/repo.git)"
+                "origin remote {remote} is not a usable repository URL; PR landing needs an origin (e.g. git@github.com:owner/repo.git or a local path like /path/to/repo.git)"
             )));
         };
         let (token, api_base) = {

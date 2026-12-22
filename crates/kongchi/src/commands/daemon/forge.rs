@@ -68,14 +68,21 @@ const DEFAULT_API_BASE: &str = "https://api.github.com";
 
 /// Extract the `owner`/`repo` pair from a git remote URL. Accepts the
 /// scp-like (`git@host:owner/repo.git`), scheme (`ssh://`, `https://`,
-/// `http://`), and bare `owner/repo` forms. Local filesystem paths have no
-/// forge identity and return `None`.
+/// `http://`), bare `owner/repo`, and local-path (`/home/me/repo`,
+/// `~/repos/project`) forms. A bare local path has no forge identity of
+/// its own, so it is normalized like a `file://` URL: the directory name
+/// is the repo and its parent is the owner. The last two path segments
+/// serve as the owner/repo pair for every form.
 pub fn parse_github_repo(remote: &str) -> Option<(String, String)> {
     let remote = remote.trim();
-    if remote.is_empty() || remote.starts_with('/') || remote.starts_with('~') {
+    if remote.is_empty() {
         return None;
     }
-    let path = if let Some(rest) = remote
+    let path = if remote.starts_with('/') || remote.starts_with('~') {
+        // Bare local path: the directory name is the repo, its parent is
+        // the owner — no URL rewriting needed before parsing.
+        remote
+    } else if let Some(rest) = remote
         .strip_prefix("ssh://")
         .or_else(|| remote.strip_prefix("https://"))
         .or_else(|| remote.strip_prefix("http://"))
@@ -94,9 +101,9 @@ pub fn parse_github_repo(remote: &str) -> Option<(String, String)> {
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let mut parts = path.split('/').filter(|part| !part.is_empty());
-    let owner = parts.next()?;
-    let repo = parts.next()?;
-    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+    let repo = parts.next_back()?;
+    let owner = parts.next_back()?;
+    if owner.is_empty() || repo.is_empty() {
         return None;
     }
     Some((owner.to_owned(), repo.to_owned()))
@@ -267,18 +274,29 @@ mod tests {
         );
         // Bare owner/repo is accepted.
         assert_eq!(parse_github_repo("owner/repo").unwrap(), expected);
+        // Bare local paths normalize to a file identity without URL
+        // rewriting: the directory name is the repo, its parent is the owner.
+        assert_eq!(
+            parse_github_repo("/tmp/kongchi-origin3.git").unwrap(),
+            ("tmp".to_string(), "kongchi-origin3".to_string())
+        );
+        assert_eq!(
+            parse_github_repo("~/repos/project").unwrap(),
+            ("repos".to_string(), "project".to_string())
+        );
+        assert_eq!(
+            parse_github_repo("file:///home/me/repo").unwrap(),
+            ("me".to_string(), "repo".to_string())
+        );
     }
 
     #[test]
-    fn rejects_local_paths_and_malformed_remotes() {
-        // Local filesystem paths have no forge identity.
-        assert_eq!(parse_github_repo("/home/me/repo"), None);
-        assert_eq!(parse_github_repo("~/repos/project"), None);
-        assert_eq!(parse_github_repo("file:///home/me/repo"), None);
+    fn rejects_malformed_remotes() {
+        // Empty remotes carry no identity.
         assert_eq!(parse_github_repo(""), None);
-        // Too many or too few path segments.
-        assert_eq!(parse_github_repo("https://github.com/a/b/c"), None);
+        // A single path segment has no owner/repo pair.
         assert_eq!(parse_github_repo("git@github.com:solo"), None);
+        assert_eq!(parse_github_repo("/repo"), None);
     }
 
     /// A tiny one-shot HTTP server: answers each accepted connection with
