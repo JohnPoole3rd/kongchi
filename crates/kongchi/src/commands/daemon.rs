@@ -4806,16 +4806,26 @@ fn redteam_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
         .iter()
         .filter(|task| matches!(task.role.as_str(), "redteam" | "red-team"))
         .collect();
+    // A verdict exists: the check ran, landing may proceed. `submitted`
+    // counts because a red-team task passes once its check report is in;
+    // `awaiting_human_merge` is an approval (low confidence) that is
+    // merge-ready exactly like `approved`.
     if redteam
         .iter()
-        .any(|task| matches!(task.state.as_str(), "submitted" | "approved" | "merged"))
+        .any(|task| {
+            matches!(
+                task.state.as_str(),
+                "submitted" | "approved" | "awaiting_human_merge" | "merged"
+            )
+        })
     {
         return Ok(());
     }
+    // The scheduler is driving the check toward a verdict.
     if redteam.iter().any(|task| {
         matches!(
             task.state.as_str(),
-            "draft" | "assigned" | "ready" | "running" | "reviewing"
+            "draft" | "assigned" | "ready" | "running" | "reviewing" | "verifying" | "merging"
         )
     }) {
         return Err(ApiError::conflict(
@@ -4845,8 +4855,20 @@ fn redteam_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
             task.id
         )));
     }
+    // Parked or abandoned: requeue the red-team work so the scheduler can
+    // drive it to a verdict instead of dead-ending the landing. A failed
+    // review re-enters review; the rest re-enter implementation, with the
+    // dispatch row cleared so a stale non-retryable row cannot strand them.
+    for task in &redteam {
+        if task.state == "review_error" {
+            state.store.requeue_for_review(&task.id)?;
+        } else {
+            state.store.clear_task_dispatch_state(&task.id)?;
+            state.store.update_task_state(&task.id, "ready")?;
+        }
+    }
     Err(ApiError::conflict(
-        "release red-team check did not complete; inspect the red-team task before landing",
+        "release red-team check re-queued; retry landing after it completes",
     ))
 }
 
@@ -18362,6 +18384,68 @@ mod tests {
             .store
             .update_task_state(&redteam.id, "submitted")
             .unwrap();
+        assert!(redteam_gate(&state, &run).is_ok());
+    }
+
+    #[test]
+    fn redteam_gate_requeues_parked_states_instead_of_dead_endding() {
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("red-team recovery", "/repo"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "attack the sandbox".into(),
+                name: None,
+                role: "redteam".into(),
+                priority: 90,
+                budget_usd: 0.5,
+            })
+            .unwrap();
+
+        // A parked red-team task with a permanent dispatch failure must not
+        // dead-end the landing: the gate requeues it into implementation and
+        // clears the stale dispatch row so the scheduler can drive it.
+        state.store.update_task_state(&task.id, "blocked").unwrap();
+        state
+            .store
+            .record_task_dispatch_failure(&task.id, "host_gone", "dispatch failed", None, false)
+            .unwrap();
+        let error = redteam_gate(&state, &run).unwrap_err();
+        assert!(
+            error.message.contains("re-queued"),
+            "unexpected error: {}",
+            error.message
+        );
+        let requeued = state.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(requeued.state, "ready");
+        assert!(state
+            .store
+            .task_dispatch_state(&task.id)
+            .unwrap()
+            .is_none());
+
+        // A failed review re-enters review instead of implementation: the
+        // check report exists, only the review of it failed.
+        state.store.update_task_state(&task.id, "reviewing").unwrap();
+        state
+            .store
+            .create_changeset(&task.id, "base", "head", "report", "diffhash", &[])
+            .unwrap();
+        state
+            .store
+            .record_review_error(&task.id, "head", "reviewer_timeout", "host gone")
+            .unwrap();
+        let error = redteam_gate(&state, &run).unwrap_err();
+        assert!(error.message.contains("re-queued"));
+        let requeued = state.store.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(requeued.state, "submitted");
+
+        // Once the check reaches a verdict state, landing proceeds.
+        state.store.update_task_state(&task.id, "approved").unwrap();
         assert!(redteam_gate(&state, &run).is_ok());
     }
 
