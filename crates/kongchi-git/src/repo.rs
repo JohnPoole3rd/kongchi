@@ -573,6 +573,18 @@ impl Repo {
         Ok(())
     }
 
+    /// Delete the remote-tracking ref `refs/remotes/<remote>/<branch>` if it
+    /// exists, without contacting the remote. Keeps tracking refs from
+    /// accumulating when local branches are cleaned up. `git update-ref -d`
+    /// is idempotent, so deleting a ref that does not exist is a no-op.
+    pub fn delete_remote_tracking_ref(&self, remote: &str, branch: &str) -> Result<()> {
+        let remote = require_simple_token("remote", remote)?;
+        validate_branch_name(branch)?;
+        let ref_name = format!("refs/remotes/{remote}/{branch}");
+        self.run(&["update-ref", "-d", &ref_name])?;
+        Ok(())
+    }
+
     pub fn branches_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         // A prefix may end with '/' ("kongchi/"); strip it for validation.
         validate_branch_name(prefix.trim_end_matches('/'))?;
@@ -778,6 +790,14 @@ impl Repo {
     /// Restore the most recent stash into `worktree`, dropping it on success.
     pub fn stash_pop(&self, worktree: &Path) -> Result<()> {
         self.run_in(worktree, &["stash", "pop"])?;
+        Ok(())
+    }
+
+    /// Drop the most recent stash entry without restoring it. Used when a
+    /// fallback path has already committed the stashed changes, so the entry
+    /// would otherwise linger in the stash list.
+    pub fn stash_drop(&self, worktree: &Path) -> Result<()> {
+        self.run_in(worktree, &["stash", "drop"])?;
         Ok(())
     }
 

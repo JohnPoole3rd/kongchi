@@ -18,5 +18,6 @@ pub use model::{
     TranscriptSearch, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR,
 };
 pub use store::{
-    extract_note_links, normalize_note_path, now, RepoNoteMove, RepoNoteWrite, Store,
+    extract_note_links, normalize_note_path, now, MAX_TASK_NAME_CHARS, RepoNoteMove,
+    RepoNoteWrite, Store,
 };

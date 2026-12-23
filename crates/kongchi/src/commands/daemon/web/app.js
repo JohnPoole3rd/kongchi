@@ -1516,6 +1516,7 @@ function openAddTask(run) {
   let createdTask = state.pendingTasks.get(run.id) || null;
   openModal(`Add task to ${short(run.id, 18)}`, [
     fieldText("task-title", "Title (short directive, file scope, acceptance)", "", "text", undefined, 200),
+    fieldText("task-name", "Name (short git-style identifier, any style)", "", "text", undefined, 40, "e.g. library-models"),
     fieldText("task-files", "Files / scope (one per line)", "", "textarea"),
     fieldSelect("task-role", "Role", "implementer", [["implementer", "implementer"], ["architect", "architect"], ["integrator", "integrator"], ["redteam", "redteam"]]),
     fieldText("task-priority", "Priority (higher first)", "50", "number"),
@@ -1528,6 +1529,7 @@ function openAddTask(run) {
           method: "POST",
           body: JSON.stringify({
             title: val("task-title").trim(),
+            name: val("task-name").trim(),
             role: val("task-role"),
             priority: Number(val("task-priority")) || 50,
             budget_usd: Number(val("task-budget")) || 0,
@@ -2182,6 +2184,7 @@ function plannerEditor(planner) {
     };
     if (isNew) {
       payload.role = val("planner-role");
+      payload.name = val("planner-name").trim();
     }
     state.plannerBusy = true;
     renderPlannerView();
@@ -2236,6 +2239,13 @@ function plannerEditor(planner) {
     ),
     h("div", { class: "form-grid one" },
       fieldText("planner-title", "Title", task.title || "", "text", undefined, 200),
+      isNew
+        ? fieldText("planner-name", "Name (short git-style identifier, any style)", "", "text", undefined, 40, "e.g. library-models")
+        : h("div", { class: "planner-readonly" },
+          h("span", { class: "label", text: "Name" }),
+          h("span", { text: task.name || "(derived from title)" }),
+          h("span", { class: "dim", text: "Name is fixed after creation." }),
+        ),
       isNew
         ? fieldSelect("planner-role", "Role", task.role || "implementer", roleOptions)
         : h("div", { class: "planner-readonly" },
@@ -3342,6 +3352,7 @@ function openFindingFollowUp(task, finding) {
   ].join("\n");
   openModal("Create follow-up task", [
     fieldText("followup-title", "Title", title, "text", undefined, 200),
+    fieldText("followup-name", "Name (short git-style identifier, any style)", "", "text", undefined, 40, "e.g. followup-fix"),
     fieldText("followup-files", "Owned files / scope (one per line)", finding.file || "", "textarea"),
     fieldText("followup-budget", "Budget (USD)", "0.25", "number", "any"),
     fieldText("followup-priority", "Priority (higher first)", "50", "number"),
@@ -3355,6 +3366,7 @@ function openFindingFollowUp(task, finding) {
       method: "POST",
       body: JSON.stringify({
         title: val("followup-title").trim(),
+        name: val("followup-name").trim(),
         role: "implementer",
         priority: Number(val("followup-priority")) || 50,
         budget_usd: Number(val("followup-budget")) || 0,

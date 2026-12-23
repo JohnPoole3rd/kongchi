@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use kongchi_sandbox::{CgroupLimits, SandboxExtras, SandboxSizes};
 use kongchi_store::{
-    extract_note_links, NewOperatorMessage, NewRun, NewTask, NewUserMessage, RepoNote,
-    RepoNoteMove, RepoNoteWrite, Store, StoreError, TranscriptSearch,
+    extract_note_links, MAX_TASK_NAME_CHARS, NewOperatorMessage, NewRun, NewTask, NewUserMessage,
+    RepoNote, RepoNoteMove, RepoNoteWrite, Store, StoreError, TranscriptSearch,
 };
 use kongchi_tools::budget::BudgetTracker;
 use kongchi_tools::{
@@ -881,11 +881,12 @@ pub struct TaskCreateArgs {
     pub run_id: String,
     /// Short directive (under 120 characters) naming the action, file scope, and acceptance.
     pub title: String,
-    /// Optional operator-chosen short git-style name for the task's branch
-    /// (`kongchi/<run>/<name>`). When absent, the store derives one from
-    /// `title` and de-duplicates it within the run.
-    #[serde(default)]
-    pub name: Option<String>,
+    /// Operator-chosen short git-style name for the task's branch
+    /// (`kongchi/<run>/<name>`). Style is free-form: the store normalizes it
+    /// (lower-case, whitespace → `-`, git-safe characters) and de-duplicates
+    /// it within the run; the leaves `integration`, `resolve`, `landcheck`
+    /// are reserved for the daemon's scratch branches.
+    pub name: String,
     /// implementer, architect, reviewer, redteam, or integrator.
     #[serde(default)]
     pub role: Option<String>,
@@ -2512,6 +2513,18 @@ impl KongchiMcp {
                 None,
             ));
         }
+        // Operator-chosen name: required. Style is free-form — the store
+        // normalizes case, spacing, and git-safe characters, and
+        // de-duplicates within the run.
+        if args.name.trim().is_empty() {
+            return Err(McpError::invalid_params("name must not be empty", None));
+        }
+        if args.name.chars().count() > MAX_TASK_NAME_CHARS {
+            return Err(McpError::invalid_params(
+                format!("name must be {MAX_TASK_NAME_CHARS} characters or fewer"),
+                None,
+            ));
+        }
         let role = args.role.unwrap_or_else(|| "implementer".into());
         if !matches!(
             role.as_str(),
@@ -2537,7 +2550,7 @@ impl KongchiMcp {
                 NewTask {
                     run_id: args.run_id,
                     title: args.title,
-                    name: args.name,
+                    name: Some(args.name),
                     role,
                     priority,
                     budget_usd,
@@ -3303,6 +3316,7 @@ mod tests {
         let args: TaskCreateArgs = serde_json::from_value(serde_json::json!({
             "run_id": "run_1",
             "title": "dependent task",
+            "name": "dependent-task",
             "files": ["src/a.rs"],
             "depends_on": ["tsk_1", "tsk_2"]
         }))
@@ -3318,6 +3332,7 @@ mod tests {
         let args: TaskCreateArgs = serde_json::from_value(serde_json::json!({
             "run_id": "run_1",
             "title": "checked task",
+            "name": "checked-task",
             "checks": ["uv run python -m unittest discover -s tests", "uv run pytest"]
         }))
         .expect("task_create args");
@@ -3331,10 +3346,23 @@ mod tests {
         // Checks are optional: omitting the key keeps the default plan.
         let args: TaskCreateArgs = serde_json::from_value(serde_json::json!({
             "run_id": "run_1",
-            "title": "plain task"
+            "title": "plain task",
+            "name": "plain-task"
         }))
         .expect("task_create args");
         assert_eq!(args.checks, None);
+    }
+
+    #[test]
+    fn task_create_args_require_an_operator_name() {
+        // The operator always names the task: omitting `name` fails
+        // deserialization rather than silently deriving a slug from the title.
+        let err = serde_json::from_value::<TaskCreateArgs>(serde_json::json!({
+            "run_id": "run_1",
+            "title": "nameless task"
+        }))
+        .expect_err("name is required");
+        assert!(err.to_string().contains("name"), "{err}");
     }
 
     #[test]

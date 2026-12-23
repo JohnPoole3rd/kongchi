@@ -25,8 +25,9 @@ use kongchi_store::model::{
     ReviewerSpend,
 };
 use kongchi_store::{
-    AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewOperatorMessage, NewReview, NewRun,
-    NewTask, RepoNoteWrite, Review, Run, Store, StoreError, Task, TaskEdit, Worktree,
+    AgentSession, ChangeSet, Evidence, Finding, MAX_TASK_NAME_CHARS, NewEvidence,
+    NewOperatorMessage, NewReview, NewRun, NewTask, RepoNoteWrite, Review, Run, Store, StoreError,
+    Task, TaskEdit, Worktree,
 };
 use kongchi_tools::Workspace;
 use rmcp::transport::streamable_http_server::{
@@ -521,11 +522,18 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
             "/api/v1/tasks/{id}/reviews",
             get(list_reviews).post(create_review),
         )
+        .route(
+            "/api/v1/tasks/{id}/reviews/history",
+            get(list_review_history),
+        )
         .route("/api/v1/tasks/{id}/review/retry", post(retry_review))
         .route("/api/v1/tasks/{id}/packet", get(get_packet))
         .route("/api/v1/tasks/{id}/merge", post(merge_task))
         .route("/api/v1/tasks/{id}/dispatch", post(dispatch_task))
-        .route("/api/v1/tasks/{id}/messages", post(send_task_message))
+        .route(
+            "/api/v1/tasks/{id}/messages",
+            get(list_task_messages).post(send_task_message),
+        )
         .route("/api/v1/tasks/{id}/verify", post(verify_task_now))
         .route("/api/v1/agent-sessions", get(list_agent_sessions))
         .route("/api/v1/agent-sessions/{id}", get(get_agent_session))
@@ -1066,18 +1074,21 @@ async fn list_tasks(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<DetailsQuery>,
-) -> Result<Json<Vec<Task>>, ApiError> {
+) -> Result<Json<Vec<Value>>, ApiError> {
     // Treat a missing run as 404 rather than returning an empty list.
     let run = state
         .store
         .get_run(&id)?
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
     ensure_details_repo(&query, &run)?;
-    state
-        .store
-        .list_tasks(&id)
-        .map(Json)
-        .map_err(ApiError::from)
+    // Each task carries its checks, file scope, and dependency edges so the
+    // dependency graph is visible here too, not only via `/plan`.
+    let tasks = state.store.list_tasks(&id)?;
+    let mut enriched = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        enriched.push(task_with_checks(&state, task)?.0);
+    }
+    Ok(Json(enriched))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1147,6 +1158,11 @@ fn cleanup_run_branches(state: &AppState, run: &Run, keep_run_branch: bool) -> C
             }
             if repo.delete_branch(&branch).is_ok() {
                 report.branches_deleted += 1;
+                // Drop the matching origin remote-tracking ref too so cleanup
+                // does not leave stale refs/remotes/origin/<branch> entries
+                // behind. Best effort: a repo without an origin simply has no
+                // such ref, and update-ref -d is a no-op for it.
+                let _ = repo.delete_remote_tracking_ref("origin", &branch);
                 if branch == current {
                     report.run_branch_deleted = true;
                 }
@@ -1158,11 +1174,16 @@ fn cleanup_run_branches(state: &AppState, run: &Run, keep_run_branch: bool) -> C
     let legacy = legacy_run_branch_name(slug);
     if !keep_run_branch && repo.branch_exists(&legacy).unwrap_or(false) {
         if repo.delete_branch(&legacy).is_ok() {
+            let _ = repo.delete_remote_tracking_ref("origin", &legacy);
             report.run_branch_deleted = true;
             report.branches_deleted += 1;
         }
     }
     let _ = repo.prune_worktrees();
+    // Reclaim the run's whole worktree directory (not just the git branches
+    // and worktrees above), so scratch files and any leftover empty dirs do
+    // not orphan under the worktrees root. Cancel, land, and delete all route
+    // through this cleanup, so a finished or abandoned run leaves no residue.
     let _ = std::fs::remove_dir_all(state.paths.worktrees_dir().join(&run.id));
     report
 }
@@ -1232,16 +1253,21 @@ fn repo_landing_mode(run: &Run) -> String {
     .unwrap_or_else(|_| "land".to_owned())
 }
 
-/// The run slug a Kongchi branch belongs to. Two shapes are understood:
-/// the current `kongchi/<slug>/<leaf>` (integration, task, or scratch), and
-/// the legacy integration-only `kongchi/run/<slug>`.
+/// The run slug a Kongchi branch belongs to. Three shapes are understood:
+/// the current `kongchi/<slug>/<leaf>` (integration, task, or scratch), the
+/// legacy integration-only `kongchi/run/<slug>`, and a bare single-segment
+/// `kongchi/<name>` (the whole segment is the run identifier, so it is kept
+/// only when a run of that id/name exists).
 fn branch_run_id(branch: &str) -> Option<&str> {
     let rest = branch.strip_prefix("kongchi/")?;
     if let Some(run_id) = rest.strip_prefix("run/") {
         (!run_id.is_empty() && !run_id.contains('/')).then_some(run_id)
-    } else {
-        let (run_id, _) = rest.split_once('/')?;
+    } else if let Some((run_id, _)) = rest.split_once('/') {
         (!run_id.is_empty()).then_some(run_id)
+    } else {
+        // Bare `kongchi/<name>`: no leaf, so the segment itself is the run
+        // identifier. Empty after the prefix is not a valid branch name.
+        (!rest.is_empty()).then_some(rest)
     }
 }
 
@@ -1357,7 +1383,15 @@ async fn cancel_run(
         cancelled.push(task.id);
     }
     let run = state.store.update_run_state(&id, "cancelled")?;
-    Ok(Json(json!({ "run": run, "cancelled_tasks": cancelled })))
+    // A cancelled run will not be landed, so its task/integration worktrees
+    // and branches are clutter. Clean them up now (best effort, mirroring the
+    // automatic cleanup landing performs) instead of leaving orphans behind.
+    let cleanup = cleanup_run_branches(&state, &run, false);
+    Ok(Json(json!({
+        "run": run,
+        "cancelled_tasks": cancelled,
+        "cleanup": cleanup,
+    })))
 }
 
 /// Wrap a run up early: cancel work that has not started, move `ends_at` to now
@@ -1396,9 +1430,9 @@ async fn cleanup_run(
         .store
         .get_run(&id)?
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
-    if run.state != "done" {
+    if !matches!(run.state.as_str(), "done" | "cancelled") {
         return Err(ApiError::conflict(
-            "land the run before cleaning up its branches",
+            "land or cancel the run before cleaning up its branches",
         ));
     }
     // PR-mode landings keep the run branch: the open pull request is based
@@ -1502,6 +1536,10 @@ fn advance_target_branch(
                 .map_err(|error| {
                     ApiError::internal(format!("restoring local changes after landing: {error}"))
                 })?;
+                // The fallback committed the stashed changes, so drop the stash
+                // entry too; otherwise it lingers in the stash list across
+                // landings (stash_pop only drops on the success path).
+                let _ = repo.stash_drop(path);
             }
         }
     } else {
@@ -3373,8 +3411,8 @@ async fn duplicate_run(
         .branch_head(&branch)
         .map_err(|error| ApiError::internal(format!("resolving base_branch {branch}: {error}")))?;
     let run = state.store.create_run(NewRun {
-        // No name: the store derives a fresh, de-duplicated git-style name
-        // for the duplicate's branches.
+        // Keep the source task's name so the duplicate's branches retain
+        // their readable identity; the store de-duplicates within the new run.
         name: None,
         goal,
         repo: repo.root().to_string_lossy().into_owned(),
@@ -3402,7 +3440,7 @@ async fn duplicate_run(
             NewTask {
                 run_id: run.id.clone(),
                 title: task.title.clone(),
-                name: None,
+                name: task.name.clone(),
                 role: task.role.clone(),
                 priority: task.priority,
                 budget_usd: task.budget_usd,
@@ -3598,6 +3636,12 @@ async fn bulk_task_action(
 #[derive(Debug, serde::Deserialize)]
 struct CreateTaskRequest {
     title: String,
+    /// Operator-chosen short git-style name (names the task's branch
+    /// `kongchi/<run>/<name>`). Style is free-form: the daemon normalizes it
+    /// (lower-case, whitespace → `-`, git-safe characters) and de-duplicates
+    /// it within the run; the leaves `integration`/`resolve`/`landcheck` are
+    /// reserved for the daemon's scratch branches.
+    name: String,
     #[serde(default = "default_task_role")]
     role: String,
     #[serde(default = "default_task_priority")]
@@ -3644,12 +3688,20 @@ async fn create_task(
             "title must be {MAX_TASK_TITLE_CHARS} characters or fewer; put the spec in a tasks/<task-id>/spec note"
         )));
     }
+    if input.name.trim().is_empty() {
+        return Err(ApiError::bad_request("name must not be empty"));
+    }
+    if input.name.chars().count() > MAX_TASK_NAME_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "name must be {MAX_TASK_NAME_CHARS} characters or fewer"
+        )));
+    }
     if !matches!(
         input.role.as_str(),
-        "implementer" | "architect" | "reviewer" | "redteam" | "integrator"
+        "implementer" | "architect" | "reviewer" | "redteam" | "integrator" | "conflict"
     ) {
         return Err(ApiError::bad_request(
-            "role must be implementer, architect, reviewer, redteam, or integrator",
+            "role must be implementer, architect, reviewer, redteam, integrator, or conflict",
         ));
     }
     if !input.budget_usd.is_finite() || input.budget_usd < 0.0 {
@@ -3708,7 +3760,7 @@ async fn create_task(
             NewTask {
                 run_id,
                 title: input.title,
-                name: None,
+                name: Some(input.name),
                 role: input.role,
                 priority: input.priority,
                 budget_usd: input.budget_usd,
@@ -3745,12 +3797,21 @@ async fn create_task(
 /// The task API response: the task row plus its verification checks, which
 /// live in their own table (the store owns them; the API surface exposes
 /// them together so clients see one task object).
+/// Serialize a task together with the auxiliary fields that live outside the
+/// `tasks` row but belong to a task's public shape: its verification checks,
+/// the file scope it owns, and its dependency edges. Both the list and the
+/// detail endpoints use this so the dependency graph is visible without
+/// having to call `/plan`.
 fn task_with_checks(state: &AppState, task: Task) -> Result<Json<Value>, ApiError> {
     let mut value = serde_json::to_value(&task)
         .map_err(|error| ApiError::internal(format!("serializing task: {error}")))?;
     if let Some(object) = value.as_object_mut() {
         let checks = state.store.task_checks(&task.id)?;
         object.insert("checks".to_owned(), json!(checks));
+        let files = state.store.task_files(&task.id)?;
+        object.insert("files".to_owned(), json!(files));
+        let depends_on = state.store.task_dependency_ids(&task.id)?;
+        object.insert("depends_on".to_owned(), json!(depends_on));
     }
     Ok(Json(value))
 }
@@ -4478,12 +4539,33 @@ async fn submit_work(
 async fn get_changeset(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<ChangeSet>, ApiError> {
-    state
+) -> Result<Json<Value>, ApiError> {
+    let changeset = state
         .store
         .get_changeset(&id)?
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found(format!("changeset for task {id} not found")))
+        .ok_or_else(|| ApiError::not_found(format!("changeset for task {id} not found")))?;
+    // Attach the full diff text on a best-effort basis so this endpoint is
+    // self-contained for review: the changeset row itself only stores the
+    // diff's hash and file list. If the task/run/repo is gone or the two
+    // revisions are no longer both reachable (e.g. after cleanup + GC),
+    // `diff` is null rather than failing the whole response.
+    let diff = state
+        .store
+        .get_task(&id)
+        .ok()
+        .flatten()
+        .and_then(|task| state.store.get_run(&task.run_id).ok().flatten())
+        .and_then(|run| Repo::discover(&run.repo).ok())
+        .and_then(|repo| {
+            repo.diff_between(&changeset.base_sha, &changeset.head_sha, None)
+                .ok()
+        });
+    let mut value = serde_json::to_value(&changeset)
+        .map_err(|error| ApiError::internal(format!("serializing changeset: {error}")))?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("diff".to_owned(), json!(diff));
+    }
+    Ok(Json(value))
 }
 
 fn parse_changed_files(name_status: &str) -> Vec<String> {
@@ -4723,6 +4805,26 @@ async fn list_reviews(
         .map_err(ApiError::from)
 }
 
+/// The append-only review trail for a task. `list_reviews` reflects only the
+/// reviews on the current changeset head (a resubmit clears those so checks
+/// and review run afresh); this endpoint returns every review ever recorded
+/// across all rework rounds, so the operator can see the full trajectory
+/// rather than just the latest pass.
+async fn list_review_history(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<kongchi_store::ReviewHistory>>, ApiError> {
+    state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    state
+        .store
+        .list_review_history(&id)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
 #[derive(Debug, serde::Serialize)]
 struct Packet {
     task: Task,
@@ -4764,6 +4866,43 @@ async fn get_packet(
         reviews,
         messages,
     }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TaskMessagesQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    /// Page size; clamped to the store's 1..=100 window. Defaults to 100.
+    #[serde(default)]
+    limit: Option<usize>,
+    /// When true, only messages that have not been read yet are returned.
+    #[serde(default)]
+    unread_only: Option<bool>,
+}
+
+/// Read back a task's message thread. Complements the POST endpoint so the
+/// console and operators can page through notes without pulling the whole
+/// packet.
+async fn list_task_messages(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<TaskMessagesQuery>,
+) -> Result<Json<Vec<kongchi_store::AgentMessage>>, ApiError> {
+    let task = state
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
+    let run = state
+        .store
+        .get_run(&task.run_id)?
+        .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
+    ensure_details_repo(&DetailsQuery { repo: query.repo }, &run)?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 100);
+    let messages =
+        state
+            .store
+            .list_agent_messages(&id, query.unread_only.unwrap_or(false), limit)?;
+    Ok(Json(messages))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -5879,6 +6018,7 @@ const MCP_SESSION_ROLES: &[&str] = &[
     "reviewer",
     "redteam",
     "integrator",
+    "conflict",
 ];
 
 fn validate_mcp_session_input(session_id: &str, role: Option<&str>) -> Result<(), ApiError> {
@@ -6721,6 +6861,16 @@ async fn wait_with_budget(
         match client.session(session_id).await {
             Ok(value) => {
                 errors = 0;
+                // Spend accounting is delta-based and cost-model agnostic:
+                // each tick reads the session's cumulative cost and only the
+                // positive delta is accumulated into the task/run (or, for a
+                // reviewer, the separate reviewer ledger) budgets. This is
+                // correct for both a local model — which reports `/data/cost`
+                // as 0, so `spent_usd` legitimately stays 0 — and a metered
+                // API model, where the delta is the real charge. A zero spend
+                // for a local model is therefore expected, not a bug; the
+                // aggregation mechanism below is what guarantees correctness
+                // when costs are non-zero.
                 let cost = value
                     .pointer("/data/cost")
                     .and_then(Value::as_f64)
@@ -8314,24 +8464,36 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 let Some(changeset) = state.store.get_changeset(&task.id)? else {
                     continue;
                 };
-                if verification_state(&state.store.list_evidence(&task.id)?, &changeset.id)
-                    != VerifyState::Passed
-                {
-                    // A skipped auto-merge is a human decision, not a per-tick
-                    // retry. The explicit merge endpoint is the retry event.
-                    mark_awaiting_human_merge(
-                        state,
-                        &task.id,
-                        "auto_merge_skipped: verification_not_passed",
-                    )?;
-                    continue;
+                match verification_state(
+                    &state.store.list_evidence(&task.id)?,
+                    &changeset.id,
+                ) {
+                    VerifyState::Passed => {
+                        // Move the task out of the approved queue so the
+                        // next tick does not re-pick it, then run the gate
+                        // in the background: the check suite can take
+                        // minutes and must not block the scheduler tick.
+                        // Failures park the task via merge_outcome.
+                        let merging = state.store.update_task_state(&task.id, "merging")?;
+                        spawn_task_merge(state, &merging);
+                    }
+                    VerifyState::Failed | VerifyState::Unverified => {
+                        // Verification did not pass: a human decision, not
+                        // a per-tick retry. The explicit merge endpoint is
+                        // the retry event.
+                        mark_awaiting_human_merge(
+                            state,
+                            &task.id,
+                            "auto_merge_skipped: verification_not_passed",
+                        )?;
+                    }
+                    VerifyState::Pending => {
+                        // Verification has not produced evidence yet. Leave
+                        // the task approved so the next scheduler tick
+                        // re-evaluates it once verification completes,
+                        // rather than parking it prematurely.
+                    }
                 }
-                // Move the task out of the approved queue so the next tick
-                // does not re-pick it, then run the gate in the background:
-                // the check suite can take minutes and must not block the
-                // scheduler tick. Failures park the task via merge_outcome.
-                let merging = state.store.update_task_state(&task.id, "merging")?;
-                spawn_task_merge(state, &merging);
             }
         }
 
@@ -14267,8 +14429,8 @@ mod tests {
 
     #[tokio::test]
     async fn task_worktree_branches_carry_the_readable_task_name() {
-        // A task's branch is named by the task's (derived) name, not its id:
-        // `kongchi/<run-slug>/<task-slug>`, mirroring the run-level scheme.
+        // A task's branch is named by the operator-chosen task name, not its
+        // id: `kongchi/<run-slug>/<task-name>`, mirroring the run-level scheme.
         let dir = std::env::temp_dir().join(format!("kongchi-task-branch-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let status = std::process::Command::new("git")
@@ -14294,7 +14456,7 @@ mod tests {
             .create_task(NewTask {
                 run_id: run.id.clone(),
                 title: "Add the login form".into(),
-                name: None,
+                name: Some("login-form".into()),
                 role: "implementer".into(),
                 priority: 10,
                 budget_usd: 1.0,
@@ -14302,7 +14464,7 @@ mod tests {
             .unwrap();
 
         let worktree = ensure_task_worktree(&state, &task, &run).await.unwrap();
-        assert_eq!(worktree.branch, "kongchi/fix-login-bug/add-the-login-form");
+        assert_eq!(worktree.branch, "kongchi/fix-login-bug/login-form");
 
         let _ = std::fs::remove_dir_all(std::path::Path::new(&worktree.path));
         let _ = std::fs::remove_dir_all(dir);
@@ -16536,7 +16698,7 @@ mod tests {
             state.clone(),
             Method::POST,
             &format!("/api/v1/runs/{}/tasks", run.id),
-            Some(json!({ "title": "first", "files": ["src/a.js"] })),
+            Some(json!({ "title": "first", "name": "first", "files": ["src/a.js"] })),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
@@ -16545,7 +16707,7 @@ mod tests {
             state.clone(),
             Method::POST,
             &format!("/api/v1/runs/{}/tasks", run.id),
-            Some(json!({ "title": "overlap", "files": ["./src/a.js"] })),
+            Some(json!({ "title": "overlap", "name": "overlap", "files": ["./src/a.js"] })),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
@@ -16568,7 +16730,7 @@ mod tests {
             state.clone(),
             Method::POST,
             &format!("/api/v1/runs/{}/tasks", run.id),
-            Some(json!({ "title": "disjoint", "files": ["src/b.js"] })),
+            Some(json!({ "title": "disjoint", "name": "disjoint", "files": ["src/b.js"] })),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
@@ -17107,6 +17269,9 @@ mod tests {
         );
         // The legacy integration-only shape still parses.
         assert_eq!(branch_run_id("kongchi/run/run_1"), Some("run_1"));
+        // A bare single-segment branch treats the whole segment as the run
+        // identifier, so it is only kept when a matching run exists.
+        assert_eq!(branch_run_id("kongchi/orphan-standalone"), Some("orphan-standalone"));
         assert_eq!(branch_run_id("main"), None);
         assert_eq!(branch_run_id("kongchi/"), None);
         assert_eq!(branch_run_id("kongchi/run/"), None);
@@ -17175,12 +17340,21 @@ mod tests {
         let orphan_path = dir.join("orphan-wt");
         repo.create_worktree(&orphan_task_branch, &orphan_path, "main")
             .unwrap();
+        // A bare single-segment branch that matches no run is also an orphan.
+        let bare_orphan_branch = "kongchi/bare_orphan".to_owned();
+        let status = std::process::Command::new("git")
+            .args(["branch", &bare_orphan_branch, "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
 
         let report = cleanup_orphan_branches(&state, &dir.to_string_lossy()).unwrap();
-        assert_eq!(report.branches_deleted, 2);
+        assert_eq!(report.branches_deleted, 3);
         assert_eq!(report.worktrees_removed, 1);
         assert!(!repo.branch_exists(&orphan_run_branch).unwrap());
         assert!(!repo.branch_exists(&orphan_task_branch).unwrap());
+        assert!(!repo.branch_exists(&bare_orphan_branch).unwrap());
         assert!(!orphan_path.exists());
         assert!(repo.branch_exists(&known_run_branch).unwrap());
         assert!(repo.branch_exists(&known_task_branch).unwrap());
@@ -17771,7 +17945,7 @@ mod tests {
                     .method("POST")
                     .uri(format!("/api/v1/runs/{run_id}/tasks"))
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"title":"add limiter"}"#))
+                    .body(Body::from(r#"{"title":"add limiter","name":"limiter"}"#))
                     .unwrap(),
             )
             .await
@@ -18233,13 +18407,21 @@ mod tests {
         for (name, body) in [
             (
                 "unknown role",
-                json!({"title": "do work", "role": "wizard"}),
+                json!({"title": "do work", "name": "do-work", "role": "wizard"}),
             ),
             (
                 "negative budget",
-                json!({"title": "do work", "budget_usd": -1.0}),
+                json!({"title": "do work", "name": "do-work", "budget_usd": -1.0}),
             ),
-            ("overlong title", json!({"title": "x".repeat(201)})),
+            (
+                "overlong title",
+                json!({"title": "x".repeat(201), "name": "do-work"}),
+            ),
+            ("empty name", json!({"title": "do work", "name": "   "})),
+            (
+                "overlong name",
+                json!({"title": "do work", "name": "x".repeat(41)}),
+            ),
         ] {
             let (status, value) = request_json(state.clone(), Method::POST, &uri, Some(body)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {value}");
@@ -18270,7 +18452,7 @@ mod tests {
             test_state(),
             Method::POST,
             "/api/v1/runs/run_missing/tasks",
-            Some(json!({ "title": "do work" })),
+            Some(json!({ "title": "do work", "name": "do-work" })),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -18501,7 +18683,7 @@ mod tests {
             state.clone(),
             Method::POST,
             &uri,
-            Some(json!({ "title": "late code" })),
+            Some(json!({ "title": "late code", "name": "late-code" })),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{value}");
@@ -18523,7 +18705,7 @@ mod tests {
             state.clone(),
             Method::POST,
             &uri,
-            Some(json!({ "title": "late code" })),
+            Some(json!({ "title": "late code", "name": "late-code" })),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
@@ -18539,7 +18721,7 @@ mod tests {
             state,
             Method::POST,
             &format!("/api/v1/runs/{}/tasks", landed.id),
-            Some(json!({ "title": "too late" })),
+            Some(json!({ "title": "too late", "name": "too-late" })),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{value}");
@@ -18576,7 +18758,7 @@ mod tests {
             state.clone(),
             Method::POST,
             &uri,
-            Some(json!({ "title": "late code" })),
+            Some(json!({ "title": "late code", "name": "late-code" })),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{value}");
@@ -18593,7 +18775,7 @@ mod tests {
             state.clone(),
             Method::POST,
             &uri,
-            Some(json!({ "title": "next batch" })),
+            Some(json!({ "title": "next batch", "name": "next-batch" })),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
