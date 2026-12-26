@@ -18,6 +18,14 @@ pub struct Run {
     /// End of the run's working window (RFC3339). Persistent runs require it;
     /// the scheduler wraps the run up once it passes.
     pub ends_at: Option<String>,
+    /// Per-run landing mode override (`land` or `pr`). When set, it wins over
+    /// the repository-level setting for this run's landing; when absent the
+    /// repository setting (or the `land` default) applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_mode: Option<String>,
+    /// Soft planning envelope for the run (USD). Task budgets are independent
+    /// of it: a small run budget does not shrink or reject task budgets, it
+    /// only bounds the run-level spend report.
     pub budget_usd: f64,
     pub spent_usd: f64,
     pub created_at: String,
@@ -39,6 +47,8 @@ pub struct NewRun {
     /// worktrees and change sets share one immutable base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_sha: Option<String>,
+    /// Soft planning envelope for the run (USD). Task budgets are independent
+    /// of it: this bounds the run-level spend report, not per-task budgets.
     #[serde(default = "default_budget")]
     pub budget_usd: f64,
     #[serde(default = "default_mode")]
@@ -47,6 +57,10 @@ pub struct NewRun {
     /// optional elsewhere, where it still gates new dispatch once it passes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_at: Option<String>,
+    /// Optional per-run landing mode override (`land` or `pr`). When absent,
+    /// the repository-level setting (or the `land` default) applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_mode: Option<String>,
 }
 
 fn default_mode() -> String {
@@ -72,6 +86,7 @@ impl NewRun {
             budget_usd: 2.0,
             mode: "auto".into(),
             ends_at: None,
+            landing_mode: None,
         }
     }
 }

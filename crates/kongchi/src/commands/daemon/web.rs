@@ -675,7 +675,12 @@ async fn runs(
         .iter()
         .flat_map(|run| {
             let mut ids = vec![run.id.clone()];
-            if let Some(name) = run.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+            if let Some(name) = run
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
                 ids.push(name.to_owned());
             }
             ids
@@ -768,9 +773,7 @@ async fn runs(
             }
         }
         let run_branch = match repo_cache.get(&run.repo) {
-            Some(repo) => {
-                super::resolve_run_integration_branch(repo, super::run_slug(&run))
-            }
+            Some(repo) => super::resolve_run_integration_branch(repo, super::run_slug(&run)),
             None => super::run_branch_name(super::run_slug(&run)),
         };
         value["landing"] = json!({
@@ -1259,10 +1262,16 @@ async fn setup_repo(
             "repo path must be absolute (or start with ~)",
         ));
     }
-    let repo = Repo::init(&expanded, "main")
-        .map_err(|error| ApiError::bad_request(format!("setting up {}: {error}", expanded.display())))?;
+    let repo = Repo::init(&expanded, "main").map_err(|error| {
+        ApiError::bad_request(format!("setting up {}: {error}", expanded.display()))
+    })?;
     let root = repo.root().to_path_buf();
-    if let Some(url) = args.origin_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
+    if let Some(url) = args
+        .origin_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
         repo.set_remote("origin", url)
             .map_err(|error| ApiError::bad_request(format!("origin remote: {error}")))?;
     }
@@ -1296,9 +1305,7 @@ struct SuggestArgs {
 
 /// Folder candidates for the repo-path autocomplete: the subdirectories of
 /// the typed path's directory whose names start with the typed fragment.
-async fn suggest_repo_dirs(
-    Query(args): Query<SuggestArgs>,
-) -> Result<Json<Value>, ApiError> {
+async fn suggest_repo_dirs(Query(args): Query<SuggestArgs>) -> Result<Json<Value>, ApiError> {
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"));
@@ -1793,7 +1800,13 @@ async fn save_repo(
         &repo.to_string_lossy(),
         repo.file_name().and_then(|n| n.to_str()).unwrap_or("repo"),
     );
-    Ok(Json(json!({ "saved": true, "path": path })))
+    // Echo the repo the settings were applied to alongside the config file
+    // path that was written, so clients can confirm the target of the save.
+    Ok(Json(json!({
+        "saved": true,
+        "repo": repo.to_string_lossy(),
+        "path": path,
+    })))
 }
 
 pub(super) fn validate_repo(raw: &str) -> Result<PathBuf, ApiError> {
@@ -2639,8 +2652,12 @@ async fn usage(
     // Cross-run failure & churn analytics: which checks fail most, which
     // files conflict most, the circuit-breaker failure classes, and where
     // abandoned spend concentrates. Same repo/since window as the telemetry.
-    let failed_checks = state.store.failed_check_counts(repo, since.as_deref(), 10)?;
-    let conflict_files = state.store.conflict_file_counts(repo, since.as_deref(), 10)?;
+    let failed_checks = state
+        .store
+        .failed_check_counts(repo, since.as_deref(), 10)?;
+    let conflict_files = state
+        .store
+        .conflict_file_counts(repo, since.as_deref(), 10)?;
     let failure_classes = state.store.failure_class_counts(repo)?;
     let abandoned_by_repo = state.store.abandoned_spend_by_repo()?;
     Ok(Json(json!({
@@ -3028,6 +3045,14 @@ struct SchedulerSettings {
     max_worktree_bytes: Option<u64>,
     worktree_check_secs: Option<u64>,
     implementer_timeout_secs: Option<u64>,
+    /// Timeout for host-side Nix verification builds.
+    nix_timeout_secs: Option<u64>,
+    /// Review bounces before a task is considered churned; `0` disables
+    /// churn escalation.
+    churn_threshold: Option<u32>,
+    /// Minimum approval confidence that counts as a full pass; `0.0`
+    /// disables confidence gating.
+    review_confidence_floor: Option<f64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -3112,6 +3137,20 @@ async fn put_settings(
             // value sane so the UI never shows an unusable timeout.
             config.scheduler.implementer_timeout_secs = value.max(60);
         }
+        if let Some(value) = scheduler.nix_timeout_secs {
+            // Cold Nix builds routinely exceed a minute; clamp so a typo
+            // cannot make every verification build time out instantly.
+            config.scheduler.nix_timeout_secs = value.max(60);
+        }
+        if let Some(value) = scheduler.churn_threshold {
+            // `0` is meaningful: it disables churn escalation entirely.
+            config.scheduler.churn_threshold = value;
+        }
+        if let Some(value) = scheduler.review_confidence_floor {
+            // A confidence floor outside 0.0–1.0 is meaningless; `0.0`
+            // disables confidence gating.
+            config.scheduler.review_confidence_floor = value.clamp(0.0, 1.0);
+        }
     }
     if let Some(models) = update.models {
         if let Some(value) = models.implementer.filter(|v| !v.trim().is_empty()) {
@@ -3179,9 +3218,11 @@ async fn put_settings(
             // Apply immediately: swap in a queue with the new cap. Builds
             // already in flight keep their permits on the old queue (it
             // stays alive through their permits) and finish there.
-            state.build_queue.store(std::sync::Arc::new(
-                crate::build_queue::BuildQueue::new(value),
-            ));
+            state
+                .build_queue
+                .store(std::sync::Arc::new(crate::build_queue::BuildQueue::new(
+                    value,
+                )));
         }
     }
     if let Some(broker) = update.broker {
@@ -3265,8 +3306,7 @@ async fn put_settings(
                     "github api base must start with https:// (or http:// for a local GHE)",
                 ));
             } else {
-                config.git.github_api_base =
-                    Some(api_base.trim_end_matches('/').to_owned());
+                config.git.github_api_base = Some(api_base.trim_end_matches('/').to_owned());
             }
         }
     }
@@ -4343,13 +4383,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kongchi-git-key-{nanos}"));
         state.paths.config_dir = dir.clone();
 
-        let value = generate_git_key(
-            State(state.clone()),
-            Json(GitKeyInput::default()),
-        )
-        .await
-        .expect("generate key")
-        .0;
+        let value = generate_git_key(State(state.clone()), Json(GitKeyInput::default()))
+            .await
+            .expect("generate key")
+            .0;
         assert_eq!(value["generated"], true);
         assert_eq!(value["registered"], true);
         let public = value["public_key"].as_str().expect("public key");
@@ -4377,7 +4414,9 @@ mod tests {
         // Calling again without regenerating reuses the existing key.
         let again = generate_git_key(
             State(state.clone()),
-            Json(GitKeyInput { regenerate: Some(false) }),
+            Json(GitKeyInput {
+                regenerate: Some(false),
+            }),
         )
         .await
         .expect("reuse key")
@@ -4793,6 +4832,86 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[tokio::test]
+    async fn put_settings_accepts_calibration_knobs() {
+        // churn_threshold, review_confidence_floor, and nix_timeout_secs are
+        // exposed on GET; the PUT write contract must accept them too.
+        let dir = std::env::temp_dir().join(format!(
+            "kongchi-settings-calibration-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = web_test_state();
+        let seeded = AppState {
+            paths: Paths {
+                config_dir: dir.clone(),
+                ..state.paths.clone()
+            },
+            ..state
+        };
+        let update: SettingsUpdate = serde_json::from_value(json!({
+            "scheduler": {
+                "nix_timeout_secs": 900,
+                "churn_threshold": 4,
+                "review_confidence_floor": 0.85
+            }
+        }))
+        .unwrap();
+        let _ = put_settings(State(seeded.clone()), Json(update))
+            .await
+            .expect("calibration knobs apply");
+        let saved = KongchiConfig::load_or_default(&dir.join("kongchi.toml"))
+            .unwrap()
+            .0;
+        assert_eq!(saved.scheduler.nix_timeout_secs, 900);
+        assert_eq!(saved.scheduler.churn_threshold, 4);
+        assert_eq!(saved.scheduler.review_confidence_floor, 0.85);
+
+        // Clamping keeps typos sane: a sub-minute Nix timeout becomes 60s
+        // and an out-of-range confidence floor is clamped into 0.0–1.0.
+        let update: SettingsUpdate = serde_json::from_value(json!({
+            "scheduler": { "nix_timeout_secs": 10, "review_confidence_floor": 1.5 }
+        }))
+        .unwrap();
+        let _ = put_settings(State(seeded), Json(update))
+            .await
+            .expect("clamped knobs apply");
+        let saved = KongchiConfig::load_or_default(&dir.join("kongchi.toml"))
+            .unwrap()
+            .0;
+        assert_eq!(saved.scheduler.nix_timeout_secs, 60);
+        assert_eq!(saved.scheduler.review_confidence_floor, 1.0);
+        // churn_threshold survives the partial update (absent fields keep).
+        assert_eq!(saved.scheduler.churn_threshold, 4);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn save_repo_response_echoes_repo_and_config_path() {
+        // The response names the repo the settings were applied to (not just
+        // the internal config-file path), so clients can confirm the target.
+        let repo_dir = test_web_git_repo("settings-response");
+        let input = RepoSettingsInput {
+            path: repo_dir.to_string_lossy().into_owned(),
+            base_branch: "main".into(),
+            landing_mode: Some("pr".into()),
+            checks: vec![],
+            paths: vec![],
+            deny_paths: vec![],
+        };
+        let response = save_repo(State(web_test_state()), Json(input))
+            .await
+            .expect("save_repo renders");
+        assert_eq!(response.0["saved"], json!(true));
+        assert_eq!(response.0["repo"], json!(repo_dir.to_string_lossy()));
+        assert_eq!(
+            response.0["path"],
+            json!(repo_dir.join(".kongchi").join("repo.toml"))
+        );
+        std::fs::remove_dir_all(&repo_dir).ok();
+    }
+
     fn web_test_state() -> AppState {
         AppState {
             config: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(KongchiConfig::default())),
@@ -5056,6 +5175,7 @@ mod tests {
             mode: "standard".into(),
             plan_approved_at: None,
             ends_at: None,
+            landing_mode: None,
             budget_usd: 0.0,
             spent_usd: 0.0,
             created_at: "2026-12-15T00:00:00Z".into(),
@@ -5096,7 +5216,11 @@ mod tests {
             .unwrap();
 
         // Hold the only build slot, then queue this task behind it.
-        let held = state.build_queue.load().acquire("/repo", "task-holding-slot").await;
+        let held = state
+            .build_queue
+            .load()
+            .acquire("/repo", "task-holding-slot")
+            .await;
         let queue = state.build_queue.load();
         let task_id = task.id.clone();
         let waiter = tokio::spawn(async move { queue.acquire("/repo", &task_id).await });

@@ -233,12 +233,10 @@ impl Repo {
                 // cannot resolve; fall back to the symbolic ref so the branch
                 // name still reads before the first commit.
                 match error {
-                    GitError::Command(_) => {
-                        Ok(self
-                            .run(&["symbolic-ref", "--short", "HEAD"])?
-                            .trim()
-                            .to_owned())
-                    }
+                    GitError::Command(_) => Ok(self
+                        .run(&["symbolic-ref", "--short", "HEAD"])?
+                        .trim()
+                        .to_owned()),
                     other => Err(other),
                 }
             }
@@ -545,9 +543,7 @@ impl Repo {
         if !self.merge_in_progress(worktree)? {
             return Ok(());
         }
-        if self
-            .run_in(worktree, &["merge", "--abort"])
-            .is_ok()
+        if self.run_in(worktree, &["merge", "--abort"]).is_ok()
             && !self.merge_in_progress(worktree)?
         {
             return Ok(());
@@ -582,6 +578,54 @@ impl Repo {
         validate_branch_name(branch)?;
         let ref_name = format!("refs/remotes/{remote}/{branch}");
         self.run(&["update-ref", "-d", &ref_name])?;
+        Ok(())
+    }
+
+    /// Delete `branch` on `remote` itself (not just the local tracking ref).
+    /// Cleanup uses this so origin does not keep stale task-branch refs after
+    /// the run's local branches are deleted. Callers treat failures as
+    /// best-effort: a repo without the remote simply has nothing to prune.
+    pub fn push_delete_branch(&self, remote: &str, branch: &str) -> Result<()> {
+        let remote = require_simple_token("remote", remote)?;
+        validate_branch_name(branch)?;
+        self.run(&["push", remote, "--delete", branch])?;
+        Ok(())
+    }
+
+    /// Whether a git remote with this name is configured.
+    pub fn has_remote(&self, remote: &str) -> Result<bool> {
+        let remote = require_simple_token("remote", remote)?;
+        Ok(self.run(&["remote", "get-url", remote]).is_ok())
+    }
+
+    /// Unstage files covered by `.gitignore` that are currently in the index,
+    /// so generated artifacts (build output, bytecode, caches, logs) stay
+    /// untracked. Ignored-but-cached paths are removed from the index and
+    /// remain on disk as untracked files. The cancel/cleanup lifecycle calls
+    /// this so a run's bookkeeping never leaves a dirty main-worktree index.
+    pub fn unstage_ignored(&self, worktree: &Path) -> Result<()> {
+        let listing = self.run_in(worktree, &["ls-files", "-i", "-c", "--exclude-standard"])?;
+        let paths: Vec<&str> = listing
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        // Chunk the removal so a huge ignored set cannot exceed the argument
+        // limit of a single git invocation.
+        for chunk in paths.chunks(200) {
+            let mut args: Vec<String> = vec![
+                "rm".into(),
+                "--cached".into(),
+                "--ignore-unmatch".into(),
+                "--".into(),
+            ];
+            args.extend(chunk.iter().map(|path| (*path).to_owned()));
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            self.run_in(worktree, &refs)?;
+        }
         Ok(())
     }
 
@@ -1121,13 +1165,16 @@ mod tests {
         let (repo, dir) = test_repo();
         // A feature branch with one commit on top of main.
         let feature = dir.join("feature-wt");
-        repo.create_worktree("kongchi/test/feature", &feature, "main").unwrap();
+        repo.create_worktree("kongchi/test/feature", &feature, "main")
+            .unwrap();
         std::fs::write(feature.join("feature.txt"), "feature\n").unwrap();
-        repo.commit_all(&feature, "add feature", "Kongchi-Task: tsk_f").unwrap();
+        repo.commit_all(&feature, "add feature", "Kongchi-Task: tsk_f")
+            .unwrap();
 
         // The integration worktree tracks a fresh run branch off main.
         let run_wt = dir.join("run-wt");
-        repo.ensure_worktree("kongchi/test/integration", &run_wt, "main").unwrap();
+        repo.ensure_worktree("kongchi/test/integration", &run_wt, "main")
+            .unwrap();
         let base_head = repo.head_sha_in(&run_wt).unwrap();
 
         // Stage the merge without committing: HEAD must not move yet, but the
@@ -1342,13 +1389,15 @@ mod tests {
     #[test]
     fn set_remote_adds_and_updates_without_duplicates() {
         let (repo, dir) = test_repo();
-        repo.set_remote("origin", "git@github.com:example/repo.git").unwrap();
+        repo.set_remote("origin", "git@github.com:example/repo.git")
+            .unwrap();
         assert_eq!(
             repo.run(&["remote", "get-url", "origin"]).unwrap().trim(),
             "git@github.com:example/repo.git"
         );
         // Setting the same remote again updates the URL instead of failing.
-        repo.set_remote("origin", "https://github.com/example/repo.git").unwrap();
+        repo.set_remote("origin", "https://github.com/example/repo.git")
+            .unwrap();
         assert_eq!(
             repo.run(&["remote", "get-url", "origin"]).unwrap().trim(),
             "https://github.com/example/repo.git"
@@ -1403,7 +1452,8 @@ mod tests {
             .unwrap();
         assert!(status.success());
         repo.run(&["branch", "kongchi/test1/integration"]).unwrap();
-        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy())
+            .unwrap();
         assert_eq!(
             repo.remote_url("origin").unwrap(),
             origin.to_string_lossy().to_string()
@@ -1417,7 +1467,10 @@ mod tests {
                 Some("true"),
             )
             .unwrap();
-        assert!(output.contains("main") || output.contains("test1"), "push output: {output}");
+        assert!(
+            output.contains("main") || output.contains("test1"),
+            "push output: {output}"
+        );
         let remote_branches = repo
             .run_in(&origin, &["branch", "--format=%(refname:short)"])
             .unwrap();
@@ -1425,7 +1478,10 @@ mod tests {
             remote_branches.contains("kongchi/test1/integration"),
             "origin branches: {remote_branches}"
         );
-        assert!(remote_branches.contains("main"), "origin branches: {remote_branches}");
+        assert!(
+            remote_branches.contains("main"),
+            "origin branches: {remote_branches}"
+        );
 
         // An empty branch list is rejected before git runs.
         assert!(repo.push("origin", &[], None).is_err());

@@ -1406,20 +1406,38 @@ function preflightView(data) {
 }
 
 /* The git-style slug the store derives from a goal, kept in sync with
- * normalize_run_name: lower-case, whitespace to dashes, only [a-z0-9._-],
- * repeated dashes collapsed, leading dashes dropped, trailing separators
- * stripped. Used to live-preview the run name as the goal is typed. */
+ * normalize_run_name: lower-case, any Unicode letter/digit kept, every
+ * other character becomes a `-` word separator, separator runs collapsed,
+ * trailing separators stripped. Used to live-preview the run name as the
+ * goal is typed. */
 function slugifyGoal(goal) {
+  // Mirror the server-side slug (store.rs normalize_run_name): keep Unicode
+  // letters/digits from any script, turn every other character into a `-`
+  // word separator, collapse separator runs, and strip trailing separators.
   let slug = "";
   let lastWasSeparator = true;
   for (const ch of goal.toLowerCase()) {
-    const normalized = /\s/.test(ch) ? "-" : ch;
-    if (!/[a-z0-9._-]/.test(normalized)) continue;
-    if (normalized === "-" && lastWasSeparator) continue;
-    lastWasSeparator = normalized === "-";
-    slug += normalized;
+    const kept = /[\p{L}\p{N}]/u.test(ch) || ".-_".includes(ch);
+    if (ch === "-") {
+      // A literal hyphen acts as a word separator: collapse runs of them.
+      if (slug && !lastWasSeparator) {
+        slug += "-";
+        lastWasSeparator = true;
+      }
+      continue;
+    }
+    if (!kept) {
+      if (slug && !lastWasSeparator) {
+        slug += "-";
+        lastWasSeparator = true;
+      }
+      continue;
+    }
+    lastWasSeparator = false;
+    slug += ch;
   }
-  while (slug.endsWith("-") || slug.endsWith(".")) slug = slug.slice(0, -1);
+  while (slug.endsWith("-") || slug.endsWith(".") || slug.endsWith("_"))
+    slug = slug.slice(0, -1);
   return slug.slice(0, 64);
 }
 

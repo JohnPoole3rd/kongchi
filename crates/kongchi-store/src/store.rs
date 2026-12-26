@@ -12,18 +12,15 @@ use crate::model::{
     AgentSession, AgentTranscript, ArchiveCounts, ArchivedRun, ArchivedTask, BrokerLease,
     BrokerRequest, ChangeSet, ConsoleAudit, ConsoleAuthEvent, ConsoleUser, ConsoleUserSecret,
     ConsoleUserUpdate, Evidence, FileHit, Finding, ImplicitSerialPair, MergeConflict,
-    NewAgentContext, NewAgentMessage,
-    NewAgentTranscript, NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv,
-    NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask, NewUsageEvent,
-    NewUserMessage, NixEnv, OperatorMessage, PlanParallelism, PushSubscription, RepoDepApproval,
-    RepoDevshell,
-    RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, RetainedScope,
-    Review, ReviewChurn, ReviewHistory, ReviewerSpend, Run, RunActivity, ScopeConflict,
-    SearchMessage, SearchNote,
-    SearchResults, SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState,
-    TaskEdit, TaskEditOutcome, TaskFailureState, TranscriptMatch, TranscriptSearch, UsageEvent,
-    UsageReport, UsageRunSummary, UsageTotals, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR,
-    REVIEW_ERROR_VERDICT,
+    NewAgentContext, NewAgentMessage, NewAgentTranscript, NewConsoleAudit, NewConsoleUser,
+    NewEvidence, NewNixEnv, NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask,
+    NewUsageEvent, NewUserMessage, NixEnv, OperatorMessage, PlanParallelism, PushSubscription,
+    RepoDepApproval, RepoDevshell, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
+    RepoPlaybookVersion, RetainedScope, Review, ReviewChurn, ReviewHistory, ReviewerSpend, Run,
+    RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults, SearchReview, SearchRun,
+    SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome,
+    TaskFailureState, TranscriptMatch, TranscriptSearch, UsageEvent, UsageReport, UsageRunSummary,
+    UsageTotals, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR, REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -458,8 +455,6 @@ fn normalize_role(role: &str) -> Result<String> {
     normalize_enum(role, TASK_ROLES, "task role")
 }
 
-
-
 fn normalize_run_mode(mode: &str) -> Result<String> {
     normalize_enum(mode, RUN_MODES, "run mode")
 }
@@ -822,6 +817,7 @@ CREATE TABLE IF NOT EXISTS runs (
     mode TEXT NOT NULL DEFAULT 'auto',
     plan_approved_at TEXT,
     ends_at TEXT,
+    landing_mode TEXT,
 
     budget_usd REAL NOT NULL,
     spent_usd REAL NOT NULL DEFAULT 0,
@@ -1443,6 +1439,7 @@ impl Store {
         ensure_column(&tx, "runs", "mode", "TEXT NOT NULL DEFAULT 'auto'")?;
         ensure_column(&tx, "runs", "plan_approved_at", "TEXT")?;
         ensure_column(&tx, "runs", "ends_at", "TEXT")?;
+        ensure_column(&tx, "runs", "landing_mode", "TEXT")?;
         ensure_column(&tx, "repo_devshells", "rejected_by", "TEXT")?;
         ensure_column(&tx, "repo_devshells", "rejected_at", "TEXT")?;
         ensure_column(&tx, "repo_devshells", "files_json", "TEXT")?;
@@ -1575,8 +1572,8 @@ impl Store {
         tx.execute(
             "INSERT INTO runs
              (id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
-              budget_usd, spent_usd, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, 0, ?11, ?11)",
+              landing_mode, budget_usd, spent_usd, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, 0, ?12, ?12)",
             params![
                 id,
                 input.goal,
@@ -1587,6 +1584,7 @@ impl Store {
                 state,
                 mode,
                 ends_at,
+                input.landing_mode,
                 input.budget_usd,
                 now,
             ],
@@ -1612,7 +1610,7 @@ impl Store {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
-                    budget_usd, spent_usd, created_at, updated_at
+                    landing_mode, budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE id = ?1
                AND NOT EXISTS (
@@ -1630,7 +1628,7 @@ impl Store {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
-                    budget_usd, spent_usd, created_at, updated_at
+                    landing_mode, budget_usd, spent_usd, created_at, updated_at
              FROM runs WHERE id = ?1",
             params![id],
             map_run,
@@ -1725,7 +1723,7 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
-                    budget_usd, spent_usd, created_at, updated_at
+                    landing_mode, budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE NOT EXISTS (
                  SELECT 1 FROM archived_runs a WHERE a.run_id = runs.id
@@ -1754,7 +1752,7 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
-                    budget_usd, spent_usd, created_at, updated_at
+                    landing_mode, budget_usd, spent_usd, created_at, updated_at
              FROM runs
              WHERE state = 'running'
                AND NOT EXISTS (
@@ -1876,7 +1874,7 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT r.id, r.goal, r.name, r.repo, r.base_branch, r.base_sha, r.state, r.mode,
-                    r.plan_approved_at, r.ends_at, r.budget_usd, r.spent_usd,
+                    r.plan_approved_at, r.ends_at, r.landing_mode, r.budget_usd, r.spent_usd,
                     r.created_at, r.updated_at, a.archived_at, a.archived_by
              FROM archived_runs a JOIN runs r ON r.id = a.run_id
              ORDER BY a.archived_at DESC, r.id DESC LIMIT ?1",
@@ -1884,10 +1882,10 @@ impl Store {
         let rows = statement.query_map(params![limit], |row| {
             Ok(ArchivedRun {
                 run: map_run(row)?,
-                // The run columns occupy 0..=13 (map_run); the archive
-                // metadata follows at 14 and 15.
-                archived_at: row.get(14)?,
-                archived_by: row.get(15)?,
+                // The run columns occupy 0..=14 (map_run); the archive
+                // metadata follows at 15 and 16.
+                archived_at: row.get(15)?,
+                archived_by: row.get(16)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1899,7 +1897,7 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT id, goal, name, repo, base_branch, base_sha, state, mode, plan_approved_at, ends_at,
-                    budget_usd, spent_usd, created_at, updated_at
+                    landing_mode, budget_usd, spent_usd, created_at, updated_at
              FROM runs ORDER BY created_at DESC, id DESC LIMIT 200",
         )?;
         let rows = statement.query_map([], map_run)?;
@@ -2208,10 +2206,10 @@ impl Store {
         // close it for new tasks.
         let run_tasks = self.list_tasks(&run.id)?;
         let active_integrator = run_tasks.iter().find(|task| {
-            task.role == "integrator"
-                && !matches!(task.state.as_str(), "cancelled" | "merged")
+            task.role == "integrator" && !matches!(task.state.as_str(), "cancelled" | "merged")
         });
-        if active_integrator.is_some() && !matches!(role.as_str(), "conflict" | "redteam" | "red-team")
+        if active_integrator.is_some()
+            && !matches!(role.as_str(), "conflict" | "redteam" | "red-team")
         {
             return Err(StoreError::Conflict(format!(
                 "run {} is closed for new tasks: final integration has started",
@@ -2415,8 +2413,14 @@ impl Store {
             deps_map.insert(task.id.clone(), deps);
         }
         let is_linked = |a: &str, b: &str| -> bool {
-            deps_map.get(a).map(|deps| deps.iter().any(|id| id == b)).unwrap_or(false)
-                || deps_map.get(b).map(|deps| deps.iter().any(|id| id == a)).unwrap_or(false)
+            deps_map
+                .get(a)
+                .map(|deps| deps.iter().any(|id| id == b))
+                .unwrap_or(false)
+                || deps_map
+                    .get(b)
+                    .map(|deps| deps.iter().any(|id| id == a))
+                    .unwrap_or(false)
         };
 
         let task_count = tasks.len();
@@ -2433,12 +2437,8 @@ impl Store {
 
         let serial_ratio = if task_count >= 2 {
             let connected = (0..task_count)
-                .flat_map(|left| {
-                    (left + 1..task_count).map(move |right| (left, right))
-                })
-                .filter(|&(left, right)| {
-                    is_linked(&tasks[left].id, &tasks[right].id)
-                })
+                .flat_map(|left| (left + 1..task_count).map(move |right| (left, right)))
+                .filter(|&(left, right)| is_linked(&tasks[left].id, &tasks[right].id))
                 .count();
             connected as f64 / (task_count * (task_count - 1) / 2) as f64
         } else {
@@ -3693,7 +3693,12 @@ impl Store {
         )?;
         let candidates = statement
             .query_map(
-                params![run_id, repo, TRANSCRIPT_SEARCH_CANDIDATES, input.caller_role],
+                params![
+                    run_id,
+                    repo,
+                    TRANSCRIPT_SEARCH_CANDIDATES,
+                    input.caller_role
+                ],
                 map_agent_transcript,
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -6564,7 +6569,8 @@ impl Store {
         let rows = statement.query_map(params![repo, since, limit as i64], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(StoreError::from)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     /// Conflict-prone files: counts of merge-conflict file entries across
@@ -6599,7 +6605,8 @@ impl Store {
         let rows = statement.query_map(params![repo, since, limit as i64], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(StoreError::from)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     /// Failure-class summary of the circuit-breaker state table: how many
@@ -6630,7 +6637,8 @@ impl Store {
                 row.get::<_, i64>(2)?,
             ))
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(StoreError::from)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     /// Abandoned spend (cancelled or blocked tasks) grouped by repository,
@@ -6654,7 +6662,8 @@ impl Store {
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(StoreError::from)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     pub fn create_worktree_record(
@@ -7049,11 +7058,8 @@ impl Store {
             } else {
                 "review_no_actionable_finding"
             };
-            let _ = self.set_task_dispatch_reason(
-                &task.id,
-                task_states::AWAITING_HUMAN_MERGE,
-                reason,
-            );
+            let _ =
+                self.set_task_dispatch_reason(&task.id, task_states::AWAITING_HUMAN_MERGE, reason);
         }
         self.list_reviews(&task.id)?
             .into_iter()
@@ -8638,23 +8644,40 @@ fn normalize_run_name(raw: &str) -> Option<String> {
     let mut slug = String::new();
     let mut last_was_separator = true; // strips leading separators
     for ch in raw.chars() {
-        let ch = if ch.is_uppercase() {
-            ch.to_lowercase().next().unwrap_or(ch)
-        } else if ch.is_whitespace() {
-            '-'
+        // Unicode-aware slug: letters and digits from any script are kept
+        // (case-folded); every other character — whitespace, slashes,
+        // punctuation, emoji — becomes a word separator so words never
+        // merge across a boundary ("settings/preferences" ->
+        // "settings-preferences", "café-优先级" keeps its accents and CJK).
+        let kept = if ch.is_alphanumeric() {
+            Some(ch.to_lowercase().next().unwrap_or(ch))
+        } else if matches!(ch, '.' | '_' | '-') {
+            Some(ch)
         } else {
-            ch
+            None
         };
-        if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')) {
-            continue;
+        match kept {
+            Some(ch) if ch == '-' => {
+                // A literal hyphen acts as a word separator: collapse runs
+                // of them instead of emitting "a--b".
+                if !slug.is_empty() && !last_was_separator {
+                    slug.push('-');
+                    last_was_separator = true;
+                }
+            }
+            Some(ch) => {
+                last_was_separator = false;
+                slug.push(ch);
+            }
+            None => {
+                if !slug.is_empty() && !last_was_separator {
+                    slug.push('-');
+                    last_was_separator = true;
+                }
+            }
         }
-        if ch == '-' && last_was_separator {
-            continue;
-        }
-        last_was_separator = ch == '-';
-        slug.push(ch);
     }
-    while slug.ends_with('-') || slug.ends_with('.') {
+    while slug.ends_with('-') || slug.ends_with('.') || slug.ends_with('_') {
         slug.pop();
     }
     if slug.is_empty() {
@@ -8683,9 +8706,7 @@ fn resolve_run_name(
         .or_else(|| normalize_run_name(goal))
         .unwrap_or_else(|| format!("run-{}", &id[4..12]));
     let base = truncate_run_name(&base, MAX_RUN_NAME_CHARS - 5);
-    for suffix in std::iter::once(String::new())
-        .chain((2..=99).map(|n| format!("-{n}")))
-    {
+    for suffix in std::iter::once(String::new()).chain((2..=99).map(|n| format!("-{n}"))) {
         let candidate = format!("{base}{suffix}");
         if !run_name_taken(conn, repo, &candidate)? {
             return Ok(candidate);
@@ -8718,9 +8739,7 @@ fn resolve_task_name(
         .or_else(|| normalize_run_name(title))
         .unwrap_or_else(|| format!("task-{}", &id[4..12]));
     let base = truncate_run_name(&base, MAX_TASK_NAME_CHARS - 5);
-    for suffix in std::iter::once(String::new())
-        .chain((2..=99).map(|n| format!("-{n}")))
-    {
+    for suffix in std::iter::once(String::new()).chain((2..=99).map(|n| format!("-{n}"))) {
         let candidate = format!("{base}{suffix}");
         if !task_name_taken(conn, run_id, &candidate)? {
             return Ok(candidate);
@@ -8757,8 +8776,13 @@ fn truncate_run_name(name: &str, budget: usize) -> String {
     }
     let mut truncated: String = name.chars().take(budget).collect();
     // When the budget cuts mid-word (the next original character continues
-    // the word), prefer ending at the last `-`.
-    let mid_word = name.chars().nth(budget).is_some_and(|ch| ch.is_alphanumeric());
+    // the word), prefer ending at the last `-`. `_` and `.` continue words
+    // in a slug (normalize_run_name keeps them), so a cut before them is
+    // mid-token too: "…-task-tsk_abc" must not stop at "…-task-tsk".
+    let mid_word = name
+        .chars()
+        .nth(budget)
+        .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.'));
     if mid_word {
         if let Some(cut) = truncated.rfind('-') {
             if cut > 0 {
@@ -8766,7 +8790,7 @@ fn truncate_run_name(name: &str, budget: usize) -> String {
             }
         }
     }
-    while truncated.ends_with('-') || truncated.ends_with('.') {
+    while truncated.ends_with('-') || truncated.ends_with('.') || truncated.ends_with('_') {
         truncated.pop();
     }
     truncated
@@ -8814,10 +8838,11 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         mode: row.get(7)?,
         plan_approved_at: row.get(8)?,
         ends_at: row.get(9)?,
-        budget_usd: row.get(10)?,
-        spent_usd: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
+        landing_mode: row.get(10)?,
+        budget_usd: row.get(11)?,
+        spent_usd: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
     })
 }
 
@@ -9996,9 +10021,7 @@ mod tests {
         assert_eq!(other_repo.name.as_deref(), Some("fix-the-login-bug"));
         // The bare `run` namespace word is reserved: legacy integration
         // branches live at `kongchi/run/<slug>`.
-        let reserved = store
-            .create_run(NewRun::new("Run!", "/repo"))
-            .unwrap();
+        let reserved = store.create_run(NewRun::new("Run!", "/repo")).unwrap();
         assert_eq!(reserved.name.as_deref(), Some("run-2"));
     }
 
@@ -10008,9 +10031,27 @@ mod tests {
             normalize_run_name("  Fix THE Login Bug!! ").as_deref(),
             Some("fix-the-login-bug")
         );
-        assert_eq!(normalize_run_name("v1.2_release").as_deref(), Some("v1.2_release"));
+        assert_eq!(
+            normalize_run_name("v1.2_release").as_deref(),
+            Some("v1.2_release")
+        );
         assert_eq!(normalize_run_name("!!!"), None);
         assert_eq!(normalize_run_name(""), None);
+        // Unicode-aware: letters and digits from any script are kept, and
+        // every other character becomes a word separator so words never
+        // merge across a boundary.
+        assert_eq!(
+            normalize_run_name("café-优先级").as_deref(),
+            Some("café-优先级")
+        );
+        assert_eq!(
+            normalize_run_name("settings/preferences").as_deref(),
+            Some("settings-preferences")
+        );
+        assert_eq!(
+            normalize_run_name("Ship it 🚀 fast").as_deref(),
+            Some("ship-it-fast")
+        );
         // Long names truncate at a word boundary, not mid-word.
         assert_eq!(
             truncate_run_name("fix-the-long-login-bug-name-here", 12),
@@ -10021,14 +10062,18 @@ mod tests {
             truncate_run_name("abcdefghijklmnop", 64),
             "abcdefghijklmnop"
         );
+        // A cut before `_` or `.` is mid-token too: the slug backs up to the
+        // last `-` boundary instead of ending mid-word ("…-task-tsk_abc").
+        assert_eq!(
+            truncate_run_name("resolve-merge-conflict-for-task-tsk_abc123", 35),
+            "resolve-merge-conflict-for-task"
+        );
     }
 
     #[test]
     fn task_names_normalize_derive_and_de_duplicate() {
         let store = Store::open_in_memory().unwrap();
-        let run = store
-            .create_run(NewRun::new("name test", "/repo"))
-            .unwrap();
+        let run = store.create_run(NewRun::new("name test", "/repo")).unwrap();
         let create = |name: Option<&str>, title: &str| {
             store
                 .create_task(NewTask {
@@ -10051,9 +10096,7 @@ mod tests {
         // numeric suffix, while a different run may reuse the name.
         let dup = create(None, "Add the login form");
         assert_eq!(dup.name.as_deref(), Some("add-the-login-form-2"));
-        let other_run = store
-            .create_run(NewRun::new("other run", "/repo"))
-            .unwrap();
+        let other_run = store.create_run(NewRun::new("other run", "/repo")).unwrap();
         let other = store
             .create_task(NewTask {
                 run_id: other_run.id.clone(),
@@ -10217,7 +10260,9 @@ mod tests {
         assert_eq!(store.task_checks(&task.id).unwrap(), normalized);
 
         // Setting again replaces the previous list.
-        store.set_task_checks(&task.id, &["go test ./...".into()]).unwrap();
+        store
+            .set_task_checks(&task.id, &["go test ./...".into()])
+            .unwrap();
         assert_eq!(store.task_checks(&task.id).unwrap(), vec!["go test ./..."]);
 
         // An empty list clears the checks.
@@ -10249,10 +10294,7 @@ mod tests {
             .unwrap();
 
         let empty = store.set_task_checks(&task.id, &["  ".into()]);
-        assert!(empty
-            .unwrap_err()
-            .to_string()
-            .contains("must not be empty"));
+        assert!(empty.unwrap_err().to_string().contains("must not be empty"));
 
         let long = store.set_task_checks(
             &task.id,
@@ -10589,10 +10631,7 @@ mod tests {
         let gated = store.get_task(&task.id).unwrap().unwrap();
         assert_eq!(gated.state, "awaiting_human_merge");
         let dispatch = store.task_dispatch_state(&task.id).unwrap().unwrap();
-        assert_eq!(
-            dispatch.reason.as_deref(),
-            Some("low_confidence_approval")
-        );
+        assert_eq!(dispatch.reason.as_deref(), Some("low_confidence_approval"));
         // A confident approval passes straight through.
         store
             .create_changeset(
@@ -12717,10 +12756,7 @@ mod tests {
             .unwrap();
         assert_eq!(second.id, first.id);
         assert_eq!(second.messages["data"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            second.messages["data"][1]["content"][0]["text"],
-            "second"
-        );
+        assert_eq!(second.messages["data"][1]["content"][0]["text"], "second");
         let stored = store.agent_transcript(&session.id).unwrap().unwrap();
         assert_eq!(stored.messages["data"].as_array().unwrap().len(), 2);
         assert_eq!(
@@ -12929,7 +12965,9 @@ mod tests {
     #[test]
     fn transcript_visibility_is_class_based_for_operator_reviewer_and_agents() {
         let store = Store::open_in_memory().unwrap();
-        let run = store.create_run(NewRun::new("visibility", "/repo-vis")).unwrap();
+        let run = store
+            .create_run(NewRun::new("visibility", "/repo-vis"))
+            .unwrap();
         // One transcript per author class: two agent roles (so peers stay
         // visible to each other), a reviewer, and an operator.
         let record = |role: &str, persona: &str, session_id: &str| {
@@ -12946,8 +12984,7 @@ mod tests {
             let session = store
                 .create_agent_session(&task.id, persona, session_id, None)
                 .unwrap();
-            let messages =
-                serde_json::json!([{"text": format!("{persona} thoughts on the rule")}]);
+            let messages = serde_json::json!([{"text": format!("{persona} thoughts on the rule")}]);
             let bytes = serde_json::to_string(&messages).unwrap().len() as u64;
             store
                 .create_agent_transcript(NewAgentTranscript {
@@ -14526,7 +14563,9 @@ mod tests {
                 attestation: serde_json::json!({}),
             })
             .unwrap();
-        let filtered = store.failed_check_counts(Some("/repo-b"), None, 10).unwrap();
+        let filtered = store
+            .failed_check_counts(Some("/repo-b"), None, 10)
+            .unwrap();
         assert_eq!(filtered, vec![("go test ./...".to_owned(), 1)]);
     }
 
@@ -14588,14 +14627,16 @@ mod tests {
         let counts = store.conflict_file_counts(None, None, 10).unwrap();
         assert_eq!(
             counts,
-            vec![
-                ("src/a.rs".to_owned(), 2),
-                ("src/b.rs".to_owned(), 1),
-            ],
+            vec![("src/a.rs".to_owned(), 2), ("src/b.rs".to_owned(), 1),],
             "conflict file entries counted across conflicts; archived task excluded"
         );
-        let filtered = store.conflict_file_counts(Some("/other"), None, 10).unwrap();
-        assert!(filtered.is_empty(), "repo filter excludes other repositories");
+        let filtered = store
+            .conflict_file_counts(Some("/other"), None, 10)
+            .unwrap();
+        assert!(
+            filtered.is_empty(),
+            "repo filter excludes other repositories"
+        );
     }
 
     #[test]
@@ -14681,10 +14722,7 @@ mod tests {
         let counts = store.abandoned_spend_by_repo().unwrap();
         assert_eq!(
             counts,
-            vec![
-                ("/repo-b".to_owned(), 3.5),
-                ("/repo-a".to_owned(), 2.0),
-            ],
+            vec![("/repo-b".to_owned(), 3.5), ("/repo-a".to_owned(), 2.0),],
             "cancelled/blocked spend grouped by repo, merged excluded"
         );
     }

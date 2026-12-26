@@ -25,9 +25,9 @@ use kongchi_store::model::{
     ReviewerSpend,
 };
 use kongchi_store::{
-    AgentSession, ChangeSet, Evidence, Finding, MAX_TASK_NAME_CHARS, NewEvidence,
-    NewOperatorMessage, NewReview, NewRun, NewTask, RepoNoteWrite, Review, Run, Store, StoreError,
-    Task, TaskEdit, Worktree,
+    AgentSession, ChangeSet, Evidence, Finding, NewEvidence, NewOperatorMessage, NewReview, NewRun,
+    NewTask, RepoNoteWrite, Review, Run, Store, StoreError, Task, TaskEdit, Worktree,
+    MAX_TASK_NAME_CHARS,
 };
 use kongchi_tools::Workspace;
 use rmcp::transport::streamable_http_server::{
@@ -278,9 +278,7 @@ pub async fn run(args: DaemonArgs) -> anyhow::Result<ExitCode> {
         verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(
-            build_concurrency,
-        ))),
+        build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(build_concurrency))),
         chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
         broker: Some(broker),
         managed_host: managed_host.clone(),
@@ -736,6 +734,10 @@ __pycache__/
 # Local data
 .DS_Store
 Thumbs.db
+
+# Kongchi bookkeeping (repo.toml and friends are daemon-local; tracking
+# them dirties the worktree on every settings write)
+.kongchi/
 ";
 
 /// Whether a repo-relative path is a generated artifact by convention:
@@ -781,9 +783,9 @@ fn scaffold_repo_hygiene(
     base_branch: &str,
     base_sha: &str,
 ) -> Result<String, ApiError> {
-    let tracked = repo.list_files_at(base_sha).map_err(|error| {
-        ApiError::internal(format!("listing files at {base_sha}: {error}"))
-    })?;
+    let tracked = repo
+        .list_files_at(base_sha)
+        .map_err(|error| ApiError::internal(format!("listing files at {base_sha}: {error}")))?;
     let artifacts: Vec<String> = tracked
         .iter()
         .map(String::as_str)
@@ -792,9 +794,7 @@ fn scaffold_repo_hygiene(
         .collect();
     let has_ignore = repo
         .show_file(base_sha, ".gitignore")
-        .map_err(|error| {
-            ApiError::internal(format!("reading .gitignore at {base_sha}: {error}"))
-        })?
+        .map_err(|error| ApiError::internal(format!("reading .gitignore at {base_sha}: {error}")))?
         .is_some();
     if artifacts.is_empty() && has_ignore {
         return Ok(base_sha.to_owned());
@@ -804,13 +804,11 @@ fn scaffold_repo_hygiene(
     let branch = format!("kongchi-scaffold-{token}");
     let path = paths.worktrees_dir().join("scaffold").join(&token);
     let scaffolded = (|| -> Result<String, ApiError> {
-        repo.ensure_worktree(&branch, &path, base_sha).map_err(|error| {
-            ApiError::internal(format!("creating scaffold worktree: {error}"))
-        })?;
+        repo.ensure_worktree(&branch, &path, base_sha)
+            .map_err(|error| ApiError::internal(format!("creating scaffold worktree: {error}")))?;
         if !has_ignore {
-            std::fs::write(path.join(".gitignore"), SCAFFOLD_GITIGNORE).map_err(|error| {
-                ApiError::internal(format!("writing .gitignore: {error}"))
-            })?;
+            std::fs::write(path.join(".gitignore"), SCAFFOLD_GITIGNORE)
+                .map_err(|error| ApiError::internal(format!("writing .gitignore: {error}")))?;
         }
         let artifact_refs: Vec<&str> = artifacts.iter().map(String::as_str).collect();
         repo.rm_cached(&path, &artifact_refs).map_err(|error| {
@@ -840,7 +838,7 @@ async fn create_run(
     payload: Result<Json<NewRun>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Run>), ApiError> {
     let Json(mut input) =
-        payload.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+        payload.map_err(|rejection| ApiError::unprocessable(rejection.body_text()))?;
     if input.goal.trim().is_empty() {
         return Err(ApiError::bad_request("goal must not be empty"));
     }
@@ -867,6 +865,19 @@ async fn create_run(
             "mode must be auto, plan_approval, or persistent",
         ));
     }
+    // A run-level landing mode override must be one of the two modes; when
+    // absent (or empty) the repo-level setting (or the `land` default) applies.
+    let landing_mode = input
+        .landing_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty());
+    if let Some(mode) = landing_mode {
+        if !matches!(mode, "land" | "pr") {
+            return Err(ApiError::bad_request("landing_mode must be land or pr"));
+        }
+    }
+    input.landing_mode = landing_mode.map(str::to_owned);
     input.ends_at = normalize_ends_at(input.ends_at.as_deref(), input.mode == "persistent")?;
     if !input.budget_usd.is_finite() || input.budget_usd < 0.0 {
         return Err(ApiError::bad_request(
@@ -1149,6 +1160,7 @@ fn cleanup_run_branches(state: &AppState, run: &Run, keep_run_branch: bool) -> C
     // a worktree record. In the current scheme the integration branch lives
     // inside the run's prefix; it survives only when the run branch is kept
     // (PR mode uses it as the pull request head).
+    let has_origin = repo.has_remote("origin").unwrap_or(false);
     let slug = run_slug(&run);
     let current = run_branch_name(slug);
     if let Ok(branches) = repo.branches_with_prefix(&format!("kongchi/{}/", slug)) {
@@ -1163,6 +1175,13 @@ fn cleanup_run_branches(state: &AppState, run: &Run, keep_run_branch: bool) -> C
                 // behind. Best effort: a repo without an origin simply has no
                 // such ref, and update-ref -d is a no-op for it.
                 let _ = repo.delete_remote_tracking_ref("origin", &branch);
+                // When origin exists, also delete the branch there so the
+                // remote does not accumulate stale refs for a finished run.
+                // Best effort: branches that were never pushed simply have
+                // nothing to delete, and a failed push must not block cleanup.
+                if has_origin {
+                    let _ = repo.push_delete_branch("origin", &branch);
+                }
                 if branch == current {
                     report.run_branch_deleted = true;
                 }
@@ -1175,11 +1194,22 @@ fn cleanup_run_branches(state: &AppState, run: &Run, keep_run_branch: bool) -> C
     if !keep_run_branch && repo.branch_exists(&legacy).unwrap_or(false) {
         if repo.delete_branch(&legacy).is_ok() {
             let _ = repo.delete_remote_tracking_ref("origin", &legacy);
+            if has_origin {
+                let _ = repo.push_delete_branch("origin", &legacy);
+            }
             report.run_branch_deleted = true;
             report.branches_deleted += 1;
         }
     }
     let _ = repo.prune_worktrees();
+    // Drop ignored-but-cached artifacts from the main worktree index so a
+    // finished run never leaves generated files (build output, caches, logs)
+    // staged or dirty in the operator's checkout. Best effort: the index may
+    // hold the operator's own uncommitted work, and `git rm --cached` only
+    // unstages ignored paths, never deleting them from disk.
+    if let Err(error) = repo.unstage_ignored(repo.root()) {
+        tracing::warn!(run = %run.id, error = %error, "cleanup: unstage ignored artifacts");
+    }
     // Reclaim the run's whole worktree directory (not just the git branches
     // and worktrees above), so scratch files and any leftover empty dirs do
     // not orphan under the worktrees root. Cancel, land, and delete all route
@@ -1220,7 +1250,8 @@ fn legacy_run_branch_name(slug: &str) -> String {
 fn resolve_run_integration_branch(repo: &Repo, slug: &str) -> String {
     let current = run_branch_name(slug);
     let legacy = legacy_run_branch_name(slug);
-    if repo.branch_exists(&legacy).unwrap_or(false) && !repo.branch_exists(&current).unwrap_or(false)
+    if repo.branch_exists(&legacy).unwrap_or(false)
+        && !repo.branch_exists(&current).unwrap_or(false)
     {
         legacy
     } else {
@@ -1243,12 +1274,18 @@ fn task_slug(task: &Task) -> &str {
         .unwrap_or(task.id.as_str())
 }
 
-/// The repo's landing mode (`land` or `pr`) from its repo-local config.
-/// Falls back to `land` when the config cannot be read.
+/// The landing mode (`land` or `pr`) that governs a run. A run-level
+/// override (`Run::landing_mode`) wins; otherwise the repo's repo-local
+/// config decides, falling back to `land` when it cannot be read.
 fn repo_landing_mode(run: &Run) -> String {
-    kongchi_core::RepoConfig::load_or_default(&kongchi_core::Paths::repo_config(std::path::Path::new(
-        &run.repo,
-    )))
+    if let Some(mode) = run.landing_mode.as_deref() {
+        if matches!(mode, "land" | "pr") {
+            return mode.to_owned();
+        }
+    }
+    kongchi_core::RepoConfig::load_or_default(&kongchi_core::Paths::repo_config(
+        std::path::Path::new(&run.repo),
+    ))
     .map(|(config, _)| config.landing_mode)
     .unwrap_or_else(|_| "land".to_owned())
 }
@@ -1279,7 +1316,12 @@ fn cleanup_orphan_branches(state: &AppState, repo_path: &str) -> Result<CleanupR
     let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
     for run in state.store.list_runs()? {
         known.insert(run.id.clone());
-        if let Some(name) = run.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+        if let Some(name) = run
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
             known.insert(name.to_owned());
         }
     }
@@ -1488,7 +1530,9 @@ fn advance_target_branch(
                 &format!("kongchi: auto-stash before landing into {target_branch}"),
             )
             .map_err(|error| {
-                ApiError::internal(format!("stashing local changes in target worktree: {error}"))
+                ApiError::internal(format!(
+                    "stashing local changes in target worktree: {error}"
+                ))
             })?;
         }
         let current = repo
@@ -1518,9 +1562,7 @@ fn advance_target_branch(
                     if stashed {
                         let _ = repo.stash_pop(path);
                     }
-                    ApiError::conflict(format!(
-                        "merging the run into the target worktree: {error}"
-                    ))
+                    ApiError::conflict(format!("merging the run into the target worktree: {error}"))
                 })?;
         }
         // Restore the stashed edits now that the target carries the run head. If
@@ -1720,14 +1762,12 @@ async fn landing_resolve(
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
     let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
-    let target_head = repo
-        .branch_head(&run.base_branch)
-        .map_err(|error| {
-            ApiError::conflict(format!(
-                "target branch {} is not readable: {error}",
-                run.base_branch
-            ))
-        })?;
+    let target_head = repo.branch_head(&run.base_branch).map_err(|error| {
+        ApiError::conflict(format!(
+            "target branch {} is not readable: {error}",
+            run.base_branch
+        ))
+    })?;
     let run_head = repo.branch_head(&run_branch).map_err(|_| {
         ApiError::conflict(format!(
             "run branch {run_branch} does not exist yet; merge a task first"
@@ -1863,14 +1903,12 @@ async fn rebase_reverify(
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
     let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
-    let target_head = repo
-        .branch_head(&run.base_branch)
-        .map_err(|error| {
-            ApiError::conflict(format!(
-                "target branch {} is not readable: {error}",
-                run.base_branch
-            ))
-        })?;
+    let target_head = repo.branch_head(&run.base_branch).map_err(|error| {
+        ApiError::conflict(format!(
+            "target branch {} is not readable: {error}",
+            run.base_branch
+        ))
+    })?;
     let mut response = json!({
         "target_branch": run.base_branch,
         "target_head": target_head,
@@ -1917,9 +1955,8 @@ async fn rebase_reverify(
         .worktrees_dir()
         .join(&run.id)
         .join("integration");
-    repo.ensure_worktree(&run_branch, &run_worktree, &base).map_err(|error| {
-        ApiError::internal(format!("preparing integration worktree: {error}"))
-    })?;
+    repo.ensure_worktree(&run_branch, &run_worktree, &base)
+        .map_err(|error| ApiError::internal(format!("preparing integration worktree: {error}")))?;
     // Self-heal a worktree left mid-merge by an interrupted process; the
     // helper falls back to a hard reset when the index is too stale for
     // `git merge --abort`.
@@ -1932,9 +1969,7 @@ async fn rebase_reverify(
     // worktree; restore_stash puts them back on every exit path.
     let stashed = !repo
         .status_porcelain(&run_worktree)
-        .map_err(|error| {
-            ApiError::internal(format!("checking integration worktree: {error}"))
-        })?
+        .map_err(|error| ApiError::internal(format!("checking integration worktree: {error}")))?
         .trim()
         .is_empty();
     if stashed {
@@ -2051,7 +2086,10 @@ fn run_push_branches(repo: &Repo, run: &Run, landing_mode: &str) -> Vec<String> 
             branches.push(branch);
         }
     }
-    if landing_mode != "pr" && run.state == "done" && repo.branch_exists(&run.base_branch).unwrap_or(false) {
+    if landing_mode != "pr"
+        && run.state == "done"
+        && repo.branch_exists(&run.base_branch).unwrap_or(false)
+    {
         if !branches.contains(&run.base_branch) {
             branches.push(run.base_branch.clone());
         }
@@ -2147,9 +2185,9 @@ async fn push_run(
     let ssh_command = origin_ssh_command(&state)?;
     let repo = Repo::discover(&run.repo)
         .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
-    repo.remote_url("origin").map_err(|_| ApiError::conflict(
-        "the repository has no origin remote; add one from the repository menu",
-    ))?;
+    repo.remote_url("origin").map_err(|_| {
+        ApiError::conflict("the repository has no origin remote; add one from the repository menu")
+    })?;
     let landing_mode = repo_landing_mode(&run);
     let branches = run_push_branches(&repo, &run, &landing_mode);
     if branches.is_empty() {
@@ -2221,9 +2259,11 @@ async fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, Ap
         // request through the forge API. The target branch is *not*
         // advanced locally — the merge happens on the forge.
         let ssh_command = origin_ssh_command(state)?;
-        let remote = repo.remote_url("origin").map_err(|_| ApiError::conflict(
-            "PR landing needs an origin remote; add one from the repository menu",
-        ))?;
+        let remote = repo.remote_url("origin").map_err(|_| {
+            ApiError::conflict(
+                "PR landing needs an origin remote; add one from the repository menu",
+            )
+        })?;
         let Some((owner, name)) = forge::parse_github_repo(&remote) else {
             return Err(ApiError::conflict(format!(
                 "origin remote {remote} is not a usable repository URL; PR landing needs an origin (e.g. git@github.com:owner/repo.git or a local path like /path/to/repo.git)"
@@ -2241,9 +2281,8 @@ async fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, Ap
                 "PR landing needs a GitHub token; set git.github_token in Settings → General",
             ));
         };
-        repo.push("origin", &[run_branch.clone()], Some(&ssh_command)).map_err(
-            |error| ApiError::conflict(format!("push to origin failed: {error}")),
-        )?;
+        repo.push("origin", &[run_branch.clone()], Some(&ssh_command))
+            .map_err(|error| ApiError::conflict(format!("push to origin failed: {error}")))?;
         let pull = forge::create_pull_request(
             &token,
             api_base.as_deref(),
@@ -2252,10 +2291,7 @@ async fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, Ap
             &run.goal,
             &run_branch,
             &target_branch,
-            &format!(
-                "Opened by Kongchi for run {}.\n\n{}",
-                run.id, run.goal
-            ),
+            &format!("Opened by Kongchi for run {}.\n\n{}", run.id, run.goal),
         )
         .await
         .map_err(|error| ApiError::conflict(error.message()))?;
@@ -2486,8 +2522,7 @@ fn run_landing_value(state: &AppState, run: &Run, tasks: &[Task]) -> Value {
     let integrator = tasks
         .iter()
         .find(|task| {
-            task.role == "integrator"
-                && !matches!(task.state.as_str(), "cancelled" | "merged")
+            task.role == "integrator" && !matches!(task.state.as_str(), "cancelled" | "merged")
         })
         .or_else(|| tasks.iter().find(|task| task.role == "integrator"));
     // A merged (or cancelled) integrator reopens the run: that integration
@@ -2526,13 +2561,7 @@ fn run_landing_value(state: &AppState, run: &Run, tasks: &[Task]) -> Value {
                     run_branch,
                 )
             })
-            .unwrap_or((
-                0,
-                None,
-                None,
-                None,
-                run_branch_name(run_slug(&run)),
-            ));
+            .unwrap_or((0, None, None, None, run_branch_name(run_slug(&run))));
     json!({
         "target_branch": run.base_branch,
         "run_branch": run_branch,
@@ -3343,12 +3372,19 @@ async fn set_run_deadline(
 struct DuplicateRunRequest {
     #[serde(default)]
     goal: Option<String>,
+    /// Optional operator-chosen short git-style name for the duplicate run.
+    /// When absent (or empty) the store derives one from the goal.
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     base_branch: Option<String>,
     #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
     ends_at: Option<String>,
+    /// Optional run budget in USD. Defaults to the source run's budget.
+    #[serde(default)]
+    budget_usd: Option<f64>,
 }
 
 async fn duplicate_run(
@@ -3410,17 +3446,33 @@ async fn duplicate_run(
     let base_sha = repo
         .branch_head(&branch)
         .map_err(|error| ApiError::internal(format!("resolving base_branch {branch}: {error}")))?;
+    let name = input
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(budget) = input.budget_usd {
+        if !budget.is_finite() || budget < 0.0 {
+            return Err(ApiError::bad_request(
+                "budget_usd must be a non-negative finite number",
+            ));
+        }
+    }
     let run = state.store.create_run(NewRun {
-        // Keep the source task's name so the duplicate's branches retain
-        // their readable identity; the store de-duplicates within the new run.
-        name: None,
+        // The caller may name the duplicate; when absent the store derives a
+        // readable name from the goal and de-duplicates it within the repo.
+        name,
         goal,
         repo: repo.root().to_string_lossy().into_owned(),
         base_branch: branch,
         base_sha: Some(base_sha),
-        budget_usd: source.budget_usd,
+        budget_usd: input.budget_usd.unwrap_or(source.budget_usd),
         mode,
         ends_at,
+        // The duplicate inherits the source run's landing mode; the repo-level
+        // setting still applies when the source had no override.
+        landing_mode: source.landing_mode.clone(),
     })?;
     let source_packages = state.store.run_nix_packages(&source.id)?;
     if !source_packages.is_empty() {
@@ -3588,13 +3640,16 @@ async fn bulk_task_action(
                 }
             }
             "retry" => {
-                if matches!(task.state.as_str(), "changes_requested" | "blocked") {
+                if matches!(
+                    task.state.as_str(),
+                    "changes_requested" | "blocked" | "needs_rework"
+                ) {
                     let updated = state.store.update_task_state(&task.id, "ready")?;
                     let _ = state.store.clear_task_dispatch_state(&task.id);
                     Ok(updated)
                 } else {
                     Err(ApiError::conflict(format!(
-                        "task {} is {}, not retryable",
+                        "task {} is {}, not retryable (expected changes_requested, blocked, or needs_rework)",
                         task.id, task.state
                     )))
                 }
@@ -3679,7 +3734,8 @@ async fn create_task(
     AxumPath(run_id): AxumPath<String>,
     payload: Result<Json<CreateTaskRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let Json(input) = payload.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    let Json(input) =
+        payload.map_err(|rejection| ApiError::unprocessable(rejection.body_text()))?;
     if input.title.trim().is_empty() {
         return Err(ApiError::bad_request("title must not be empty"));
     }
@@ -3738,8 +3794,7 @@ async fn create_task(
         }
         let tasks = state.store.list_tasks(&run_id)?;
         if let Some(integrator) = tasks.iter().find(|task| {
-            task.role == "integrator"
-                && !matches!(task.state.as_str(), "cancelled" | "merged")
+            task.role == "integrator" && !matches!(task.state.as_str(), "cancelled" | "merged")
         }) {
             return Err(ApiError::integration_closed(format!(
                 "run {run_id} is closed for new tasks: final integration task {} is {}",
@@ -4947,9 +5002,14 @@ async fn send_task_message(
             "message kind must be 32 characters or fewer",
         ));
     }
-    if input.retry && !matches!(task.state.as_str(), "changes_requested" | "blocked") {
+    if input.retry
+        && !matches!(
+            task.state.as_str(),
+            "changes_requested" | "blocked" | "needs_rework"
+        )
+    {
         return Err(ApiError::conflict(format!(
-            "task {} is {}; only changes_requested or blocked tasks can be retried",
+            "task {} is {}; only changes_requested, blocked, or needs_rework tasks can be retried",
             task.id, task.state
         )));
     }
@@ -5034,15 +5094,9 @@ fn queue_integration_task(state: &AppState, run: &Run) -> Result<Task, ApiError>
     let _guard = INTEGRATION_TASK_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(task) = state
-        .store
-        .list_tasks(&run.id)?
-        .into_iter()
-        .find(|task| {
-            task.role == "integrator"
-                && !matches!(task.state.as_str(), "cancelled" | "merged")
-        })
-    {
+    if let Some(task) = state.store.list_tasks(&run.id)?.into_iter().find(|task| {
+        task.role == "integrator" && !matches!(task.state.as_str(), "cancelled" | "merged")
+    }) {
         return Ok(task);
     }
     let task = state.store.create_task(NewTask {
@@ -5113,8 +5167,7 @@ fn integration_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
     let tasks = state.store.list_tasks(&run.id)?;
     // An in-flight integration pass blocks landing until it completes.
     if let Some(active) = tasks.iter().find(|task| {
-        task.role == "integrator"
-            && !matches!(task.state.as_str(), "cancelled" | "merged")
+        task.role == "integrator" && !matches!(task.state.as_str(), "cancelled" | "merged")
     }) {
         return Err(ApiError::conflict(format!(
             "integration task {} is {}; finish it before landing",
@@ -5144,8 +5197,7 @@ fn ensure_integration_task(state: &AppState, run: &Run) -> Result<(), ApiError> 
     }
     let tasks = state.store.list_tasks(&run.id)?;
     if tasks.iter().any(|task| {
-        task.role == "integrator"
-            && !matches!(task.state.as_str(), "cancelled" | "merged")
+        task.role == "integrator" && !matches!(task.state.as_str(), "cancelled" | "merged")
     }) {
         return Ok(());
     }
@@ -5166,15 +5218,12 @@ fn redteam_gate(state: &AppState, run: &Run) -> Result<(), ApiError> {
     // counts because a red-team task passes once its check report is in;
     // `awaiting_human_merge` is an approval (low confidence) that is
     // merge-ready exactly like `approved`.
-    if redteam
-        .iter()
-        .any(|task| {
-            matches!(
-                task.state.as_str(),
-                "submitted" | "approved" | "awaiting_human_merge" | "merged"
-            )
-        })
-    {
+    if redteam.iter().any(|task| {
+        matches!(
+            task.state.as_str(),
+            "submitted" | "approved" | "awaiting_human_merge" | "merged"
+        )
+    }) {
         return Ok(());
     }
     // The scheduler is driving the check toward a verdict.
@@ -5303,8 +5352,7 @@ fn spawn_task_merge(state: &AppState, task: &Task) {
         // `merging` with no state update.
         let gate_state = state.clone();
         let gate_task = task.clone();
-        let gate =
-            tokio::spawn(async move { merge_task_inner(&gate_state, &gate_task).await });
+        let gate = tokio::spawn(async move { merge_task_inner(&gate_state, &gate_task).await });
         let result = match gate.await {
             Ok(result) => result,
             Err(join_error) => Err(ApiError::internal(format!(
@@ -5378,7 +5426,9 @@ async fn merge_outcome(state: &AppState, task: &Task, result: Result<MergeResult
             // resolver; otherwise one automatic resolution attempt.
             if task.role == "conflict" {
                 if let Ok(Some(conflict)) = state.store.merge_conflict_for_resolution(&task.id) {
-                    let _ = state.store.set_merge_conflict_status(&conflict.id, "manual");
+                    let _ = state
+                        .store
+                        .set_merge_conflict_status(&conflict.id, "manual");
                     let _ = state.store.update_task_state(&conflict.task_id, "blocked");
                 }
                 let _ = state.store.update_task_state(&task.id, "blocked");
@@ -5527,19 +5577,18 @@ async fn run_integration_checks(
     // Resolve the toolchain from the run's *current* Nix environment, exactly
     // as verification does, so the integration checks run against the same
     // toolchain the task was verified with.
-    let run_env = match kongchi_nix::resolve_run_env(&config.nix, &state.paths, &state.store, run)
-        .await
-    {
-        Ok(env) => env,
-        Err(error) => {
-            tracing::warn!(
-                run = %run.id,
-                error = %format!("{error:#}"),
-                "merge gate: could not resolve the run toolchain; using the host toolchain"
-            );
-            None
-        }
-    };
+    let run_env =
+        match kongchi_nix::resolve_run_env(&config.nix, &state.paths, &state.store, run).await {
+            Ok(env) => env,
+            Err(error) => {
+                tracing::warn!(
+                    run = %run.id,
+                    error = %format!("{error:#}"),
+                    "merge gate: could not resolve the run toolchain; using the host toolchain"
+                );
+                None
+            }
+        };
     let (sandbox_extras, toolchain) = verify_toolchain(run_env);
     let build_cfg = config.build.clone();
     let build_timeout = build_cfg.timeout_secs.clamp(1, 7200);
@@ -5556,13 +5605,9 @@ async fn run_integration_checks(
         .cache_dir
         .clone()
         .unwrap_or_else(|| state.paths.cache_dir.join("build"));
-    let cache = crate::build_cache::RepoCache::prepare(
-        &cache_root,
-        &run.repo,
-        worktree,
-        &toolchain,
-    )
-    .map_err(|error| format!("could not prepare the shared build cache: {error}"))?;
+    let cache =
+        crate::build_cache::RepoCache::prepare(&cache_root, &run.repo, worktree, &toolchain)
+            .map_err(|error| format!("could not prepare the shared build cache: {error}"))?;
     let launcher = sandbox_launcher(&config);
     let mut failures: Vec<String> = Vec::new();
     let mut sandbox_check_ran = false;
@@ -5583,9 +5628,7 @@ async fn run_integration_checks(
                     }
                 }
                 Err(detail) => {
-                    return Err(format!(
-                        "host nix check `{check}` could not run: {detail}"
-                    ));
+                    return Err(format!("host nix check `{check}` could not run: {detail}"));
                 }
             }
         } else {
@@ -5770,30 +5813,21 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
     // restore_stash puts them back on every exit path.
     let stashed = !repo
         .status_porcelain(&run_worktree)
-        .map_err(|error| {
-            ApiError::internal(format!("checking integration worktree: {error}"))
-        })?
+        .map_err(|error| ApiError::internal(format!("checking integration worktree: {error}")))?
         .trim()
         .is_empty();
     if stashed {
-        repo.stash_push(
-            &run_worktree,
-            "kongchi: auto-stash before task merge",
-        )
-        .map_err(|error| {
-            ApiError::internal(format!("stashing integration worktree edits: {error}"))
-        })?;
+        repo.stash_push(&run_worktree, "kongchi: auto-stash before task merge")
+            .map_err(|error| {
+                ApiError::internal(format!("stashing integration worktree edits: {error}"))
+            })?;
     }
     let restore_stash = || {
         if stashed && repo.stash_pop(&run_worktree).is_err() {
             // The edits clash with the merge result: commit them on top so
             // nothing is lost. A failed pop leaves the stash in place, so
             // the edits survive either way.
-            let _ = repo.commit_all(
-                &run_worktree,
-                "Restore local changes after task merge",
-                "",
-            );
+            let _ = repo.commit_all(&run_worktree, "Restore local changes after task merge", "");
         }
     };
 
@@ -5853,9 +5887,7 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
         Err(error) => {
             let _ = repo.merge_abort(&run_worktree);
             restore_stash();
-            return Err(ApiError::internal(format!(
-                "committing the merge: {error}"
-            )));
+            return Err(ApiError::internal(format!("committing the merge: {error}")));
         }
     };
     let Some(task) = state.store.finalize_task_merge(&task.id)? else {
@@ -6142,8 +6174,11 @@ async fn unregister_mcp_session(
 
 #[derive(Debug, serde::Deserialize)]
 struct DispatchRequest {
-    /// OpenCode server URL, e.g. http://127.0.0.1:4100.
-    server: String,
+    /// OpenCode server URL, e.g. http://127.0.0.1:4100. Optional: when
+    /// absent the configured `opencode.server` is used, falling back to the
+    /// conventional loopback port when no server is configured.
+    #[serde(default)]
+    server: Option<String>,
     #[serde(default)]
     password: Option<String>,
     #[serde(default)]
@@ -6296,7 +6331,17 @@ async fn dispatch_task(
         .get_task(&id)?
         .ok_or_else(|| ApiError::not_found(format!("task {id} not found")))?;
     let options = DispatchOptions {
-        server: input.server,
+        // Fall back to the configured external server, then the conventional
+        // loopback port, so callers may omit `server` entirely.
+        server: input.server.unwrap_or_else(|| {
+            state
+                .config
+                .load()
+                .opencode
+                .server
+                .clone()
+                .unwrap_or_else(|| "http://127.0.0.1:4096".to_owned())
+        }),
         password: input.password,
         agent: input
             .agent
@@ -6924,12 +6969,8 @@ async fn wait_with_budget(
                 let capture_client = client.clone();
                 let capture_session = session_id.to_string();
                 tokio::spawn(async move {
-                    capture_agent_transcript(
-                        &capture_state,
-                        &capture_client,
-                        &capture_session,
-                    )
-                    .await;
+                    capture_agent_transcript(&capture_state, &capture_client, &capture_session)
+                        .await;
                 });
             }
             Err(error) => {
@@ -7422,7 +7463,11 @@ fn nudge_is_current(state: &AppState, run: &Run, queued_at: &str) -> bool {
     state
         .store
         .list_tasks(&run.id)
-        .map(|tasks| tasks.iter().all(|task| task.updated_at.as_str() < queued_at))
+        .map(|tasks| {
+            tasks
+                .iter()
+                .all(|task| task.updated_at.as_str() < queued_at)
+        })
         .unwrap_or(true)
 }
 
@@ -8267,9 +8312,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
             // what this rescue exists to reset — the requeue below re-arms
             // it — so do not let the due-check strand such tasks in
             // `blocked` forever.
-            let rescue_due = dispatch
-                .as_ref()
-                .is_none_or(|state| !state.retryable)
+            let rescue_due = dispatch.as_ref().is_none_or(|state| !state.retryable)
                 || state.store.task_dispatch_due(&task.id, &now)?;
             if !rescue_due {
                 continue;
@@ -8277,15 +8320,12 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
             // Dispatch-only failures never create agent sessions, so count
             // the dispatch attempts too: the retry ceiling must bound
             // re-dispatch of a task that keeps failing preconditions.
-            let attempts = state
-                .store
-                .count_implementer_attempts(&task.id)?
-                .max(
-                    dispatch
-                        .as_ref()
-                        .map(|state| u32::try_from(state.attempts).unwrap_or(0))
-                        .unwrap_or(0),
-                );
+            let attempts = state.store.count_implementer_attempts(&task.id)?.max(
+                dispatch
+                    .as_ref()
+                    .map(|state| u32::try_from(state.attempts).unwrap_or(0))
+                    .unwrap_or(0),
+            );
             if attempts >= 2 {
                 // Same ceiling as the review-retry path: the first attempt
                 // plus one automatic retry before a human takes over.
@@ -8464,10 +8504,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 let Some(changeset) = state.store.get_changeset(&task.id)? else {
                     continue;
                 };
-                match verification_state(
-                    &state.store.list_evidence(&task.id)?,
-                    &changeset.id,
-                ) {
+                match verification_state(&state.store.list_evidence(&task.id)?, &changeset.id) {
                     VerifyState::Passed => {
                         // Move the task out of the approved queue so the
                         // next tick does not re-pick it, then run the gate
@@ -9225,8 +9262,15 @@ async fn warm_build_cache(
 ) -> Result<(), String> {
     match crate::check_commands::warm_command(ecosystem) {
         Some(command) => {
-            warm_with_command(cache, ecosystem, command, worktree, base_env_file, timeout_secs)
-                .await
+            warm_with_command(
+                cache,
+                ecosystem,
+                command,
+                worktree,
+                base_env_file,
+                timeout_secs,
+            )
+            .await
         }
         None => Ok(()),
     }
@@ -9716,7 +9760,10 @@ fn verify_toolchain(env: Option<kongchi_store::NixEnv>) -> (SandboxExtras, Strin
             },
             env.hash,
         ),
-        _ => (SandboxExtras::default(), crate::build_cache::HOST_TOOLCHAIN.to_string()),
+        _ => (
+            SandboxExtras::default(),
+            crate::build_cache::HOST_TOOLCHAIN.to_string(),
+        ),
     }
 }
 
@@ -11550,6 +11597,13 @@ impl ApiError {
         Self::with_code(StatusCode::BAD_REQUEST, "invalid_request", message)
     }
 
+    /// Deserialization / type errors in the request body. Unified on 422 so
+    /// malformed-JSON responses match the framework default every other
+    /// endpoint produces, while keeping the JSON error body shape.
+    fn unprocessable(message: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", message)
+    }
+
     fn not_found(message: impl Into<String>) -> Self {
         Self::with_code(StatusCode::NOT_FOUND, "not_found", message)
     }
@@ -12367,7 +12421,11 @@ mod tests {
             .set_task_dependencies(&polish.id, std::slice::from_ref(&api.id))
             .unwrap();
 
-        let plan = get_json(state.clone(), &format!("/api/v1/runs/{}/plan?repo=/repo", run.id)).await;
+        let plan = get_json(
+            state.clone(),
+            &format!("/api/v1/runs/{}/plan?repo=/repo", run.id),
+        )
+        .await;
         let parallelism = &plan["parallelism"];
         assert_eq!(parallelism["task_count"], 3);
         // Levels 1/2/3 mean the widest level holds a single task.
@@ -12862,6 +12920,201 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_task_action_retries_needs_rework_tasks() {
+        // The health endpoint reports `needs_rework` as retryable, so the
+        // bulk retry action must accept it alongside changes_requested and
+        // blocked.
+        let state = test_state();
+        let run = state
+            .store
+            .create_run(NewRun::new("retry states", "/repo"))
+            .unwrap();
+        let rework = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "rework".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        let fresh = state
+            .store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "fresh".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 5,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&rework.id, "needs_rework")
+            .unwrap();
+
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/tasks/bulk", run.id),
+            Some(json!({"action": "retry", "task_ids": [rework.id]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["applied"], 1);
+        assert_eq!(
+            state.store.get_task(&rework.id).unwrap().unwrap().state,
+            "ready"
+        );
+
+        // A task that is not retryable (already queued as draft→ready by
+        // queue) is reported per-task without failing the batch.
+        let (status, value) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{}/tasks/bulk", run.id),
+            Some(json!({"action": "retry", "task_ids": [fresh.id]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["applied"], 0, "draft task is not retryable: {value}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_run_honors_name_and_budget_overrides() {
+        let repo = test_git_repo("duplicate-overrides");
+        let state = test_state();
+        let created = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "source goal",
+                "repo": repo.to_string_lossy(),
+                "base_branch": "main",
+                "mode": "auto",
+                "budget_usd": 1.0
+            })),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::CREATED);
+        let source_id = created.1["id"].as_str().unwrap().to_string();
+
+        let (status, duplicated) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{source_id}/duplicate"),
+            Some(json!({"name": "my-duplicate", "budget_usd": 3.5})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "duplicate body: {duplicated}");
+        let run = &duplicated["run"];
+        assert_eq!(run["name"], json!("my-duplicate"));
+        assert_eq!(run["budget_usd"], json!(3.5));
+
+        // Without overrides, the store derives a name from the goal — and
+        // de-duplicates it against the source run, which already holds the
+        // derived `source-goal` in the same repo — while the duplicate
+        // inherits the source budget.
+        let (status, duplicated) = request_json(
+            state.clone(),
+            Method::POST,
+            &format!("/api/v1/runs/{source_id}/duplicate"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "duplicate body: {duplicated}");
+        let run = &duplicated["run"];
+        assert_eq!(run["name"], json!("source-goal-2"));
+        assert_eq!(run["budget_usd"], json!(1.0));
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[tokio::test]
+    async fn create_run_persists_and_validates_landing_mode() {
+        let repo = test_git_repo("landing-mode");
+        let state = test_state();
+        let created = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "pr landing",
+                "repo": repo.to_string_lossy(),
+                "base_branch": "main",
+                "mode": "auto",
+                "landing_mode": "pr"
+            })),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::CREATED);
+        let run_id = created.1["id"].as_str().unwrap();
+        let run = state.store.get_run(run_id).unwrap().unwrap();
+        assert_eq!(run.landing_mode.as_deref(), Some("pr"));
+        // The run-level override wins over the repo-level setting.
+        assert_eq!(repo_landing_mode(&run), "pr");
+
+        // An invalid override is rejected at the write boundary.
+        let (status, body) = request_json(
+            state.clone(),
+            Method::POST,
+            "/api/v1/runs",
+            Some(json!({
+                "goal": "bad landing",
+                "repo": repo.to_string_lossy(),
+                "base_branch": "main",
+                "landing_mode": "gitlab"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("landing_mode"), "body: {body}");
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[tokio::test]
+    async fn create_run_malformed_json_is_unprocessable() {
+        // Deserialization/type errors in the body map to 422, matching the
+        // framework default every other endpoint produces.
+        let response = app(test_state(), None)
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "http://127.0.0.1:8787")
+                    .header("content-type", "application/json")
+                    .uri("/api/v1/runs")
+                    .body(Body::from(r#"{"goal": "unclosed"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn dispatch_request_server_is_optional() {
+        // `server` may be omitted: the handler falls back to the configured
+        // opencode.server, then the conventional loopback port.
+        let request: DispatchRequest = serde_json::from_value(json!({
+            "agent": "kongchi-implementer",
+            "model": "anthropic/claude-sonnet"
+        }))
+        .unwrap();
+        assert!(request.server.is_none());
+        assert_eq!(request.agent.as_deref(), Some("kongchi-implementer"));
+        // A full request still parses.
+        let request: DispatchRequest = serde_json::from_value(json!({
+            "server": "http://127.0.0.1:4096"
+        }))
+        .unwrap();
+        assert_eq!(request.server.as_deref(), Some("http://127.0.0.1:4096"));
+    }
+
+    #[tokio::test]
     async fn task_message_endpoint_sends_a_note_and_requeues_retryable_tasks() {
         let state = test_state();
         let run = state
@@ -13175,8 +13428,11 @@ mod tests {
         let file =
             std::env::temp_dir().join(format!("kongchi-verify-toolchain-{}.json", Uuid::new_v4()));
         std::fs::write(&file, "{}").unwrap();
-        let (extras, toolchain) =
-            verify_toolchain(Some(toolchain_env("pkg-uv", "ready", &file.to_string_lossy())));
+        let (extras, toolchain) = verify_toolchain(Some(toolchain_env(
+            "pkg-uv",
+            "ready",
+            &file.to_string_lossy(),
+        )));
         assert_eq!(extras.env_file, Some(file.clone()));
         assert_eq!(toolchain, "pkg-uv");
         // A run without a Nix toolchain falls back to the host toolchain.
@@ -13335,7 +13591,8 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let repo = Repo::discover(&repo_dir).unwrap();
-        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy())
+            .unwrap();
         let run = state
             .store
             .create_run(NewRun::new("push test", repo_dir.display().to_string()))
@@ -13409,7 +13666,8 @@ mod tests {
     async fn runs_endpoint_reports_push_sync_state() {
         let state = test_state();
         let repo_dir = test_git_repo("push_state");
-        let origin = std::env::temp_dir().join(format!("kongchi-push-state-origin-{}", Uuid::new_v4()));
+        let origin =
+            std::env::temp_dir().join(format!("kongchi-push-state-origin-{}", Uuid::new_v4()));
         let status = std::process::Command::new("git")
             .args(["init", "-q", "--bare", "-b", "main"])
             .arg(&origin)
@@ -13417,7 +13675,8 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let repo = Repo::discover(&repo_dir).unwrap();
-        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy())
+            .unwrap();
         let run = state
             .store
             .create_run(NewRun::new("push state", repo_dir.display().to_string()))
@@ -13442,9 +13701,7 @@ mod tests {
         assert_eq!(push["stale"], 1);
 
         // Once the remote-tracking ref matches, the run reads as synced.
-        let head = repo
-            .branch_head(&run_branch_name(run_slug(&run)))
-            .unwrap();
+        let head = repo.branch_head(&run_branch_name(run_slug(&run))).unwrap();
         let status = std::process::Command::new("git")
             .args([
                 "update-ref",
@@ -13473,7 +13730,8 @@ mod tests {
     async fn push_run_reports_synced_without_pushing_twice() {
         let state = test_state();
         let repo_dir = test_git_repo("push_synced");
-        let origin = std::env::temp_dir().join(format!("kongchi-push-synced-origin-{}", Uuid::new_v4()));
+        let origin =
+            std::env::temp_dir().join(format!("kongchi-push-synced-origin-{}", Uuid::new_v4()));
         let status = std::process::Command::new("git")
             .args(["init", "-q", "--bare", "-b", "main"])
             .arg(&origin)
@@ -13481,13 +13739,15 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let repo = Repo::discover(&repo_dir).unwrap();
-        repo.set_remote("origin", &origin.to_string_lossy()).unwrap();
+        repo.set_remote("origin", &origin.to_string_lossy())
+            .unwrap();
         let run = state
             .store
             .create_run(NewRun::new("push synced", repo_dir.display().to_string()))
             .unwrap();
         // A dummy key is enough: the file:// remote ignores SSH auth.
-        let key_path = std::env::temp_dir().join(format!("kongchi-push-synced-key-{}", Uuid::new_v4()));
+        let key_path =
+            std::env::temp_dir().join(format!("kongchi-push-synced-key-{}", Uuid::new_v4()));
         std::fs::write(&key_path, "dummy key").unwrap();
         let mut config = KongchiConfig::default();
         config.git.ssh_key_path = Some(key_path.clone());
@@ -13508,7 +13768,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(value["pushed"].as_array().expect("pushed branches").len(), 1);
+        assert_eq!(
+            value["pushed"].as_array().expect("pushed branches").len(),
+            1
+        );
 
         // A second push finds everything already on origin and says so
         // instead of burning an SSH round-trip on a no-op.
@@ -13521,7 +13784,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["synced"], true);
-        assert_eq!(value["pushed"].as_array().expect("pushed branches").len(), 0);
+        assert_eq!(
+            value["pushed"].as_array().expect("pushed branches").len(),
+            0
+        );
         assert!(
             value["message"]
                 .as_str()
@@ -14571,7 +14837,10 @@ mod tests {
         // The first nudge consumes the cold-start due.
         assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
         // Cancelling the task resolves it, so the run is due for a top-up.
-        state.store.update_task_state(&task.id, "cancelled").unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "cancelled")
+            .unwrap();
         assert_eq!(mark_runs_for_nudge(&state).unwrap().len(), 1);
     }
 
@@ -14607,7 +14876,10 @@ mod tests {
     #[test]
     fn nudge_prompt_invites_repo_inspection_while_planning() {
         let state = test_state();
-        let run = state.store.create_run(NewRun::new("ship it", "/repo")).unwrap();
+        let run = state
+            .store
+            .create_run(NewRun::new("ship it", "/repo"))
+            .unwrap();
         let prompt = nudge_prompt(&run);
         assert!(
             prompt.contains("file_read and file_list"),
@@ -16245,7 +16517,10 @@ mod tests {
                 &["Cargo.toml".to_owned(), "flake.nix".to_owned()],
                 &["Cargo.toml".to_owned(), "flake.nix".to_owned()]
             ),
-            vec!["cargo test --workspace".to_owned(), "nix flake check".to_owned()]
+            vec![
+                "cargo test --workspace".to_owned(),
+                "nix flake check".to_owned()
+            ]
         );
         // A nested flake alongside a root flake: only the root-level check.
         assert_eq!(
@@ -16284,9 +16559,11 @@ mod tests {
             vec!["nix flake check".to_owned()]
         );
         // A nested .nix file or a lock bump also triggers the flake check.
-        assert!(detect_checks_for_files(&repo, &["nix/module.nix".to_owned()])
-            .iter()
-            .any(|check| check == "nix flake check"));
+        assert!(
+            detect_checks_for_files(&repo, &["nix/module.nix".to_owned()])
+                .iter()
+                .any(|check| check == "nix flake check")
+        );
         assert!(detect_checks_for_files(&repo, &["flake.lock".to_owned()])
             .iter()
             .any(|check| check == "nix flake check"));
@@ -17195,7 +17472,9 @@ mod tests {
         // the forge, so landing leaves `main` where it was.
         assert_eq!(repo.branch_head("main").unwrap(), main_before);
         // The run branch survives as the PR head, and the push landed.
-        assert!(repo.branch_exists("kongchi/fix-login-bug/integration").unwrap());
+        assert!(repo
+            .branch_exists("kongchi/fix-login-bug/integration")
+            .unwrap());
         let pushed = std::process::Command::new("git")
             .args(["branch", "--list", "--format=%(refname:short)"])
             .current_dir(&origin)
@@ -17242,11 +17521,7 @@ mod tests {
         assert_eq!(landing["landing_mode"], "pr");
         assert_eq!(landing["run_branch"], "kongchi/pr-mode-run/integration");
         // Without an explicit mode the repo falls back to local landing.
-        std::fs::write(
-            dir.join(".kongchi/repo.toml"),
-            "base_branch = \"main\"\n",
-        )
-        .unwrap();
+        std::fs::write(dir.join(".kongchi/repo.toml"), "base_branch = \"main\"\n").unwrap();
         let landing = run_landing_value(&state, &run, &tasks);
         assert_eq!(landing["landing_mode"], "land");
     }
@@ -17271,7 +17546,10 @@ mod tests {
         assert_eq!(branch_run_id("kongchi/run/run_1"), Some("run_1"));
         // A bare single-segment branch treats the whole segment as the run
         // identifier, so it is only kept when a matching run exists.
-        assert_eq!(branch_run_id("kongchi/orphan-standalone"), Some("orphan-standalone"));
+        assert_eq!(
+            branch_run_id("kongchi/orphan-standalone"),
+            Some("orphan-standalone")
+        );
         assert_eq!(branch_run_id("main"), None);
         assert_eq!(branch_run_id("kongchi/"), None);
         assert_eq!(branch_run_id("kongchi/run/"), None);
@@ -18115,7 +18393,10 @@ mod tests {
             "crates/build_tools/src/lib.rs",
             "log/rotation.md",
         ] {
-            assert!(!is_generated_artifact(path), "{path} should not be an artifact");
+            assert!(
+                !is_generated_artifact(path),
+                "{path} should not be an artifact"
+            );
         }
     }
 
@@ -18129,7 +18410,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
         let repo = Repo::discover(&dir).unwrap();
-        repo.commit_all(&dir, "add artifacts and source", "").unwrap();
+        repo.commit_all(&dir, "add artifacts and source", "")
+            .unwrap();
         let base_head = repo.branch_head("main").unwrap();
 
         let data = std::env::temp_dir().join(format!("kongchi-scaffold-data-{}", Uuid::new_v4()));
@@ -18147,8 +18429,14 @@ mod tests {
         let files = repo.list_files_at(&scaffolded).unwrap();
         assert!(files.contains(&".gitignore".to_string()), "{files:?}");
         assert!(files.contains(&"src/main.rs".to_string()), "{files:?}");
-        assert!(!files.iter().any(|f| f.contains("__pycache__")), "{files:?}");
-        assert!(!files.iter().any(|f| f.contains("node_modules")), "{files:?}");
+        assert!(
+            !files.iter().any(|f| f.contains("__pycache__")),
+            "{files:?}"
+        );
+        assert!(
+            !files.iter().any(|f| f.contains("node_modules")),
+            "{files:?}"
+        );
         // The scratch worktree is torn down.
         let scaffold_dir = paths.worktrees_dir().join("scaffold");
         assert!(
@@ -18208,7 +18496,10 @@ mod tests {
         assert_eq!(repo.branch_head("main").unwrap(), base_sha);
         let files = repo.list_files_at(base_sha).unwrap();
         assert!(files.contains(&".gitignore".to_string()), "{files:?}");
-        assert!(!files.iter().any(|f| f.contains("__pycache__")), "{files:?}");
+        assert!(
+            !files.iter().any(|f| f.contains("__pycache__")),
+            "{files:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -18377,7 +18668,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_run_missing_goal_returns_a_json_bad_request() {
+    async fn create_run_missing_goal_returns_a_json_unprocessable() {
+        // Body-shape problems (missing/misspelled fields, wrong types) map to
+        // 422 with the `unprocessable` code, matching the framework default
+        // every other endpoint produces.
         let (status, value) = request_json(
             test_state(),
             Method::POST,
@@ -18385,8 +18679,8 @@ mod tests {
             Some(json!({ "repo": "/repo" })),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(value["error"]["code"], "invalid_request");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(value["error"]["code"], "unprocessable");
         assert!(
             value["error"]["message"]
                 .as_str()
@@ -18428,6 +18722,8 @@ mod tests {
             assert_eq!(value["error"]["code"], "invalid_request", "{name}");
         }
 
+        // A body-shape problem (missing title) maps to 422 with the
+        // `unprocessable` code, matching the framework default.
         let (status, value) = request_json(
             state.clone(),
             Method::POST,
@@ -18435,8 +18731,8 @@ mod tests {
             Some(json!({ "role": "implementer" })),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(value["error"]["code"], "invalid_request");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(value["error"]["code"], "unprocessable");
         assert!(
             value["error"]["message"]
                 .as_str()
@@ -18840,6 +19136,7 @@ mod tests {
             mode: mode.into(),
             plan_approved_at: approved_at.map(str::to_owned),
             ends_at: None,
+            landing_mode: None,
             budget_usd: 1.0,
             spent_usd: 0.0,
             created_at: "now".into(),
@@ -18989,15 +19286,14 @@ mod tests {
         );
         let requeued = state.store.get_task(&task.id).unwrap().unwrap();
         assert_eq!(requeued.state, "ready");
-        assert!(state
-            .store
-            .task_dispatch_state(&task.id)
-            .unwrap()
-            .is_none());
+        assert!(state.store.task_dispatch_state(&task.id).unwrap().is_none());
 
         // A failed review re-enters review instead of implementation: the
         // check report exists, only the review of it failed.
-        state.store.update_task_state(&task.id, "reviewing").unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "reviewing")
+            .unwrap();
         state
             .store
             .create_changeset(&task.id, "base", "head", "report", "diffhash", &[])
@@ -19849,11 +20145,7 @@ mod tests {
             .unwrap()
             .expect("agent session record");
         assert!(
-            state
-                .store
-                .agent_transcript(&session.id)
-                .unwrap()
-                .is_some(),
+            state.store.agent_transcript(&session.id).unwrap().is_some(),
             "an in-flight session's transcript must be captured before the session ends"
         );
     }
@@ -20838,7 +21130,8 @@ mod tests {
         let run_wt = dir.join("run-wt");
         repo.create_worktree(run_branch, &run_wt, &base).unwrap();
         std::fs::write(run_wt.join("app.txt"), "run work\n").unwrap();
-        repo.commit_all(&run_wt, "run work", "Kongchi-Task: test").unwrap();
+        repo.commit_all(&run_wt, "run work", "Kongchi-Task: test")
+            .unwrap();
         let landed_head = repo.branch_head(run_branch).unwrap();
 
         // Mainline moves on, then leaves an uncommitted local edit behind.
@@ -21466,7 +21759,11 @@ mod tests {
         // The run branch needs a head for the landing to advance the target.
         let repo_handle = Repo::discover(&repo).unwrap();
         let run_branch = resolve_run_integration_branch(&repo_handle, run_slug(&run));
-        let integration = state.paths.worktrees_dir().join(&run.id).join("integration");
+        let integration = state
+            .paths
+            .worktrees_dir()
+            .join(&run.id)
+            .join("integration");
         repo_handle
             .create_worktree(&run_branch, &integration, "main")
             .unwrap();
@@ -21639,6 +21936,7 @@ mod tests {
             mode: "auto".into(),
             plan_approved_at: None,
             ends_at: None,
+            landing_mode: None,
             budget_usd: 1.0,
             spent_usd: 0.0,
             created_at: "now".into(),
@@ -22236,7 +22534,9 @@ mod tests {
         assert_eq!(task.role, "conflict");
         assert_eq!(task.state, "ready");
         let worktree = state.store.get_worktree(&resolution_id).unwrap().unwrap();
-        assert!(worktree.branch.starts_with(&format!("kongchi/{run_name}/resolve_")));
+        assert!(worktree
+            .branch
+            .starts_with(&format!("kongchi/{run_name}/resolve_")));
         // A second dispatch while the resolver is active is rejected.
         let (status, value) = request_json(state.clone(), Method::POST, &uri, None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{value}");
@@ -22360,7 +22660,11 @@ mod tests {
         );
         // Clean up the integration worktree the handler left in place.
         repo.remove_worktree(
-            &state.paths.worktrees_dir().join(&run_id).join("integration"),
+            &state
+                .paths
+                .worktrees_dir()
+                .join(&run_id)
+                .join("integration"),
             true,
         )
         .unwrap();
@@ -22395,8 +22699,11 @@ mod tests {
         // modified tracked files leaves them behind, because commit_staged
         // commits only the index. The sync merge must not be blocked by them.
         let repo = Repo::discover(&repo_dir).unwrap();
-        let integration =
-            state.paths.worktrees_dir().join(&run_id).join("integration");
+        let integration = state
+            .paths
+            .worktrees_dir()
+            .join(&run_id)
+            .join("integration");
         repo.ensure_worktree(&run_branch_name(&run_name), &integration, "main")
             .unwrap();
         std::fs::write(integration.join("WIP.md"), "work in progress\n").unwrap();
