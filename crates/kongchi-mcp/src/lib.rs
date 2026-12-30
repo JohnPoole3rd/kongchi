@@ -158,6 +158,7 @@ pub struct KongchiMcp {
     nix_paths: Option<kongchi_core::Paths>,
     read_cache: Arc<ReadCache>,
     budgets: Arc<BudgetTracker>,
+    max_concurrent_provider: Option<Arc<dyn Fn() -> u32 + Send + Sync>>,
 }
 
 impl KongchiMcp {
@@ -176,6 +177,7 @@ impl KongchiMcp {
             nix_config: None,
             nix_paths: None,
             budgets: Arc::new(BudgetTracker::new()),
+            max_concurrent_provider: None,
         }
     }
 
@@ -194,6 +196,7 @@ impl KongchiMcp {
             nix_config: None,
             nix_paths: None,
             budgets: Arc::new(BudgetTracker::new()),
+            max_concurrent_provider: None,
         }
     }
 
@@ -213,6 +216,7 @@ impl KongchiMcp {
             nix_config: None,
             nix_paths: None,
             budgets: Arc::new(BudgetTracker::new()),
+            max_concurrent_provider: None,
         }
     }
 
@@ -265,6 +269,17 @@ impl KongchiMcp {
     ) -> Self {
         self.nix_config = Some(config);
         self.nix_paths = Some(paths);
+        self
+    }
+
+    /// Report the scheduler's concurrent-agent ceiling through operator tools.
+    /// The provider is read on demand so the ceiling stays live when the
+    /// operator changes it in settings.
+    pub fn with_max_concurrent_provider(
+        mut self,
+        provider: impl Fn() -> u32 + Send + Sync + 'static,
+    ) -> Self {
+        self.max_concurrent_provider = Some(Arc::new(provider));
         self
     }
 
@@ -2034,12 +2049,29 @@ impl KongchiMcp {
             .list_operator_messages(&repo, true, 200)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?
             .len();
-        ok_json(&json!({
+        ok_json(&self.operator_context_payload(&repo, runs.len(), task_count, unread))
+    }
+
+    /// Payload shared by the operator_context tool and its unit test. The
+    /// ceiling comes from a provider so it stays live after settings changes;
+    /// without one (stdio/test mode) it is honestly null.
+    fn operator_context_payload(
+        &self,
+        repo: &str,
+        run_count: usize,
+        task_count: usize,
+        unread: usize,
+    ) -> Value {
+        json!({
             "repo": repo,
-            "run_count": runs.len(),
+            "run_count": run_count,
             "task_count": task_count,
             "unread_operator_messages": unread,
-        }))
+            "max_concurrent_agents": self
+                .max_concurrent_provider
+                .as_ref()
+                .map(|provider| provider()),
+        })
     }
 
     #[tool(description = "List messages sent to this repository operator. Operator bridge only.")]
@@ -2971,6 +3003,27 @@ mod tests {
         let operator = read_only_role_message("operator").unwrap_or_default();
         assert!(operator.contains("file_read"), "{operator}");
         assert!(operator.contains("file_list"), "{operator}");
+    }
+
+    #[test]
+    fn operator_context_reports_the_scheduler_ceiling() {
+        // The operator sizes its task batches to the scheduler's slots, so
+        // operator_context must report the live ceiling; without a wired
+        // provider (stdio/test mode) it is honestly null.
+        let server =
+            KongchiMcp::new(Workspace::open(std::env::temp_dir()).unwrap())
+                .with_max_concurrent_provider(|| 6);
+        let value = server.operator_context_payload("/repo", 1, 2, 3);
+        assert_eq!(value["max_concurrent_agents"], 6);
+        assert_eq!(value["repo"], "/repo");
+        assert_eq!(value["run_count"], 1);
+        assert_eq!(value["task_count"], 2);
+        assert_eq!(value["unread_operator_messages"], 3);
+
+        let server = KongchiMcp::new(Workspace::open(std::env::temp_dir()).unwrap());
+        assert!(server
+            .operator_context_payload("/repo", 0, 0, 0)["max_concurrent_agents"]
+            .is_null());
     }
 
     #[test]

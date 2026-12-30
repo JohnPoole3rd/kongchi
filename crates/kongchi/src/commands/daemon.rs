@@ -555,6 +555,7 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
         let messaging_store = store.clone();
         let nix_config = state.config.load().nix.clone();
         let nix_paths = state.paths.clone();
+        let daemon_config = state.config.clone();
         let service = StreamableHttpService::new(
             move || {
                 let server =
@@ -563,12 +564,14 @@ fn app(state: AppState, mcp: Option<McpContext>) -> Router {
                     Some(binary) => server.with_sandbox(binary.clone(), sandbox.shell_timeout_secs),
                     None => server.with_shell_timeout(sandbox.shell_timeout_secs),
                 };
+                let config = daemon_config.clone();
                 Ok(server
                     .with_cgroup_limits(cgroup_limits)
                     .with_sandbox_sizes(sandbox_sizes)
                     .with_messaging(messaging_store.clone())
                     .with_store(messaging_store.clone())
-                    .with_nix_env(nix_config.clone(), nix_paths.clone()))
+                    .with_nix_env(nix_config.clone(), nix_paths.clone())
+                    .with_max_concurrent_provider(move || config.load().scheduler.max_concurrent))
             },
             LocalSessionManager::default().into(),
             // The console serves on any bind address and /mcp is guarded by
@@ -15599,6 +15602,7 @@ mod tests {
         // handlers, so the fixture uses a real git repository.
         let repo_dir = test_git_repo("inbox");
         let repo = repo_dir.to_string_lossy().to_string();
+        state.store.add_repo(&repo, "inbox").unwrap();
         state
             .store
             .write_repo_playbook(&repo, "# Current\n\nOld line.\n", 0, "human", Some("human"))

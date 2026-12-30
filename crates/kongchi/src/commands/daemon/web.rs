@@ -1075,14 +1075,41 @@ async fn overview(
     if !user.is_admin {
         pending_devshells.retain(|devshell| user.can_access_repo(&devshell.repo));
     }
+    // The badge must match what the operator can act on: every inbox source
+    // is scoped to the selected repo, and items whose repo was removed drop
+    // out — a removed repo keeps its runs and tasks but leaves no inbox noise.
+    let registered_repos: HashSet<String> = state
+        .store
+        .list_repos()?
+        .into_iter()
+        .map(|repo| repo.path)
+        .collect();
+    pending_proposals.retain(|proposal| registered_repos.contains(proposal.repo.as_str()));
+    pending_devshells.retain(|devshell| registered_repos.contains(devshell.repo.as_str()));
     let unread_user_messages = state
         .store
-        .list_user_messages(None, true, 200)?
+        .list_user_messages(query.repo.as_deref(), true, 200)?
         .into_iter()
         .filter(|message| user.is_admin || user.can_access_repo(&message.repo))
+        .filter(|message| registered_repos.contains(message.repo.as_str()))
         .count();
-    let inbox = tasks.iter().filter(|task| needs_human(&task.state)).count()
-        + runs.iter().filter(|run| run.state == "plan_review").count()
+    let registered_run_ids: HashSet<&str> = runs
+        .iter()
+        .filter(|run| registered_repos.contains(run.repo.as_str()))
+        .map(|run| run.id.as_str())
+        .collect();
+    let inbox = tasks
+        .iter()
+        .filter(|task| {
+            needs_human(&task.state) && registered_run_ids.contains(task.run_id.as_str())
+        })
+        .count()
+        + runs
+            .iter()
+            .filter(|run| {
+                run.state == "plan_review" && registered_repos.contains(run.repo.as_str())
+            })
+            .count()
         + pending_proposals.len()
         + pending_devshells.len()
         + unread_user_messages;
@@ -1938,6 +1965,15 @@ async fn inbox(
     Extension(user): Extension<AuthUser>,
     Query(query): Query<TaskQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    // The inbox lists what the operator can act on: items whose repo was
+    // removed drop out, matching the overview badge.
+    seed_repos(&state)?;
+    let registered_repos: HashSet<String> = state
+        .store
+        .list_repos()?
+        .into_iter()
+        .map(|repo| repo.path)
+        .collect();
     let items = task_items(
         &state,
         query.repo.as_deref(),
@@ -1947,10 +1983,16 @@ async fn inbox(
     let items = user_task_items(&user, items)
         .into_iter()
         .filter(|item| item["task"]["state"].as_str().is_some_and(needs_human))
+        .filter(|item| {
+            item["repo"]
+                .as_str()
+                .is_some_and(|repo| registered_repos.contains(repo))
+        })
         .collect::<Vec<_>>();
     let runs = user_runs(&user, state.store.list_runs()?)
         .into_iter()
         .filter(|run| query.repo.as_deref().is_none_or(|repo| run.repo == repo))
+        .filter(|run| registered_repos.contains(run.repo.as_str()))
         .filter(|run| run.state == "plan_review")
         .collect::<Vec<_>>();
     let mut proposals = match query.repo.as_deref() {
@@ -1962,6 +2004,7 @@ async fn inbox(
     if !user.is_admin {
         proposals.retain(|proposal| user.can_access_repo(&proposal.repo));
     }
+    proposals.retain(|proposal| registered_repos.contains(proposal.repo.as_str()));
     let proposals = proposals
         .into_iter()
         .map(|proposal| proposal_with_current(&state.store, proposal))
@@ -1972,6 +2015,7 @@ async fn inbox(
     if !user.is_admin {
         devshells.retain(|devshell| user.can_access_repo(&devshell.repo));
     }
+    devshells.retain(|devshell| registered_repos.contains(devshell.repo.as_str()));
     let devshells = devshells
         .into_iter()
         .map(|devshell| devshell_with_diff(&state.store, devshell))
@@ -1981,6 +2025,7 @@ async fn inbox(
         .list_user_messages(query.repo.as_deref(), false, 50)?
         .into_iter()
         .filter(|message| user.is_admin || user.can_access_repo(&message.repo))
+        .filter(|message| registered_repos.contains(message.repo.as_str()))
         .collect::<Vec<_>>();
     // An acknowledged note leaves the inbox so it stops asking for attention;
     // the console still renders a bounded tail of read notes for reference.
@@ -5034,6 +5079,7 @@ mod tests {
     #[tokio::test]
     async fn inbox_lists_operator_notes_only_until_they_are_read() {
         let state = web_test_state();
+        state.store.add_repo("/repo", "repo").unwrap();
         let message = state
             .store
             .create_user_message(kongchi_store::NewUserMessage {
@@ -5237,5 +5283,111 @@ mod tests {
 
         drop(held);
         drop(waiter.await.expect("queued verification gets the slot"));
+    }
+
+    #[tokio::test]
+    async fn overview_inbox_count_follows_the_selected_repo() {
+        // The badge counts the selected repo only: with two repos holding one
+        // unread message each, the global view shows both and the scoped view
+        // shows one.
+        let state = web_test_state();
+        state.store.add_repo("/alpha", "alpha").unwrap();
+        state.store.add_repo("/beta", "beta").unwrap();
+        for repo in ["/alpha", "/beta"] {
+            state
+                .store
+                .create_user_message(kongchi_store::NewUserMessage {
+                    repo: repo.into(),
+                    run_id: None,
+                    task_id: None,
+                    title: format!("{repo} heads up"),
+                    body: "note".into(),
+                })
+                .unwrap();
+        }
+
+        let overview = |repo: Option<String>| {
+            let state = state.clone();
+            async move {
+                overview(
+                    State(state),
+                    Extension(AuthUser::local_admin()),
+                    Query(RepoQuery { repo }),
+                )
+                .await
+                .expect("overview")
+                .0
+            }
+        };
+
+        let all = overview(None).await;
+        assert_eq!(all["counts"]["inbox"], 2);
+        let alpha = overview(Some("/alpha".to_owned())).await;
+        assert_eq!(alpha["counts"]["inbox"], 1);
+    }
+
+    #[tokio::test]
+    async fn inbox_skips_items_from_removed_repos() {
+        // Removing a repo keeps its runs and tasks but must stop them from
+        // asking for inbox attention afterwards.
+        let state = web_test_state();
+        state.store.add_repo("/doomed", "doomed").unwrap();
+        state
+            .store
+            .create_user_message(kongchi_store::NewUserMessage {
+                repo: "/doomed".into(),
+                run_id: None,
+                task_id: None,
+                title: "stale approval".into(),
+                body: "old decision request".into(),
+            })
+            .unwrap();
+        let run = state
+            .store
+            .create_run(kongchi_store::NewRun::new("stale", "/doomed"))
+            .unwrap();
+        let task = state
+            .store
+            .create_task(kongchi_store::NewTask {
+                run_id: run.id.clone(),
+                title: "awaiting review".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 10,
+                budget_usd: 0.1,
+            })
+            .unwrap();
+        state
+            .store
+            .update_task_state(&task.id, "submitted")
+            .unwrap();
+
+        let inbox = || {
+            let state = state.clone();
+            async move {
+                inbox(
+                    State(state),
+                    Extension(AuthUser::local_admin()),
+                    Query(TaskQuery {
+                        repo: None,
+                        state: None,
+                        limit: None,
+                    }),
+                )
+                .await
+                .expect("inbox")
+                .0
+            }
+        };
+
+        let before = inbox().await;
+        assert_eq!(before["count"], 2);
+
+        state.store.remove_repo("/doomed").unwrap();
+
+        let after = inbox().await;
+        assert_eq!(after["count"], 0);
+        assert!(after["user_messages"].as_array().unwrap().is_empty());
+        assert!(after["tasks"].as_array().unwrap().is_empty());
     }
 }
