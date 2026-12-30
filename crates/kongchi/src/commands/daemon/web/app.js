@@ -6832,6 +6832,10 @@ function generalPanel(settings) {
         settingsSection("Automation", [
           fieldText("scheduler-enabled", "Scheduler active", scheduler.enabled, "checkbox"),
           fieldText("scheduler-max", "Parallel agents", scheduler.max_concurrent, "number"),
+          h("p", {
+            class: "hint",
+            text: "Task agents only — operator conversations run alongside the workers and never consume a slot.",
+          }),
           fieldText("build-queue-concurrency", "Parallel builds", (settings.build || {}).queue_concurrency, "number"),
           h("p", {
             class: "hint",

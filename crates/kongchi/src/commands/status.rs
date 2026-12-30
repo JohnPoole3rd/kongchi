@@ -79,7 +79,7 @@ pub fn run(args: StatusArgs) -> anyhow::Result<ExitCode> {
         );
         println!(
             "limits:   {} agents, {} per host, ${:.2}/run",
-            config.limits.max_agents,
+            config.scheduler.max_concurrent,
             config.limits.max_sessions_per_host,
             config.limits.run_budget_usd
         );

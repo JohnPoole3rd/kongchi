@@ -405,7 +405,9 @@ impl Default for BuildConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LimitsConfig {
-    pub max_agents: u32,
+    // The concurrency ceiling lives in `scheduler.max_concurrent` (enforced
+    // by the scheduler's slot math); this block carries the remaining
+    // per-host and per-run bounds.
     pub max_sessions_per_host: u32,
     pub run_budget_usd: f64,
 }
@@ -413,7 +415,6 @@ pub struct LimitsConfig {
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
-            max_agents: 40,
             max_sessions_per_host: 20,
             run_budget_usd: 2.0,
         }
@@ -656,7 +657,7 @@ mod tests {
         let text = config.to_toml().unwrap();
         let parsed: KongchiConfig = toml::from_str(&text).unwrap();
         assert_eq!(parsed.opencode.min_version, "2.2.6");
-        assert_eq!(parsed.limits.max_agents, 40);
+        assert_eq!(parsed.limits.max_sessions_per_host, 20);
         assert_eq!(parsed.limits.run_budget_usd, 2.0);
         assert!(!parsed.scheduler.enabled);
         assert_eq!(parsed.scheduler.implementer_timeout_secs, 3600);
@@ -672,12 +673,12 @@ mod tests {
         let parsed: KongchiConfig = toml::from_str(
             r#"
             [limits]
-            max_agents = 8
+            max_sessions_per_host = 7
             "#,
         )
         .unwrap();
-        assert_eq!(parsed.limits.max_agents, 8);
-        assert_eq!(parsed.limits.max_sessions_per_host, 20);
+        assert_eq!(parsed.limits.max_sessions_per_host, 7);
+        assert_eq!(parsed.limits.run_budget_usd, 2.0);
         assert_eq!(parsed.opencode.min_version, "2.2.6");
     }
 
@@ -745,7 +746,7 @@ mod tests {
         assert!(config.write_if_missing(&path).unwrap());
         let text = std::fs::read_to_string(&path).unwrap();
         let parsed: KongchiConfig = toml::from_str(&text).unwrap();
-        assert_eq!(parsed.limits.max_agents, 40);
+        assert_eq!(parsed.limits.max_sessions_per_host, 20);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -759,7 +760,7 @@ mod tests {
 
     #[test]
     fn build_section_defaults_when_missing() {
-        let parsed: KongchiConfig = toml::from_str("[limits]\nmax_agents = 8\n").unwrap();
+        let parsed: KongchiConfig = toml::from_str("[limits]\nmax_sessions_per_host = 8\n").unwrap();
         assert_eq!(parsed.build.queue_concurrency, 1);
         assert!(parsed.build.offline);
         assert_eq!(parsed.build.timeout_secs, 3600);
@@ -790,7 +791,7 @@ mod tests {
     #[test]
     fn git_section_defaults_and_overrides() {
         // Missing section: no key registered, pushes stay blocked.
-        let parsed: KongchiConfig = toml::from_str("[limits]\nmax_agents = 8\n").unwrap();
+        let parsed: KongchiConfig = toml::from_str("[limits]\nmax_sessions_per_host = 8\n").unwrap();
         assert!(parsed.git.ssh_key_path.is_none());
         // A registered key path round-trips through TOML.
         let parsed: KongchiConfig = toml::from_str(

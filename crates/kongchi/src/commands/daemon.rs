@@ -679,7 +679,7 @@ async fn info(State(state): State<AppState>) -> Json<Value> {
         "database": state.paths.database_file(),
         "opencode_min_version": state.config.load().opencode.min_version,
         "limits": {
-            "max_agents": state.config.load().limits.max_agents,
+            "max_concurrent": state.config.load().scheduler.max_concurrent,
             "max_sessions_per_host": state.config.load().limits.max_sessions_per_host,
             "run_budget_usd": state.config.load().limits.run_budget_usd,
         },
