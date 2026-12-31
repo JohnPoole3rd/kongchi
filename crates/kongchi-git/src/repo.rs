@@ -969,12 +969,13 @@ impl Repo {
         oversized.sort();
         let detail = oversized
             .iter()
-            .map(|(path, bytes)| format!("  {path} ({bytes} bytes)"))
+            .map(|(path, bytes)| format!("  {path} ({})", human_bytes(*bytes)))
             .collect::<Vec<_>>()
             .join("\n");
         Err(GitError::FileTooLarge(format!(
-            "{} file(s) exceed the {max_bytes}-byte limit:\n{detail}",
-            oversized.len()
+            "{} file(s) exceed the {} limit:\n{detail}",
+            oversized.len(),
+            human_bytes(max_bytes)
         )))
     }
 
@@ -993,6 +994,23 @@ impl Repo {
             .map_err(GitError::Io)?;
         check_output(output)
     }
+}
+
+/// Format a byte count with human-readable units (binary, 1024-based), e.g.
+/// `950 bytes`, `2 KB`, `100 MB`. Keeps the file-size guard message readable
+/// for the agent and operator instead of raw byte counts.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{:.0} {}", value, UNITS[unit])
 }
 
 /// Remove agent build scratch directories before staging. They are never part

@@ -7215,20 +7215,25 @@ impl ImplementerMonitor {
                 );
             }
             Err(error) => {
+                // Record a *specific* reason instead of a generic "no changes"
+                // so the operator (and the agent on retry) can see what to fix
+                // — e.g. which files exceed the size limit — rather than a
+                // reason that hides the real problem.
+                let (error_class, reason) = classify_submit_failure(&error.message);
                 tracing::warn!(
                     task = %self.task.id,
+                    error_class = error_class,
                     error = %error.message,
                     "implementer finished without a submittable change"
                 );
-                // A no-change finish is not reviewer feedback. Retrying with
-                // no findings just burns an attempt and can repeat forever.
-                // Block once and let the operator decide whether to retry,
-                // cancel, or adjust the task.
+                // A submission failure is not reviewer feedback. Block once and
+                // let the operator decide whether to retry, cancel, or adjust
+                // the task; the reason they see names the concrete problem.
                 if self.is_running() {
                     let _ = self.state.store.set_task_dispatch_reason(
                         &self.task.id,
-                        "no_changes",
-                        "implementer finished without a submittable change",
+                        error_class,
+                        &reason,
                     );
                     let _ = self.state.store.update_task_state(&self.task.id, "blocked");
                 }
@@ -7270,6 +7275,27 @@ impl ImplementerMonitor {
         if let Some(empty_dir) = &self.empty_dir {
             let _ = std::fs::remove_dir_all(empty_dir);
         }
+    }
+}
+
+/// Map a submission failure to a dispatch `error_class` plus an actionable
+/// `reason`, so a blocked task records *why* it failed (e.g. which files
+/// exceed the size limit) instead of a generic "no changes" that hides the
+/// real problem from the operator and the agent on retry. The classes follow
+/// the existing snake_case convention used by `set_task_dispatch_reason`.
+fn classify_submit_failure(message: &str) -> (&'static str, String) {
+    let lower = message.to_lowercase();
+    if lower.contains("file too large") {
+        ("file_too_large", message.to_owned())
+    } else if lower.contains("no changes to commit") {
+        (
+            "no_changes",
+            "implementer finished without a submittable change".to_owned(),
+        )
+    } else if lower.contains("not a git repository") || lower.contains("opening repo") {
+        ("repo_unavailable", message.to_owned())
+    } else {
+        ("submit_failed", message.to_owned())
     }
 }
 
@@ -7489,10 +7515,29 @@ fn notify_blocked_tasks(state: &AppState) -> Result<(), ApiError> {
             {
                 continue;
             }
-            let body = format!(
-                "Task blocked: {}\n\nTask: {}\nRole: {}\nRun: {}\nRepository: {}\n\nInspect the task, then retry, cancel, or adjust the plan. Do not retry blindly.",
-                task.title, task.id, task.role, run.id, run.repo
-            );
+            // Surface the concrete failure reason (e.g. which files exceed
+            // the size limit) so the operator can act on it without
+            // inspecting the task; fall back to a generic prompt when no
+            // reason was recorded.
+            let reason = state
+                .store
+                .task_dispatch_state(&task.id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.reason)
+                .unwrap_or_default();
+            let body = if reason.trim().is_empty() {
+                format!(
+                    "Task blocked: {}\n\nTask: {}\nRole: {}\nRun: {}\nRepository: {}\n\nInspect the task, then retry, cancel, or adjust the plan. Do not retry blindly.",
+                    task.title, task.id, task.role, run.id, run.repo
+                )
+            } else {
+                format!(
+                    "Task blocked: {}\n\nTask: {}\nRole: {}\nRun: {}\nRepository: {}\n\nReason: {}\n\nInspect the task, then retry, cancel, or adjust the plan. Do not retry blindly.",
+                    task.title, task.id, task.role, run.id, run.repo,
+                    truncate_text(reason.trim(), 600)
+                )
+            };
             // V2-05: the blocked-task notification crosses the
             // operator-message boundary; validate the body and the
             // serialized data caps before queueing it.
@@ -11903,6 +11948,26 @@ mod tests {
             )),
             scheduler_paused: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[test]
+    fn classify_submit_failure_maps_errors_to_specific_reasons() {
+        // A file-size failure names the concrete problem, not a generic block.
+        let (class, reason) = classify_submit_failure(
+            "committing task task_1: file too large: 1 file(s) exceed the 100 MB limit:\n  big.bin (250 MB)",
+        );
+        assert_eq!(class, "file_too_large");
+        assert!(reason.contains("big.bin"));
+        // A clean worktree keeps the no-change class.
+        let (class, _) = classify_submit_failure("committing task task_1: no changes to commit");
+        assert_eq!(class, "no_changes");
+        // A missing repo is its own class.
+        let (class, _) = classify_submit_failure("opening repo /x: not a git repository");
+        assert_eq!(class, "repo_unavailable");
+        // Anything else falls back to a generic submit failure.
+        let (class, reason) = classify_submit_failure("boom");
+        assert_eq!(class, "submit_failed");
+        assert_eq!(reason, "boom");
     }
 
     #[test]
