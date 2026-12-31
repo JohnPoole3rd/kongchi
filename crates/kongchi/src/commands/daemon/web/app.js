@@ -4388,18 +4388,20 @@ async function renderInbox(seq) {
   const decisions = data.runs || [];
   const proposals = data.playbook_proposals || [];
   const devshells = data.devshells || [];
+  const depApprovals = data.dep_approvals || [];
   const messages = data.user_messages || [];
   const readMessages = data.read_user_messages || [];
   const waiting = items.filter((item) => ["draft", "changes_requested", "blocked", "needs_rework", "approved", "awaiting_human_merge", "review_error"].includes(item.task.state));
   const groups = new Map();
   const groupFor = (repo) => {
     const key = repo || "unknown repo";
-    if (!groups.has(key)) groups.set(key, { tasks: [], proposals: [], devshells: [], messages: [], read: [] });
+    if (!groups.has(key)) groups.set(key, { tasks: [], proposals: [], devshells: [], depApprovals: [], messages: [], read: [] });
     return groups.get(key);
   };
   for (const item of items) groupFor(item.repo).tasks.push(item);
   for (const proposal of proposals) groupFor(proposal.repo).proposals.push(proposal);
   for (const devshell of devshells) groupFor(devshell.repo).devshells.push(devshell);
+  for (const approval of depApprovals) groupFor(approval.repo).depApprovals.push(approval);
   for (const message of messages) groupFor(message.repo).messages.push(message);
   for (const message of readMessages) groupFor(message.repo).read.push(message);
   const priority = {
@@ -4425,6 +4427,7 @@ async function renderInbox(seq) {
         String(b.created_at || "").localeCompare(String(a.created_at || "")),
       ),
       group.devshells,
+      group.depApprovals,
       group.messages.sort((a, b) =>
         String(b.created_at || "").localeCompare(String(a.created_at || "")),
       ),
@@ -4434,7 +4437,7 @@ async function renderInbox(seq) {
     ]);
   const body = h("div", { class: "view" },
     h("div", { class: "grid cols-4" },
-      card("Needs action", waiting.length + decisions.length + proposals.length + devshells.length + messages.length, "human decision required", waiting.length + decisions.length + proposals.length + devshells.length + messages.length > 0),
+      card("Needs action", waiting.length + decisions.length + proposals.length + devshells.length + depApprovals.length + messages.length, "human decision required", waiting.length + decisions.length + proposals.length + devshells.length + depApprovals.length + messages.length > 0),
       card("Changes requested", items.filter((item) => item.task.state === "changes_requested").length, "retry to continue"),
       card("Blocked", items.filter((item) => item.task.state === "blocked").length, "fix, retry, or cancel"),
       card("In review pipeline", items.filter((item) => ["submitted", "reviewing"].includes(item.task.state)).length, "automatic"),
@@ -4454,14 +4457,17 @@ async function renderInbox(seq) {
         ]),
       ), null, "Plan-approval runs waiting to start")
       : null,
-    items.length || proposals.length || devshells.length || messages.length || readMessages.length
-      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, tasks, repoProposals, repoDevshells, repoMessages, repoRead]) => {
+    items.length || proposals.length || devshells.length || depApprovals.length || messages.length || readMessages.length
+      ? h("div", { class: "repo-groups" }, ...sortedGroups.map(([repo, tasks, repoProposals, repoDevshells, repoDepApprovals, repoMessages, repoRead]) => {
         const parts = [];
         if (repoMessages.length) {
           parts.push(`${repoMessages.length} message${repoMessages.length === 1 ? "" : "s"}`);
         }
         if (repoDevshells.length) {
           parts.push(`${repoDevshells.length} env approval${repoDevshells.length === 1 ? "" : "s"}`);
+        }
+        if (repoDepApprovals.length) {
+          parts.push(`${repoDepApprovals.length} dependency approval${repoDepApprovals.length === 1 ? "" : "s"}`);
         }
         if (repoProposals.length) {
           parts.push(`${repoProposals.length} playbook change${repoProposals.length === 1 ? "" : "s"}`);
@@ -4482,6 +4488,7 @@ async function renderInbox(seq) {
                 ...repoRead.map(userMessageCard))]
               : []),
             ...repoDevshells.map(devshellApprovalCard),
+            ...repoDepApprovals.map(depApprovalCard),
             ...repoProposals.map(playbookProposalCard),
             ...tasks.map(taskCard),
           ),
@@ -4489,7 +4496,7 @@ async function renderInbox(seq) {
       }))
       : (decisions.length ? null : section("Needs human", h("div", { class: "empty" },
         h("p", { text: "Nothing needs a decision right now." }),
-        h("p", { class: "dim", text: "Plan approvals, playbook changes, environment approvals, blocked tasks, requested changes, and approved tasks waiting to merge will appear here." }),
+        h("p", { class: "dim", text: "Plan approvals, playbook changes, environment approvals, dependency approvals, blocked tasks, requested changes, and approved tasks waiting to merge will appear here." }),
       ))),
   );
   view.replaceChildren(body);
@@ -4733,6 +4740,89 @@ async function decideDevshellApproval(devshell, approve) {
       }),
     });
     toast(approve ? "Devshell approved and captured" : "Devshell revision rejected");
+    ok = true;
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  if (ok) await refresh({ silent: true });
+}
+
+function depApprovalCard(approval) {
+  const diff = approval.diff || {};
+  const manifests = diff.manifests || [];
+  return h("article", { class: "task-card" },
+    h("div", { class: "task-head" },
+      h("div", { class: "task-main" },
+        h("div", { class: "task-title", text: "Dependency approval" }),
+        h("div", { class: "task-meta" },
+          h("span", { class: "chip env", text: "pending approval" }),
+          h("span", { class: "mono dim", title: approval.source_hash, text: short(approval.source_hash, 18) }),
+          h("span", { class: "dim", text: `base ${short(approval.source_sha, 12)}` }),
+        ),
+      ),
+      h("div", { class: "task-when dim", text: fmtTime(approval.requested_at) }),
+    ),
+    h("div", { class: "task-body" },
+      h("div", { class: "task-status warn" },
+        h("strong", { text: "Dependency changes awaiting approval" }),
+        h("span", { text: "A changeset declares new, changed, or removed dependencies. Approve to let verification fetch them, or reject to revise the dependency set." }),
+      ),
+      ...manifests.map(depManifestChanges),
+      h("div", { class: "actions" },
+        isAdmin()
+          ? button("Approve", () => decideDepApproval(approval, true), "btn small orange", state.actionBusy)
+          : null,
+        isAdmin()
+          ? button("Reject", () => decideDepApproval(approval, false), "btn small danger", state.actionBusy)
+          : null,
+        isAdmin() ? null : h("span", { class: "dim", text: "Dependency approval requires an administrator." }),
+      ),
+    ),
+  );
+}
+
+function depManifestChanges(manifest) {
+  const chips = [];
+  for (const dep of manifest.added || []) {
+    chips.push(h("span", { class: "chip", text: `+ ${dep.name}${dep.version ? ` ${dep.version}` : ""}` }));
+  }
+  for (const change of manifest.changed || []) {
+    chips.push(h("span", { class: "chip", text: `~ ${change.name}: ${change.from ?? "none"} → ${change.to ?? "any"}` }));
+  }
+  for (const dep of manifest.removed || []) {
+    chips.push(h("span", { class: "chip", text: `- ${dep.name}` }));
+  }
+  return h("div", { class: "task-status" },
+    h("strong", { class: "mono", text: manifest.manifest }),
+    chips.length
+      ? h("div", { class: "chip-row" }, ...chips)
+      : h("span", { class: "dim", text: "no declared changes" }),
+  );
+}
+
+async function decideDepApproval(approval, approve) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  if (approve && !confirm(
+    `Approve dependency changes ${short(approval.source_hash, 16)}?\n\n`
+    + `Kongchi will treat the declared dependencies as approved so verification can fetch them.`,
+  )) return;
+  state.actionBusy = true;
+  let ok = false;
+  try {
+    await api("/api/v1/dep-approvals", {
+      method: "POST",
+      body: JSON.stringify({
+        repo: approval.repo,
+        source_hash: approval.source_hash,
+        approve,
+      }),
+    });
+    toast(approve ? "Dependency changes approved" : "Dependency changes rejected");
     ok = true;
   } catch (error) {
     toast(error.message, true);

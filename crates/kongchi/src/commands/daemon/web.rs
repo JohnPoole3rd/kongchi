@@ -16,8 +16,8 @@ use kongchi_core::{KongchiConfig, Paths, RepoConfig};
 use kongchi_git::Repo;
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::{
-    NewOperatorMessage, RepoDevshell, RepoNote, RepoNoteMove, RepoNoteWrite, RepoPlaybookProposal,
-    Run, Store, Task,
+    NewOperatorMessage, RepoDepApproval, RepoDevshell, RepoNote, RepoNoteMove, RepoNoteWrite,
+    RepoPlaybookProposal, Run, Store, Task,
 };
 use kongchi_tools::Workspace;
 use serde::Deserialize;
@@ -1080,6 +1080,12 @@ async fn overview(
     if !user.is_admin {
         pending_devshells.retain(|devshell| user.can_access_repo(&devshell.repo));
     }
+    let mut pending_dep_approvals = state
+        .store
+        .list_pending_dep_approvals(query.repo.as_deref(), 20)?;
+    if !user.is_admin {
+        pending_dep_approvals.retain(|approval| user.can_access_repo(&approval.repo));
+    }
     // The badge must match what the operator can act on: every inbox source
     // is scoped to the selected repo, and items whose repo was removed drop
     // out — a removed repo keeps its runs and tasks but leaves no inbox noise.
@@ -1091,6 +1097,8 @@ async fn overview(
         .collect();
     pending_proposals.retain(|proposal| registered_repos.contains(proposal.repo.as_str()));
     pending_devshells.retain(|devshell| registered_repos.contains(devshell.repo.as_str()));
+    pending_dep_approvals
+        .retain(|approval| registered_repos.contains(approval.repo.as_str()));
     let unread_user_messages = state
         .store
         .list_user_messages(query.repo.as_deref(), true, 200)?
@@ -1117,6 +1125,7 @@ async fn overview(
             .count()
         + pending_proposals.len()
         + pending_devshells.len()
+        + pending_dep_approvals.len()
         + unread_user_messages;
     let spend: f64 = tasks.iter().map(|task| task.spent_usd).sum();
     let broker: Vec<_> = if user.is_admin {
@@ -1699,6 +1708,22 @@ fn devshell_with_diff(store: &Store, devshell: RepoDevshell) -> Value {
     value
 }
 
+/// Serialize a pending dependency approval for the inbox. The stored `diff`
+/// is a JSON *string* snapshot of the changeset's dependency delta, so parse
+/// it into structured data (manifest -> added/changed/removed) the console
+/// can render directly instead of shipping the raw string.
+fn dep_approval_with_diff(approval: RepoDepApproval) -> Value {
+    let mut value = serde_json::to_value(&approval).unwrap_or_else(|_| json!({}));
+    if let Some(object) = value.as_object_mut() {
+        let parsed = approval
+            .diff
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        object.insert("diff".to_owned(), parsed.unwrap_or(Value::Null));
+    }
+    value
+}
+
 async fn get_playbook(
     State(state): State<AppState>,
     Query(query): Query<NotesQuery>,
@@ -2037,6 +2062,17 @@ async fn inbox(
         .into_iter()
         .map(|devshell| devshell_with_diff(&state.store, devshell))
         .collect::<Vec<_>>();
+    let mut dep_approvals = state
+        .store
+        .list_pending_dep_approvals(query.repo.as_deref(), 20)?;
+    if !user.is_admin {
+        dep_approvals.retain(|approval| user.can_access_repo(&approval.repo));
+    }
+    dep_approvals.retain(|approval| registered_repos.contains(approval.repo.as_str()));
+    let dep_approvals = dep_approvals
+        .into_iter()
+        .map(dep_approval_with_diff)
+        .collect::<Vec<_>>();
     let mut user_messages = state
         .store
         .list_user_messages(query.repo.as_deref(), false, 50)?
@@ -2056,11 +2092,12 @@ async fn inbox(
     let unread_user_messages = user_messages.len();
     Ok(Json(json!({
         "count": items.len() + runs.len() + proposals.len() + devshells.len()
-            + unread_user_messages,
+            + dep_approvals.len() + unread_user_messages,
         "tasks": items,
         "runs": runs,
         "playbook_proposals": proposals,
         "devshells": devshells,
+        "dep_approvals": dep_approvals,
         "user_messages": user_messages,
         "read_user_messages": read_user_messages,
     })))
@@ -5310,6 +5347,84 @@ mod tests {
         assert_eq!(after["read_user_messages"].as_array().unwrap().len(), 1);
         assert_eq!(after["read_user_messages"][0]["id"], message.id);
         assert_eq!(after["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn inbox_includes_pending_dep_approvals_with_parsed_diff() {
+        // Dependency approvals are an inbox source like devshells and
+        // playbook proposals: pending revisions surface with their diff
+        // parsed into structured data, and a decided revision drops out.
+        let state = web_test_state();
+        state.store.add_repo("/repo", "repo").unwrap();
+        state
+            .store
+            .ensure_repo_dep_approval(
+                "/repo",
+                "dep_hash_1",
+                "base_sha_1",
+                r#"{"manifests":[{"manifest":"crates/demo/Cargo.toml","added":[{"name":"demo-dep","version":null}],"changed":[],"removed":[]}]}"#,
+            )
+            .unwrap();
+
+        let list = |state: AppState| async move {
+            inbox(
+                State(state),
+                Extension(AuthUser::local_admin()),
+                Query(TaskQuery {
+                    repo: Some("/repo".into()),
+                    state: None,
+                    limit: None,
+                }),
+            )
+            .await
+            .expect("inbox")
+            .0
+        };
+
+        let before = list(state.clone()).await;
+        let approvals = before["dep_approvals"].as_array().unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0]["source_hash"], "dep_hash_1");
+        assert_eq!(approvals[0]["status"], "pending");
+        // The stored diff string is parsed for the console, not shipped raw.
+        assert_eq!(
+            approvals[0]["diff"]["manifests"][0]["manifest"],
+            "crates/demo/Cargo.toml"
+        );
+        assert_eq!(
+            approvals[0]["diff"]["manifests"][0]["added"][0]["name"],
+            "demo-dep"
+        );
+        assert_eq!(before["count"], 1);
+
+        state
+            .store
+            .decide_repo_dep_approval("/repo", "dep_hash_1", true, "human")
+            .unwrap();
+        let after = list(state.clone()).await;
+        assert!(after["dep_approvals"].as_array().unwrap().is_empty());
+        assert_eq!(after["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn overview_badge_counts_pending_dep_approvals() {
+        // The inbox badge must include dependency approvals so a pending
+        // revision is visible before the operator opens the inbox.
+        let state = web_test_state();
+        state.store.add_repo("/repo", "repo").unwrap();
+        state
+            .store
+            .ensure_repo_dep_approval("/repo", "dep_hash_1", "base_sha_1", "{}")
+            .unwrap();
+        let value = overview(
+            State(state),
+            Extension(AuthUser::local_admin()),
+            Query(RepoQuery { repo: None }),
+        )
+        .await
+        .expect("overview")
+        .0;
+        assert_eq!(value["counts"]["inbox"], 1);
     }
 
     #[tokio::test]

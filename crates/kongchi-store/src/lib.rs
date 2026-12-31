@@ -12,7 +12,7 @@ pub use model::{
     NewAgentTranscript,
     NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv, NewOperatorMessage,
     NewPushSubscription, NewReview, NewRun, NewTask, NewUserMessage, NixEnv, OperatorMessage,
-    PlanParallelism, PushSubscription, RepoDevshell,
+    PlanParallelism, PushSubscription, RepoDepApproval, RepoDevshell,
     RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal, RepoPlaybookVersion, Review,
     ReviewHistory, Run, RunActivity, ScopeConflict, SearchResults, Task, TaskEdit,
     TaskEditOutcome, TranscriptMatch,
