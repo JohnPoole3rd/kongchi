@@ -894,6 +894,7 @@ async fn create_run(
     let repo = Repo::discover(&repo_path).map_err(|error| {
         ApiError::bad_request(format!("repo {repo_path} is not a git repository: {error}"))
     })?;
+    let repo = apply_git_file_limit(repo, &state);
     if !repo
         .branch_exists(&branch)
         .map_err(|error| ApiError::internal(format!("checking base_branch {branch}: {error}")))?
@@ -1693,8 +1694,11 @@ async fn landing_check(
         .get_run(&id)?
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
     ensure_details_repo(&query, &run)?;
-    let repo = Repo::discover(&run.repo)
-        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let repo = apply_git_file_limit(
+        Repo::discover(&run.repo)
+            .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?,
+        &state,
+    );
     let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let target_head = repo.branch_head(&run.base_branch).map_err(|error| {
         ApiError::conflict(format!(
@@ -1762,8 +1766,11 @@ async fn landing_resolve(
     // which touch this run's branches and worktrees.
     let gate = merge_operation_lock(&run.id);
     let _guard = gate.lock().await;
-    let repo = Repo::discover(&run.repo)
-        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let repo = apply_git_file_limit(
+        Repo::discover(&run.repo)
+            .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?,
+        &state,
+    );
     let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let target_head = repo.branch_head(&run.base_branch).map_err(|error| {
         ApiError::conflict(format!(
@@ -1903,8 +1910,11 @@ async fn rebase_reverify(
     // every task in the run, from staging through commit.
     let gate = merge_operation_lock(&run.id);
     let _guard = gate.lock().await;
-    let repo = Repo::discover(&run.repo)
-        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let repo = apply_git_file_limit(
+        Repo::discover(&run.repo)
+            .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?,
+        &state,
+    );
     let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let target_head = repo.branch_head(&run.base_branch).map_err(|error| {
         ApiError::conflict(format!(
@@ -2132,6 +2142,19 @@ fn run_push_state(repo: &Repo, run: &Run, landing_mode: &str) -> Value {
     json!({ "state": state, "branches": branches.len(), "stale": stale })
 }
 
+/// Apply the configured per-file size limit (`git.max_file_size_mb`) to a
+/// freshly opened repo so every commit through it rejects oversized files and
+/// keeps big binaries or data out of the worktree. A limit of `0` means no
+/// limit, leaving the repo's default (unenforced) in place.
+fn apply_git_file_limit(repo: Repo, state: &AppState) -> Repo {
+    let max_mb = state.config.load().git.max_file_size_mb;
+    if max_mb == 0 {
+        repo
+    } else {
+        repo.with_max_file_bytes(max_mb.saturating_mul(1024 * 1024))
+    }
+}
+
 /// The `GIT_SSH_COMMAND` string for pushing to `origin` with the key
 /// registered in settings, creating (or extending) Kongchi's managed
 /// known_hosts file so first-contact host keys stay out of the user's own
@@ -2186,8 +2209,11 @@ async fn push_run(
     // known_hosts file so first-contact host keys stay out of the user's
     // own file.
     let ssh_command = origin_ssh_command(&state)?;
-    let repo = Repo::discover(&run.repo)
-        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let repo = apply_git_file_limit(
+        Repo::discover(&run.repo)
+            .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?,
+        &state,
+    );
     repo.remote_url("origin").map_err(|_| {
         ApiError::conflict("the repository has no origin remote; add one from the repository menu")
     })?;
@@ -2243,8 +2269,11 @@ async fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, Ap
             states.into_iter().collect::<Vec<_>>().join(", ")
         )));
     }
-    let repo = Repo::discover(&run.repo)
-        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let repo = apply_git_file_limit(
+        Repo::discover(&run.repo)
+            .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?,
+        &state,
+    );
     let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let landed_head = repo
         .branch_head(&run_branch)
@@ -4528,8 +4557,11 @@ async fn submit_work(
     run: &Run,
     summary: &str,
 ) -> Result<ChangeSet, ApiError> {
-    let repo = Repo::discover(&run.repo)
-        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let repo = apply_git_file_limit(
+        Repo::discover(&run.repo)
+            .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?,
+        &state,
+    );
     let worktree_path = std::path::PathBuf::from(&worktree.path);
     let base = worktree
         .base_sha
@@ -5759,8 +5791,11 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
     let merge_gate = merge_operation_lock(&run.id);
     let _merge_gate = merge_gate.lock().await;
 
-    let repo = Repo::discover(&run.repo)
-        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let repo = apply_git_file_limit(
+        Repo::discover(&run.repo)
+            .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?,
+        &state,
+    );
     let base = run
         .base_sha
         .clone()
@@ -5933,8 +5968,11 @@ fn prepare_conflict_resolver(
     task_head: &str,
     task_branch: &str,
 ) -> Result<PreparedResolver, ApiError> {
-    let repo = Repo::discover(&run.repo)
-        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let repo = apply_git_file_limit(
+        Repo::discover(&run.repo)
+            .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?,
+        &state,
+    );
     let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
     let token = Uuid::new_v4().simple().to_string();
     let branch = run_scoped_branch(run_slug(&run), &format!("resolve_{token}"));
@@ -6830,7 +6868,6 @@ enum WaitOutcome {
     Cancelled,
     BudgetExceeded,
     DiskExceeded,
-    TimedOut,
     Error,
 }
 
@@ -6839,7 +6876,12 @@ fn budget_exceeded(task_spent: f64, task_budget: f64, run_spent: f64, run_budget
 }
 
 struct WaitSpec<'a> {
-    timeout: Duration,
+    /// Agent check-in interval. `Some` nudges the operator when the session
+    /// runs this long and then resets the timer to keep waiting; `None`
+    /// disables timeout nudges so the session runs until it finishes or hits
+    /// a budget, disk, or transport limit. The timeout never kills the
+    /// session — it is a reminder for the operator to check on it.
+    timeout: Option<Duration>,
     initial_cost: f64,
     worktree: Option<&'a std::path::Path>,
     max_worktree_bytes: u64,
@@ -6873,14 +6915,27 @@ async fn wait_with_budget(
         return WaitOutcome::BudgetExceeded;
     }
     let started = std::time::Instant::now();
+    // The check-in timer resets after each nudge, so a long session gets a
+    // periodic reminder instead of being killed at a deadline.
+    let mut nudge_baseline = std::time::Instant::now();
     let mut last_cost = initial_cost;
     let mut next_size_check = Duration::ZERO;
     let size_check_interval =
         Duration::from_secs(state.config.load().scheduler.worktree_check_secs.max(1));
     let mut errors = 0u32;
     loop {
-        if started.elapsed() >= timeout {
-            return WaitOutcome::TimedOut;
+        if let Some(interval) = timeout {
+            if nudge_baseline.elapsed() >= interval {
+                notify_long_session(
+                    state,
+                    task,
+                    run,
+                    session_id,
+                    nudge_baseline.elapsed(),
+                    interval,
+                );
+                nudge_baseline = std::time::Instant::now();
+            }
         }
         if !state
             .store
@@ -6988,6 +7043,78 @@ async fn wait_with_budget(
     }
 }
 
+/// The agent check-in interval for a repository, derived from its repo
+/// settings. `None` disables timeout nudges entirely: the session then runs
+/// until it finishes or hits a budget, disk, or transport limit.
+fn agent_timeout_from_repo(repo: &str) -> Option<Duration> {
+    let path = kongchi_core::Paths::repo_config(std::path::Path::new(repo));
+    let (config, _) = kongchi_core::RepoConfig::load_or_default(&path).ok()?;
+    if !config.agent_timeout_enabled {
+        return None;
+    }
+    Some(Duration::from_secs(
+        config.agent_timeout_minutes.saturating_mul(60).max(60),
+    ))
+}
+
+/// Nudge the operator agent that an agent session has been running for a long
+/// time. The timeout is a check-in reminder, not a kill switch: the session
+/// keeps running, the timer resets, and the operator decides whether the long
+/// session needs attention. Best-effort — a failed nudge never disrupts the
+/// wait.
+fn notify_long_session(
+    state: &AppState,
+    task: &Task,
+    run: &Run,
+    session_id: &str,
+    elapsed: Duration,
+    interval: Duration,
+) {
+    let elapsed_min = (elapsed.as_secs() / 60).max(1);
+    let interval_min = (interval.as_secs() / 60).max(1);
+    let body = format!(
+        "Agent check-in: task '{title}' ({role}) has been running for about {elapsed_min} \
+         minute(s) (session {session}). This repository checks in on agent sessions every \
+         {interval_min} minute(s), so this is a recurring reminder, not a failure — the \
+         session is not killed by the timeout. Decide whether it needs attention (inspect \
+         the worktree, nudge the agent, or adjust the task) or can keep going; you will be \
+         re-checked every {interval_min} minute(s) until it finishes.",
+        title = task.title,
+        role = task.role,
+        session = session_id,
+    );
+    let data = json!({
+        "role": task.role,
+        "task_state": task.state,
+        "elapsed_minutes": elapsed_min,
+        "interval_minutes": interval_min,
+        "session": session_id,
+    });
+    if prompt_hardening::validate_operator_message(&body, Some(&data.to_string())).is_err() {
+        return;
+    }
+    match state.store.create_operator_message(NewOperatorMessage {
+        repo: run.repo.clone(),
+        run_id: Some(run.id.clone()),
+        task_id: Some(task.id.clone()),
+        session_id: "kongchi".into(),
+        kind: "agent_timeout".into(),
+        body,
+        data: Some(data),
+    }) {
+        Ok(_) => tracing::info!(
+            task = %task.id,
+            run = %run.id,
+            "queued agent check-in notification"
+        ),
+        Err(error) => tracing::warn!(
+            task = %task.id,
+            error = %error,
+            "agent check-in notification failed"
+        ),
+    }
+}
+
 struct ImplementerMonitor {
     state: AppState,
     client: OpencodeClient,
@@ -7008,14 +7135,7 @@ impl ImplementerMonitor {
             &self.task,
             &self.run,
             WaitSpec {
-                timeout: Duration::from_secs(
-                    self.state
-                        .config
-                        .load()
-                        .scheduler
-                        .implementer_timeout_secs
-                        .max(60),
-                ),
+                timeout: agent_timeout_from_repo(&self.run.repo),
                 initial_cost: self.initial_cost,
                 worktree: Some(std::path::Path::new(&self.worktree.path)),
                 max_worktree_bytes: self.state.config.load().scheduler.max_worktree_bytes,
@@ -7388,8 +7508,8 @@ fn notify_blocked_tasks(state: &AppState) -> Result<(), ApiError> {
             )?;
             state.store.create_operator_message(NewOperatorMessage {
                 repo: run.repo.clone(),
-                run_id: run.id.clone(),
-                task_id: task.id.clone(),
+                run_id: Some(run.id.clone()),
+                task_id: Some(task.id.clone()),
                 session_id: "kongchi".into(),
                 kind: "blocked".into(),
                 body,
@@ -7536,8 +7656,8 @@ fn spawn_operator_waker(state: AppState) {
                         &prompt_hardening::OperatorWakeMeta {
                             id: &message.id,
                             kind: &message.kind,
-                            from_task: &message.task_id,
-                            run_id: &message.run_id,
+                            from_task: message.task_id.as_deref().unwrap_or(""),
+                            run_id: message.run_id.as_deref().unwrap_or(""),
                         },
                         &message.body,
                         &data,
@@ -7555,7 +7675,7 @@ fn spawn_operator_waker(state: AppState) {
                         let _ = state.store.set_operator_message_reply(&message.id, &reply);
                         tracing::info!(
                             message = %message.id,
-                            task = %message.task_id,
+                            task = %message.task_id.as_deref().unwrap_or(""),
                             repo = %message.repo,
                             "operator handled agent message"
                         );
@@ -11019,8 +11139,11 @@ async fn dispatch_review(
         .store
         .get_run(&task.run_id)?
         .ok_or_else(|| ApiError::not_found(format!("run {} not found", task.run_id)))?;
-    let repo = Repo::discover(&run.repo)
-        .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?;
+    let repo = apply_git_file_limit(
+        Repo::discover(&run.repo)
+            .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?,
+        &state,
+    );
     let diff = repo
         .diff(std::path::Path::new(&worktree.path), &changeset.base_sha)
         .map_err(|error| ApiError::internal(format!("reading review diff: {error}")))?;
@@ -11190,7 +11313,7 @@ async fn monitor_review(
                 task,
                 run,
                 WaitSpec {
-                    timeout: Duration::from_secs(900),
+                    timeout: agent_timeout_from_repo(&run.repo),
                     initial_cost,
                     worktree: None,
                     max_worktree_bytes: 0,
@@ -11242,7 +11365,7 @@ async fn monitor_review(
                         task,
                         run,
                         WaitSpec {
-                            timeout: Duration::from_secs(300),
+                            timeout: agent_timeout_from_repo(&run.repo),
                             initial_cost: cost,
                             worktree: None,
                             max_worktree_bytes: 0,
@@ -11284,7 +11407,6 @@ async fn monitor_review(
         WaitOutcome::Cancelled => {
             Some(("review_cancelled", false, "reviewer session was cancelled"))
         }
-        WaitOutcome::TimedOut => Some(("review_timeout", true, "reviewer timed out")),
         WaitOutcome::Error => Some(("review_transport", true, "reviewer transport failed")),
         WaitOutcome::DiskExceeded => Some((
             "review_transport",
@@ -20071,7 +20193,7 @@ mod tests {
             &task,
             &run,
             WaitSpec {
-                timeout: Duration::from_secs(5),
+                timeout: Some(Duration::from_secs(5)),
                 initial_cost: 0.0,
                 worktree: None,
                 max_worktree_bytes: 0,
@@ -20089,7 +20211,7 @@ mod tests {
             &task,
             &run,
             WaitSpec {
-                timeout: Duration::from_secs(5),
+                timeout: Some(Duration::from_secs(5)),
                 initial_cost: 0.0,
                 worktree: None,
                 max_worktree_bytes: 0,
@@ -20107,7 +20229,7 @@ mod tests {
         // polling, so the incremental capture fires before any end-of-session
         // capture would.
         let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
-        let (_mock, host) = start_mock_host(Some(busy)).await;
+        let (mock, host) = start_mock_host(Some(busy)).await;
         let state = test_state_with_host(&host);
         let (run, task) = setup_recovery_task(&state, "running");
         state
@@ -20121,6 +20243,14 @@ mod tests {
             .unwrap();
         let client =
             OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
+        // Let the busy session finish after a short window so the wait
+        // terminates naturally; the incremental captures fire while it runs.
+        let session_response = mock.session.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            *session_response.lock().unwrap() =
+                Some(json!({ "data": { "cost": 0.0, "time": { "idle": 10, "updated": 10 } } }));
+        });
         let outcome = wait_with_budget(
             &state,
             &client,
@@ -20128,7 +20258,7 @@ mod tests {
             &task,
             &run,
             WaitSpec {
-                timeout: Duration::from_secs(3),
+                timeout: Some(Duration::from_secs(30)),
                 initial_cost: 0.0,
                 worktree: None,
                 max_worktree_bytes: 0,
@@ -20137,8 +20267,9 @@ mod tests {
             },
         )
         .await;
-        // The busy session never goes idle inside the test window.
-        assert_eq!(outcome, WaitOutcome::TimedOut);
+        // The session runs busy, then completes once the check-in window
+        // elapses; the transcript was captured while it ran.
+        assert_eq!(outcome, WaitOutcome::Completed);
         // Give the spawned (non-blocking) captures a moment to land.
         tokio::time::sleep(Duration::from_millis(100)).await;
         // Transcripts key off the internal agent-session id, not the OpenCode
@@ -20175,6 +20306,14 @@ mod tests {
             .unwrap();
         let client =
             OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
+        // Let the busy session finish after the ~9s capture window so the
+        // wait terminates naturally; every healthy poll captures meanwhile.
+        let session_response = mock.session.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            *session_response.lock().unwrap() =
+                Some(json!({ "data": { "cost": 0.0, "time": { "idle": 10, "updated": 10 } } }));
+        });
         let outcome = wait_with_budget(
             &state,
             &client,
@@ -20182,7 +20321,7 @@ mod tests {
             &task,
             &run,
             WaitSpec {
-                timeout: Duration::from_secs(9),
+                timeout: Some(Duration::from_secs(60)),
                 initial_cost: 0.0,
                 worktree: None,
                 max_worktree_bytes: 0,
@@ -20191,7 +20330,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(outcome, WaitOutcome::TimedOut);
+        assert_eq!(outcome, WaitOutcome::Completed);
         // The ~9s window polls about four to five times (two seconds between
         // polls) and every healthy poll captures, so the fetch count tracks
         // the poll rate with slack for timing jitter — proof the capture
@@ -20213,6 +20352,66 @@ mod tests {
             capture_latency < Duration::from_millis(500),
             "a single incremental capture took {capture_latency:?}; \
              it must stay well under the ~2s poll interval"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_agent_session_nudges_operator_instead_of_timing_out() {
+        // A session that stays busy past the check-in interval must not be
+        // killed; instead the operator is nudged and the timer resets so the
+        // session can keep running until it finishes on its own.
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = test_state_with_host(&host);
+        let (run, task) = setup_recovery_task(&state, "running");
+        state
+            .store
+            .create_agent_session(
+                &task.id,
+                "kongchi-implementer",
+                "ses_nudge",
+                Some(&host),
+            )
+            .unwrap();
+        let client =
+            OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
+        // After the first check-in window, let the session finish so the wait
+        // terminates; the nudge must have fired in the meantime.
+        let session_response = mock.session.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            *session_response.lock().unwrap() =
+                Some(json!({ "data": { "cost": 0.0, "time": { "idle": 10, "updated": 10 } } }));
+        });
+        let outcome = wait_with_budget(
+            &state,
+            &client,
+            "ses_nudge",
+            &task,
+            &run,
+            WaitSpec {
+                timeout: Some(Duration::from_secs(2)),
+                initial_cost: 0.0,
+                worktree: None,
+                max_worktree_bytes: 0,
+                active_state: "running",
+                reviewer: false,
+            },
+        )
+        .await;
+        // The busy session is not killed by the timeout; it completes after
+        // the check-in window nudges the operator.
+        assert_eq!(outcome, WaitOutcome::Completed);
+        // The operator received an agent-timeout check-in for this run.
+        let messages = state
+            .store
+            .list_operator_messages(&run.repo, false, 50)
+            .unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.kind == "agent_timeout"),
+            "a long-running session must nudge the operator with an agent_timeout check-in"
         );
     }
 
@@ -20250,7 +20449,7 @@ mod tests {
             &task,
             &run,
             WaitSpec {
-                timeout: Duration::from_secs(5),
+                timeout: Some(Duration::from_secs(5)),
                 initial_cost: 0.0,
                 worktree: None,
                 max_worktree_bytes: 0,
@@ -20306,7 +20505,7 @@ mod tests {
             &task,
             &run,
             WaitSpec {
-                timeout: Duration::from_secs(5),
+                timeout: Some(Duration::from_secs(5)),
                 initial_cost: 0.0,
                 worktree: None,
                 max_worktree_bytes: 0,

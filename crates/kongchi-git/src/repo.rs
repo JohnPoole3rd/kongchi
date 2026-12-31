@@ -19,6 +19,9 @@ pub enum GitError {
 
     #[error("no changes to commit")]
     NothingToCommit,
+
+    #[error("file too large: {0}")]
+    FileTooLarge(String),
 }
 
 pub type Result<T> = std::result::Result<T, GitError>;
@@ -136,6 +139,9 @@ pub struct DiffEntry {
 #[derive(Debug, Clone)]
 pub struct Repo {
     root: PathBuf,
+    /// Largest single file (in bytes) the commit methods will accept; `None`
+    /// means no limit. Set with [`Repo::with_max_file_bytes`].
+    max_file_bytes: Option<u64>,
 }
 
 impl Repo {
@@ -149,7 +155,19 @@ impl Repo {
         }
         let root = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let root = std::fs::canonicalize(root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            max_file_bytes: None,
+        })
+    }
+
+    /// Set the largest single file (in bytes) that [`Repo::commit_all`] and
+    /// [`Repo::commit_staged`] will let into history. A commit carrying a
+    /// larger file is rejected with [`GitError::FileTooLarge`]. The default
+    /// (before this builder) is no limit.
+    pub fn with_max_file_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_file_bytes = Some(max_bytes);
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -774,6 +792,7 @@ impl Repo {
     /// Stage and commit everything in a task worktree.
     pub fn commit_all(&self, worktree: &Path, message: &str, trailers: &str) -> Result<String> {
         remove_agent_temp_dirs(worktree)?;
+        self.enforce_file_size_limit(worktree)?;
         if self.status_porcelain(worktree)?.trim().is_empty() {
             return Err(GitError::NothingToCommit);
         }
@@ -803,6 +822,7 @@ impl Repo {
     /// [`Repo::merge_stage`]) with the given message, returning the new head
     /// sha. Untracked scratch left by the checks is not part of the commit.
     pub fn commit_staged(&self, worktree: &Path, message: &str) -> Result<String> {
+        self.enforce_file_size_limit(worktree)?;
         self.run_in(worktree, &["commit", "-m", message])?;
         self.head_sha_in(worktree)
     }
@@ -895,6 +915,67 @@ impl Repo {
             .run(&["commit-tree", &tree, "-p", into, "-p", from, "-m", message])?
             .trim()
             .to_owned())
+    }
+
+    /// Reject a commit whose changed files exceed the [`Repo::with_max_file_bytes`]
+    /// limit. Only the files this commit would change (new or modified, not
+    /// git-ignored) are measured, so a repo that already carries a large file is
+    /// not blocked by unrelated commits. No-op when no limit is set.
+    fn enforce_file_size_limit(&self, worktree: &Path) -> Result<()> {
+        let Some(max_bytes) = self.max_file_bytes else {
+            return Ok(());
+        };
+        // `--untracked-files=all` lists every candidate file individually
+        // (rather than collapsing untracked directories), and honors
+        // .gitignore so ignored scratch never counts toward the limit.
+        let status = self.run_in(
+            worktree,
+            &["status", "--porcelain", "--untracked-files=all"],
+        )?;
+        let mut oversized = Vec::new();
+        for line in status.lines() {
+            // Porcelain v1: two status characters, a space, then the path.
+            // Renames read "old -> new"; the new path is what lands in git.
+            let Some(path_field) = line.get(3..) else {
+                continue;
+            };
+            let path_field = path_field.trim_end();
+            if path_field.is_empty() {
+                continue;
+            }
+            let new_path = path_field
+                .rsplit(" -> ")
+                .next()
+                .unwrap_or(path_field)
+                .trim()
+                .trim_matches('"');
+            if new_path.is_empty() {
+                continue;
+            }
+            // A deleted (or vanished) file carries no size; skip it.
+            let Ok(meta) = std::fs::metadata(worktree.join(new_path)) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() > max_bytes {
+                oversized.push((new_path.to_owned(), meta.len()));
+            }
+        }
+        if oversized.is_empty() {
+            return Ok(());
+        }
+        oversized.sort();
+        let detail = oversized
+            .iter()
+            .map(|(path, bytes)| format!("  {path} ({bytes} bytes)"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Err(GitError::FileTooLarge(format!(
+            "{} file(s) exceed the {max_bytes}-byte limit:\n{detail}",
+            oversized.len()
+        )))
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {
@@ -1086,6 +1167,62 @@ mod tests {
             .unwrap();
         assert!(tree.contains("real.txt"));
         assert!(!tree.contains(".tmp-cargo-home"));
+        repo.remove_worktree(&worktree, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commit_all_rejects_files_over_the_size_limit() {
+        let (repo, dir) = test_repo();
+        // Cap each file at 500 bytes.
+        let repo = repo.with_max_file_bytes(500);
+        let worktree = dir.join("wt-size");
+        repo.create_worktree("kongchi/test/size", &worktree, "main")
+            .unwrap();
+        // A small file fits and commits cleanly.
+        std::fs::write(worktree.join("small.txt"), "x".repeat(100)).unwrap();
+        repo.commit_all(&worktree, "add small", "").unwrap();
+        // A file over the limit is rejected, naming the offending path.
+        std::fs::write(worktree.join("big.bin"), "y".repeat(2000)).unwrap();
+        let error = repo.commit_all(&worktree, "add big", "").unwrap_err();
+        assert!(
+            matches!(error, GitError::FileTooLarge(_)),
+            "expected FileTooLarge, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("big.bin"), "{message}");
+        assert!(message.contains("500"), "{message}");
+        repo.remove_worktree(&worktree, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commit_all_without_a_limit_accepts_any_size() {
+        // The default Repo carries no limit, so even a large file commits.
+        let (repo, dir) = test_repo();
+        let worktree = dir.join("wt-nolimit");
+        repo.create_worktree("kongchi/test/nolimit", &worktree, "main")
+            .unwrap();
+        std::fs::write(worktree.join("huge.bin"), "z".repeat(5_000_000)).unwrap();
+        repo.commit_all(&worktree, "add huge", "").unwrap();
+        repo.remove_worktree(&worktree, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commit_all_excludes_gitignored_files_from_the_size_limit() {
+        let (repo, dir) = test_repo();
+        let repo = repo.with_max_file_bytes(500);
+        let worktree = dir.join("wt-ignore");
+        repo.create_worktree("kongchi/test/ignore", &worktree, "main")
+            .unwrap();
+        // A large file that git ignores does not count toward the limit, so
+        // the commit succeeds even though it would fail if the file were
+        // tracked.
+        std::fs::write(worktree.join(".gitignore"), "ignored-big.bin\n").unwrap();
+        std::fs::write(worktree.join("ignored-big.bin"), "q".repeat(5000)).unwrap();
+        std::fs::write(worktree.join("keep.txt"), "keep\n").unwrap();
+        repo.commit_all(&worktree, "add tracked", "").unwrap();
         repo.remove_worktree(&worktree, true).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

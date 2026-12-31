@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use kongchi_sandbox::{CgroupLimits, SandboxExtras, SandboxSizes};
 use kongchi_store::{
-    extract_note_links, MAX_TASK_NAME_CHARS, NewOperatorMessage, NewRun, NewTask, NewUserMessage,
-    RepoNote, RepoNoteMove, RepoNoteWrite, Store, StoreError, TranscriptSearch,
+    extract_note_links, MAX_TASK_NAME_CHARS, MessageQuestion, NewOperatorMessage, NewRun, NewTask,
+    NewUserMessage, RepoNote, RepoNoteMove, RepoNoteWrite, Store, StoreError, TranscriptSearch,
 };
 use kongchi_tools::budget::BudgetTracker;
 use kongchi_tools::{
@@ -723,6 +723,22 @@ pub struct UserMessageArgs {
     /// Optional task this message relates to.
     #[serde(default)]
     pub task_id: Option<String>,
+    /// Optional questions for the user to answer in the console. Each may
+    /// offer preset answers (the user can also type their own). Omit for a
+    /// plain notification with no question.
+    #[serde(default)]
+    pub questions: Option<Vec<QuestionArg>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct QuestionArg {
+    /// The question to ask the user.
+    pub question: String,
+    /// Preset answers the user can pick from. The user can always type a
+    /// custom answer too; omit (or pass an empty list) for a free-text-only
+    /// question.
+    #[serde(default)]
+    pub options: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1929,8 +1945,8 @@ impl KongchiMcp {
         let message = store
             .create_operator_message(NewOperatorMessage {
                 repo: run.repo.clone(),
-                run_id: run.id.clone(),
-                task_id: task.id.clone(),
+                run_id: Some(run.id.clone()),
+                task_id: Some(task.id.clone()),
                 session_id: session_id.clone(),
                 kind,
                 body: body.to_owned(),
@@ -2086,7 +2102,10 @@ impl KongchiMcp {
             .map_err(|error| McpError::internal_error(error.to_string(), None))?
             .into_iter()
             .map(|message| {
-                let task = store.get_task(&message.task_id).ok().flatten();
+                let task = message
+                    .task_id
+                    .as_deref()
+                    .and_then(|id| store.get_task(id).ok().flatten());
                 json!({
                     "message": message,
                     "task": task,
@@ -2116,7 +2135,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Send a direct message to the human user when you need them — a decision, an answer, or attention you cannot get from the agents. The message is pushed to the user's notification channel and shown in the console inbox. Operator bridge only."
+        description = "Send a direct message to the human user when you need them — a decision, an answer, or attention you cannot get from the agents. The message is pushed to the user's notification channel and shown in the console inbox. Optionally attach questions (each with preset answers, or free text) that the user answers in the console; their answers wake you with a user_answer message. Operator bridge only."
     )]
     async fn user_message(
         &self,
@@ -2190,6 +2209,63 @@ impl KongchiMcp {
                 None,
             ));
         }
+        // Questions are optional. Cap the count and text so a looping or
+        // prompt-injected agent cannot bloat the message, and generate a
+        // stable id per question for the console to key answers by.
+        let mut questions = Vec::new();
+        if let Some(items) = &args.questions {
+            if items.len() > 10 {
+                return Err(McpError::invalid_params(
+                    "a message may carry at most 10 questions",
+                    None,
+                ));
+            }
+            for (index, item) in items.iter().enumerate() {
+                let question = item.question.trim();
+                if question.is_empty() {
+                    return Err(McpError::invalid_params(
+                        "question text must not be empty",
+                        None,
+                    ));
+                }
+                if question.chars().count() > 500 {
+                    return Err(McpError::invalid_params(
+                        "each question must be 500 characters or fewer",
+                        None,
+                    ));
+                }
+                let mut options = Vec::new();
+                if let Some(preset) = &item.options {
+                    if preset.len() > 12 {
+                        return Err(McpError::invalid_params(
+                            "each question may offer at most 12 preset answers",
+                            None,
+                        ));
+                    }
+                    for option in preset {
+                        let option = option.trim();
+                        if option.is_empty() {
+                            return Err(McpError::invalid_params(
+                                "preset answers must not be empty",
+                                None,
+                            ));
+                        }
+                        if option.chars().count() > 200 {
+                            return Err(McpError::invalid_params(
+                                "each preset answer must be 200 characters or fewer",
+                                None,
+                            ));
+                        }
+                        options.push(option.to_owned());
+                    }
+                }
+                questions.push(MessageQuestion {
+                    id: format!("q{}", index + 1),
+                    question: question.to_owned(),
+                    options,
+                });
+            }
+        }
         let message = store
             .create_user_message(NewUserMessage {
                 repo: repo.clone(),
@@ -2197,6 +2273,7 @@ impl KongchiMcp {
                 task_id: args.task_id,
                 title: title.to_owned(),
                 body: body.to_owned(),
+                questions,
             })
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
         ok_json(&json!({

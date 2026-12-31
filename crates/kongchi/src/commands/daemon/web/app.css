@@ -593,6 +593,17 @@ tr:hover td { background: #111315; }
 }
 .check { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 .check input { width: auto; }
+
+/* Inbox-message questions: a per-question block (preset choices + a free-text
+   answer field), the submit form, and the read-only answered summary. */
+.umsg-question-form { display: flex; flex-direction: column; gap: 14px; margin-top: 12px; }
+.umsg-question { gap: 7px; }
+.umsg-question-text { font-size: 13px; color: var(--text); }
+.umsg-option-list { display: flex; flex-direction: column; gap: 6px; }
+.umsg-answer-summary { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.umsg-answer-row { display: flex; flex-direction: column; gap: 2px; }
+.umsg-answer-q { font-size: 12px; color: var(--dim); }
+.umsg-answer-a { font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
 .form-actions { display: flex; gap: 8px; margin-top: 12px; }
 
 /* inbox task */

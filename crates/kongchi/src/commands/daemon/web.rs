@@ -16,7 +16,8 @@ use kongchi_core::{KongchiConfig, Paths, RepoConfig};
 use kongchi_git::Repo;
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::{
-    RepoDevshell, RepoNote, RepoNoteMove, RepoNoteWrite, RepoPlaybookProposal, Run, Store, Task,
+    NewOperatorMessage, RepoDevshell, RepoNote, RepoNoteMove, RepoNoteWrite, RepoPlaybookProposal,
+    Run, Store, Task,
 };
 use kongchi_tools::Workspace;
 use serde::Deserialize;
@@ -83,6 +84,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/api/v1/ui/user-messages/{id}/read",
             post(read_user_message),
+        )
+        .route(
+            "/api/v1/ui/user-messages/{id}/answer",
+            post(answer_user_message),
         )
         .route("/api/v1/ui/agents", get(agents))
         .route("/api/v1/ui/usage", get(usage))
@@ -1292,6 +1297,8 @@ async fn setup_repo(
     let repo = Repo::init(&expanded, "main").map_err(|error| {
         ApiError::bad_request(format!("setting up {}: {error}", expanded.display()))
     })?;
+    // Honor the configured per-file size limit from the very first commit.
+    let repo = super::apply_git_file_limit(repo, &state);
     let root = repo.root().to_path_buf();
     if let Some(url) = args
         .origin_url
@@ -1794,6 +1801,14 @@ struct RepoSettingsInput {
     paths: Vec<String>,
     #[serde(default)]
     deny_paths: Vec<String>,
+    /// Whether the daemon nudges the operator when an agent session runs
+    /// long. Optional; defaults to enabled.
+    #[serde(default)]
+    agent_timeout_enabled: Option<bool>,
+    /// How often (in minutes) to re-nudge while a session keeps running.
+    /// Optional; defaults to 30.
+    #[serde(default)]
+    agent_timeout_minutes: Option<u64>,
 }
 
 async fn save_repo(
@@ -1818,6 +1833,8 @@ async fn save_repo(
         checks: args.checks,
         paths: args.paths,
         deny_paths: args.deny_paths,
+        agent_timeout_enabled: args.agent_timeout_enabled.unwrap_or(true),
+        agent_timeout_minutes: args.agent_timeout_minutes.unwrap_or(30),
     };
     let path = kongchi_core::Paths::repo_config(&repo);
     config
@@ -2066,6 +2083,172 @@ async fn read_user_message(
         ));
     }
     Ok(Json(json!({ "read": id })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AnswerUserMessageRequest {
+    /// Map of question id -> the user's answer (a preset option or custom
+    /// text). Keys match the message's question ids.
+    answers: std::collections::HashMap<String, String>,
+}
+
+/// Mirror of the store's operator-message caps (`MAX_MESSAGE_BODY_BYTES` /
+/// `MAX_MESSAGE_DATA_BYTES` in kongchi-store): the inbox-answer wake must
+/// fit inside them no matter how long the answers are.
+const WAKE_BODY_CAP: usize = 16 * 1024;
+const WAKE_DATA_CAP: usize = 16 * 1024;
+
+/// Truncate `text` to at most `max_bytes` UTF-8 bytes, cutting on a
+/// character boundary and appending an ellipsis when it had to be cut.
+fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    // Leave room for the ellipsis (3 UTF-8 bytes).
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut cut = text[..end].to_owned();
+    cut.push('…');
+    cut
+}
+
+/// Record the user's answers to an inbox message's questions, mark the
+/// message read, and wake the operator so it can act on what the user said.
+/// Questions are optional; a message without them still records whatever the
+/// user submitted.
+async fn answer_user_message(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<AnswerUserMessageRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(message) = state.store.get_user_message(&id)? else {
+        return Err(ApiError::not_found("user message not found"));
+    };
+    if !user.is_admin && !user.can_access_repo(&message.repo) {
+        return Err(ApiError::not_found("user message not found"));
+    }
+    if request.answers.is_empty() {
+        return Err(ApiError::bad_request("at least one answer is required"));
+    }
+    if request.answers.len() > 20 {
+        return Err(ApiError::bad_request(
+            "at most 20 answers may be submitted at once",
+        ));
+    }
+    for (question_id, answer) in &request.answers {
+        let answer = answer.trim();
+        if question_id.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "answer keys must not be empty".to_owned(),
+            ));
+        }
+        if question_id.chars().count() > 100 {
+            return Err(ApiError::bad_request(format!(
+                "answer keys must be 100 characters or fewer (got {})",
+                question_id.chars().count()
+            )));
+        }
+        if answer.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "the answer for {question_id} must not be empty"
+            )));
+        }
+        // Sanity cap per answer; the wake payload is shrunk to the store's
+        // 16 KiB caps below, so long (or heavily escaped) answers still get
+        // a wake-up instead of failing it.
+        if answer.chars().count() > 1000 {
+            return Err(ApiError::bad_request(format!(
+                "the answer for {question_id} must be 1000 characters or fewer"
+            )));
+        }
+    }
+    let answers_value = serde_json::to_value(&request.answers)
+        .map_err(|error| ApiError::internal(format!("serializing answers: {error}")))?;
+    let updated = state
+        .store
+        .answer_user_message(&id, answers_value)?
+        .ok_or_else(|| ApiError::not_found("user message not found"))?;
+    // Wake the operator so it can act on the answers. Best-effort: the answer
+    // is already recorded, so a wake failure must not fail the request — the
+    // operator still sees the answers the next time it reads the inbox.
+    let mut body = format!(
+        "The user answered your inbox message \"{}\" ({}):\n",
+        updated.title, updated.id
+    );
+    if updated.questions.is_empty() {
+        // Plain notification: no question ids to key by, so list the answers
+        // as submitted.
+        for (key, answer) in &request.answers {
+            body.push_str(&format!("- {key}: {}\n", answer.trim()));
+        }
+    } else {
+        for question in &updated.questions {
+            match request.answers.get(&question.id) {
+                Some(answer) => body.push_str(&format!(
+                    "- {} -> {}\n",
+                    question.question,
+                    answer.trim()
+                )),
+                None => body.push_str(&format!(
+                    "- {} -> (no answer given)\n",
+                    question.question
+                )),
+            }
+        }
+    }
+    let data = {
+        // The store caps the operator message data at 16 KiB. Long answers
+        // (or JSON escaping, which can more than double a string's size)
+        // could overflow that, so shrink each answer until the serialized
+        // payload fits; the full answers live on the user message itself.
+        let mut limit = WAKE_DATA_CAP / (request.answers.len().max(1) + 1);
+        loop {
+            let mut shrunk = serde_json::Map::new();
+            for (key, answer) in &request.answers {
+                shrunk.insert(
+                    key.clone(),
+                    json!(truncate_to_bytes(answer.trim(), limit)),
+                );
+            }
+            let candidate = json!({
+                "user_message_id": updated.id.clone(),
+                "answers": shrunk,
+            });
+            if serde_json::to_string(&candidate)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX)
+                <= WAKE_DATA_CAP
+            {
+                break candidate;
+            }
+            limit /= 2;
+            if limit == 0 {
+                // Even heavily truncated answers do not fit: keep the
+                // message link so the operator can read the full answers
+                // from the inbox.
+                break json!({ "user_message_id": updated.id.clone() });
+            }
+        }
+    };
+    if let Err(error) = state.store.create_operator_message(NewOperatorMessage {
+        repo: updated.repo.clone(),
+        run_id: updated.run_id.clone(),
+        task_id: updated.task_id.clone(),
+        session_id: "kongchi".into(),
+        kind: "user_answer".into(),
+        body: truncate_to_bytes(&body, WAKE_BODY_CAP),
+        data: Some(data),
+    }) {
+        tracing::warn!(
+            message = %updated.id,
+            error = %error,
+            "inbox answer recorded but the operator wake-up failed"
+        );
+    }
+    Ok(Json(json!({ "message": updated })))
 }
 
 fn needs_human(state: &str) -> bool {
@@ -2594,9 +2777,9 @@ async fn agents(
             .store
             .list_operator_messages(repo, false, 100)?
             .into_iter()
-            .filter(|message| runs.contains_key(&message.run_id))
+            .filter(|message| message.run_id.as_ref().is_some_and(|id| runs.contains_key(id)))
             .map(|message| {
-                let task = tasks.get(&message.task_id);
+                let task = message.task_id.as_deref().and_then(|id| tasks.get(id));
                 json!({
                     "id": message.id,
                     "kind": message.kind,
@@ -4944,6 +5127,8 @@ mod tests {
             checks: vec![],
             paths: vec![],
             deny_paths: vec![],
+            agent_timeout_enabled: Some(true),
+            agent_timeout_minutes: Some(30),
         };
         let response = save_repo(State(web_test_state()), Json(input))
             .await
@@ -5088,6 +5273,7 @@ mod tests {
                 task_id: None,
                 title: "Heads up".into(),
                 body: "**bold** guidance".into(),
+                questions: vec![],
             })
             .unwrap();
 
@@ -5124,6 +5310,126 @@ mod tests {
         assert_eq!(after["read_user_messages"].as_array().unwrap().len(), 1);
         assert_eq!(after["read_user_messages"][0]["id"], message.id);
         assert_eq!(after["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn answering_a_user_message_records_answers_and_wakes_the_operator() {
+        let state = web_test_state();
+        state.store.add_repo("/repo", "repo").unwrap();
+        let message = state
+            .store
+            .create_user_message(kongchi_store::NewUserMessage {
+                repo: "/repo".into(),
+                run_id: None,
+                task_id: None,
+                title: "Pick a database".into(),
+                body: "Which database should we use?".into(),
+                questions: vec![
+                    kongchi_store::MessageQuestion {
+                        id: "q1".into(),
+                        question: "Which database?".into(),
+                        options: vec!["postgres".into(), "sqlite".into()],
+                    },
+                    kongchi_store::MessageQuestion {
+                        id: "q2".into(),
+                        question: "Anything else?".into(),
+                        options: vec![],
+                    },
+                ],
+            })
+            .unwrap();
+
+        let mut answers = std::collections::HashMap::new();
+        answers.insert("q1".to_owned(), "sqlite".to_owned());
+        answers.insert("q2".to_owned(), "small team".to_owned());
+        let Json(body) = answer_user_message(
+            State(state.clone()),
+            Extension(AuthUser::local_admin()),
+            AxumPath(message.id.clone()),
+            Json(AnswerUserMessageRequest { answers }),
+        )
+        .await
+        .expect("answer");
+
+        assert_eq!(body["message"]["id"], message.id);
+        let stored = state
+            .store
+            .get_user_message(&message.id)
+            .unwrap()
+            .expect("message");
+        assert!(stored.read_at.is_some());
+        let stored_answers = stored.answers.expect("answers recorded");
+        assert_eq!(stored_answers["q1"], serde_json::json!("sqlite"));
+        assert_eq!(stored_answers["q2"], serde_json::json!("small team"));
+        assert_eq!(stored.questions.len(), 2);
+
+        // The answer wakes the operator with a user_answer message that keeps
+        // the question/answer pairs in its body.
+        let wakes = state
+            .store
+            .list_operator_messages("/repo", true, 10)
+            .unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].kind, "user_answer");
+        assert_eq!(wakes[0].repo, "/repo");
+        assert!(wakes[0].body.contains("Which database? -> sqlite"));
+        assert!(wakes[0].body.contains("Anything else? -> small team"));
+    }
+
+    #[tokio::test]
+    async fn answering_a_user_message_validates_input() {
+        let state = web_test_state();
+        state.store.add_repo("/repo", "repo").unwrap();
+        let message = state
+            .store
+            .create_user_message(kongchi_store::NewUserMessage {
+                repo: "/repo".into(),
+                run_id: None,
+                task_id: None,
+                title: "FYI".into(),
+                body: "Heads up.".into(),
+                questions: vec![],
+            })
+            .unwrap();
+
+        // No answers at all.
+        let error = answer_user_message(
+            State(state.clone()),
+            Extension(AuthUser::local_admin()),
+            AxumPath(message.id.clone()),
+            Json(AnswerUserMessageRequest {
+                answers: std::collections::HashMap::new(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_request");
+
+        // A blank answer.
+        let mut blank = std::collections::HashMap::new();
+        blank.insert("q1".to_owned(), "   ".to_owned());
+        let error = answer_user_message(
+            State(state.clone()),
+            Extension(AuthUser::local_admin()),
+            AxumPath(message.id.clone()),
+            Json(AnswerUserMessageRequest { answers: blank }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_request");
+
+        // A message in a repo the user cannot reach.
+        let mut answer = std::collections::HashMap::new();
+        answer.insert("q1".to_owned(), "yes".to_owned());
+        let error = answer_user_message(
+            State(state),
+            Extension(AuthUser::for_tests("u9", "scoped", &["/elsewhere"])),
+            AxumPath(message.id),
+            Json(AnswerUserMessageRequest { answers: answer }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "not_found");
     }
 
     #[tokio::test]
@@ -5302,6 +5608,7 @@ mod tests {
                     task_id: None,
                     title: format!("{repo} heads up"),
                     body: "note".into(),
+                    questions: vec![],
                 })
                 .unwrap();
         }
@@ -5340,6 +5647,7 @@ mod tests {
                 task_id: None,
                 title: "stale approval".into(),
                 body: "old decision request".into(),
+                questions: vec![],
             })
             .unwrap();
         let run = state

@@ -107,8 +107,13 @@ pub struct SchedulerConfig {
     /// Timeout for host-side Nix verification builds. Cold Nix builds can
     /// exceed the sandbox shell timeout, so this is separate.
     pub nix_timeout_secs: u64,
-    /// Maximum wall-clock time for one implementer session. The default is
-    /// one hour; long tasks can raise it from the console's settings.
+    /// Legacy global knob for the implementer session timeout. Agent
+    /// check-ins are now configured per repo: a session that runs long
+    /// nudges the operator (who decides whether it is an issue) and the
+    /// timer resets, instead of the session being killed at a deadline. The
+    /// per-repo `agent_timeout_minutes` setting (console: Repository
+    /// settings) is what the daemon reads; this field is kept so existing
+    /// configs keep parsing.
     pub implementer_timeout_secs: u64,
     /// A task is churned once its review has bounced this many times (each
     /// `request_changes` verdict counts). Churned tasks get an escalation in
@@ -452,7 +457,7 @@ impl Default for NotifyConfig {
 /// Git push settings: the SSH key pair Kongchi uses to push run branches
 /// to any git host (GitHub, GitLab, self-hosted). The key is generated (or
 /// registered) from the console's settings and stored outside the repository.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GitConfig {
     /// Path to the private SSH key used for `git push` over SSH. When unset,
@@ -467,6 +472,30 @@ pub struct GitConfig {
     /// set this for GitHub Enterprise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_api_base: Option<String>,
+    /// Largest single file, in megabytes, that Kongchi will let into git
+    /// history. A commit containing a larger file is rejected so big binaries
+    /// or data never sneak into the worktree and disrupt the push. `0` means
+    /// no limit. Defaults to 100, GitHub's per-file ceiling.
+    #[serde(default = "default_max_file_size_mb")]
+    pub max_file_size_mb: u64,
+}
+
+fn default_max_file_size_mb() -> u64 {
+    // GitHub rejects any single file over 100 MB, so default to that
+    // ceiling: files up to it push cleanly, larger ones are caught before
+    // they reach the remote.
+    100
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            ssh_key_path: None,
+            github_token: None,
+            github_api_base: None,
+            max_file_size_mb: default_max_file_size_mb(),
+        }
+    }
 }
 
 impl KongchiConfig {
@@ -561,6 +590,17 @@ pub struct RepoConfig {
     pub paths: Vec<String>,
     /// Paths that are always denied.
     pub deny_paths: Vec<String>,
+    /// When an agent session (implementer, reviewer, architect, red-team,
+    /// integrator) runs past `agent_timeout_minutes`, the daemon nudges the
+    /// operator agent so it can decide whether the long session is a problem.
+    /// The timeout is a check-in reminder, not a kill switch: the session
+    /// keeps running and the timer resets after each nudge.
+    #[serde(default = "default_agent_timeout_enabled")]
+    pub agent_timeout_enabled: bool,
+    /// How often (in minutes) to re-nudge the operator while an agent session
+    /// keeps running past the check-in interval. Each nudge resets the timer.
+    #[serde(default = "default_agent_timeout_minutes")]
+    pub agent_timeout_minutes: u64,
 }
 
 impl Default for RepoConfig {
@@ -576,8 +616,18 @@ impl Default for RepoConfig {
                 ".env".into(),
                 ".env.*".into(),
             ],
+            agent_timeout_enabled: true,
+            agent_timeout_minutes: 30,
         }
     }
+}
+
+fn default_agent_timeout_enabled() -> bool {
+    true
+}
+
+fn default_agent_timeout_minutes() -> u64 {
+    30
 }
 
 impl RepoConfig {
@@ -805,5 +855,18 @@ mod tests {
             parsed.git.ssh_key_path.as_deref(),
             Some(std::path::Path::new("/home/dev/.config/kongchi/ssh/kongchi_git"))
         );
+    }
+
+    #[test]
+    fn git_max_file_size_defaults_and_overrides() {
+        // A missing [git] section falls back to GitHub's 100 MB ceiling.
+        let parsed: KongchiConfig = toml::from_str("").unwrap();
+        assert_eq!(parsed.git.max_file_size_mb, 100);
+        // An explicit limit overrides the default.
+        let parsed: KongchiConfig = toml::from_str("[git]\nmax_file_size_mb = 250\n").unwrap();
+        assert_eq!(parsed.git.max_file_size_mb, 250);
+        // 0 disables the limit entirely.
+        let parsed: KongchiConfig = toml::from_str("[git]\nmax_file_size_mb = 0\n").unwrap();
+        assert_eq!(parsed.git.max_file_size_mb, 0);
     }
 }

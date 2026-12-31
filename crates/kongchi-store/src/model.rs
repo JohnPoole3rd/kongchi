@@ -575,8 +575,11 @@ pub struct AgentMessage {
 pub struct OperatorMessage {
     pub id: String,
     pub repo: String,
-    pub run_id: String,
-    pub task_id: String,
+    /// Optional run link: repo-level wakes (e.g. a user answering an inbox
+    /// question not tied to a run) leave this `None`.
+    pub run_id: Option<String>,
+    /// Optional task link. See `run_id`.
+    pub task_id: Option<String>,
     pub session_id: String,
     pub kind: String,
     pub body: String,
@@ -589,13 +592,34 @@ pub struct OperatorMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewOperatorMessage {
     pub repo: String,
-    pub run_id: String,
-    pub task_id: String,
+    /// Optional run link. Repo-level wakes (for example a user answering an
+    /// inbox question that is not tied to a specific run) may omit it.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Optional task link. Same as `run_id`: may be omitted for repo-level
+    /// messages that are not scoped to one task.
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub session_id: String,
     pub kind: String,
     pub body: String,
     #[serde(default)]
     pub data: Option<serde_json::Value>,
+}
+
+/// One question attached to an operator-to-user inbox message. The user
+/// answers it in the console either by picking one of `options` (preset
+/// answers) or by typing a custom answer. An empty `options` list means the
+/// question is answered purely as free text.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MessageQuestion {
+    /// Stable id the user's answer is keyed by (generated at creation).
+    pub id: String,
+    /// The question text shown to the user.
+    pub question: String,
+    /// Preset answers the user can pick from. May be empty (free-text only).
+    #[serde(default)]
+    pub options: Vec<String>,
 }
 
 /// A direct message from the repository operator to the human user.
@@ -607,6 +631,12 @@ pub struct UserMessage {
     pub task_id: Option<String>,
     pub title: String,
     pub body: String,
+    /// Optional questions the user can answer in the console. Empty when the
+    /// message is a plain notification with no question.
+    #[serde(default)]
+    pub questions: Vec<MessageQuestion>,
+    /// The user's answers keyed by question id. `None` until the user answers.
+    pub answers: Option<serde_json::Value>,
     pub created_at: String,
     pub read_at: Option<String>,
     /// Set once the daemon has pushed the message to the user's notifier.
@@ -620,6 +650,10 @@ pub struct NewUserMessage {
     pub task_id: Option<String>,
     pub title: String,
     pub body: String,
+    /// Optional questions for the user to answer. Each may offer preset
+    /// answers or be free-text. Not every message needs a question.
+    #[serde(default)]
+    pub questions: Vec<MessageQuestion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

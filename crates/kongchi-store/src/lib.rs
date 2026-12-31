@@ -8,7 +8,8 @@ pub use error::{Result, StoreError};
 pub use model::{
     AgentMessage, AgentSession, AgentTranscript, BrokerLease, BrokerRequest, ChangeSet,
     ConsoleAudit, ConsoleAuthEvent, ConsoleUser, ConsoleUserSecret, ConsoleUserUpdate, Evidence,
-    FileHit, Finding, ImplicitSerialPair, MergeConflict, NewAgentMessage, NewAgentTranscript,
+    FileHit, Finding, ImplicitSerialPair, MergeConflict, MessageQuestion, NewAgentMessage,
+    NewAgentTranscript,
     NewConsoleAudit, NewConsoleUser, NewEvidence, NewNixEnv, NewOperatorMessage,
     NewPushSubscription, NewReview, NewRun, NewTask, NewUserMessage, NixEnv, OperatorMessage,
     PlanParallelism, PushSubscription, RepoDevshell,

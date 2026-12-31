@@ -4497,12 +4497,39 @@ async function renderInbox(seq) {
 
 function userMessageCard(message) {
   const unread = !message.read_at;
-  return h("article", { class: "task-card" },
+  const questions = message.questions || [];
+  const hasQuestions = questions.length > 0;
+  const isAnswered = message.answers !== null && message.answers !== undefined;
+  const bodyChildren = [h("div", { class: "markdown note-body" }, renderMarkdown(message.body))];
+  if (hasQuestions) {
+    bodyChildren.push(
+      isAnswered
+        ? userMessageAnswerSummary(message)
+        : userMessageQuestionForm(message),
+    );
+  }
+  const actions = [];
+  if (!isAnswered) {
+    actions.push(
+      hasQuestions
+        ? button("Submit answers", () => submitUserMessageAnswers(message), "btn small", state.actionBusy)
+        : null,
+    );
+    if (unread) {
+      actions.push(
+        button("Mark read", () => markUserMessageRead(message), "btn small ghost", state.actionBusy),
+      );
+    }
+  }
+  return h("article", { class: "task-card", "data-message-id": message.id },
     h("div", { class: "task-head" },
       h("div", { class: "task-main" },
         h("div", { class: "task-title", text: message.title }),
         h("div", { class: "task-meta" },
           h("span", { class: `chip${unread ? " env" : ""}`, text: unread ? "unread" : "read" }),
+          ...(hasQuestions
+            ? [h("span", { class: "chip", text: isAnswered ? "answered" : `${questions.length} question${questions.length === 1 ? "" : "s"}` })]
+            : []),
           ...(message.run_id
             ? [h("span", { class: "mono dim", title: message.run_id, text: `run ${short(message.run_id, 18)}` })]
             : []),
@@ -4514,14 +4541,101 @@ function userMessageCard(message) {
       h("div", { class: "task-when dim", text: fmtTime(message.created_at) }),
     ),
     h("div", { class: "task-body" },
-      h("div", { class: "markdown note-body" }, renderMarkdown(message.body)),
-      unread
-        ? h("div", { class: "actions" },
-          button("Mark read", () => markUserMessageRead(message), "btn small", state.actionBusy),
-        )
-        : null,
+      ...bodyChildren,
+      actions.length ? h("div", { class: "actions" }, ...actions) : null,
     ),
   );
+}
+
+/* The answer form for a message with questions: each question gets preset
+   choices (when provided) plus a free-text field for the user's own answer. */
+function userMessageQuestionForm(message) {
+  const blocks = (message.questions || []).map((question) => {
+    const name = `umsg-${message.id}-${question.id}`;
+    const hasOptions = (question.options || []).length > 0;
+    const children = [h("div", { class: "umsg-question-text", text: question.question })];
+    if (hasOptions) {
+      children.push(
+        h("div", { class: "umsg-option-list" },
+          ...question.options.map((option) =>
+            h("label", { class: "check" },
+              h("input", { type: "radio", name, value: option }),
+              h("span", { text: option }),
+            ),
+          ),
+        ),
+      );
+    }
+    children.push(
+      h("input", {
+        type: "text",
+        class: "umsg-custom-answer",
+        placeholder: hasOptions ? "Or type your own answer" : "Your answer",
+        "data-question-id": question.id,
+      }),
+    );
+    return h("div", { class: "field umsg-question", "data-question-id": question.id }, ...children);
+  });
+  return h("div", { class: "umsg-question-form" }, ...blocks);
+}
+
+/* Read-only summary of the answers a user already gave. */
+function userMessageAnswerSummary(message) {
+  const answers = message.answers || {};
+  const rows = (message.questions || []).map((question) =>
+    h("div", { class: "umsg-answer-row" },
+      h("div", { class: "umsg-answer-q", text: question.question }),
+      h("div", { class: "umsg-answer-a", text: answers[question.id] || "(no answer)" }),
+    ),
+  );
+  return h("div", { class: "umsg-answer-summary" }, ...rows);
+}
+
+/* Collect the answers from the message card's form and POST them. A question
+   is answered by picking a preset or typing a custom answer; unanswered
+   questions are skipped. At least one answer is required. */
+async function submitUserMessageAnswers(message) {
+  if (state.actionBusy) {
+    toast("Another action is still running");
+    return;
+  }
+  const card = document.querySelector(`[data-message-id="${CSS.escape(message.id)}"]`);
+  if (!card) {
+    toast("Message card not found", true);
+    return;
+  }
+  const answers = {};
+  for (const question of message.questions || []) {
+    const block = card.querySelector(`.umsg-question[data-question-id="${CSS.escape(question.id)}"]`);
+    if (!block) continue;
+    let answer = "";
+    const selected = block.querySelector(`input[name="umsg-${message.id}-${question.id}"]:checked`);
+    if (selected) {
+      answer = selected.value;
+    } else {
+      const custom = block.querySelector(".umsg-custom-answer");
+      if (custom && custom.value.trim()) answer = custom.value.trim();
+    }
+    if (answer) answers[question.id] = answer;
+  }
+  if (Object.keys(answers).length === 0) {
+    toast("Pick an answer or type one for at least one question", true);
+    return;
+  }
+  state.actionBusy = true;
+  let ok = false;
+  try {
+    await api(`/api/v1/ui/user-messages/${encodeURIComponent(message.id)}/answer`, {
+      method: "POST",
+      body: JSON.stringify({ answers }),
+    });
+    ok = true;
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.actionBusy = false;
+  }
+  if (ok) await refresh({ silent: true });
 }
 
 async function markUserMessageRead(message) {
@@ -7135,6 +7249,18 @@ function repoSettingsPanel(repoSettings) {
       fieldText("repo-checks", "Checks (one command per line)", toLines(current.checks), "textarea"),
       fieldText("repo-paths", "Writable paths (one per line)", toLines(current.paths), "textarea"),
       fieldText("repo-deny", "Denied paths (one per line)", toLines(current.deny_paths), "textarea"),
+      fieldText(
+        "repo-agent-timeout",
+        "Nudge the operator when an agent session runs long (a reminder, not a kill)",
+        current.agent_timeout_enabled !== false,
+        "checkbox",
+      ),
+      fieldText(
+        "repo-agent-timeout-minutes",
+        "Agent check-in interval (minutes)",
+        current.agent_timeout_minutes ?? 30,
+        "number",
+      ),
     ),
     checks.length === 0
       ? h("div", { class: "task-status warn" },
@@ -7422,6 +7548,8 @@ async function saveRepoSettings() {
     checks: lines("repo-checks"),
     paths: lines("repo-paths"),
     deny_paths: lines("repo-deny"),
+    agent_timeout_enabled: checked("repo-agent-timeout"),
+    agent_timeout_minutes: Number(val("repo-agent-timeout-minutes")) || 30,
   };
   try {
     await api("/api/v1/ui/repos/settings", { method: "PUT", body: JSON.stringify(payload) });

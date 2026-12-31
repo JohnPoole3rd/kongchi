@@ -12,7 +12,8 @@ use crate::model::{
     AgentSession, AgentTranscript, ArchiveCounts, ArchivedRun, ArchivedTask, BrokerLease,
     BrokerRequest, ChangeSet, ConsoleAudit, ConsoleAuthEvent, ConsoleUser, ConsoleUserSecret,
     ConsoleUserUpdate, Evidence, FileHit, Finding, ImplicitSerialPair, MergeConflict,
-    NewAgentContext, NewAgentMessage, NewAgentTranscript, NewConsoleAudit, NewConsoleUser,
+    MessageQuestion, NewAgentContext, NewAgentMessage, NewAgentTranscript, NewConsoleAudit,
+    NewConsoleUser,
     NewEvidence, NewNixEnv, NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask,
     NewUsageEvent, NewUserMessage, NixEnv, OperatorMessage, PlanParallelism, PushSubscription,
     RepoDepApproval, RepoDevshell, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
@@ -761,6 +762,51 @@ fn migrate_integrator_unique_reopen(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// (migration v7): `operator_messages.run_id` and `task_id` were NOT NULL,
+/// which forced every operator wake to hang off a specific run and task.
+/// Repo-level wakes — a user answering an inbox question that is not tied to
+/// one run/task, for example — need those links optional. Rebuild the table
+/// with nullable FKs (keeping the ON DELETE CASCADE semantics) and carry
+/// every existing row and index across. Idempotent: a database whose links
+/// are already nullable (fresh database on the new baseline) skips the
+/// rebuild.
+fn migrate_operator_message_optional_links(conn: &Connection) -> Result<()> {
+    let run_not_null: i64 = conn
+        .prepare("PRAGMA table_info(operator_messages)")?
+        .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)?)))?
+        .filter_map(|row| row.ok())
+        .find(|(name, _)| name == "run_id")
+        .map(|(_, not_null)| not_null)
+        .unwrap_or(0);
+    if run_not_null == 0 {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TABLE operator_messages_v7 (
+             id TEXT PRIMARY KEY,
+             repo TEXT NOT NULL,
+             run_id TEXT REFERENCES runs(id) ON DELETE CASCADE,
+             task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+             session_id TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             body TEXT NOT NULL,
+             data TEXT,
+             created_at TEXT NOT NULL,
+             read_at TEXT,
+             reply TEXT
+         );
+         INSERT INTO operator_messages_v7
+             (id, repo, run_id, task_id, session_id, kind, body, data, created_at, read_at, reply)
+         SELECT id, repo, run_id, task_id, session_id, kind, body, data, created_at, read_at, reply
+         FROM operator_messages;
+         DROP TABLE operator_messages;
+         ALTER TABLE operator_messages_v7 RENAME TO operator_messages;
+         CREATE INDEX IF NOT EXISTS operator_messages_repo_idx
+             ON operator_messages(repo, read_at, created_at);",
+    )?;
+    Ok(())
+}
+
 const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
     SchemaMigration {
         version: 2,
@@ -791,6 +837,12 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
         name: "integrator_unique_reopen",
         apply: migrate_integrator_unique_reopen,
         down: "DROP INDEX IF EXISTS tasks_integrator_unique; CREATE UNIQUE INDEX ... WHERE role = 'integrator' AND state != 'cancelled' (merged integrators would collide)",
+    },
+    SchemaMigration {
+        version: 7,
+        name: "operator_message_optional_links",
+        apply: migrate_operator_message_optional_links,
+        down: "rebuild operator_messages with run_id/task_id NOT NULL (repo-level messages without a run/task would violate the constraint)",
     },
 ];
 
@@ -1114,9 +1166,11 @@ CREATE TABLE IF NOT EXISTS operator_messages (
     id TEXT PRIMARY KEY,
     repo TEXT NOT NULL,
     -- SD-09: FK so operator messages cannot outlive their run once a
-    -- hard-delete path exists; CASCADE removes them with the run.
-    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    -- hard-delete path exists; CASCADE removes them with the run. The links
+    -- are nullable so repo-level wakes (e.g. a user answering an inbox
+    -- question not tied to a specific run/task) need not reference one.
+    run_id TEXT REFERENCES runs(id) ON DELETE CASCADE,
+    task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     body TEXT NOT NULL,
@@ -1138,6 +1192,11 @@ CREATE TABLE IF NOT EXISTS user_messages (
     task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
     title TEXT NOT NULL,
     body TEXT NOT NULL,
+    -- Optional questions the user can answer (JSON array), and the user's
+    -- answers keyed by question id (JSON object). Both nullable: a plain
+    -- notification has no questions, and an unanswered message has no answers.
+    questions TEXT,
+    answers TEXT,
     created_at TEXT NOT NULL,
     read_at TEXT,
     notified_at TEXT
@@ -1455,6 +1514,12 @@ impl Store {
             "from_operator",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        // Inbox-message questions are additive: databases created before the
+        // question feature stay readable, with questions/answers defaulting to
+        // NULL (a plain notification has no questions; unanswered has no
+        // answers). No destructive rewrite needed.
+        ensure_column(&tx, "user_messages", "questions", "TEXT")?;
+        ensure_column(&tx, "user_messages", "answers", "TEXT")?;
         // Archive columns are additive so databases created before archive
         // support stay readable without a destructive table rewrite.
         ensure_column(&tx, "usage_events", "archived_at", "TEXT")?;
@@ -5618,14 +5683,24 @@ impl Store {
         // SD-04: cap title and body at the store write boundary.
         check_byte_cap(&input.title, MAX_SHORT_FIELD_BYTES, "user message title")?;
         check_byte_cap(&input.body, MAX_MESSAGE_BODY_BYTES, "user message body")?;
+        // Questions are optional; an empty list stores as NULL so a plain
+        // notification round-trips without a questions payload. The serialized
+        // JSON is capped like the operator-message `data` field.
+        let questions = if input.questions.is_empty() {
+            None
+        } else {
+            let serialized = serde_json::to_string(&input.questions)?;
+            check_byte_cap(&serialized, MAX_MESSAGE_DATA_BYTES, "user message questions")?;
+            Some(serialized)
+        };
         let id = format!("umsg_{}", Uuid::new_v4().simple());
         let now = now();
         {
             let conn = self.lock()?;
             conn.execute(
                 "INSERT INTO user_messages
-                 (id, repo, run_id, task_id, title, body, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (id, repo, run_id, task_id, title, body, questions, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     id,
                     input.repo,
@@ -5633,6 +5708,7 @@ impl Store {
                     input.task_id,
                     input.title,
                     input.body,
+                    questions,
                     now,
                 ],
             )?;
@@ -5653,7 +5729,7 @@ impl Store {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT id, repo, run_id, task_id, title, body,
-                    created_at, read_at, notified_at
+                    created_at, read_at, notified_at, questions, answers
              FROM user_messages WHERE id = ?1",
             params![id],
             map_user_message,
@@ -5671,7 +5747,7 @@ impl Store {
         let limit = limit.clamp(1, 200) as i64;
         let conn = self.lock()?;
         let columns = "SELECT id, repo, run_id, task_id, title, body,
-                       created_at, read_at, notified_at
+                       created_at, read_at, notified_at, questions, answers
                 FROM user_messages";
         let mut statement = match (repo, unread_only) {
             (Some(_), true) => conn.prepare(&format!(
@@ -5703,7 +5779,7 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT id, repo, run_id, task_id, title, body,
-                    created_at, read_at, notified_at
+                    created_at, read_at, notified_at, questions, answers
              FROM user_messages
              WHERE notified_at IS NULL
              ORDER BY created_at ASC, id ASC LIMIT ?1",
@@ -5729,6 +5805,37 @@ impl Store {
             params![now(), id],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Record the user's answers to an inbox message's questions and mark the
+    /// message read (answering implies the user has seen it). `answers` is a
+    /// JSON object mapping question id -> the user's answer (a preset option
+    /// or custom text). Returns the updated message, or `None` when the id
+    /// does not exist. The serialized answers are capped like the rest of the
+    /// message payload.
+    pub fn answer_user_message(
+        &self,
+        id: &str,
+        answers: serde_json::Value,
+    ) -> Result<Option<UserMessage>> {
+        let answers_json = serde_json::to_string(&answers)?;
+        check_byte_cap(&answers_json, MAX_MESSAGE_DATA_BYTES, "user message answers")?;
+        {
+            let conn = self.lock()?;
+            let changed = conn.execute(
+                "UPDATE user_messages
+                 SET answers = ?1, read_at = COALESCE(read_at, ?2)
+                 WHERE id = ?3",
+                params![answers_json, now(), id],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+        }
+        // Read back outside the write lock: `get_user_message` takes the same
+        // non-reentrant mutex, so holding the guard across the call would
+        // deadlock.
+        self.get_user_message(id)
     }
 
     pub fn recent_user_message_count(&self, repo: &str, since: &str) -> Result<i64> {
@@ -9202,6 +9309,11 @@ fn map_operator_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperatorMes
 }
 
 fn map_user_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserMessage> {
+    // questions/answers are stored as JSON text; a NULL (or unparseable)
+    // value degrades to "no questions" / "unanswered" rather than failing the
+    // whole read, so a malformed row never blocks the inbox.
+    let questions: Option<String> = row.get(9)?;
+    let answers: Option<String> = row.get(10)?;
     Ok(UserMessage {
         id: row.get(0)?,
         repo: row.get(1)?,
@@ -9209,6 +9321,12 @@ fn map_user_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserMessage> {
         task_id: row.get(3)?,
         title: row.get(4)?,
         body: row.get(5)?,
+        questions: questions
+            .and_then(|value| {
+                serde_json::from_str::<Vec<MessageQuestion>>(&value).ok()
+            })
+            .unwrap_or_default(),
+        answers: answers.and_then(|value| serde_json::from_str(&value).ok()),
         created_at: row.get(6)?,
         read_at: row.get(7)?,
         notified_at: row.get(8)?,
@@ -11089,8 +11207,8 @@ mod tests {
         let message = store
             .create_operator_message(NewOperatorMessage {
                 repo: "/repo".into(),
-                run_id: run.id.clone(),
-                task_id: task.id.clone(),
+                run_id: Some(run.id.clone()),
+                task_id: Some(task.id.clone()),
                 session_id: "ses_task".into(),
                 kind: "escalation".into(),
                 body: "conflict in game.js".into(),
@@ -11144,6 +11262,7 @@ mod tests {
                 task_id: None,
                 title: "Need a decision".into(),
                 body: "Which database should we use?".into(),
+                questions: vec![],
             })
             .unwrap();
         assert!(message.id.starts_with("umsg_"));
@@ -11182,6 +11301,66 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn user_message_questions_and_answers_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let message = store
+            .create_user_message(NewUserMessage {
+                repo: "/repo".into(),
+                run_id: None,
+                task_id: None,
+                title: "Pick a database".into(),
+                body: "Tell me which database to use.".into(),
+                questions: vec![
+                    MessageQuestion {
+                        id: "q1".into(),
+                        question: "Which database?".into(),
+                        options: vec!["postgres".into(), "sqlite".into()],
+                    },
+                    MessageQuestion {
+                        id: "q2".into(),
+                        question: "Anything else I should know?".into(),
+                        options: vec![],
+                    },
+                ],
+            })
+            .unwrap();
+        assert_eq!(message.questions.len(), 2);
+        assert_eq!(message.questions[0].options.len(), 2);
+        assert!(message.questions[1].options.is_empty());
+        assert!(message.answers.is_none());
+        // No questions at all is a valid plain notification.
+        let plain = store
+            .create_user_message(NewUserMessage {
+                repo: "/repo".into(),
+                run_id: None,
+                task_id: None,
+                title: "FYI".into(),
+                body: "Just a heads-up.".into(),
+                questions: vec![],
+            })
+            .unwrap();
+        assert!(plain.questions.is_empty());
+
+        let answers = serde_json::json!({
+            "q1": "sqlite",
+            "q2": "We are a small team.",
+        });
+        let updated = store.answer_user_message(&message.id, answers).unwrap().unwrap();
+        let stored = updated.answers.unwrap();
+        assert_eq!(stored["q1"], serde_json::json!("sqlite"));
+        assert_eq!(stored["q2"], serde_json::json!("We are a small team."));
+        assert!(updated.read_at.is_some());
+        // The questions survive the update.
+        assert_eq!(updated.questions.len(), 2);
+        assert_eq!(updated.questions[0].options, vec!["postgres", "sqlite"]);
+        // Answering a message that does not exist reports None.
+        assert!(store
+            .answer_user_message("umsg_missing", serde_json::json!({ "q1": "x" }))
+            .unwrap()
+            .is_none());
     }
 
     #[test]
