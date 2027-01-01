@@ -4850,6 +4850,26 @@ function nextStep(stateName) {
   }[stateName] || "";
 }
 
+// The scheduler stores the raw tail of a failed check as the dispatch reason
+// (e.g. an auto-merge whose post-merge integration checks failed). The inbox
+// card must stay readable on a phone, so summarize it to one line; the full
+// text remains in the task details view.
+function mergeFailureHint(reason) {
+  const text = String(reason ?? "").trim();
+  if (!text) return "Merge or cancel.";
+  const commands = [...new Set(
+    [...text.matchAll(/`([^`\n]+)`\s+exited\s+[1-9]\d*/g)].map((match) => match[1]),
+  )];
+  if (commands.length) {
+    const list = commands.length <= 2
+      ? commands.join(" and ")
+      : `${commands.slice(0, 2).join(", ")} (+${commands.length - 2} more)`;
+    return `Auto-merge rolled back — ${list} failed on the merged tree. Fix them, then merge.`;
+  }
+  const firstLine = text.split("\n").map((line) => line.trim()).find(Boolean) || text;
+  return firstLine.length > 140 ? `${firstLine.slice(0, 140)}…` : firstLine;
+}
+
 function taskCard(item) {
   const task = item.task;
   const review = item.latest_review;
@@ -4897,7 +4917,9 @@ function taskCard(item) {
             : task.state === "needs_rework"
               ? { tone: "warn", title: "Needs rework", hint: "Retries ran out. Retry the implementer, or cancel." }
             : task.state === "awaiting_human_merge"
-              ? { tone: "warn", title: "Awaiting human decision", hint: "Review raised no actionable in-scope finding. Merge or cancel." }
+              ? item.dispatch_reason?.startsWith("merge_failed:")
+                ? { tone: "warn", title: "Auto-merge failed", hint: mergeFailureHint(item.dispatch_reason) }
+                : { tone: "warn", title: "Awaiting human merge", hint: "Review raised no actionable in-scope finding. Merge or cancel." }
               : task.state === "review_error"
                 ? { tone: "bad", title: "Review failed", hint: "The reviewer did not produce a usable verdict. Retry the review or cancel." }
                 : task.state === "blocked"

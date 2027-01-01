@@ -2345,6 +2345,7 @@ fn task_items(
         let latest_review = state.store.list_reviews(&task.id)?.into_iter().last();
         let reviewer_active = state.store.has_active_agent(&task.id, "kongchi-reviewer")?;
         let merge_conflict = state.store.active_merge_conflict_for_task(&task.id)?;
+        let dispatch = state.store.task_dispatch_state(&task.id)?;
         let evidence = state.store.list_evidence(&task.id)?;
         let verification = verification_label(
             &evidence,
@@ -2371,6 +2372,10 @@ fn task_items(
             "latest_review": latest_review,
             "reviewer_active": reviewer_active,
             "merge_conflict": merge_conflict,
+            // The scheduler records why dispatch or auto-merge failed (e.g.
+            // integration checks that failed on the merged tree). The inbox
+            // card summarizes this instead of showing a generic hint.
+            "dispatch_reason": dispatch.as_ref().and_then(|entry| entry.reason.clone()),
             "verification": verification,
             // Whether a verification worker has picked this task up. Pending
             // without a worker means it is queued for a verifier slot, not

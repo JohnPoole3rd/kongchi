@@ -619,6 +619,9 @@ tr:hover td { background: #111315; }
   background: #0b0c0d;
   color: var(--muted);
   white-space: pre-wrap;
+  /* Long slash-joined tokens (module paths, test names) must not blow the
+     card out horizontally on a phone screen. */
+  overflow-wrap: anywhere;
   max-height: 180px;
   overflow: auto;
 }
@@ -1265,7 +1268,7 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; white-s
 .graph-node.active circle { filter: drop-shadow(0 0 6px rgba(255, 106, 0, 0.55)); }
 .sidebar-empty { color: var(--dim); font-size: 11px; padding: 6px 4px; margin: 0; }
 
-.markdown { white-space: normal; }
+.markdown { white-space: normal; overflow-wrap: anywhere; }
 .markdown .md-h { color: var(--orange-soft); font-size: 13px; margin: 8px 0 3px; }
 .markdown .md-li { margin: 2px 0 2px 8px; }
 .markdown .md-gap { height: 6px; }
@@ -1365,6 +1368,7 @@ body.operator-mode .chat-form {
   background: #0b0c0d;
   padding: 6px 10px;
   margin-bottom: 8px;
+  overflow-wrap: anywhere;
 }
 .task-status strong { font-size: 12px; font-weight: 600; }
 .task-status span { color: var(--muted); font-size: 11px; }
