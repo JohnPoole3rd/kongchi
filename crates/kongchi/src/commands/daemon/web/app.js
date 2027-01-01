@@ -7381,7 +7381,7 @@ function repoSettingsPanel(repoSettings) {
       ),
       fieldText(
         "repo-implementer-retry-budget",
-        "Automatic retries per submission cycle (0 = off)",
+        "Automatic retries per window (0 = off; retries continue with check-ins)",
         current.implementer_retry_budget ?? 2,
         "number",
       ),

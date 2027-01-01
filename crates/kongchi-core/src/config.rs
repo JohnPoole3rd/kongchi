@@ -602,16 +602,23 @@ pub struct RepoConfig {
     #[serde(default = "default_agent_timeout_minutes")]
     pub agent_timeout_minutes: u64,
     /// Whether the scheduler automatically retries implementer work failures
-    /// (verification failures or `request_changes` reviews) before handing the
-    /// task to a human. Optional; defaults to enabled. Mirrors the
-    /// agent-timeout knobs: console Repository settings.
+    /// (verification failures or `request_changes` reviews). When enabled, the
+    /// budget below is a check-in point, not a stop: retries continue past it
+    /// with recurring operator nudges, mirroring the agent-timeout knobs.
+    /// When disabled, a failed task goes straight to `needs_rework` for a
+    /// human decision. Optional; defaults to enabled. Console: Repository
+    /// settings.
     #[serde(default = "default_implementer_retry_enabled")]
     pub implementer_retry_enabled: bool,
     /// How many automatic implementer retry sessions the scheduler may
-    /// dispatch per submission cycle (after the latest changeset). A
-    /// resubmission starts a fresh cycle. `0` disables automatic retries: a
-    /// failed task goes straight to `needs_rework` for a human decision.
-    /// Optional; defaults to 2.
+    /// dispatch per retry window: the initial submission plus this many
+    /// automatic retries. A resubmission starts a fresh window. The window
+    /// boundary is a check-in point, not a stop — at each boundary the
+    /// scheduler nudges the operator and keeps auto-retrying (recurring
+    /// reminder, like the agent timeout), and the circuit breaker still
+    /// bounds a hopeless loop. `0` disables automatic retries: a failed task
+    /// goes straight to `needs_rework` for a human decision. Optional;
+    /// defaults to 2.
     #[serde(default = "default_implementer_retry_budget")]
     pub implementer_retry_budget: u32,
 }
