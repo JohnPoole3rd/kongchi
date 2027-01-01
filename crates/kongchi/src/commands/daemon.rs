@@ -7115,21 +7115,19 @@ fn notify_long_session(
     }
 }
 
-/// Nudge the operator that a task's automatic retry budget has been spent.
-/// Mirrors the agent check-in reminder: the budget is a check-in point, not a
-/// kill switch — the scheduler keeps auto-retrying, and each check-in opens a
-/// fresh budget window, so the operator is re-checked every window until the
-/// task lands or the circuit breaker trips. Best-effort — a failed nudge never
-/// disrupts the retry.
+/// Nudge the operator that a task's retry window has been spent. Mirrors the
+/// agent check-in reminder: the window is a check-in point, not a kill
+/// switch — the scheduler keeps auto-retrying, and each check-in opens a
+/// fresh window of `budget` attempts, so the operator is re-checked every
+/// window until the task lands or the circuit breaker trips. Best-effort — a
+/// failed nudge never disrupts the retry.
 fn notify_retry_checkin(state: &AppState, task: &Task, run: &Run, attempts: u32, budget: u32) {
-    let window = budget.saturating_add(1);
     let body = format!(
-        "Implementer check-in: task '{title}' ({role}) has spent its automatic retry budget \
-         ({budget} automatic retries per window) after {attempts} implementer session(s) on the \
-         current change set. The scheduler keeps auto-retrying — this is a recurring reminder, \
-         not a stop. Check in to steer the task (inspect the worktree, nudge the agent, or \
-         adjust the task) or let it keep going; you will be re-checked every {window} \
-         session(s) until it lands.",
+        "Implementer check-in: task '{title}' ({role}) has spent its retry window ({budget} \
+         attempt(s) per window) after {attempts} implementer session(s) on the current change \
+         set. The scheduler keeps auto-retrying — this is a recurring reminder, not a stop. \
+         Check in to steer the task (inspect the worktree, nudge the agent, or adjust the task) \
+         or let it keep going; you will be re-checked every {budget} attempt(s) until it lands.",
         title = task.title,
         role = task.role,
     );
@@ -7138,7 +7136,6 @@ fn notify_retry_checkin(state: &AppState, task: &Task, run: &Run, attempts: u32,
         "task_state": task.state,
         "attempts": attempts,
         "retry_budget": budget,
-        "window": window,
     });
     if prompt_hardening::validate_operator_message(&body, Some(&data.to_string())).is_err() {
         return;
@@ -8570,10 +8567,11 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     .map(|state| u32::try_from(state.attempts).unwrap_or(0))
                     .unwrap_or(0),
             );
-            if !retries_enabled {
-                // Retries disabled (console: Repository settings): the blocked
-                // task waits in needs_rework for a human decision instead of
-                // being auto-requeued.
+            if !retries_enabled || retry_budget == 0 {
+                // Retries disabled (console: Repository settings — the toggle
+                // off or a budget of 0): the blocked task waits in
+                // needs_rework for a human decision instead of being
+                // auto-requeued.
                 let _ = state
                     .store
                     .update_task_state(&task.id, task_states::NEEDS_REWORK);
@@ -8585,13 +8583,13 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 continue;
             }
             // Timeout-style mirror: the budget is a check-in point, not a
-            // stop. Every budget window (the initial attempt plus
-            // `retry_budget` automatic retries) nudges the operator and feeds
-            // the circuit breaker with the blocked-task reason, then a fresh
-            // window opens and the task is requeued automatically. A different
-            // reason restarts the identical-outcome streak.
-            let window = retry_budget.saturating_add(1);
-            if attempts > 0 && attempts % window == 0 {
+            // stop. The window is `retry_budget` attempts (the initial attempt
+            // included): at each window boundary the scheduler nudges the
+            // operator and feeds the circuit breaker with the blocked-task
+            // reason, then a fresh window opens and the task is requeued
+            // automatically. A different reason restarts the identical-outcome
+            // streak.
+            if attempts > 0 && attempts % retry_budget == 0 {
                 notify_retry_checkin(state, &task, &run, attempts, retry_budget);
                 record_breaker_failure(
                     state,
@@ -8692,10 +8690,11 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 }
                 let attempts = state.store.count_implementer_attempts(&task.id)?;
                 let feedback = review_feedback(state, &task);
-                if !retries_enabled {
-                    // Retries disabled (console: Repository settings): the
-                    // failed task waits in needs_rework for a human decision
-                    // instead of being auto-retried.
+                if !retries_enabled || retry_budget == 0 {
+                    // Retries disabled (console: Repository settings — the
+                    // toggle off or a budget of 0): the failed task waits in
+                    // needs_rework for a human decision instead of being
+                    // auto-retried.
                     if state.store.mark_needs_rework(&task.id)?.is_some() {
                         let _ = state.store.set_task_dispatch_reason(
                             &task.id,
@@ -8706,13 +8705,13 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     continue;
                 }
                 // Timeout-style mirror: the budget is a check-in point, not a
-                // stop. Every budget window (the initial session plus
-                // `retry_budget` automatic retries) nudges the operator and
-                // feeds the circuit breaker with the failure signature, then a
-                // fresh window opens and auto-retries continue. A different
-                // failure restarts the identical-outcome streak.
-                let window = retry_budget.saturating_add(1);
-                if attempts > 0 && attempts % window == 0 {
+                // stop. The window is `retry_budget` attempts (the initial
+                // attempt included): at each window boundary the scheduler
+                // nudges the operator and feeds the circuit breaker with the
+                // failure signature, then a fresh window opens and
+                // auto-retries continue. A different failure restarts the
+                // identical-outcome streak.
+                if attempts > 0 && attempts % retry_budget == 0 {
                     notify_retry_checkin(state, &task, &run, attempts, retry_budget);
                     record_breaker_failure(
                         state,
@@ -21851,11 +21850,10 @@ mod tests {
         let (mock, host) = start_mock_host(Some(busy)).await;
         let state = state_for_load(&host, 10);
         let task = prepare_changes_requested(&state, "window check-in");
-        // Default budget 2 => the check-in window is the initial submission
-        // plus two automatic retries (three implementer sessions). Three
+        // Default budget 2 => the check-in window is two attempts. Two
         // sessions have run against the current changeset, so the window
         // boundary is reached.
-        for session in ["ses_attempt_1", "ses_attempt_2", "ses_attempt_3"] {
+        for session in ["ses_attempt_1", "ses_attempt_2"] {
             state
                 .store
                 .create_agent_session(
@@ -21929,16 +21927,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduler_with_zero_retry_budget_hands_task_straight_to_human() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 10);
+        let task = prepare_changes_requested(&state, "zero budget");
+        // A budget of 0 disables automatic retries just like the toggle off
+        // (console: Repository settings): a failed task lands in needs_rework
+        // immediately, with no implementer session dispatched.
+        let run = state
+            .store
+            .get_run(&task.run_id)
+            .unwrap()
+            .expect("run for retry repo");
+        let kongchi_dir = std::path::Path::new(&run.repo).join(".kongchi");
+        std::fs::create_dir_all(&kongchi_dir).unwrap();
+        std::fs::write(
+            kongchi_dir.join("repo.toml"),
+            "implementer_retry_budget = 0\n",
+        )
+        .unwrap();
+
+        scheduler_tick(&state).await.expect("retry tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "needs_rework");
+        assert_eq!(*mock.sessions.lock().unwrap(), 0);
+        assert_eq!(
+            state
+                .store
+                .task_dispatch_state(&task.id)
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("implementer_retries_disabled")
+        );
+    }
+
+    #[tokio::test]
     async fn scheduler_honors_a_custom_implementer_retry_budget() {
         let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
         let (mock, host) = start_mock_host(Some(busy)).await;
         let state = state_for_load(&host, 10);
         let task = prepare_changes_requested(&state, "budget one");
-        // A budget of 1 makes the check-in window the initial submission plus
-        // one automatic retry (two implementer sessions). Two sessions have
-        // run against the current changeset, so the custom window boundary is
-        // reached: the operator gets a check-in and a fresh retry session is
-        // dispatched — the task is not parked.
+        // A budget of 1 makes the check-in window a single attempt, so every
+        // session boundary is a check-in point. Two sessions have run against
+        // the current changeset, so the boundary is reached: the operator gets
+        // a check-in and a fresh retry session is dispatched — the task is not
+        // parked.
         let run = state
             .store
             .get_run(&task.run_id)
@@ -22007,15 +22044,23 @@ mod tests {
         state.store.update_task_state(&task.id, "blocked").unwrap();
 
         // The first tick requeues the blocked task and dispatches it again.
+        // One session is below the default window of two attempts, so there
+        // is no check-in yet.
         scheduler_tick(&state).await.expect("retry tick");
 
         let task = state.store.get_task(&task.id).unwrap().expect("task");
         assert_eq!(task.state, "running");
         assert_eq!(*mock.sessions.lock().unwrap(), 1);
+        assert!(!state
+            .store
+            .has_operator_message_of_kind(&task.id, "implementer_retry_checkin")
+            .unwrap());
 
-        // Timeout-style mirror: a second no-change finish does not park the
-        // task. Two sessions is below the default window of three, so the
-        // task is simply requeued and dispatched again.
+        // Timeout-style mirror: a second no-change finish reaches the default
+        // window of two attempts: the operator gets a check-in nudge, the
+        // identical-outcome streak is recorded for the circuit breaker, and a
+        // fresh window opens with another automatic retry — the task is not
+        // parked.
         state
             .store
             .set_task_dispatch_reason(
@@ -22031,30 +22076,6 @@ mod tests {
         let task = state.store.get_task(&task.id).unwrap().expect("task");
         assert_eq!(task.state, "running");
         assert_eq!(*mock.sessions.lock().unwrap(), 2);
-        assert!(!state
-            .store
-            .has_operator_message_of_kind(&task.id, "implementer_retry_checkin")
-            .unwrap());
-
-        // A third no-change finish reaches the window boundary: the operator
-        // gets a check-in nudge, the identical-outcome streak is recorded for
-        // the circuit breaker, and a fresh window opens with another
-        // automatic retry.
-        state
-            .store
-            .set_task_dispatch_reason(
-                &task.id,
-                "no_changes",
-                "implementer finished without a submittable change",
-            )
-            .unwrap();
-        state.store.update_task_state(&task.id, "blocked").unwrap();
-
-        scheduler_tick(&state).await.expect("window tick");
-
-        let task = state.store.get_task(&task.id).unwrap().expect("task");
-        assert_eq!(task.state, "running");
-        assert_eq!(*mock.sessions.lock().unwrap(), 3);
         assert!(state
             .store
             .has_operator_message_of_kind(&task.id, "implementer_retry_checkin")
@@ -22066,6 +22087,25 @@ mod tests {
             .expect("breaker streak");
         assert_eq!(failure.streak, 1);
         assert!(!failure.tripped);
+
+        // A third no-change finish stays below the next window boundary, so
+        // the task is simply requeued and dispatched again — repeated
+        // no-change finishes keep cycling instead of parking.
+        state
+            .store
+            .set_task_dispatch_reason(
+                &task.id,
+                "no_changes",
+                "implementer finished without a submittable change",
+            )
+            .unwrap();
+        state.store.update_task_state(&task.id, "blocked").unwrap();
+
+        scheduler_tick(&state).await.expect("third retry tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "running");
+        assert_eq!(*mock.sessions.lock().unwrap(), 3);
     }
 
     #[tokio::test]

@@ -610,15 +610,14 @@ pub struct RepoConfig {
     /// settings.
     #[serde(default = "default_implementer_retry_enabled")]
     pub implementer_retry_enabled: bool,
-    /// How many automatic implementer retry sessions the scheduler may
-    /// dispatch per retry window: the initial submission plus this many
-    /// automatic retries. A resubmission starts a fresh window. The window
-    /// boundary is a check-in point, not a stop — at each boundary the
-    /// scheduler nudges the operator and keeps auto-retrying (recurring
-    /// reminder, like the agent timeout), and the circuit breaker still
-    /// bounds a hopeless loop. `0` disables automatic retries: a failed task
-    /// goes straight to `needs_rework` for a human decision. Optional;
-    /// defaults to 2.
+    /// How many implementer attempts the scheduler may make per retry
+    /// window (the initial attempt included). A resubmission starts a
+    /// fresh window. The window boundary is a check-in point, not a
+    /// stop — at each boundary the scheduler nudges the operator and
+    /// keeps auto-retrying (recurring reminder, like the agent
+    /// timeout), and the circuit breaker still bounds a hopeless loop.
+    /// `0` disables automatic retries: a failed task goes straight to
+    /// `needs_rework` for a human decision. Optional; defaults to 2.
     #[serde(default = "default_implementer_retry_budget")]
     pub implementer_retry_budget: u32,
 }

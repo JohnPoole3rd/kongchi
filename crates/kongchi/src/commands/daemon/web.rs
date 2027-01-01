@@ -1838,8 +1838,9 @@ struct RepoSettingsInput {
     /// before handing the task to a human. Optional; defaults to enabled.
     #[serde(default)]
     implementer_retry_enabled: Option<bool>,
-    /// How many automatic retry sessions per submission cycle. Optional;
-    /// defaults to 2. `0` disables automatic retries.
+    /// How many implementer attempts per retry window (the initial
+    /// attempt included). Optional; defaults to 2. `0` disables
+    /// automatic retries.
     #[serde(default)]
     implementer_retry_budget: Option<u32>,
 }
