@@ -13,15 +13,15 @@ use crate::model::{
     BrokerRequest, ChangeSet, ConsoleAudit, ConsoleAuthEvent, ConsoleUser, ConsoleUserSecret,
     ConsoleUserUpdate, Evidence, FileHit, Finding, ImplicitSerialPair, MergeConflict,
     MessageQuestion, NewAgentContext, NewAgentMessage, NewAgentTranscript, NewConsoleAudit,
-    NewConsoleUser,
-    NewEvidence, NewNixEnv, NewOperatorMessage, NewPushSubscription, NewReview, NewRun, NewTask,
-    NewUsageEvent, NewUserMessage, NixEnv, OperatorMessage, PlanParallelism, PushSubscription,
-    RepoDepApproval, RepoDevshell, RepoEntry, RepoNote, RepoPlaybook, RepoPlaybookProposal,
-    RepoPlaybookVersion, RetainedScope, Review, ReviewChurn, ReviewHistory, ReviewerSpend, Run,
-    RunActivity, ScopeConflict, SearchMessage, SearchNote, SearchResults, SearchReview, SearchRun,
-    SearchTask, Task, TaskDependency, TaskDispatchState, TaskEdit, TaskEditOutcome,
-    TaskFailureState, TranscriptMatch, TranscriptSearch, UsageEvent, UsageReport, UsageRunSummary,
-    UsageTotals, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR, REVIEW_ERROR_VERDICT,
+    NewConsoleUser, NewEvidence, NewNixEnv, NewOperatorMessage, NewPushSubscription, NewReview,
+    NewRun, NewTask, NewUsageEvent, NewUserMessage, NixEnv, OperatorMessage, PlanParallelism,
+    PushSubscription, RepoDepApproval, RepoDevshell, RepoEntry, RepoNote, RepoPlaybook,
+    RepoPlaybookProposal, RepoPlaybookVersion, RepoSettings, RetainedScope, Review, ReviewChurn,
+    ReviewHistory, ReviewerSpend, Run, RunActivity, ScopeConflict, SearchMessage, SearchNote,
+    SearchResults, SearchReview, SearchRun, SearchTask, Task, TaskDependency, TaskDispatchState,
+    TaskEdit, TaskEditOutcome, TaskFailureState, TranscriptMatch, TranscriptSearch, UsageEvent,
+    UsageReport, UsageRunSummary, UsageTotals, UserMessage, Worktree, CONSOLE_AUTH_EVENT_COLOR,
+    REVIEW_ERROR_VERDICT,
 };
 
 const NOTE_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -773,7 +773,9 @@ fn migrate_integrator_unique_reopen(conn: &Connection) -> Result<()> {
 fn migrate_operator_message_optional_links(conn: &Connection) -> Result<()> {
     let run_not_null: i64 = conn
         .prepare("PRAGMA table_info(operator_messages)")?
-        .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)?)))?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)?))
+        })?
         .filter_map(|row| row.ok())
         .find(|(name, _)| name == "run_id")
         .map(|(_, not_null)| not_null)
@@ -803,6 +805,30 @@ fn migrate_operator_message_optional_links(conn: &Connection) -> Result<()> {
          ALTER TABLE operator_messages_v7 RENAME TO operator_messages;
          CREATE INDEX IF NOT EXISTS operator_messages_repo_idx
              ON operator_messages(repo, read_at, created_at);",
+    )?;
+    Ok(())
+}
+
+/// Checks-redesign (migration v8): repo settings move out of the repo-local
+/// `.kongchi/repo.toml` into the database. Additive and idempotent: a fresh
+/// database already has the table from the base `SCHEMA`, so this only matters
+/// for databases created before the change. Repo-level checks are not stored
+/// here (they live in the tracked `kongchi_checks.toml`).
+fn migrate_repo_settings(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS repo_settings (
+            repo TEXT PRIMARY KEY,
+            base_branch TEXT NOT NULL,
+            landing_mode TEXT NOT NULL,
+            paths_json TEXT NOT NULL,
+            deny_paths_json TEXT NOT NULL,
+            agent_timeout_enabled INTEGER NOT NULL,
+            agent_timeout_minutes INTEGER NOT NULL,
+            implementer_retry_enabled INTEGER NOT NULL,
+            implementer_retry_budget INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+        [],
     )?;
     Ok(())
 }
@@ -843,6 +869,12 @@ const SCHEMA_MIGRATIONS: &[SchemaMigration] = &[
         name: "operator_message_optional_links",
         apply: migrate_operator_message_optional_links,
         down: "rebuild operator_messages with run_id/task_id NOT NULL (repo-level messages without a run/task would violate the constraint)",
+    },
+    SchemaMigration {
+        version: 8,
+        name: "repo_settings",
+        apply: migrate_repo_settings,
+        down: "DROP TABLE IF EXISTS repo_settings (settings return to .kongchi/repo.toml; per-row values cannot be restored)",
     },
 ];
 
@@ -918,6 +950,21 @@ CREATE TABLE IF NOT EXISTS task_checks (
     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
     checks_json TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repo_settings (
+    -- Daemon-managed repo settings, keyed by repo path. Repo-level checks are
+    -- not here: they live in the tracked kongchi_checks.toml at the repo root.
+    repo TEXT PRIMARY KEY,
+    base_branch TEXT NOT NULL,
+    landing_mode TEXT NOT NULL,
+    paths_json TEXT NOT NULL,
+    deny_paths_json TEXT NOT NULL,
+    agent_timeout_enabled INTEGER NOT NULL,
+    agent_timeout_minutes INTEGER NOT NULL,
+    implementer_retry_enabled INTEGER NOT NULL,
+    implementer_retry_budget INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS archived_runs (
@@ -5690,7 +5737,11 @@ impl Store {
             None
         } else {
             let serialized = serde_json::to_string(&input.questions)?;
-            check_byte_cap(&serialized, MAX_MESSAGE_DATA_BYTES, "user message questions")?;
+            check_byte_cap(
+                &serialized,
+                MAX_MESSAGE_DATA_BYTES,
+                "user message questions",
+            )?;
             Some(serialized)
         };
         let id = format!("umsg_{}", Uuid::new_v4().simple());
@@ -5819,7 +5870,11 @@ impl Store {
         answers: serde_json::Value,
     ) -> Result<Option<UserMessage>> {
         let answers_json = serde_json::to_string(&answers)?;
-        check_byte_cap(&answers_json, MAX_MESSAGE_DATA_BYTES, "user message answers")?;
+        check_byte_cap(
+            &answers_json,
+            MAX_MESSAGE_DATA_BYTES,
+            "user message answers",
+        )?;
         {
             let conn = self.lock()?;
             let changed = conn.execute(
@@ -7769,6 +7824,72 @@ impl Store {
         Ok(entry)
     }
 
+    /// Repository-level Kongchi settings (the daemon-managed knobs), or `None`
+    /// when the repo has never been configured. Callers fall back to defaults
+    /// (and may migrate a legacy `.kongchi/repo.toml`). Repo-level *checks*
+    /// are not part of this: they live in the tracked `kongchi_checks.toml`.
+    pub fn get_repo_settings(&self, repo: &str) -> Result<Option<RepoSettings>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT base_branch, landing_mode, paths_json, deny_paths_json,
+                    agent_timeout_enabled, agent_timeout_minutes,
+                    implementer_retry_enabled, implementer_retry_budget
+             FROM repo_settings WHERE repo = ?1",
+            params![repo],
+            |row| {
+                let paths_json: String = row.get(2)?;
+                let deny_paths_json: String = row.get(3)?;
+                Ok(RepoSettings {
+                    base_branch: row.get(0)?,
+                    landing_mode: row.get(1)?,
+                    paths: serde_json::from_str(&paths_json).unwrap_or_default(),
+                    deny_paths: serde_json::from_str(&deny_paths_json).unwrap_or_default(),
+                    agent_timeout_enabled: row.get(4)?,
+                    agent_timeout_minutes: row.get(5)?,
+                    implementer_retry_enabled: row.get(6)?,
+                    implementer_retry_budget: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Persist repository-level Kongchi settings (upsert keyed by repo path).
+    pub fn upsert_repo_settings(&self, repo: &str, settings: &RepoSettings) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO repo_settings
+                (repo, base_branch, landing_mode, paths_json, deny_paths_json,
+                 agent_timeout_enabled, agent_timeout_minutes,
+                 implementer_retry_enabled, implementer_retry_budget, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(repo) DO UPDATE SET
+                base_branch = excluded.base_branch,
+                landing_mode = excluded.landing_mode,
+                paths_json = excluded.paths_json,
+                deny_paths_json = excluded.deny_paths_json,
+                agent_timeout_enabled = excluded.agent_timeout_enabled,
+                agent_timeout_minutes = excluded.agent_timeout_minutes,
+                implementer_retry_enabled = excluded.implementer_retry_enabled,
+                implementer_retry_budget = excluded.implementer_retry_budget,
+                updated_at = excluded.updated_at",
+            params![
+                repo,
+                settings.base_branch,
+                settings.landing_mode,
+                serde_json::to_string(&settings.paths)?,
+                serde_json::to_string(&settings.deny_paths)?,
+                settings.agent_timeout_enabled,
+                settings.agent_timeout_minutes,
+                settings.implementer_retry_enabled,
+                settings.implementer_retry_budget,
+                now(),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn remove_repo(&self, path: &str) -> Result<bool> {
         let conn = self.lock()?;
         conn.execute(
@@ -9322,9 +9443,7 @@ fn map_user_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserMessage> {
         title: row.get(4)?,
         body: row.get(5)?,
         questions: questions
-            .and_then(|value| {
-                serde_json::from_str::<Vec<MessageQuestion>>(&value).ok()
-            })
+            .and_then(|value| serde_json::from_str::<Vec<MessageQuestion>>(&value).ok())
             .unwrap_or_default(),
         answers: answers.and_then(|value| serde_json::from_str(&value).ok()),
         created_at: row.get(6)?,
@@ -11348,7 +11467,10 @@ mod tests {
             "q1": "sqlite",
             "q2": "We are a small team.",
         });
-        let updated = store.answer_user_message(&message.id, answers).unwrap().unwrap();
+        let updated = store
+            .answer_user_message(&message.id, answers)
+            .unwrap()
+            .unwrap();
         let stored = updated.answers.unwrap();
         assert_eq!(stored["q1"], serde_json::json!("sqlite"));
         assert_eq!(stored["q2"], serde_json::json!("We are a small team."));

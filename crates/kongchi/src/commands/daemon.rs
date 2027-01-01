@@ -1281,17 +1281,85 @@ fn task_slug(task: &Task) -> &str {
 /// The landing mode (`land` or `pr`) that governs a run. A run-level
 /// override (`Run::landing_mode`) wins; otherwise the repo's repo-local
 /// config decides, falling back to `land` when it cannot be read.
-fn repo_landing_mode(run: &Run) -> String {
+/// Load a repo's Kongchi settings: the database (`repo_settings`) first,
+/// falling back to a legacy `.kongchi/repo.toml` — migrated into the database
+/// on the spot — or to defaults when neither exists. This is the single read
+/// path for every settings consumer. Repo-level *checks* are deliberately not
+/// part of these settings: they live in the tracked `kongchi_checks.toml`.
+fn repo_config_for(store: &Store, repo: &str) -> kongchi_core::RepoConfig {
+    if let Ok(Some(settings)) = store.get_repo_settings(repo) {
+        return repo_config_from_settings(settings);
+    }
+    // One-time legacy migration: if `.kongchi/repo.toml` exists, load it and
+    // persist it into the database so the database is the source of truth from
+    // then on. A missing (or unreadable) file falls back to defaults without
+    // writing, so a repo that was never configured still works.
+    let path = Paths::repo_config(std::path::Path::new(repo));
+    match kongchi_core::RepoConfig::load_or_default(&path) {
+        Ok((config, true)) => {
+            let _ = store.upsert_repo_settings(repo, &repo_settings_from_config(&config));
+            config
+        }
+        Ok((config, false)) => config,
+        Err(error) => {
+            tracing::warn!(
+                repo = %repo,
+                error = %error,
+                "repo.toml unreadable; falling back to default repo settings"
+            );
+            kongchi_core::RepoConfig::default()
+        }
+    }
+}
+
+fn repo_config_from_settings(settings: kongchi_store::RepoSettings) -> kongchi_core::RepoConfig {
+    kongchi_core::RepoConfig {
+        base_branch: settings.base_branch,
+        landing_mode: settings.landing_mode,
+        paths: settings.paths,
+        deny_paths: settings.deny_paths,
+        agent_timeout_enabled: settings.agent_timeout_enabled,
+        agent_timeout_minutes: settings.agent_timeout_minutes,
+        implementer_retry_enabled: settings.implementer_retry_enabled,
+        implementer_retry_budget: settings.implementer_retry_budget,
+    }
+}
+
+fn repo_settings_from_config(config: &kongchi_core::RepoConfig) -> kongchi_store::RepoSettings {
+    kongchi_store::RepoSettings {
+        base_branch: config.base_branch.clone(),
+        landing_mode: config.landing_mode.clone(),
+        paths: config.paths.clone(),
+        deny_paths: config.deny_paths.clone(),
+        agent_timeout_enabled: config.agent_timeout_enabled,
+        agent_timeout_minutes: config.agent_timeout_minutes,
+        implementer_retry_enabled: config.implementer_retry_enabled,
+        implementer_retry_budget: config.implementer_retry_budget,
+    }
+}
+
+/// Repository-declared checks for display (plan preview, run JSON): parse the
+/// repo's tracked `kongchi_checks.toml` from the repo root. With no scope
+/// information every declared check is included (fail closed). A missing file
+/// means no repo-level checks are declared; a parse error is an `Err` so the
+/// caller can surface it as a validation problem.
+fn declared_repo_checks(repo: &str) -> Result<Vec<String>, String> {
+    let checks = crate::check_commands::read_kongchi_checks(std::path::Path::new(repo))?;
+    Ok(crate::check_commands::checks_for_changeset(&checks, &[]))
+}
+
+fn repo_landing_mode(state: &AppState, run: &Run) -> String {
     if let Some(mode) = run.landing_mode.as_deref() {
         if matches!(mode, "land" | "pr") {
             return mode.to_owned();
         }
     }
-    kongchi_core::RepoConfig::load_or_default(&kongchi_core::Paths::repo_config(
-        std::path::Path::new(&run.repo),
-    ))
-    .map(|(config, _)| config.landing_mode)
-    .unwrap_or_else(|_| "land".to_owned())
+    let mode = repo_config_for(&state.store, &run.repo).landing_mode;
+    if matches!(mode.as_str(), "land" | "pr") {
+        mode
+    } else {
+        "land".to_owned()
+    }
 }
 
 /// The run slug a Kongchi branch belongs to. Three shapes are understood:
@@ -1483,7 +1551,7 @@ async fn cleanup_run(
     }
     // PR-mode landings keep the run branch: the open pull request is based
     // on it, so only the task branches and worktrees are cleaned up.
-    let report = cleanup_run_branches(&state, &run, repo_landing_mode(&run) == "pr");
+    let report = cleanup_run_branches(&state, &run, repo_landing_mode(&state, &run) == "pr");
     tracing::info!(
         run = %run.id,
         branches = report.branches_deleted,
@@ -2027,7 +2095,7 @@ async fn rebase_reverify(
     }
     // Run the whole-run check union (no task id: detection fails closed to
     // the full suite) against the synced tree, exactly like the merge gate.
-    let checks = check_union_for(&state, &run, &run_worktree, "");
+    let checks = check_union_for(&state, &run_worktree, "");
     match run_integration_checks(&state, &run, &run_worktree, &checks).await {
         Ok(()) => {
             let new_head = repo
@@ -2217,7 +2285,7 @@ async fn push_run(
     repo.remote_url("origin").map_err(|_| {
         ApiError::conflict("the repository has no origin remote; add one from the repository menu")
     })?;
-    let landing_mode = repo_landing_mode(&run);
+    let landing_mode = repo_landing_mode(&state, &run);
     let branches = run_push_branches(&repo, &run, &landing_mode);
     if branches.is_empty() {
         return Err(ApiError::conflict(
@@ -2282,7 +2350,7 @@ async fn land_run_inner(state: &AppState, run: &Run) -> Result<LandingResult, Ap
     let previous_head = repo
         .branch_head(&target_branch)
         .map_err(|error| ApiError::conflict(format!("target branch is missing: {error}")))?;
-    let landing_mode = repo_landing_mode(run);
+    let landing_mode = repo_landing_mode(&state, run);
     // The forge pull request, set in PR mode. In land mode the merge
     // happens locally and no PR exists.
     let mut pr: Option<serde_json::Value> = None;
@@ -2418,9 +2486,9 @@ async fn get_run_plan(
         }));
     }
     let conflicts = state.store.plan_scope_conflicts(&run.id)?;
-    let repo_config_path = kongchi_core::Paths::repo_config(std::path::Path::new(&run.repo));
-    let (repo_config, _) = kongchi_core::RepoConfig::load_or_default(&repo_config_path)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    // Repo-level checks come from the repo's tracked `kongchi_checks.toml`,
+    // not from repo settings.
+    let declared_checks = declared_repo_checks(&run.repo);
     let plan_note = state
         .store
         .get_repo_note(&run.repo, &prompt_hardening::run_plan_path(&run.id))?
@@ -2438,6 +2506,15 @@ async fn get_run_plan(
         .collect();
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
+    let declared_checks = match declared_checks {
+        Ok(checks) => checks,
+        Err(error) => {
+            // A malformed checks file is surfaced as a validation warning so
+            // it gets fixed before the plan drives implementation.
+            warnings.push(format!("kongchi_checks.toml could not be parsed: {error}"));
+            Vec::new()
+        }
+    };
     if run.state != "plan_review" {
         errors.push("the run is not awaiting plan approval".to_owned());
     }
@@ -2484,7 +2561,7 @@ async fn get_run_plan(
         .count();
     if unchecked > 0 {
         warnings.push(format!(
-            "{unchecked} task(s) have no verification checks configured; the merge gate will fall back to the repo's configured checks and the files each task touches"
+            "{unchecked} task(s) have no per-task verification checks; the merge gate will fall back to the repo's declared kongchi_checks.toml checks, scoped by the files each task touches"
         ));
     }
     let can_approve = errors.is_empty();
@@ -2493,7 +2570,7 @@ async fn get_run_plan(
         "tasks": task_values,
         "conflicts": conflicts,
         "parallelism": parallelism,
-        "checks": repo_config.checks,
+        "checks": declared_checks,
         "plan_note": plan_note,
         "validation": {
             "errors": errors,
@@ -2597,7 +2674,7 @@ fn run_landing_value(state: &AppState, run: &Run, tasks: &[Task]) -> Value {
     json!({
         "target_branch": run.base_branch,
         "run_branch": run_branch,
-        "landing_mode": repo_landing_mode(run),
+        "landing_mode": repo_landing_mode(&state, run),
         "ready": ready,
         "landed": landed,
         "blockers": blockers,
@@ -2982,9 +3059,8 @@ async fn get_run_workspace(
         }));
     }
     let conflicts = state.store.plan_scope_conflicts(&run.id)?;
-    let repo_config_path = kongchi_core::Paths::repo_config(std::path::Path::new(&run.repo));
-    let (repo_config, _) = kongchi_core::RepoConfig::load_or_default(&repo_config_path)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    // Repo-level checks come from the repo's tracked `kongchi_checks.toml`.
+    let declared_checks = declared_repo_checks(&run.repo).unwrap_or_default();
     let plan_note = state
         .store
         .get_repo_note(&run.repo, &prompt_hardening::run_plan_path(&run.id))?
@@ -3002,7 +3078,7 @@ async fn get_run_workspace(
         "run": run,
         "tasks": task_values,
         "conflicts": conflicts,
-        "checks": repo_config.checks,
+        "checks": declared_checks,
         "plan_note": plan_note,
         "landing": run_landing_value(&state, &run, &tasks),
         "health": health,
@@ -3022,9 +3098,8 @@ async fn get_run_report(
         .ok_or_else(|| ApiError::not_found(format!("run {id} not found")))?;
     ensure_details_repo(&query, &run)?;
     let tasks = state.store.list_tasks(&run.id)?;
-    let repo_config_path = kongchi_core::Paths::repo_config(std::path::Path::new(&run.repo));
-    let (repo_config, _) = kongchi_core::RepoConfig::load_or_default(&repo_config_path)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    // Repo-level checks come from the repo's tracked `kongchi_checks.toml`.
+    let declared_checks = declared_repo_checks(&run.repo).unwrap_or_default();
     let plan_note = state
         .store
         .get_repo_note(&run.repo, &prompt_hardening::run_plan_path(&run.id))?;
@@ -3128,10 +3203,10 @@ async fn get_run_report(
         }
     }
     markdown.push_str("\n## Repository checks\n");
-    if repo_config.checks.is_empty() {
-        markdown.push_str("\nNo checks configured.\n");
+    if declared_checks.is_empty() {
+        markdown.push_str("\nNo checks declared in kongchi_checks.toml.\n");
     } else {
-        for check in &repo_config.checks {
+        for check in &declared_checks {
             markdown.push_str(&format!("\n- `{check}`"));
         }
         markdown.push('\n');
@@ -3179,7 +3254,7 @@ async fn get_run_report(
     Ok(Json(json!({
         "run": run,
         "landing": landing,
-        "checks": repo_config.checks,
+        "checks": declared_checks,
         "tasks": task_values,
         "nix": nix,
         "plan_note": plan_note.map(|note| json!({
@@ -5497,7 +5572,7 @@ async fn merge_outcome(state: &AppState, task: &Task, result: Result<MergeResult
                         &task_head,
                         &worktree.branch,
                     ) {
-                        Ok(conflict) => {
+                        Ok(Some(conflict)) => {
                             tracing::info!(
                                 task = %task.id,
                                 conflict = %conflict.id,
@@ -5508,6 +5583,19 @@ async fn merge_outcome(state: &AppState, task: &Task, result: Result<MergeResult
                             // lands, merge_outcome's success path finalizes
                             // this task as merged.
                             let _ = state.store.update_task_state(&task.id, "blocked");
+                        }
+                        Ok(None) => {
+                            // The trial merge is clean: the conflict is moot,
+                            // so no resolver is needed. Let the lane task
+                            // proceed with the merge (it is still `merging`);
+                            // the retry re-runs the gate against the current
+                            // integration head and converges (a clean merge
+                            // lands, a real conflict spawns a resolver).
+                            tracing::info!(
+                                task = %task.id,
+                                "merge no longer conflicts; resuming the merge without a resolver"
+                            );
+                            spawn_task_merge(state, task);
                         }
                         Err(create_error) => {
                             tracing::warn!(
@@ -5535,35 +5623,19 @@ async fn merge_outcome(state: &AppState, task: &Task, result: Result<MergeResult
     }
 }
 
-/// The union of task, configured, and detected check commands for a
-/// worktree — the same gate verification runs. The merge gate reuses it to
-/// test the *merged* integration tree rather than the task's own worktree.
-/// Lenient by design: a source that cannot be read is skipped (and logged)
-/// rather than failing the merge, because verification already failed closed
-/// on those errors before a task can reach the merge step.
-fn check_union_for(
-    state: &AppState,
-    run: &Run,
-    worktree: &std::path::Path,
-    task_id: &str,
-) -> Vec<String> {
+/// The union of task checks and the repo's declared checks for a worktree —
+/// the same gate verification runs. The merge gate reuses it to test the
+/// *merged* integration tree rather than the task's own worktree. Repo-level
+/// checks come from the worktree's tracked `kongchi_checks.toml`, filtered by
+/// the changeset's scope. Lenient by design: a source that cannot be read is
+/// skipped (and logged) rather than failing the merge, because verification
+/// already failed closed on those errors before a task can reach the merge
+/// step.
+fn check_union_for(state: &AppState, worktree: &std::path::Path, task_id: &str) -> Vec<String> {
     let task_checks = match state.store.task_checks(task_id) {
         Ok(checks) => checks,
         Err(error) => {
             tracing::warn!(task = %task_id, error = %error, "merge gate: reading task checks");
-            Vec::new()
-        }
-    };
-    let repo_config_path = Paths::repo_config(std::path::Path::new(&run.repo));
-    let configured = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
-        Ok((config, _)) => config.checks,
-        Err(error) => {
-            tracing::warn!(
-                task = %task_id,
-                path = %repo_config_path.display(),
-                error = %error,
-                "merge gate: reading repo checks"
-            );
             Vec::new()
         }
     };
@@ -5574,18 +5646,18 @@ fn check_union_for(
         .flatten()
         .map(|changeset| changeset.files)
         .unwrap_or_default();
-    let mut detected = Repo::discover(&run.repo)
-        .ok()
-        .and_then(|repo| repo.list_files(worktree).ok())
-        .map(|files| detect_checks_for_files(&files, &changed))
-        .unwrap_or_default();
-    if drop_vacuous_flake_check(worktree, &mut detected) {
-        tracing::warn!(
-            task = %task_id,
-            "merge gate: ignoring root flake without a checks output"
-        );
-    }
-    crate::check_commands::union_checks(vec![task_checks, configured, detected])
+    let declared = match crate::check_commands::read_kongchi_checks(worktree) {
+        Ok(checks) => crate::check_commands::checks_for_changeset(&checks, &changed),
+        Err(error) => {
+            tracing::warn!(
+                task = %task_id,
+                error = %error,
+                "merge gate: reading kongchi_checks.toml"
+            );
+            Vec::new()
+        }
+    };
+    crate::check_commands::union_checks(vec![task_checks, declared])
 }
 
 /// Run the union checks against `worktree` (the merged integration tree) and
@@ -5906,7 +5978,7 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
             "merge gate: skipping integration checks; merged tree matches the verified task tree"
         );
     } else {
-        let checks = check_union_for(&state, &run, &run_worktree, &task.id);
+        let checks = check_union_for(&state, &run_worktree, &task.id);
         if let Err(detail) = run_integration_checks(&state, &run, &run_worktree, &checks).await {
             let _ = repo.merge_abort(&run_worktree);
             restore_stash();
@@ -5967,7 +6039,7 @@ fn prepare_conflict_resolver(
     run_head: &str,
     task_head: &str,
     task_branch: &str,
-) -> Result<PreparedResolver, ApiError> {
+) -> Result<Option<PreparedResolver>, ApiError> {
     let repo = apply_git_file_limit(
         Repo::discover(&run.repo)
             .map_err(|error| ApiError::internal(format!("opening repo {}: {error}", run.repo)))?,
@@ -5992,12 +6064,16 @@ fn prepare_conflict_resolver(
         .conflicted_files(&path)
         .map_err(|error| ApiError::internal(format!("reading conflict files: {error}")))?;
     if conflicted.is_empty() {
+        // A clean trial merge (zero conflicted files) means the conflict is
+        // moot: no resolver is needed. Clean up the trial worktree and report
+        // "no resolver" so the caller can let the lane task proceed with the
+        // merge instead of parking a manual decision. A genuine (non-conflict)
+        // merge failure still propagates.
         let _ = repo.merge_abort(&path);
         let _ = repo.remove_worktree(&path, true);
-        return Err(ApiError::internal(match merge_result {
-            Ok(_) => "merge no longer conflicts; no resolver needed".to_owned(),
-            Err(error) => format!("preparing conflict worktree: {error}"),
-        }));
+        merge_result
+            .map_err(|error| ApiError::internal(format!("preparing conflict worktree: {error}")))?;
+        return Ok(None);
     }
     let resolution = state.store.create_task(NewTask {
         run_id: run.id.clone(),
@@ -6031,12 +6107,12 @@ fn prepare_conflict_resolver(
         Some(run_head),
     )?;
     state.store.update_task_state(&resolution.id, "ready")?;
-    Ok(PreparedResolver {
+    Ok(Some(PreparedResolver {
         resolution_id: resolution.id,
         conflicted_files: conflicted,
         run_head: run_head.to_owned(),
         task_head: task_head.to_owned(),
-    })
+    }))
 }
 
 fn create_conflict_resolution(
@@ -6046,8 +6122,14 @@ fn create_conflict_resolution(
     run_head: &str,
     task_head: &str,
     task_branch: &str,
-) -> Result<kongchi_store::MergeConflict, ApiError> {
-    let prepared = prepare_conflict_resolver(state, run, task, run_head, task_head, task_branch)?;
+) -> Result<Option<kongchi_store::MergeConflict>, ApiError> {
+    let prepared =
+        match prepare_conflict_resolver(state, run, task, run_head, task_head, task_branch)? {
+            Some(prepared) => prepared,
+            // A clean trial merge needs no conflict record: the lane task can
+            // proceed with the merge directly.
+            None => return Ok(None),
+        };
     let mut conflict = state.store.create_merge_conflict(
         &run.id,
         &task.id,
@@ -6059,7 +6141,7 @@ fn create_conflict_resolution(
         .store
         .set_merge_conflict_resolution(&conflict.id, &prepared.resolution_id)?;
     conflict.resolution_task_id = Some(prepared.resolution_id);
-    Ok(conflict)
+    Ok(Some(conflict))
 }
 
 #[derive(Clone)]
@@ -7046,9 +7128,8 @@ async fn wait_with_budget(
 /// The agent check-in interval for a repository, derived from its repo
 /// settings. `None` disables timeout nudges entirely: the session then runs
 /// until it finishes or hits a budget, disk, or transport limit.
-fn agent_timeout_from_repo(repo: &str) -> Option<Duration> {
-    let path = kongchi_core::Paths::repo_config(std::path::Path::new(repo));
-    let (config, _) = kongchi_core::RepoConfig::load_or_default(&path).ok()?;
+fn agent_timeout_from_repo(state: &AppState, repo: &str) -> Option<Duration> {
+    let config = repo_config_for(&state.store, repo);
     if !config.agent_timeout_enabled {
         return None;
     }
@@ -7182,7 +7263,7 @@ impl ImplementerMonitor {
             &self.task,
             &self.run,
             WaitSpec {
-                timeout: agent_timeout_from_repo(&self.run.repo),
+                timeout: agent_timeout_from_repo(&self.state, &self.run.repo),
                 initial_cost: self.initial_cost,
                 worktree: Some(std::path::Path::new(&self.worktree.path)),
                 max_worktree_bytes: self.state.config.load().scheduler.max_worktree_bytes,
@@ -8037,7 +8118,7 @@ fn respawn_conflict_resolver(state: &AppState, conflict: &kongchi_store::MergeCo
         )),
     };
     match prepared {
-        Ok(prepared) => {
+        Ok(Some(prepared)) => {
             if let Err(error) = state.store.reassign_merge_conflict_resolution(
                 &conflict.id,
                 &prepared.resolution_id,
@@ -8059,6 +8140,21 @@ fn respawn_conflict_resolver(state: &AppState, conflict: &kongchi_store::MergeCo
                 resolution = %prepared.resolution_id,
                 "respawned conflict resolver"
             );
+        }
+        Ok(None) => {
+            // The trial merge is clean: no resolver is needed. Resolve the
+            // conflict and let the lane task proceed with the merge (back into
+            // `merging`) instead of parking a manual decision that would loop.
+            let _ = state
+                .store
+                .set_merge_conflict_status(&conflict.id, "resolved");
+            tracing::info!(
+                conflict = %conflict.id,
+                task = %task.id,
+                "merge no longer conflicts; conflict resolved, resuming the lane task merge"
+            );
+            let _ = state.store.update_task_state(&task.id, "merging");
+            spawn_task_merge(state, &task);
         }
         Err(error) => {
             tracing::warn!(
@@ -8481,28 +8577,13 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
 
         // Per-repo work-retry knobs (console: Repository settings), mirroring
         // the agent-timeout structure: an enabled flag plus a budget. Loaded
-        // once per run so both automatic retry paths agree; a config that
-        // cannot be read falls back to the built-in defaults.
-        let (retries_enabled, retry_budget) = match kongchi_core::RepoConfig::load_or_default(
-            &Paths::repo_config(std::path::Path::new(&run.repo)),
-        ) {
-            Ok((config, _)) => (
-                config.implementer_retry_enabled,
-                config.implementer_retry_budget,
-            ),
-            Err(error) => {
-                tracing::warn!(
-                    run = %run.id,
-                    error = %error,
-                    "could not read the repo retry knobs; using defaults"
-                );
-                let defaults = kongchi_core::RepoConfig::default();
-                (
-                    defaults.implementer_retry_enabled,
-                    defaults.implementer_retry_budget,
-                )
-            }
-        };
+        // once per run so both automatic retry paths agree; repo settings come
+        // from the database (falling back to a legacy repo.toml or defaults).
+        let repo_config = repo_config_for(&state.store, &run.repo);
+        let (retries_enabled, retry_budget) = (
+            repo_config.implementer_retry_enabled,
+            repo_config.implementer_retry_budget,
+        );
 
         // A crash or a failed dispatch can leave a task in `assigned` with no
         // live agent. Put it back in the queue instead of stranding it, but
@@ -9070,7 +9151,7 @@ fn role_dispatch(task: &Task, run: &Run, config: &KongchiConfig) -> RoleDispatch
 // per-dispatch prompts task-specific so each new session does not repeat them.
 fn implementer_prompt(task: &Task, run: &Run) -> String {
     format!(
-        "You are implementing a Kongchi task.\n{}\n{}\n{}\n{}\n\nAdd .gitignore entries for generated artifacts your work produces (build output, bytecode, caches, logs, local data), creating the file if the repo has none.\n\nFollow your system instructions. Finish with a concise summary (at most 50 lines) of the change and anything the reviewer should check.",
+        "You are implementing a Kongchi task.\n{}\n{}\n{}\n{}\n\nAdd .gitignore entries for generated artifacts (build output, caches, logs). Declare verification checks (repo-level in a tracked kongchi_checks.toml, per-task at creation) so the task can auto-merge; a task with no checks is blocked unless its change is documentation-only. Finish with a concise summary of the change.",
         prompt_field("task_id", &task.id),
         prompt_field("task_title", &task.title),
         prompt_field("run_id", &run.id),
@@ -9100,7 +9181,8 @@ fn integrator_prompt(task: &Task, run: &Run) -> String {
          without data (resource nodes, spawns, registries); user-facing features with no \
          reachable entry point (button, key, route, navigation); missing initialization; and \
          checks that were never run. Fix only the wiring and missing glue; do not redesign \
-         systems or invent features. Run the repository's full checks and all selftests. \
+         systems or invent features. Run the repository's declared checks (task checks plus the \
+         tracked kongchi_checks.toml, scoped by changed files) and all selftests. \
          Record what you verified and changed in your handoff note with note_write; never add \
          a handoff file to the repository. If a real feature is missing, message the operator \
          with a concrete follow-up instead of inventing it.",
@@ -9296,7 +9378,7 @@ fn review_feedback_text(verdict: &str, notes: Option<&str>, findings: &[Finding]
 
 fn implementer_retry_prompt(task: &Task, run: &Run, feedback: Option<&str>) -> String {
     let base = format!(
-        "You are implementing Kongchi task.\n{}\n{}\n{}\n{}\n\nThe worktree already contains your previous attempt. Fix the cause, keep the change scoped, and make sure the feature has a reachable entry point.",
+        "You are implementing Kongchi task.\n{}\n{}\n{}\n{}\n\nThe worktree already contains your previous attempt. Fix the cause, keep the change scoped, make sure the feature has a reachable entry point, and keep the declared verification checks (task checks plus kongchi_checks.toml) passing so the task can auto-merge.",
         prompt_field("task_id", &task.id),
         prompt_field("task_title", &task.title),
         prompt_field("run_id", &run.id),
@@ -9358,11 +9440,7 @@ fn verification_failure_context(state: &AppState, task: &Task) -> Option<String>
 /// context, otherwise a constant. Identical signatures accumulate the
 /// streak toward a trip; a different failure restarts it (CircuitBreaker
 /// semantics).
-fn retry_window_failure_signature(
-    state: &AppState,
-    task: &Task,
-    feedback: Option<&str>,
-) -> String {
+fn retry_window_failure_signature(state: &AppState, task: &Task, feedback: Option<&str>) -> String {
     feedback
         .map(str::to_string)
         .or_else(|| verification_failure_context(state, task))
@@ -9765,254 +9843,6 @@ fn classify_changed_files(changed: &[String]) -> ChangesetKinds {
     kinds
 }
 
-fn detect_checks_for_files(files: &[String], changed: &[String]) -> Vec<String> {
-    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-    let full = crate::check_commands::detect_check_commands(&refs);
-    let has_root_flake = files.iter().any(|path| {
-        let normalized = path.replace('\\', "/");
-        normalized == "flake.nix"
-    });
-    let kinds = classify_changed_files(changed);
-    let mut checks = if changed.is_empty() {
-        // No changeset information: fail closed with the full detected suite.
-        full
-    } else if kinds.docs_only {
-        // A documentation-only changeset cannot break the build or the tests,
-        // so it needs no checks at all.
-        Vec::new()
-    } else if kinds.other {
-        // Config/data/unknown files can affect code in ways detection cannot
-        // see, so run the full detected suite (fail closed).
-        full
-    } else {
-        // Scope the detected suite to the ecosystems the changeset touches.
-        full.into_iter()
-            .filter(|command| {
-                match crate::check_commands::ecosystem_for_command(command) {
-                    Some(crate::check_commands::Ecosystem::Cargo) => kinds.rust,
-                    Some(crate::check_commands::Ecosystem::Npm) => kinds.node,
-                    Some(crate::check_commands::Ecosystem::Pip) => kinds.python,
-                    Some(crate::check_commands::Ecosystem::Go) => kinds.go,
-                    Some(crate::check_commands::Ecosystem::Bundle) => kinds.ruby,
-                    // Unclassifiable commands are kept (fail closed).
-                    None => true,
-                }
-            })
-            .collect()
-    };
-    // `nix flake check` rebuilds the workspace inside the Nix sandbox and is
-    // the slowest member of the check union, so it runs when the changeset
-    // touches Nix files — or when the changeset is unknown and we must fail
-    // closed.
-    if has_root_flake
-        && (changed.is_empty() || kinds.nix)
-        && !checks.iter().any(|check| check == "nix flake check")
-    {
-        checks.push("nix flake check".to_owned());
-    }
-    checks
-}
-
-/// `nix flake check` succeeds vacuously when a flake exposes no `checks`
-/// output. This cheap text scan (no Nix evaluation) ignores comments and string
-/// literals and only accepts a non-empty `checks` attribute: either a nested
-/// definition (`checks.<name> = ...`) or `checks = { ... }` with at least one
-/// entry. An empty attrset like `checks = {};` therefore never turns a vacuous
-/// `nix flake check` into a green verification. False negatives fall back to
-/// marker detection or unverified, never to a passing check.
-fn flake_declares_checks(worktree: &std::path::Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(worktree.join("flake.nix")) else {
-        return false;
-    };
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'#' => {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
-                {
-                    index += 1;
-                }
-                index = (index + 2).min(bytes.len());
-            }
-            b'"' => index = skip_nix_double_quoted(bytes, index),
-            b'\'' if bytes.get(index + 1) == Some(&b'\'') => {
-                index = skip_nix_indented_string(bytes, index);
-            }
-            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
-                let start = index;
-                while index < bytes.len()
-                    && (bytes[index].is_ascii_alphanumeric()
-                        || bytes[index] == b'_'
-                        || bytes[index] == b'-')
-                {
-                    index += 1;
-                }
-                if &text[start..index] != "checks" {
-                    continue;
-                }
-                let mut cursor = index;
-                skip_nix_space(bytes, &mut cursor);
-                // Consume a nested attribute path such as
-                // `checks.x86_64-linux` before looking for `=`.
-                while bytes.get(cursor) == Some(&b'.') {
-                    cursor += 1;
-                    skip_nix_space(bytes, &mut cursor);
-                    let segment = cursor;
-                    while cursor < bytes.len()
-                        && (bytes[cursor].is_ascii_alphanumeric()
-                            || bytes[cursor] == b'_'
-                            || bytes[cursor] == b'-')
-                    {
-                        cursor += 1;
-                    }
-                    if cursor == segment {
-                        break;
-                    }
-                    skip_nix_space(bytes, &mut cursor);
-                }
-                if bytes.get(cursor) != Some(&b'=') {
-                    continue;
-                }
-                cursor += 1;
-                skip_nix_space(bytes, &mut cursor);
-                if bytes.get(cursor) != Some(&b'{') {
-                    // `checks = someExpression;` cannot be proven empty
-                    // without evaluation. Keep it eligible so a real attrset
-                    // is not silently skipped; the Nix runner still bounds the
-                    // command and its log.
-                    return true;
-                }
-                let Some(close) = matching_nix_brace(bytes, cursor) else {
-                    return true;
-                };
-                if !attrset_body_is_empty(&text[cursor + 1..close]) {
-                    return true;
-                }
-                index = close + 1;
-            }
-            _ => index += 1,
-        }
-    }
-    false
-}
-
-fn skip_nix_space(bytes: &[u8], index: &mut usize) {
-    loop {
-        while *index < bytes.len() && bytes[*index].is_ascii_whitespace() {
-            *index += 1;
-        }
-        match bytes.get(*index) {
-            Some(b'#') => {
-                while *index < bytes.len() && bytes[*index] != b'\n' {
-                    *index += 1;
-                }
-            }
-            Some(b'/') if bytes.get(*index + 1) == Some(&b'*') => {
-                *index += 2;
-                while *index + 1 < bytes.len()
-                    && !(bytes[*index] == b'*' && bytes[*index + 1] == b'/')
-                {
-                    *index += 1;
-                }
-                *index = (*index + 2).min(bytes.len());
-            }
-            _ => break,
-        }
-    }
-}
-
-fn skip_nix_double_quoted(bytes: &[u8], mut index: usize) -> usize {
-    index += 1;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index += 2,
-            b'"' => return index + 1,
-            _ => index += 1,
-        }
-    }
-    index
-}
-
-fn skip_nix_indented_string(bytes: &[u8], mut index: usize) -> usize {
-    index += 2;
-    while index < bytes.len() {
-        if bytes[index] == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
-            match bytes.get(index + 2) {
-                // `'''`, `''$`, and `''\` are escapes inside an indented string.
-                Some(b'\'') | Some(b'$') | Some(b'\\') => index += 3,
-                _ => return index + 2,
-            }
-        } else {
-            index += 1;
-        }
-    }
-    bytes.len()
-}
-
-fn matching_nix_brace(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut index = start;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'#' => {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
-                {
-                    index += 1;
-                }
-                index = (index + 2).min(bytes.len());
-            }
-            b'"' => index = skip_nix_double_quoted(bytes, index),
-            b'\'' if bytes.get(index + 1) == Some(&b'\'') => {
-                index = skip_nix_indented_string(bytes, index);
-            }
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(index);
-                }
-                index += 1;
-            }
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-fn attrset_body_is_empty(body: &str) -> bool {
-    let bytes = body.as_bytes();
-    let mut index = 0;
-    skip_nix_space(bytes, &mut index);
-    index >= bytes.len()
-}
-
-/// Drop an autodetected `nix flake check` when the root flake has no non-empty
-/// `checks` output. Returns true when a vacuous check was removed. Configured
-/// checks never pass through this filter: explicit configuration wins.
-fn drop_vacuous_flake_check(worktree: &std::path::Path, checks: &mut Vec<String>) -> bool {
-    if checks.iter().any(|check| check == "nix flake check") && !flake_declares_checks(worktree) {
-        checks.retain(|check| check != "nix flake check");
-        return true;
-    }
-    false
-}
-
 /// Cargo treats a workspace crate as fresh when its sources are no newer than
 /// the fingerprints in the shared target directory. Every task's worktree is
 /// mounted at the same in-sandbox path and shares one target directory per
@@ -10070,7 +9900,6 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
     let worktree = worktree_path(&state, &task);
     let worktree_display = worktree.to_string_lossy().into_owned();
 
-    let repo_config_path = Paths::repo_config(std::path::Path::new(&run.repo));
     let task_checks = match state.store.task_checks(&task.id) {
         Ok(checks) => checks,
         Err(error) => {
@@ -10095,20 +9924,25 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             return;
         }
     };
-    let configured = match kongchi_core::RepoConfig::load_or_default(&repo_config_path) {
-        Ok((config, _)) => config.checks,
+    // Repo-level checks come from the worktree's tracked `kongchi_checks.toml`,
+    // filtered by the changeset's scope. Reading from the worktree (not the
+    // main checkout) honors branch-specific declarations. A malformed file
+    // fails closed so the agent fixes it rather than silently losing
+    // verification.
+    let declared = match crate::check_commands::read_kongchi_checks(&worktree) {
+        Ok(checks) => crate::check_commands::checks_for_changeset(&checks, &changeset.files),
         Err(error) => {
-            tracing::warn!(task = %task.id, path = %repo_config_path.display(), error = %error, "reading repo checks");
+            tracing::warn!(task = %task.id, error = %error, "reading kongchi_checks.toml");
             let _ = state.store.update_task_state(&task.id, "blocked");
-            let detail = format!("could not read {}: {error}", repo_config_path.display());
+            let detail = format!("could not read kongchi_checks.toml: {error}");
             let _ = record_verify_evidence(
                 &state,
                 VerifyEvidence {
                     task: &task,
                     changeset_id: &changeset.id,
-                    name: "repo configuration",
+                    name: "repo checks",
                     command: None,
-                    cwd: None,
+                    cwd: Some(&worktree_display),
                     timeout_secs: None,
                     executor: "kongchi",
                     exit_code: Some(-1),
@@ -10119,26 +9953,17 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
             return;
         }
     };
-    let mut detected = Repo::discover(&run.repo)
-        .ok()
-        .and_then(|repo| repo.list_files(&worktree).ok())
-        .map(|files| detect_checks_for_files(&files, &changeset.files))
-        .unwrap_or_default();
-    // A root flake with no `checks` output makes `nix flake check` a
-    // no-op. Do not let that alone turn verification green.
-    if drop_vacuous_flake_check(&worktree, &mut detected) {
-        tracing::warn!(task = %task.id, "ignoring root flake without a checks output");
-    }
-    // Union of all three sources, most-specific first: every member must
-    // pass. Dedup is exact-string only, so a scoped near-duplicate
-    // (`uv run pytest tests/` beside `uv run pytest`) runs twice rather
-    // than being silently dropped.
-    let checks = crate::check_commands::union_checks(vec![task_checks, configured, detected]);
+    // Union of both sources, most-specific first: every member must pass.
+    // Dedup is exact-string only, so a scoped near-duplicate (`uv run pytest
+    // tests/` beside `uv run pytest`) runs twice rather than being silently
+    // dropped.
+    let checks = crate::check_commands::union_checks(vec![task_checks, declared]);
     if checks.is_empty() {
-        // A documentation-only changeset needs no verification: markdown and
-        // friends cannot break the build or the tests, so it passes without
-        // running any check. Anything else with no checks is unverified until
-        // a human merges it.
+        // No checks declared anywhere. A documentation-only changeset needs no
+        // verification: markdown and friends cannot break the build or the
+        // tests, so it passes without running any check. Anything else must
+        // declare checks explicitly — per-task `checks` or a tracked
+        // `kongchi_checks.toml` — before it can auto-merge.
         let docs_only = classify_changed_files(&changeset.files).docs_only;
         let _ = record_verify_evidence(
             &state,
@@ -10148,7 +9973,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 name: if docs_only {
                     "documentation-only change"
                 } else {
-                    "unverified: no checks configured or detected"
+                    "unverified: no checks declared"
                 },
                 command: None,
                 cwd: Some(&worktree_display),
@@ -10159,7 +9984,7 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 output: if docs_only {
                     "The changeset touches only documentation files (markdown/rst/txt); no code checks are required."
                 } else {
-                    "Pass per-task checks when creating the task, add [checks] entries to .kongchi/repo.toml, or add a supported project marker (Cargo.toml, package.json, pyproject.toml, setup.py, go.mod, Gemfile) or Python test files (tests/test_*.py). Review may continue, but automatic merging is blocked until a human merges it."
+                    "No verification checks are declared for this task. Declare checks before the task can auto-merge: pass `checks` (a list of commands) when creating or updating the task, or add a tracked `kongchi_checks.toml` at the repository root with [[check]] tables (each with a `command`, an optional repository-relative `path` scope, and an optional `name`). A scoped check runs only when the changeset touches files under its `path`; a check without a `path` always runs. Documentation-only changesets are the only exception."
                 },
             },
         );
@@ -10169,14 +9994,17 @@ async fn verify_task(state: AppState, run: Run, task: Task, changeset: ChangeSet
                 "documentation-only changeset passes verification without checks"
             );
         } else {
+            // Fail closed: block until checks are declared, so a task cannot
+            // reach auto-merge with no verification at all.
             tracing::warn!(
                 task = %task.id,
-                "verification is unverified: no checks configured or detected"
+                "no checks declared; blocking until the agent declares checks"
             );
+            let _ = state.store.update_task_state(&task.id, "blocked");
         }
         return;
     }
-    tracing::info!(task = %task.id, checks = ?checks, "verification runs the union of task, configured, and detected checks");
+    tracing::info!(task = %task.id, checks = ?checks, "verification runs the union of task checks and declared repo checks");
 
     // The shared build cache is only reused safely when this worktree's
     // sources look newer than the cached fingerprints; see
@@ -11485,7 +11313,7 @@ async fn monitor_review(
                 task,
                 run,
                 WaitSpec {
-                    timeout: agent_timeout_from_repo(&run.repo),
+                    timeout: agent_timeout_from_repo(&state, &run.repo),
                     initial_cost,
                     worktree: None,
                     max_worktree_bytes: 0,
@@ -11537,7 +11365,7 @@ async fn monitor_review(
                         task,
                         run,
                         WaitSpec {
-                            timeout: agent_timeout_from_repo(&run.repo),
+                            timeout: agent_timeout_from_repo(&state, &run.repo),
                             initial_cost: cost,
                             worktree: None,
                             max_worktree_bytes: 0,
@@ -13372,7 +13200,7 @@ mod tests {
         let run = state.store.get_run(run_id).unwrap().unwrap();
         assert_eq!(run.landing_mode.as_deref(), Some("pr"));
         // The run-level override wins over the repo-level setting.
-        assert_eq!(repo_landing_mode(&run), "pr");
+        assert_eq!(repo_landing_mode(&state, &run), "pr");
 
         // An invalid override is rejected at the write boundary.
         let (status, body) = request_json(
@@ -13600,9 +13428,12 @@ mod tests {
     async fn search_file_history_and_preflight_endpoints_are_usable() {
         let repo = test_git_repo("search-route");
         std::fs::create_dir_all(repo.join(".kongchi")).unwrap();
+        // Repo settings live in repo.toml; repo-level checks live in the
+        // tracked kongchi_checks.toml (not in repo settings).
+        std::fs::write(repo.join(".kongchi/repo.toml"), "base_branch = \"main\"\n").unwrap();
         std::fs::write(
-            repo.join(".kongchi/repo.toml"),
-            "base_branch = \"main\"\nchecks = [\"true\"]\n",
+            repo.join("kongchi_checks.toml"),
+            "[[check]]\ncommand = \"true\"\n",
         )
         .unwrap();
         let repo_path = repo.to_string_lossy().into_owned();
@@ -14503,7 +14334,8 @@ mod tests {
         };
         let conflict =
             create_conflict_resolution(&state, &run, &task, &run_head, &task_head, "task-branch")
-                .expect("create conflict resolution");
+                .expect("create conflict resolution")
+                .expect("a conflicting merge creates a conflict resolution");
         let resolution_id = conflict.resolution_task_id.expect("resolution task");
         let resolution = store.get_task(&resolution_id).unwrap().unwrap();
         assert_eq!(resolution.state, "ready");
@@ -14603,7 +14435,8 @@ mod tests {
         };
         let conflict =
             create_conflict_resolution(&state, &run, &task, &run_head, &task_head, "task-branch")
-                .expect("create conflict resolution");
+                .expect("create conflict resolution")
+                .expect("a conflicting merge creates a conflict resolution");
         let first_resolver = conflict.resolution_task_id.expect("resolution task");
 
         // A wrap-up or an explicit cancellation can kill the resolver before
@@ -14769,7 +14602,7 @@ mod tests {
         assert!(warnings.iter().any(|warning| warning
             .as_str()
             .unwrap()
-            .contains("no verification checks configured")));
+            .contains("no per-task verification checks")));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -16811,185 +16644,181 @@ mod tests {
     }
 
     #[test]
-    fn flake_detection_adds_the_root_flake_without_suppressing_markers() {
-        // A root flake touched by the changeset adds `nix flake check`.
-        assert_eq!(
-            detect_checks_for_files(&["flake.nix".to_owned()], &["flake.nix".to_owned()]),
-            vec!["nix flake check".to_owned()]
-        );
-        // A nested flake must not produce a root-level `nix flake check`.
-        assert!(detect_checks_for_files(
-            &["crates/app/flake.nix".to_owned()],
-            &["crates/app/flake.nix".to_owned()]
+    fn repo_settings_round_trip_through_database() {
+        // Repo settings live in the daemon DB; `repo_config_for` is the single
+        // read path (DB first, then a one-time legacy `.kongchi/repo.toml`
+        // migration, then defaults). Repo-level checks are deliberately not a
+        // setting — they live in the tracked `kongchi_checks.toml`.
+        let store = Store::open_in_memory().unwrap();
+        // Neither DB nor legacy file: defaults.
+        let defaults = repo_config_for(&store, "/repo");
+        assert_eq!(defaults.base_branch, "main");
+        assert_eq!(defaults.landing_mode, "land");
+        // DB settings win.
+        store
+            .upsert_repo_settings(
+                "/repo",
+                &kongchi_store::RepoSettings {
+                    base_branch: "trunk".into(),
+                    landing_mode: "pr".into(),
+                    paths: vec!["src".into()],
+                    deny_paths: vec![".env".into()],
+                    agent_timeout_enabled: false,
+                    agent_timeout_minutes: 45,
+                    implementer_retry_enabled: false,
+                    implementer_retry_budget: 5,
+                },
+            )
+            .unwrap();
+        let from_db = repo_config_for(&store, "/repo");
+        assert_eq!(from_db.base_branch, "trunk");
+        assert_eq!(from_db.landing_mode, "pr");
+        assert_eq!(from_db.paths, vec!["src".to_string()]);
+        assert_eq!(from_db.agent_timeout_minutes, 45);
+        assert!(!from_db.implementer_retry_enabled);
+        assert_eq!(from_db.implementer_retry_budget, 5);
+        // A legacy repo.toml migrates into the DB on first read.
+        let dir = std::env::temp_dir().join(format!("kongchi-repo-settings-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".kongchi")).unwrap();
+        std::fs::write(
+            dir.join(".kongchi").join("repo.toml"),
+            "base_branch = \"legacy\"\nlanding_mode = \"pr\"\n",
         )
-        .is_empty());
-        // Other markers still drive their ecosystem's check.
-        assert_eq!(
-            detect_checks_for_files(&["Cargo.toml".to_owned()], &["Cargo.toml".to_owned()]),
-            vec!["cargo test --workspace".to_owned()]
-        );
-        // Root flake + Cargo marker, both touched: both checks run, markers
-        // are not suppressed by the flake rule.
-        assert_eq!(
-            detect_checks_for_files(
-                &["Cargo.toml".to_owned(), "flake.nix".to_owned()],
-                &["Cargo.toml".to_owned(), "flake.nix".to_owned()]
-            ),
-            vec![
-                "cargo test --workspace".to_owned(),
-                "nix flake check".to_owned()
-            ]
-        );
-        // A nested flake alongside a root flake: only the root-level check.
-        assert_eq!(
-            detect_checks_for_files(
-                &["flake.nix".to_owned(), "crates/app/flake.nix".to_owned()],
-                &["flake.nix".to_owned()]
-            ),
-            vec!["nix flake check".to_owned()]
-        );
-        assert!(detect_checks_for_files(&[], &[]).is_empty());
+        .unwrap();
+        let migrated = repo_config_for(&store, &dir.to_string_lossy());
+        assert_eq!(migrated.base_branch, "legacy");
+        assert_eq!(migrated.landing_mode, "pr");
+        // The migration persisted the settings, so the DB now has them.
+        let stored = store
+            .get_repo_settings(&dir.to_string_lossy())
+            .unwrap()
+            .expect("legacy file migrated into the database");
+        assert_eq!(stored.base_branch, "legacy");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn detected_checks_scope_to_changeset_file_kinds() {
-        let repo = [
-            "Cargo.toml".to_owned(),
-            "package.json".to_owned(),
-            "flake.nix".to_owned(),
-        ];
-        // A documentation-only changeset needs no checks at all.
-        assert!(detect_checks_for_files(
-            &repo,
-            &["README.md".to_owned(), "docs/guide.md".to_owned()]
-        )
-        .is_empty());
-        // A Rust-only changeset runs only the Rust check, not npm or the
-        // slow sandboxed flake build.
-        assert_eq!(
-            detect_checks_for_files(&repo, &["src/main.rs".to_owned()]),
-            vec!["cargo test --workspace".to_owned()]
-        );
-        // A Nix-only changeset runs the flake check (which builds and tests
-        // the package) rather than the standalone ecosystem checks.
-        assert_eq!(
-            detect_checks_for_files(&repo, &["flake.nix".to_owned()]),
-            vec!["nix flake check".to_owned()]
-        );
-        // A nested .nix file or a lock bump also triggers the flake check.
-        assert!(
-            detect_checks_for_files(&repo, &["nix/module.nix".to_owned()])
-                .iter()
-                .any(|check| check == "nix flake check")
-        );
-        assert!(detect_checks_for_files(&repo, &["flake.lock".to_owned()])
-            .iter()
-            .any(|check| check == "nix flake check"));
-        // A config/data change could affect code in ways detection cannot
-        // see, so it runs the repo's full detected ecosystem suite (fail
-        // closed); the flake check stays scoped to Nix files.
-        let mut config = detect_checks_for_files(&repo, &["config.json".to_owned()]);
-        config.sort();
-        assert_eq!(
-            config,
-            vec!["cargo test --workspace".to_owned(), "npm test".to_owned()]
-        );
-        // Without changeset information the full suite, flake included, is
-        // assumed (fail closed).
-        let mut unknown = detect_checks_for_files(&repo, &[]);
-        unknown.sort();
-        assert_eq!(
-            unknown,
-            vec![
-                "cargo test --workspace".to_owned(),
-                "nix flake check".to_owned(),
-                "npm test".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn flake_without_a_checks_output_is_not_treated_as_a_check() {
-        let dir = std::env::temp_dir().join(format!("kongchi-flake-{}", Uuid::new_v4()));
+    fn declared_repo_checks_reads_tracked_checks_file() {
+        // Repo-level checks come from the tracked `kongchi_checks.toml` at the
+        // repo root. A missing file means no checks are declared (empty), not
+        // an error; a malformed file is an Err (fail closed).
+        let dir = std::env::temp_dir().join(format!("kongchi-declared-checks-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        // No file: no repo-level checks declared.
+        assert!(declared_repo_checks(&dir.to_string_lossy())
+            .expect("missing file is not an error")
+            .is_empty());
         std::fs::write(
-            dir.join("flake.nix"),
-            "{ outputs = { self }: { packages = {}; }; }\n",
+            dir.join("kongchi_checks.toml"),
+            r#"
+[[check]]
+command = "cargo test --workspace"
+
+[[check]]
+command = "cargo test -p quasi-mir"
+path = "crates/quasi-mir"
+"#,
         )
         .unwrap();
-        assert!(!flake_declares_checks(&dir));
-        // `checks = {};` makes `nix flake check` exit 0 without running a
-        // check. It must not count as a verification.
-        std::fs::write(
-            dir.join("flake.nix"),
-            "{ outputs = { self }: { checks = {}; }; }\n",
-        )
-        .unwrap();
-        assert!(!flake_declares_checks(&dir));
-        std::fs::write(
-            dir.join("flake.nix"),
-            "{ outputs = { self }: { checks = { }; }; }\n",
-        )
-        .unwrap();
-        assert!(!flake_declares_checks(&dir));
-        std::fs::write(
-            dir.join("flake.nix"),
-            "{ outputs = { self }: { checks = { # no checks\n }; }; }\n",
-        )
-        .unwrap();
-        assert!(!flake_declares_checks(&dir));
-        // A real attrset entry or a nested definition counts.
-        std::fs::write(
-            dir.join("flake.nix"),
-            "{ outputs = { self }: { checks = { build = self; }; }; }\n",
-        )
-        .unwrap();
-        assert!(flake_declares_checks(&dir));
-        std::fs::write(
-            dir.join("flake.nix"),
-            "{ outputs = { self }: { checks.x86_64-linux = { }; }; }\n",
-        )
-        .unwrap();
-        assert!(!flake_declares_checks(&dir));
-        std::fs::write(
-            dir.join("flake.nix"),
-            "{ outputs = { self }: { checks.x86_64-linux = { build = self; }; }; }\n",
-        )
-        .unwrap();
-        assert!(flake_declares_checks(&dir));
-        // Mentions inside comments or strings must not be mistaken for an
-        // output declaration.
-        std::fs::write(
-            dir.join("flake.nix"),
-            "# checks = { build = self; };\n{ outputs = { self }: { packages = {}; }; }\n",
-        )
-        .unwrap();
-        assert!(!flake_declares_checks(&dir));
-        std::fs::write(
-            dir.join("flake.nix"),
-            "{ outputs = { self }: { description = \"checks = { build = self; };\"; packages = {}; }; }\n",
-        )
-        .unwrap();
-        assert!(!flake_declares_checks(&dir));
-        std::fs::write(
-            dir.join("flake.nix"),
-            "{ outputs = { self }: { checks = { build = self; }; }; }\n",
-        )
-        .unwrap();
-        let mut detected = vec!["cargo test".to_owned(), "nix flake check".to_owned()];
-        assert!(!drop_vacuous_flake_check(&dir, &mut detected));
+        // With no scope information (empty changeset) every declared check
+        // applies (fail closed), in declaration order.
         assert_eq!(
-            detected,
-            vec!["cargo test".to_owned(), "nix flake check".to_owned()]
+            declared_repo_checks(&dir.to_string_lossy()).expect("valid file"),
+            vec!["cargo test --workspace", "cargo test -p quasi-mir"]
         );
+        // A malformed file fails closed so the agent fixes it.
         std::fs::write(
-            dir.join("flake.nix"),
-            "{ outputs = { self }: { checks = {}; }; }\n",
+            dir.join("kongchi_checks.toml"),
+            "this is not = valid [ toml",
         )
         .unwrap();
-        let mut detected = vec!["cargo test".to_owned(), "nix flake check".to_owned()];
-        assert!(drop_vacuous_flake_check(&dir, &mut detected));
-        assert_eq!(detected, vec!["cargo test".to_owned()]);
+        assert!(declared_repo_checks(&dir.to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_merge_needs_no_conflict_resolver() {
+        // A lane task whose branch merges cleanly into the integration branch
+        // needs no conflict resolver: `create_conflict_resolution` returns
+        // `Ok(None)` so the caller can proceed with the merge directly instead
+        // of parking a manual decision (which would loop).
+        let dir = std::env::temp_dir().join(format!("kongchi-clean-merge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+        let base = repo.head_sha().unwrap();
+
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            runtime_dir: dir.join("run"),
+        };
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let run = store
+            .create_run(NewRun::new("clean merge run", dir.to_string_lossy()))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "original work".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        // The task branch and the integration branch touch disjoint files, so
+        // the trial merge is clean (zero conflicted files).
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree("task-branch", &task_wt, &base)
+            .unwrap();
+        std::fs::write(task_wt.join("task.txt"), "task\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+
+        let run_branch = resolve_run_integration_branch(&repo, run_slug(&run));
+        let run_wt = dir.join("run-wt");
+        repo.create_worktree(&run_branch, &run_wt, &base).unwrap();
+        std::fs::write(run_wt.join("run.txt"), "run\n").unwrap();
+        let run_head = repo
+            .commit_all(&run_wt, "run change", "Kongchi-Run: test")
+            .unwrap();
+
+        let state = AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths,
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        };
+        // A clean trial merge needs no resolver: `Ok(None)`, no conflict row.
+        let prepared =
+            create_conflict_resolution(&state, &run, &task, &run_head, &task_head, "task-branch")
+                .expect("clean merge resolves");
+        assert!(
+            prepared.is_none(),
+            "a clean merge needs no conflict resolver"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -17838,8 +17667,20 @@ mod tests {
         let landing = run_landing_value(&state, &run, &tasks);
         assert_eq!(landing["landing_mode"], "pr");
         assert_eq!(landing["run_branch"], "kongchi/pr-mode-run/integration");
-        // Without an explicit mode the repo falls back to local landing.
-        std::fs::write(dir.join(".kongchi/repo.toml"), "base_branch = \"main\"\n").unwrap();
+        // Settings live in the daemon DB: an operator switching the landing
+        // mode updates the stored settings (the DB wins over the legacy
+        // repo.toml), so the digest reports the new mode.
+        state
+            .store
+            .upsert_repo_settings(
+                &run.repo,
+                &kongchi_store::RepoSettings {
+                    base_branch: "main".into(),
+                    landing_mode: "land".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let landing = run_landing_value(&state, &run, &tasks);
         assert_eq!(landing["landing_mode"], "land");
     }
@@ -20558,12 +20399,7 @@ mod tests {
         let (run, task) = setup_recovery_task(&state, "running");
         state
             .store
-            .create_agent_session(
-                &task.id,
-                "kongchi-implementer",
-                "ses_nudge",
-                Some(&host),
-            )
+            .create_agent_session(&task.id, "kongchi-implementer", "ses_nudge", Some(&host))
             .unwrap();
         let client =
             OpencodeClient::new(&Endpoint::new(url::Url::parse(&host).unwrap(), None)).unwrap();
@@ -21856,12 +21692,7 @@ mod tests {
         for session in ["ses_attempt_1", "ses_attempt_2"] {
             state
                 .store
-                .create_agent_session(
-                    &task.id,
-                    "kongchi-implementer",
-                    session,
-                    Some(&host),
-                )
+                .create_agent_session(&task.id, "kongchi-implementer", session, Some(&host))
                 .unwrap();
         }
 
@@ -21991,12 +21822,7 @@ mod tests {
         for session in ["ses_attempt_1", "ses_attempt_2"] {
             state
                 .store
-                .create_agent_session(
-                    &task.id,
-                    "kongchi-implementer",
-                    session,
-                    Some(&host),
-                )
+                .create_agent_session(&task.id, "kongchi-implementer", session, Some(&host))
                 .unwrap();
         }
 

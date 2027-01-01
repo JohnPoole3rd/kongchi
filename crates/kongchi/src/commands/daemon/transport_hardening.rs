@@ -640,7 +640,6 @@ pub fn push_http_client() -> anyhow::Result<reqwest::Client> {
 
 const FIELD_MAX_LEN: usize = 255;
 const NOTIFY_URL_MAX_LEN: usize = 512;
-const MAX_CHECKS: usize = 32;
 const MAX_PATHS: usize = 64;
 
 /// Validate `RepoSettingsInput` fields at write time (v1 B-04): bounded,
@@ -649,7 +648,6 @@ const MAX_PATHS: usize = 64;
 pub fn validate_repo_settings(
     base_branch: &str,
     landing_mode: &str,
-    checks: &[String],
     paths: &[String],
     deny_paths: &[String],
 ) -> Result<(), String> {
@@ -671,17 +669,12 @@ pub fn validate_repo_settings(
     if !matches!(landing_mode, "land" | "pr") {
         return Err("landing mode must be 'land' or 'pr'".to_string());
     }
-    if checks.len() > MAX_CHECKS {
-        return Err(format!("at most {MAX_CHECKS} checks per repository"));
-    }
+    // Repo-level checks are not a repo setting: they live in the tracked
+    // `kongchi_checks.toml`, so there is no checks bound to validate here.
     if paths.len() > MAX_PATHS || deny_paths.len() > MAX_PATHS {
         return Err(format!("at most {MAX_PATHS} entries per path list"));
     }
-    for (label, entries) in [
-        ("check", checks),
-        ("path", paths),
-        ("deny path", deny_paths),
-    ] {
+    for (label, entries) in [("path", paths), ("deny path", deny_paths)] {
         for entry in entries {
             let entry = entry.trim();
             if entry.is_empty() {
@@ -943,35 +936,21 @@ mod tests {
     #[test]
     fn repo_settings_validation() {
         let empty: Vec<String> = Vec::new();
-        assert!(validate_repo_settings("main", "land", &empty, &empty, &empty).is_ok());
-        assert!(validate_repo_settings("main", "pr", &empty, &empty, &empty).is_ok());
-        assert!(validate_repo_settings("  ", "land", &empty, &empty, &empty).is_err());
-        assert!(
-            validate_repo_settings("feature/JIRA-1..x", "land", &empty, &empty, &empty).is_err()
-        );
-        assert!(
-            validate_repo_settings("refs/heads@{0}", "land", &empty, &empty, &empty).is_err()
-        );
+        assert!(validate_repo_settings("main", "land", &empty, &empty).is_ok());
+        assert!(validate_repo_settings("main", "pr", &empty, &empty).is_ok());
+        assert!(validate_repo_settings("  ", "land", &empty, &empty).is_err());
+        assert!(validate_repo_settings("feature/JIRA-1..x", "land", &empty, &empty).is_err());
+        assert!(validate_repo_settings("refs/heads@{0}", "land", &empty, &empty).is_err());
         let long = "b".repeat(FIELD_MAX_LEN + 1);
-        assert!(validate_repo_settings(&long, "land", &empty, &empty, &empty).is_err());
+        assert!(validate_repo_settings(&long, "land", &empty, &empty).is_err());
+        assert!(validate_repo_settings("main", "squash", &empty, &empty).is_err());
         assert!(
-            validate_repo_settings("main", "squash", &empty, &empty, &empty).is_err()
-        );
-        assert!(
-            validate_repo_settings(
-                "main",
-                "land",
-                &empty,
-                &["/absolute/path".to_string()],
-                &empty
-            )
-            .is_err()
+            validate_repo_settings("main", "land", &["/absolute/path".to_string()], &empty)
+                .is_err()
         );
         let many: Vec<String> = (0..MAX_PATHS + 1).map(|i| format!("dir{i}")).collect();
-        assert!(validate_repo_settings("main", "land", &empty, &many, &empty).is_err());
-        assert!(
-            validate_repo_settings("main", "land", &empty, &empty, &["".to_string()]).is_err()
-        );
+        assert!(validate_repo_settings("main", "land", &many, &empty).is_err());
+        assert!(validate_repo_settings("main", "land", &empty, &["".to_string()]).is_err());
     }
 
     #[test]

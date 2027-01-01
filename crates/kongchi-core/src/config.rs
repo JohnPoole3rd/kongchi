@@ -584,8 +584,6 @@ pub struct RepoConfig {
     /// branch locally; `pr` pushes the run branch and opens a pull request
     /// on the forge (GitHub API, token in the global config).
     pub landing_mode: String,
-    /// Trusted check commands the verifier may request.
-    pub checks: Vec<String>,
     /// Default writable scopes for tasks, relative to the repo root.
     pub paths: Vec<String>,
     /// Paths that are always denied.
@@ -627,7 +625,6 @@ impl Default for RepoConfig {
         Self {
             base_branch: "main".into(),
             landing_mode: "land".into(),
-            checks: Vec::new(),
             paths: vec!["**".into()],
             deny_paths: vec![
                 ".git/**".into(),
@@ -864,7 +861,8 @@ mod tests {
 
     #[test]
     fn build_section_defaults_when_missing() {
-        let parsed: KongchiConfig = toml::from_str("[limits]\nmax_sessions_per_host = 8\n").unwrap();
+        let parsed: KongchiConfig =
+            toml::from_str("[limits]\nmax_sessions_per_host = 8\n").unwrap();
         assert_eq!(parsed.build.queue_concurrency, 1);
         assert!(parsed.build.offline);
         assert_eq!(parsed.build.timeout_secs, 3600);
@@ -895,7 +893,8 @@ mod tests {
     #[test]
     fn git_section_defaults_and_overrides() {
         // Missing section: no key registered, pushes stay blocked.
-        let parsed: KongchiConfig = toml::from_str("[limits]\nmax_sessions_per_host = 8\n").unwrap();
+        let parsed: KongchiConfig =
+            toml::from_str("[limits]\nmax_sessions_per_host = 8\n").unwrap();
         assert!(parsed.git.ssh_key_path.is_none());
         // A registered key path round-trips through TOML.
         let parsed: KongchiConfig = toml::from_str(
@@ -907,7 +906,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             parsed.git.ssh_key_path.as_deref(),
-            Some(std::path::Path::new("/home/dev/.config/kongchi/ssh/kongchi_git"))
+            Some(std::path::Path::new(
+                "/home/dev/.config/kongchi/ssh/kongchi_git"
+            ))
         );
     }
 

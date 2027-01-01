@@ -12,7 +12,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use kongchi_core::{KongchiConfig, Paths, RepoConfig};
+use kongchi_core::{KongchiConfig, Paths};
 use kongchi_git::Repo;
 use kongchi_opencode::{Endpoint, OpencodeClient};
 use kongchi_store::{
@@ -25,7 +25,10 @@ use serde_json::{json, Value};
 use url::Url;
 
 use super::auth::AuthUser;
-use super::{host_settings, last_assistant_text, parse_model, ApiError, AppState};
+use super::{
+    declared_repo_checks, host_settings, last_assistant_text, parse_model, repo_config_for,
+    ApiError, AppState,
+};
 use super::{prompt_hardening, sandbox_hardening, transport_hardening};
 
 mod git;
@@ -769,7 +772,7 @@ async fn runs(
             || integrator.is_some_and(|task| task.state != "cancelled");
         let mut value = json!(run);
         value["pending_devshell"] = json!(pending_devshell_repos.contains(run.repo.as_str()));
-        let landing_mode = super::repo_landing_mode(&run);
+        let landing_mode = super::repo_landing_mode(&state, &run);
         // The repo handle backs the integration-branch resolution and the
         // push-sync check below; discovery is cached per repo path.
         if !repo_cache.contains_key(&run.repo) {
@@ -906,27 +909,18 @@ async fn repo_preflight(
         Err(error) => push("git repository", "failed", error.to_string()),
     }
 
+    // Repo settings live in the daemon DB (with a one-time migration from the
+    // legacy `.kongchi/repo.toml`); `repo_config_for` is the single read path.
+    // `config_path` still points at the legacy file location for reference.
     let config_path = Paths::repo_config(&path);
-    let config = match kongchi_core::RepoConfig::load_or_default(&config_path) {
-        Ok((config, exists)) => {
-            push(
-                "repo config",
-                "ok",
-                if exists {
-                    config_path.to_string_lossy().into_owned()
-                } else {
-                    "not present; using defaults".to_owned()
-                },
-            );
-            Some(config)
-        }
-        Err(error) => {
-            push("repo config", "failed", error.to_string());
-            None
-        }
-    };
+    let config = repo_config_for(&state.store, &path.to_string_lossy());
+    push(
+        "repo config",
+        "ok",
+        "stored in the daemon database".to_owned(),
+    );
 
-    if let (Ok(repo), Some(config)) = (&repo, &config) {
+    if let Ok(repo) = &repo {
         match repo.branch_exists(&config.base_branch) {
             Ok(true) => push(
                 "base branch",
@@ -940,18 +934,24 @@ async fn repo_preflight(
             ),
             Err(error) => push("base branch", "failed", error.to_string()),
         }
-        if config.checks.is_empty() {
-            push(
+        // Repo-level checks come from the tracked `kongchi_checks.toml`, not
+        // from repo settings.
+        match declared_repo_checks(&path.to_string_lossy()) {
+            Ok(checks) if checks.is_empty() => push(
                 "checks",
                 "warn",
-                "no checks configured; changes will be unverified".to_owned(),
-            );
-        } else {
-            push(
+                "no checks declared in kongchi_checks.toml; changes will be unverified".to_owned(),
+            ),
+            Ok(checks) => push(
                 "checks",
                 "ok",
-                format!("{} configured", config.checks.len()),
-            );
+                format!("{} declared in kongchi_checks.toml", checks.len()),
+            ),
+            Err(error) => push(
+                "checks",
+                "failed",
+                format!("kongchi_checks.toml could not be parsed: {error}"),
+            ),
         }
     }
 
@@ -1097,8 +1097,7 @@ async fn overview(
         .collect();
     pending_proposals.retain(|proposal| registered_repos.contains(proposal.repo.as_str()));
     pending_devshells.retain(|devshell| registered_repos.contains(devshell.repo.as_str()));
-    pending_dep_approvals
-        .retain(|approval| registered_repos.contains(approval.repo.as_str()));
+    pending_dep_approvals.retain(|approval| registered_repos.contains(approval.repo.as_str()));
     let unread_user_messages = state
         .store
         .list_user_messages(query.repo.as_deref(), true, 200)?
@@ -1154,7 +1153,7 @@ async fn overview(
                 "goal": run.goal,
                 "state": run.state,
                 "spent_usd": run.spent_usd,
-                "landing_mode": super::repo_landing_mode(&run),
+                "landing_mode": super::repo_landing_mode(&state, run),
                 "summary": summary,
             })
         })
@@ -1168,7 +1167,7 @@ async fn overview(
                 .get(run.id.as_str())
                 .is_some_and(|(ready, count)| *ready && *count > 0);
             value["can_land"] = json!(can_land);
-            value["landing_mode"] = json!(super::repo_landing_mode(&run));
+            value["landing_mode"] = json!(super::repo_landing_mode(&state, run));
             value
         })
         .collect();
@@ -1799,15 +1798,21 @@ async fn revert_playbook(
     Ok(Json(json!({ "playbook": playbook })))
 }
 
-async fn repo_settings(Query(args): Query<RepoPathArgs>) -> Result<Json<Value>, ApiError> {
+async fn repo_settings(
+    State(state): State<AppState>,
+    Query(args): Query<RepoPathArgs>,
+) -> Result<Json<Value>, ApiError> {
     let repo = validate_repo(&args.path)?;
-    let path = kongchi_core::Paths::repo_config(&repo);
-    let (config, exists) = RepoConfig::load_or_default(&path)
-        .map_err(|error| transport_hardening::internal_error("loading repo settings", error))?;
+    // Settings live in the daemon DB (with a one-time migration from the
+    // legacy `.kongchi/repo.toml`); `repo_config_for` is the single read path.
+    // Repo-level checks are deliberately not here: they live in the tracked
+    // `kongchi_checks.toml` at the repo root.
+    let config = repo_config_for(&state.store, &repo.to_string_lossy());
+    let settings_path = kongchi_core::Paths::repo_config(&repo);
     Ok(Json(json!({
         "path": repo,
-        "settings_path": path,
-        "exists": exists,
+        "settings_path": settings_path,
+        "exists": settings_path.exists(),
         "settings": config,
     })))
 }
@@ -1820,8 +1825,9 @@ struct RepoSettingsInput {
     /// request on the forge). Optional; defaults to `land`.
     #[serde(default)]
     landing_mode: Option<String>,
-    #[serde(default)]
-    checks: Vec<String>,
+    // Repo-level checks are deliberately not a setting: they live in the
+    // tracked `kongchi_checks.toml` at the repo root so they travel with the
+    // branch they guard.
     #[serde(default)]
     paths: Vec<String>,
     #[serde(default)]
@@ -1856,15 +1862,17 @@ async fn save_repo(
     transport_hardening::validate_repo_settings(
         &args.base_branch,
         landing_mode,
-        &args.checks,
         &args.paths,
         &args.deny_paths,
     )
     .map_err(ApiError::bad_request)?;
-    let config = RepoConfig {
+    // Settings are stored in the daemon DB (the source of truth); a legacy
+    // `.kongchi/repo.toml` is migrated on first read by `repo_config_for`.
+    // Repo-level checks are not a setting — they live in the tracked
+    // `kongchi_checks.toml`.
+    let settings = kongchi_store::RepoSettings {
         base_branch: args.base_branch,
         landing_mode: landing_mode.to_owned(),
-        checks: args.checks,
         paths: args.paths,
         deny_paths: args.deny_paths,
         agent_timeout_enabled: args.agent_timeout_enabled.unwrap_or(true),
@@ -1874,16 +1882,17 @@ async fn save_repo(
         implementer_retry_enabled: args.implementer_retry_enabled.unwrap_or(true),
         implementer_retry_budget: args.implementer_retry_budget.unwrap_or(2).min(10),
     };
-    let path = kongchi_core::Paths::repo_config(&repo);
-    config
-        .write(&path)
-        .map_err(|error| transport_hardening::internal_error("writing repo settings", error))?;
+    state
+        .store
+        .upsert_repo_settings(&repo.to_string_lossy(), &settings)
+        .map_err(|error| transport_hardening::internal_error("saving repo settings", error))?;
     let _ = state.store.add_repo(
         &repo.to_string_lossy(),
         repo.file_name().and_then(|n| n.to_str()).unwrap_or("repo"),
     );
-    // Echo the repo the settings were applied to alongside the config file
-    // path that was written, so clients can confirm the target of the save.
+    // Echo the repo the settings were applied to alongside the legacy config
+    // file path, so clients can confirm the target of the save.
+    let path = kongchi_core::Paths::repo_config(&repo);
     Ok(Json(json!({
         "saved": true,
         "repo": repo.to_string_lossy(),
@@ -1965,12 +1974,13 @@ fn repo_stats(
             .filter_map(|run| grouped.get(&run.id))
             .flatten()
             .collect();
+        // Settings are read from the daemon DB (with a one-time migration from
+        // the legacy `.kongchi/repo.toml`); `settings_exists` still points at
+        // the legacy file location for backward compatibility.
         let config_path = kongchi_core::Paths::repo_config(Path::new(&repo.path));
         let settings_exists = config_path.exists();
-        let (base_branch, settings_error) = match RepoConfig::load_or_default(&config_path) {
-            Ok((config, _)) => (config.base_branch, None),
-            Err(error) => ("main".to_owned(), Some(error.to_string())),
-        };
+        let config = repo_config_for(&state.store, &repo.path);
+        let (base_branch, settings_error) = (config.base_branch, Option::<String>::None);
         values.push(json!({
             "path": repo.path,
             "name": repo.name,
@@ -2237,15 +2247,10 @@ async fn answer_user_message(
     } else {
         for question in &updated.questions {
             match request.answers.get(&question.id) {
-                Some(answer) => body.push_str(&format!(
-                    "- {} -> {}\n",
-                    question.question,
-                    answer.trim()
-                )),
-                None => body.push_str(&format!(
-                    "- {} -> (no answer given)\n",
-                    question.question
-                )),
+                Some(answer) => {
+                    body.push_str(&format!("- {} -> {}\n", question.question, answer.trim()))
+                }
+                None => body.push_str(&format!("- {} -> (no answer given)\n", question.question)),
             }
         }
     }
@@ -2258,10 +2263,7 @@ async fn answer_user_message(
         loop {
             let mut shrunk = serde_json::Map::new();
             for (key, answer) in &request.answers {
-                shrunk.insert(
-                    key.clone(),
-                    json!(truncate_to_bytes(answer.trim(), limit)),
-                );
+                shrunk.insert(key.clone(), json!(truncate_to_bytes(answer.trim(), limit)));
             }
             let candidate = json!({
                 "user_message_id": updated.id.clone(),
@@ -2832,7 +2834,12 @@ async fn agents(
             .store
             .list_operator_messages(repo, false, 100)?
             .into_iter()
-            .filter(|message| message.run_id.as_ref().is_some_and(|id| runs.contains_key(id)))
+            .filter(|message| {
+                message
+                    .run_id
+                    .as_ref()
+                    .is_some_and(|id| runs.contains_key(id))
+            })
             .map(|message| {
                 let task = message.task_id.as_deref().and_then(|id| tasks.get(id));
                 json!({
@@ -5179,7 +5186,6 @@ mod tests {
             path: repo_dir.to_string_lossy().into_owned(),
             base_branch: "main".into(),
             landing_mode: Some("pr".into()),
-            checks: vec![],
             paths: vec![],
             deny_paths: vec![],
             agent_timeout_enabled: Some(true),

@@ -258,7 +258,10 @@ mod tests {
             parse_github_repo("git@github.com:owner/repo.git").unwrap(),
             expected
         );
-        assert_eq!(parse_github_repo("github.com:owner/repo").unwrap(), expected);
+        assert_eq!(
+            parse_github_repo("github.com:owner/repo").unwrap(),
+            expected
+        );
         // Scheme forms.
         assert_eq!(
             parse_github_repo("ssh://git@github.com/owner/repo.git").unwrap(),

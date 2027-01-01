@@ -7348,17 +7348,15 @@ function landingModeToggle(current) {
 function repoSettingsPanel(repoSettings) {
   if (!state.repo || !repoSettings) {
     return section("Repository settings", h("div", { class: "empty" },
-      h("p", { text: "Select a repository with the switcher to edit its .kongchi/repo.toml." }),
+      h("p", { text: "Select a repository with the switcher to edit its settings." }),
       button("Add repo", () => openAddRepo(), "btn orange"),
     ));
   }
   const current = repoSettings.settings || {};
-  const checks = Array.isArray(current.checks) ? current.checks : [];
   return section(`Repository settings · ${state.repos.find((repo) => repo.path === state.repo)?.name || state.repo}`, h("div", {},
     h("div", { class: "form-grid one" },
       fieldText("repo-base", "Base branch", current.base_branch),
       landingModeToggle(current.landing_mode),
-      fieldText("repo-checks", "Checks (one command per line)", toLines(current.checks), "textarea"),
       fieldText("repo-paths", "Writable paths (one per line)", toLines(current.paths), "textarea"),
       fieldText("repo-deny", "Denied paths (one per line)", toLines(current.deny_paths), "textarea"),
       fieldText(
@@ -7386,18 +7384,16 @@ function repoSettingsPanel(repoSettings) {
         "number",
       ),
     ),
-    checks.length === 0
-      ? h("div", { class: "task-status warn" },
-        h("strong", { text: "No checks configured" }),
-        h("span", { text: "Verification will pass without running anything. Add at least one check command." }),
-      )
-      : null,
+    h("div", { class: "task-status warn" },
+      h("strong", { text: "Checks live in the repository, not here" }),
+      h("span", { text: "Declare repo-level checks in a tracked kongchi_checks.toml at the repository root ([[check]] tables with a command and an optional path scope). Tasks without any declared checks are blocked from auto-merge unless they are documentation-only." }),
+    ),
     h("div", { class: "form-actions" },
       button("Save repository settings", saveRepoSettings, "btn orange"),
       button("Remove repository", removeRepo, "btn small danger"),
     ),
     null,
-    `File: ${repoSettings.settings_path}`,
+    `Stored in the daemon database · legacy file: ${repoSettings.settings_path}`,
   ));
 }
 
@@ -7669,7 +7665,6 @@ async function saveRepoSettings() {
     // The landing-mode toggle is a radiogroup of buttons, not a form
     // control: read the active button's data-mode.
     landing_mode: $("repo-landing-mode")?.querySelector(".landing-option.active")?.dataset.mode || "land",
-    checks: lines("repo-checks"),
     paths: lines("repo-paths"),
     deny_paths: lines("repo-deny"),
     agent_timeout_enabled: checked("repo-agent-timeout"),

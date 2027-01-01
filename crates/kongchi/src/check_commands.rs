@@ -1,19 +1,38 @@
-//! Pure check-command autodetection from repository paths.
+//! Repository check declarations. The tracked `kongchi_checks.toml` at the
+//! repo root is the source of repo-level checks: agents author it as part of
+//! their task (so it travels with the branch), and the daemon reads it from
+//! the worktree being verified, filtering checks by the changeset's scope.
 //!
-//! The caller owns fail-closed policy. An empty result only means "no marker
-//! was recognized" and must never be treated as a passing check by itself.
+//! The caller owns fail-closed policy: an empty result means "no checks
+//! declared" and must be surfaced as a blocking, actionable message rather
+//! than treated as a passing verification on its own.
 
-/// Marker filename and the command it suggests, in deterministic precedence
-/// order. The order is part of the helper's contract because it fixes the
-/// output order independently of input order.
-const MARKERS: &[(&str, &str)] = &[
-    ("Cargo.toml", "cargo test --workspace"),
-    ("package.json", "npm test"),
-    ("pyproject.toml", "uv run python -m unittest discover -v"),
-    ("setup.py", "uv run python -m unittest discover -v"),
-    ("go.mod", "go test ./..."),
-    ("Gemfile", "bundle exec rspec"),
-];
+/// Bounds for declared checks, mirroring the task-check limits so a malformed
+/// file cannot blow up prompts or the build queue.
+const MAX_CHECK_COMMAND_CHARS: usize = 500;
+const MAX_REPO_CHECKS: usize = 32;
+
+/// One check declared in a repository's tracked `kongchi_checks.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct RepoCheck {
+    /// The command to run (e.g. `cargo test --workspace`).
+    pub command: String,
+    /// Optional repository-relative scope. When set, the check only runs when
+    /// the changeset touches a file inside this path (a directory prefix or an
+    /// exact file). When absent, the check always runs.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Optional human-readable label (documentation only; not used to run).
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// The shape of `kongchi_checks.toml`: a list of `[[check]]` tables.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct KongchiChecks {
+    #[serde(rename = "check", default)]
+    pub checks: Vec<RepoCheck>,
+}
 
 /// Build ecosystem a check command belongs to. The shared build cache keys
 /// its dependency directories and offline environment variables on this, so
@@ -61,75 +80,150 @@ pub fn warm_command(ecosystem: Ecosystem) -> Option<&'static str> {
     }
 }
 
-/// Detect check commands from repository-relative or absolute `paths`.
+/// Parse the text of a `kongchi_checks.toml` file into check declarations.
 ///
-/// Matching uses the exact final path component (basename). It is
-/// case-sensitive and works at any depth. Both `/` and `\` are accepted as
-/// separators, so callers do not need to normalize Windows-style paths.
-///
-/// This function is pure: it performs no filesystem, environment, clock,
-/// network, or process access. The result is deduplicated and ordered by
-/// [`MARKERS`], so it is stable across input order and duplicate paths.
-///
-/// A Python project gets a hermetic stdlib unittest discovery check under
-/// `uv run` — no third-party packages are required, so it works even on
-/// loopback-only networks. The discovery root is refined by the test
-/// layout: a `tests/` directory is discovered from there, root-level test
-/// files use the default discovery root. The check never touches host Python.
-///
-/// An empty vector means no marker was recognized. The caller is responsible
-/// for fail-closed handling of that case.
-pub fn detect_check_commands(paths: &[&str]) -> Vec<String> {
-    let mut commands = Vec::new();
-
-    for (marker, command) in MARKERS {
-        let marker_present = paths.iter().any(|path| file_name(path) == Some(*marker));
-        if marker_present && !commands.iter().any(|existing| existing == command) {
-            commands.push((*command).to_string());
+/// Pure: no filesystem, environment, clock, network, or process access. Each
+/// `[[check]]` entry is validated (non-empty command under the size bound, no
+/// control characters, repository-relative scope) and deduplicated by command.
+/// A file with no `[[check]]` tables yields an empty list, which the caller
+/// treats as "no checks declared" and surfaces as a blocking, actionable
+/// message. A malformed file is an `Err` (fail closed) so the agent fixes it
+/// rather than silently losing verification.
+pub fn parse_kongchi_checks(text: &str) -> Result<Vec<RepoCheck>, String> {
+    let parsed: KongchiChecks =
+        toml::from_str(text).map_err(|error| format!("invalid kongchi_checks.toml: {error}"))?;
+    let mut checks: Vec<RepoCheck> = Vec::new();
+    for check in parsed.checks {
+        let command = check.command.trim();
+        if command.is_empty() {
+            return Err(
+                "kongchi_checks.toml: every [[check]] needs a non-empty `command`".to_string(),
+            );
         }
-    }
-
-    // Refine the Python check with layout-aware stdlib unittest discovery so
-    // it is hermetic (no third-party packages) and never leaks into host
-    // Python. Test files under a `tests/` directory are discovered from that
-    // directory, which works without `__init__.py`; root-level test files use
-    // the default discovery root. The layout-aware command upgrades the
-    // generic marker check in place rather than piling on a near-duplicate.
-    let test_files: Vec<&&str> = paths
-        .iter()
-        .filter(|path| {
-            let name = file_name(path).unwrap_or_default();
-            (name.starts_with("test") && name.ends_with(".py")) || name.ends_with("_test.py")
-        })
-        .collect();
-    if !test_files.is_empty() {
-        let under_tests_dir = test_files.iter().any(|path| {
-            path.replace('\\', "/")
-                .split('/')
-                .any(|segment| segment == "tests")
-        });
-        let generic = "uv run python -m unittest discover -v";
-        let discovery = if under_tests_dir {
-            "uv run python -m unittest discover -s tests -v"
-        } else {
-            generic
-        };
-        match commands.iter().position(|command| command == generic) {
-            Some(position) => commands[position] = discovery.to_string(),
-            None if !commands.iter().any(|command| command == discovery) => {
-                commands.push(discovery.to_string())
+        if command.chars().count() > MAX_CHECK_COMMAND_CHARS {
+            return Err(format!(
+                "kongchi_checks.toml: check command must be {MAX_CHECK_COMMAND_CHARS} characters or fewer"
+            ));
+        }
+        if command.chars().any(char::is_control) {
+            return Err(
+                "kongchi_checks.toml: check command must not contain control characters"
+                    .to_string(),
+            );
+        }
+        let path = match check.path.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(scope) => {
+                if scope.starts_with('/') {
+                    return Err(
+                        "kongchi_checks.toml: [[check]] `path` scope must be repository-relative"
+                            .to_string(),
+                    );
+                }
+                if scope.chars().any(char::is_control) {
+                    return Err(
+                        "kongchi_checks.toml: [[check]] `path` scope must not contain control characters"
+                            .to_string(),
+                    );
+                }
+                Some(scope.trim_end_matches('/').to_string())
             }
-            None => {}
+        };
+        if checks
+            .iter()
+            .any(|existing: &RepoCheck| existing.command == command)
+        {
+            continue;
+        }
+        checks.push(RepoCheck {
+            command: command.to_string(),
+            path,
+            name: check
+                .name
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty()),
+        });
+    }
+    if checks.len() > MAX_REPO_CHECKS {
+        return Err(format!(
+            "kongchi_checks.toml: at most {MAX_REPO_CHECKS} checks per repository"
+        ));
+    }
+    Ok(checks)
+}
+
+/// Whether a changed file falls within a check's scope. `scope` is a
+/// repository-relative path (directory prefix or exact file); `file` is a
+/// changed repository-relative path. Both are normalized to `/` separators,
+/// with a leading `./` and trailing `/` trimmed. A `None` scope matches
+/// everything (the check is repo-wide). Pure.
+pub fn file_in_scope(scope: Option<&str>, file: &str) -> bool {
+    let Some(scope) = scope else {
+        return true;
+    };
+    let normalize = |path: &str| -> String {
+        path.replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let scope = normalize(scope);
+    if scope.is_empty() {
+        return true;
+    }
+    let file = normalize(file);
+    file == scope || file.starts_with(format!("{scope}/").as_str())
+}
+
+/// Select the check commands that apply to a changeset, in declaration order.
+///
+/// A check with no `path` scope always applies; a scoped check applies when at
+/// least one changed file falls within its scope. When the changeset is empty
+/// (scope unknown), every declared check applies (fail closed). Duplicate
+/// commands are deduplicated. Pure: no filesystem or environment access.
+pub fn checks_for_changeset(checks: &[RepoCheck], changed: &[String]) -> Vec<String> {
+    let mut commands: Vec<String> = Vec::new();
+    for check in checks {
+        let command = check.command.trim();
+        if command.is_empty() {
+            continue;
+        }
+        let applies = if changed.is_empty() {
+            true
+        } else {
+            check
+                .path
+                .as_deref()
+                .map(|scope| changed.iter().any(|file| file_in_scope(Some(scope), file)))
+                .unwrap_or(true)
+        };
+        if applies && !commands.iter().any(|existing| existing == command) {
+            commands.push(command.to_string());
         }
     }
-
     commands
+}
+
+/// Read and parse the repository's tracked `kongchi_checks.toml` from `root`.
+///
+/// A missing file is not an error: it means "no checks declared", which the
+/// caller surfaces as a blocking, actionable message to the agent. A malformed
+/// file is an `Err` (fail closed) so the agent fixes it rather than silently
+/// losing verification. The worktree being verified is the root, so branch-
+/// specific checks are honored.
+pub fn read_kongchi_checks(root: &std::path::Path) -> Result<Vec<RepoCheck>, String> {
+    let path = root.join("kongchi_checks.toml");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_kongchi_checks(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("reading {}: {error}", path.display())),
+    }
 }
 
 /// Merge check sources into one ordered verification list.
 ///
-/// Sources are given most-specific first (task, then configured, then
-/// detected). The result keeps first-seen order and deduplicates only on
+/// Sources are given most-specific first (task, then file-declared from
+/// `kongchi_checks.toml`). The result keeps first-seen order and deduplicates only on
 /// exact string equality after trimming: near-duplicates such as `pytest`
 /// and `pytest tests/` both survive, which is harmless because checks are
 /// idempotent, and avoids silently dropping an intentionally scoped check.
@@ -153,169 +247,173 @@ pub fn union_checks(sources: Vec<Vec<String>>) -> Vec<String> {
     checks
 }
 
-/// Return the final path component without touching the filesystem.
-///
-/// A path ending in a separator has no file basename and yields `None`, as do
-/// empty paths. This keeps directory paths from matching marker filenames.
-fn file_name(path: &str) -> Option<&str> {
-    match path.rsplit(['/', '\\']).next() {
-        Some(name) if !name.is_empty() => Some(name),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::detect_check_commands;
+    use super::{checks_for_changeset, file_in_scope, parse_kongchi_checks, RepoCheck};
 
-    fn commands(paths: &[&str]) -> Vec<String> {
-        detect_check_commands(paths)
+    fn changed(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| path.to_string()).collect()
     }
 
     #[test]
-    fn empty_input_yields_no_commands() {
-        assert!(commands(&[]).is_empty());
+    fn parse_accepts_scoped_and_unscoped_checks() {
+        let text = r#"
+[[check]]
+command = "cargo test --workspace"
+
+[[check]]
+command = "cargo test -p quasi-mir"
+path = "crates/quasi-mir"
+name = "MIR tests"
+"#;
+        let checks = parse_kongchi_checks(text).expect("valid");
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].command, "cargo test --workspace");
+        assert_eq!(checks[0].path, None);
+        assert_eq!(checks[1].command, "cargo test -p quasi-mir");
+        assert_eq!(checks[1].path.as_deref(), Some("crates/quasi-mir"));
+        assert_eq!(checks[1].name.as_deref(), Some("MIR tests"));
     }
 
     #[test]
-    fn detects_each_marker() {
-        let markers = [
-            ("Cargo.toml", "cargo test --workspace"),
-            ("package.json", "npm test"),
-            ("pyproject.toml", "uv run python -m unittest discover -v"),
-            ("setup.py", "uv run python -m unittest discover -v"),
-            ("go.mod", "go test ./..."),
-            ("Gemfile", "bundle exec rspec"),
+    fn parse_empty_file_yields_no_checks() {
+        assert!(parse_kongchi_checks("").expect("empty").is_empty());
+        assert!(parse_kongchi_checks("# just a comment\n")
+            .expect("comment")
+            .is_empty());
+    }
+
+    #[test]
+    fn parse_deduplicates_by_command() {
+        let text = r#"
+[[check]]
+command = "cargo test"
+
+[[check]]
+command = "cargo test"
+path = "crates/other"
+"#;
+        let checks = parse_kongchi_checks(text).expect("valid");
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].command, "cargo test");
+    }
+
+    #[test]
+    fn parse_trims_scope_and_strips_trailing_slash() {
+        let text = r#"
+[[check]]
+command = "cargo test"
+path = " crates/quasi-mir/ "
+"#;
+        let checks = parse_kongchi_checks(text).expect("valid");
+        assert_eq!(checks[0].path.as_deref(), Some("crates/quasi-mir"));
+    }
+
+    #[test]
+    fn parse_rejects_missing_command() {
+        let text = r#"
+[[check]]
+path = "crates/quasi-mir"
+"#;
+        assert!(parse_kongchi_checks(text).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_absolute_scope() {
+        let text = r#"
+[[check]]
+command = "cargo test"
+path = "/crates/quasi-mir"
+"#;
+        assert!(parse_kongchi_checks(text).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_malformed_toml() {
+        assert!(parse_kongchi_checks("this is not = valid [ toml").is_err());
+    }
+
+    #[test]
+    fn file_in_scope_matches_prefix_and_exact() {
+        // No scope: everything matches.
+        assert!(file_in_scope(None, "anything/at/all.rs"));
+        // Directory prefix.
+        assert!(file_in_scope(
+            Some("crates/quasi-mir"),
+            "crates/quasi-mir/src/lib.rs"
+        ));
+        // Exact file.
+        assert!(file_in_scope(Some("README.md"), "README.md"));
+        // Outside the scope.
+        assert!(!file_in_scope(
+            Some("crates/quasi-mir"),
+            "crates/quasi-parse/src/lib.rs"
+        ));
+        // A sibling directory sharing the prefix is not a match.
+        assert!(!file_in_scope(
+            Some("crates/quasi-mir"),
+            "crates/quasi-mirror/src/lib.rs"
+        ));
+    }
+
+    #[test]
+    fn file_in_scope_normalizes_separators_and_edges() {
+        assert!(file_in_scope(
+            Some("crates\\quasi-mir"),
+            "crates/quasi-mir/src/lib.rs"
+        ));
+        assert!(file_in_scope(
+            Some("./crates/quasi-mir"),
+            "crates/quasi-mir/src/lib.rs"
+        ));
+        assert!(file_in_scope(
+            Some("crates/quasi-mir/"),
+            "crates/quasi-mir/src/lib.rs"
+        ));
+    }
+
+    #[test]
+    fn checks_for_changeset_applies_scoped_checks_by_touched_files() {
+        let checks = vec![
+            RepoCheck {
+                command: "cargo test --workspace".into(),
+                path: None,
+                name: None,
+            },
+            RepoCheck {
+                command: "cargo test -p quasi-mir".into(),
+                path: Some("crates/quasi-mir".into()),
+                name: None,
+            },
         ];
-
-        for (marker, expected) in markers {
-            assert_eq!(
-                commands(&[marker]),
-                vec![expected.to_string()],
-                "marker {marker}"
-            );
-        }
+        // A changeset touching only MIR runs both the repo-wide and scoped check.
+        let mir = checks_for_changeset(&checks, &changed(&["crates/quasi-mir/src/lib.rs"]));
+        assert_eq!(
+            mir,
+            vec!["cargo test --workspace", "cargo test -p quasi-mir"]
+        );
+        // A changeset touching only parse runs just the repo-wide check.
+        let parse = checks_for_changeset(&checks, &changed(&["crates/quasi-parse/src/lib.rs"]));
+        assert_eq!(parse, vec!["cargo test --workspace"]);
     }
 
     #[test]
-    fn detects_markers_at_any_depth() {
-        assert_eq!(
-            commands(&["Cargo.toml", "crates/app/Cargo.toml"]),
-            vec!["cargo test --workspace".to_string()]
-        );
-        assert_eq!(
-            commands(&["services/api/go.mod"]),
-            vec!["go test ./...".to_string()]
-        );
-        assert_eq!(
-            commands(&["a/b/c/d/package.json"]),
-            vec!["npm test".to_string()]
-        );
-    }
-
-    #[test]
-    fn duplicate_markers_are_deduplicated() {
-        assert_eq!(
-            commands(&["Cargo.toml", "nested/Cargo.toml", "Cargo.toml"]),
-            vec!["cargo test --workspace".to_string()]
-        );
-        // `pyproject.toml` and `setup.py` both suggest the hermetic unittest
-        // check, which is deduplicated to a single command.
-        assert_eq!(
-            commands(&["setup.py", "pyproject.toml", "pkg/setup.py"]),
-            vec!["uv run python -m unittest discover -v".to_string()]
-        );
-    }
-
-    #[test]
-    fn python_test_layouts_fall_back_to_unittest_discovery() {
-        // Test files under a tests/ directory are discovered from that
-        // directory, which works without __init__.py.
-        assert_eq!(
-            commands(&["teamnotes/db.py", "tests/test_db.py"]),
-            vec!["uv run python -m unittest discover -s tests -v".to_string()]
-        );
-        // Root-level test files use the default discovery root.
-        assert_eq!(
-            commands(&["test_thing.py", "teamnotes/cli.py"]),
-            vec!["uv run python -m unittest discover -v".to_string()]
-        );
-        // A Python framework marker is refined by the test layout: tests
-        // under tests/ are discovered from that directory.
-        assert_eq!(
-            commands(&["pyproject.toml", "tests/test_db.py"]),
-            vec!["uv run python -m unittest discover -s tests -v".to_string()]
-        );
-    }
-
-    #[test]
-    fn ordering_is_stable_and_independent_of_input_order() {
-        let expected = vec![
-            "cargo test --workspace".to_string(),
-            "npm test".to_string(),
-            "uv run python -m unittest discover -v".to_string(),
-            "go test ./...".to_string(),
-            "bundle exec rspec".to_string(),
+    fn checks_for_changeset_with_empty_changeset_runs_everything() {
+        // Fail closed: with no changeset information, every declared check runs.
+        let checks = vec![
+            RepoCheck {
+                command: "cargo test".into(),
+                path: Some("crates/quasi-mir".into()),
+                name: None,
+            },
+            RepoCheck {
+                command: "npm test".into(),
+                path: None,
+                name: None,
+            },
         ];
-
-        let forward = [
-            "Cargo.toml",
-            "package.json",
-            "pyproject.toml",
-            "go.mod",
-            "Gemfile",
-        ];
-        let reversed = [
-            "Gemfile",
-            "go.mod",
-            "pyproject.toml",
-            "package.json",
-            "Cargo.toml",
-        ];
-
-        assert_eq!(commands(&forward), expected);
-        assert_eq!(commands(&reversed), expected);
-    }
-
-    #[test]
-    fn non_marker_files_produce_no_commands() {
-        assert!(commands(&[
-            "README.md",
-            "Cargo.lock",
-            "src/lib.rs",
-            "Makefile",
-            ".github/workflows/ci.yml",
-        ])
-        .is_empty());
-
-        // Near-misses are not markers; matching is exact.
-        assert!(commands(&["MyCargo.toml", "cargo.toml.bak", "not-package.json"]).is_empty());
-    }
-
-    #[test]
-    fn matching_is_case_sensitive() {
-        assert!(commands(&[
-            "cargo.toml",
-            "Package.json",
-            "PYPROJECT.TOML",
-            "Setup.py",
-            "GO.MOD",
-            "gemfile",
-        ])
-        .is_empty());
-    }
-
-    #[test]
-    fn directories_do_not_match_marker_basenames() {
-        assert!(commands(&["Cargo.toml/", "nested\\package.json\\", ""]).is_empty());
-    }
-
-    #[test]
-    fn accepts_windows_style_separators() {
-        assert_eq!(
-            commands(&["nested\\Cargo.toml"]),
-            vec!["cargo test --workspace".to_string()]
-        );
+        let selected = checks_for_changeset(&checks, &[]);
+        assert_eq!(selected, vec!["cargo test", "npm test"]);
     }
 
     #[test]

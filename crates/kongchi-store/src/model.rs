@@ -1086,6 +1086,23 @@ pub struct RepoEntry {
     pub added_at: String,
 }
 
+/// Repository-level Kongchi settings, persisted in the database rather than in
+/// a repo file. These are daemon-managed knobs (the same category as runs,
+/// tasks, and worktrees) shared by every run of a repo. Repo-level *checks*
+/// are deliberately not here: they live in the tracked `kongchi_checks.toml`
+/// at the repo root so they travel with the branch they guard.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RepoSettings {
+    pub base_branch: String,
+    pub landing_mode: String,
+    pub paths: Vec<String>,
+    pub deny_paths: Vec<String>,
+    pub agent_timeout_enabled: bool,
+    pub agent_timeout_minutes: u64,
+    pub implementer_retry_enabled: bool,
+    pub implementer_retry_budget: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoNote {
     pub id: String,

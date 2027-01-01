@@ -20,8 +20,9 @@ use std::sync::Arc;
 
 use kongchi_sandbox::{CgroupLimits, SandboxExtras, SandboxSizes};
 use kongchi_store::{
-    extract_note_links, MAX_TASK_NAME_CHARS, MessageQuestion, NewOperatorMessage, NewRun, NewTask,
-    NewUserMessage, RepoNote, RepoNoteMove, RepoNoteWrite, Store, StoreError, TranscriptSearch,
+    extract_note_links, MessageQuestion, NewOperatorMessage, NewRun, NewTask, NewUserMessage,
+    RepoNote, RepoNoteMove, RepoNoteWrite, Store, StoreError, TranscriptSearch,
+    MAX_TASK_NAME_CHARS,
 };
 use kongchi_tools::budget::BudgetTracker;
 use kongchi_tools::{
@@ -114,8 +115,7 @@ struct NoteScope {
 /// grow again once its integration task lands.
 fn integration_started(tasks: &[kongchi_store::model::Task]) -> bool {
     tasks.iter().any(|task| {
-        task.role == "integrator"
-            && !matches!(task.state.as_str(), "cancelled" | "merged")
+        task.role == "integrator" && !matches!(task.state.as_str(), "cancelled" | "merged")
     })
 }
 
@@ -934,12 +934,13 @@ pub struct TaskCreateArgs {
     /// Task ids in the same run that must be merged before this task can dispatch.
     #[serde(default)]
     pub depends_on: Option<Vec<String>>,
-    /// Per-task verification commands. Verification runs the union of
-    /// task, repo-configured, and autodetected checks (exact-match
-    /// deduplicated) and every member must pass before auto-merge. Pass
-    /// checks only for commands the repo baseline does not already run,
-    /// or when nothing is configured or detectable; do not repeat
-    /// baseline commands.
+    /// Per-task verification commands. Verification runs the union of the
+    /// task's checks and the repo's declared kongchi_checks.toml checks
+    /// (exact-match deduplicated) and every member must pass before
+    /// auto-merge. There is no autodetection: a task with no checks declared
+    /// anywhere (task checks or kongchi_checks.toml) is blocked from
+    /// auto-merge unless its change is documentation-only, so pass checks
+    /// for commands the task needs beyond the repo's kongchi_checks.toml.
     #[serde(default)]
     pub checks: Option<Vec<String>>,
 }
@@ -2595,7 +2596,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters); pass files for the exact paths the task owns so overlapping active tasks are rejected; pass depends_on with task ids in the same run that must merge first; pass checks with per-task verification commands (verification runs the union of task, configured, and detected checks and all must pass); put the spec in a tasks/<task-id>/spec note. Operator bridge only."
+        description = "Add a task to a run and mark it ready. The title is a short directive (under 120 characters); pass files for the exact paths the task owns so overlapping active tasks are rejected; pass depends_on with task ids in the same run that must merge first; pass checks with per-task verification commands (verification runs the union of the task's checks and the repo's declared kongchi_checks.toml checks, scoped by the changed files, and all must pass; there is no autodetection, so a task with no checks declared anywhere is blocked from auto-merge unless its change is documentation-only); put the spec in a tasks/<task-id>/spec note. Operator bridge only."
     )]
     async fn task_create(
         &self,
@@ -2795,16 +2796,13 @@ impl KongchiMcp {
             .requeue_for_review(&task.id)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?
             .ok_or_else(|| {
-                McpError::invalid_params(
-                    "task changed state while retrying the review",
-                    None,
-                )
+                McpError::invalid_params("task changed state while retrying the review", None)
             })?;
         ok_json(&task)
     }
 
     #[tool(
-        description = "Set a task to draft, ready, blocked, or cancelled. Optionally attach verification checks (replaces the current set). Use ready to retry. Operator bridge only."
+        description = "Set a task to draft, ready, blocked, or cancelled. Optionally attach verification checks (replaces the current set); verification runs the union of the task's checks and the repo's declared kongchi_checks.toml checks, scoped by the changed files, and all must pass before auto-merge. Use ready to retry. Operator bridge only."
     )]
     async fn task_update_state(
         &self,
@@ -3100,9 +3098,8 @@ mod tests {
         // The operator sizes its task batches to the scheduler's slots, so
         // operator_context must report the live ceiling; without a wired
         // provider (stdio/test mode) it is honestly null.
-        let server =
-            KongchiMcp::new(Workspace::open(std::env::temp_dir()).unwrap())
-                .with_max_concurrent_provider(|| 6);
+        let server = KongchiMcp::new(Workspace::open(std::env::temp_dir()).unwrap())
+            .with_max_concurrent_provider(|| 6);
         let value = server.operator_context_payload("/repo", 1, 2, 3);
         assert_eq!(value["max_concurrent_agents"], 6);
         assert_eq!(value["repo"], "/repo");
@@ -3111,9 +3108,9 @@ mod tests {
         assert_eq!(value["unread_operator_messages"], 3);
 
         let server = KongchiMcp::new(Workspace::open(std::env::temp_dir()).unwrap());
-        assert!(server
-            .operator_context_payload("/repo", 0, 0, 0)["max_concurrent_agents"]
-            .is_null());
+        assert!(
+            server.operator_context_payload("/repo", 0, 0, 0)["max_concurrent_agents"].is_null()
+        );
     }
 
     #[test]
@@ -3560,9 +3557,7 @@ mod tests {
         let tasks = store.list_tasks(&run.id).unwrap();
         assert!(integration_started(&tasks));
         // Once the integration task merges, the run can grow again…
-        store
-            .update_task_state(&integrator.id, "merged")
-            .unwrap();
+        store.update_task_state(&integrator.id, "merged").unwrap();
         let tasks = store.list_tasks(&run.id).unwrap();
         assert!(!integration_started(&tasks));
         // …and a cancelled integrator never closes it.
@@ -3623,7 +3618,12 @@ mod tests {
             .unwrap();
         // A failed reviewer never blocks a retry.
         store
-            .record_review_error(&task.id, &changeset.head_sha, "reviewer_timeout", "host gone")
+            .record_review_error(
+                &task.id,
+                &changeset.head_sha,
+                "reviewer_timeout",
+                "host gone",
+            )
             .unwrap();
         assert!(!head_has_decisive_review(
             &store.list_reviews(&task.id).unwrap(),

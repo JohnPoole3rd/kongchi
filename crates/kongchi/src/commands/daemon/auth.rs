@@ -1418,7 +1418,9 @@ mod tests {
             verifying: Arc::new(std::sync::Mutex::new(HashSet::new())),
             injected_notes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             nudged_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            build_queue: Arc::new(ArcSwap::from_pointee(crate::build_queue::BuildQueue::new(1))),
+            build_queue: Arc::new(ArcSwap::from_pointee(crate::build_queue::BuildQueue::new(
+                1,
+            ))),
             chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
             broker: None,
             managed_host: Arc::new(std::sync::RwLock::new(None)),
