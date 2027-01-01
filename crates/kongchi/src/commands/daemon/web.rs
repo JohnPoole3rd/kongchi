@@ -1834,6 +1834,14 @@ struct RepoSettingsInput {
     /// Optional; defaults to 30.
     #[serde(default)]
     agent_timeout_minutes: Option<u64>,
+    /// Whether the scheduler automatically retries implementer work failures
+    /// before handing the task to a human. Optional; defaults to enabled.
+    #[serde(default)]
+    implementer_retry_enabled: Option<bool>,
+    /// How many automatic retry sessions per submission cycle. Optional;
+    /// defaults to 2. `0` disables automatic retries.
+    #[serde(default)]
+    implementer_retry_budget: Option<u32>,
 }
 
 async fn save_repo(
@@ -1860,6 +1868,10 @@ async fn save_repo(
         deny_paths: args.deny_paths,
         agent_timeout_enabled: args.agent_timeout_enabled.unwrap_or(true),
         agent_timeout_minutes: args.agent_timeout_minutes.unwrap_or(30),
+        // Clamping keeps typos sane: the circuit breaker still bounds a
+        // runaway loop, but 0..=10 keeps the console budget honest.
+        implementer_retry_enabled: args.implementer_retry_enabled.unwrap_or(true),
+        implementer_retry_budget: args.implementer_retry_budget.unwrap_or(2).min(10),
     };
     let path = kongchi_core::Paths::repo_config(&repo);
     config
@@ -5171,6 +5183,8 @@ mod tests {
             deny_paths: vec![],
             agent_timeout_enabled: Some(true),
             agent_timeout_minutes: Some(30),
+            implementer_retry_enabled: Some(true),
+            implementer_retry_budget: Some(2),
         };
         let response = save_repo(State(web_test_state()), Json(input))
             .await

@@ -8432,6 +8432,31 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
             state.store.cancel_unstarted_tasks(&run.id)?;
         }
 
+        // Per-repo work-retry knobs (console: Repository settings), mirroring
+        // the agent-timeout structure: an enabled flag plus a budget. Loaded
+        // once per run so both automatic retry paths agree; a config that
+        // cannot be read falls back to the built-in defaults.
+        let (retries_enabled, retry_budget) = match kongchi_core::RepoConfig::load_or_default(
+            &Paths::repo_config(std::path::Path::new(&run.repo)),
+        ) {
+            Ok((config, _)) => (
+                config.implementer_retry_enabled,
+                config.implementer_retry_budget,
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    run = %run.id,
+                    error = %error,
+                    "could not read the repo retry knobs; using defaults"
+                );
+                let defaults = kongchi_core::RepoConfig::default();
+                (
+                    defaults.implementer_retry_enabled,
+                    defaults.implementer_retry_budget,
+                )
+            }
+        };
+
         // A crash or a failed dispatch can leave a task in `assigned` with no
         // live agent. Put it back in the queue instead of stranding it, but
         // never reclaim a task whose dispatch is still in flight. The dispatch
@@ -8494,9 +8519,9 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     .map(|state| u32::try_from(state.attempts).unwrap_or(0))
                     .unwrap_or(0),
             );
-            if attempts >= 2 {
-                // Same ceiling as the review-retry path: the first attempt
-                // plus one automatic retry before a human takes over.
+            if !retries_enabled || attempts >= retry_budget {
+                // Same ceiling as the review-retry path: the repo's configured
+                // budget of automatic retries before a human takes over.
                 tracing::warn!(
                     task = %task.id,
                     attempts,
@@ -8508,7 +8533,11 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 let _ = state.store.set_task_dispatch_reason(
                     &task.id,
                     task_states::NEEDS_REWORK,
-                    "blocked_retries_exhausted",
+                    if retries_enabled {
+                        "blocked_retries_exhausted"
+                    } else {
+                        "implementer_retries_disabled"
+                    },
                 );
                 continue;
             }
@@ -8570,10 +8599,11 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                 }
             }
 
-            // Feed a genuinely actionable review back to the implementer once.
-            // Two implementer sessions total (the first attempt plus one
-            // retry) before a human takes over. Severity is not used here;
-            // `create_review` only puts in-scope, file-bearing findings into
+            // Feed a genuinely actionable review back to the implementer: the
+            // scheduler auto-retries up to the repo's implementer retry budget
+            // per submission cycle (console: Repository settings) before a
+            // human takes over. Severity is not used here; `create_review`
+            // only puts in-scope, file-bearing findings into
             // `changes_requested`.
             for task in state
                 .store
@@ -8596,7 +8626,7 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                     continue;
                 }
                 let attempts = state.store.count_implementer_attempts(&task.id)?;
-                if attempts >= 2 {
+                if !retries_enabled || attempts >= retry_budget {
                     tracing::warn!(
                         task = %task.id,
                         attempts,
@@ -8606,7 +8636,11 @@ async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
                         let _ = state.store.set_task_dispatch_reason(
                             &task.id,
                             task_states::NEEDS_REWORK,
-                            "review_retries_exhausted",
+                            if retries_enabled {
+                                "review_retries_exhausted"
+                            } else {
+                                "implementer_retries_disabled"
+                            },
                         );
                     }
                     continue;
@@ -21729,6 +21763,94 @@ mod tests {
                 .create_agent_session(&task.id, "kongchi-implementer", session, Some(&host))
                 .unwrap();
         }
+
+        scheduler_tick(&state).await.expect("retry tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "needs_rework");
+        assert_eq!(*mock.sessions.lock().unwrap(), 0);
+        assert_eq!(
+            state
+                .store
+                .task_dispatch_state(&task.id)
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("review_retries_exhausted")
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_with_implementer_retries_disabled_hands_task_straight_to_human() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 10);
+        let task = prepare_changes_requested(&state, "disabled retries");
+        // The repo opts out of automatic work retries (console: Repository
+        // settings), so a failed task must land in needs_rework immediately,
+        // with no implementer session dispatched.
+        let run = state
+            .store
+            .get_run(&task.run_id)
+            .unwrap()
+            .expect("run for retry repo");
+        let kongchi_dir = std::path::Path::new(&run.repo).join(".kongchi");
+        std::fs::create_dir_all(&kongchi_dir).unwrap();
+        std::fs::write(
+            kongchi_dir.join("repo.toml"),
+            "implementer_retry_enabled = false\n",
+        )
+        .unwrap();
+
+        scheduler_tick(&state).await.expect("retry tick");
+
+        let task = state.store.get_task(&task.id).unwrap().expect("task");
+        assert_eq!(task.state, "needs_rework");
+        assert_eq!(*mock.sessions.lock().unwrap(), 0);
+        assert_eq!(
+            state
+                .store
+                .task_dispatch_state(&task.id)
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("implementer_retries_disabled")
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_honors_a_custom_implementer_retry_budget() {
+        let busy = json!({ "data": { "cost": 0.0, "time": { "idle": 0, "updated": 10 } } });
+        let (mock, host) = start_mock_host(Some(busy)).await;
+        let state = state_for_load(&host, 10);
+        let task = prepare_changes_requested(&state, "budget one");
+        // A budget of 1 allows exactly one automatic retry session per
+        // submission cycle; one session already ran against the current
+        // changeset, so the next tick must hand the task to a human instead
+        // of dispatching another retry.
+        let run = state
+            .store
+            .get_run(&task.run_id)
+            .unwrap()
+            .expect("run for retry repo");
+        let kongchi_dir = std::path::Path::new(&run.repo).join(".kongchi");
+        std::fs::create_dir_all(&kongchi_dir).unwrap();
+        std::fs::write(
+            kongchi_dir.join("repo.toml"),
+            "implementer_retry_budget = 1\n",
+        )
+        .unwrap();
+        state
+            .store
+            .create_agent_session(
+                &task.id,
+                "kongchi-implementer",
+                "ses_attempt_1",
+                Some(&host),
+            )
+            .unwrap();
 
         scheduler_tick(&state).await.expect("retry tick");
 

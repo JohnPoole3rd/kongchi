@@ -601,6 +601,19 @@ pub struct RepoConfig {
     /// keeps running past the check-in interval. Each nudge resets the timer.
     #[serde(default = "default_agent_timeout_minutes")]
     pub agent_timeout_minutes: u64,
+    /// Whether the scheduler automatically retries implementer work failures
+    /// (verification failures or `request_changes` reviews) before handing the
+    /// task to a human. Optional; defaults to enabled. Mirrors the
+    /// agent-timeout knobs: console Repository settings.
+    #[serde(default = "default_implementer_retry_enabled")]
+    pub implementer_retry_enabled: bool,
+    /// How many automatic implementer retry sessions the scheduler may
+    /// dispatch per submission cycle (after the latest changeset). A
+    /// resubmission starts a fresh cycle. `0` disables automatic retries: a
+    /// failed task goes straight to `needs_rework` for a human decision.
+    /// Optional; defaults to 2.
+    #[serde(default = "default_implementer_retry_budget")]
+    pub implementer_retry_budget: u32,
 }
 
 impl Default for RepoConfig {
@@ -618,6 +631,8 @@ impl Default for RepoConfig {
             ],
             agent_timeout_enabled: true,
             agent_timeout_minutes: 30,
+            implementer_retry_enabled: true,
+            implementer_retry_budget: 2,
         }
     }
 }
@@ -628,6 +643,14 @@ fn default_agent_timeout_enabled() -> bool {
 
 fn default_agent_timeout_minutes() -> u64 {
     30
+}
+
+fn default_implementer_retry_enabled() -> bool {
+    true
+}
+
+fn default_implementer_retry_budget() -> u32 {
+    2
 }
 
 impl RepoConfig {
@@ -738,6 +761,31 @@ mod tests {
         assert!(repo.deny_paths.iter().any(|p| p == ".git/**"));
         assert!(repo.deny_paths.iter().any(|p| p == ".kongchi/**"));
         assert_eq!(repo.landing_mode, "land");
+    }
+
+    #[test]
+    fn implementer_retry_knobs_default_and_parse() {
+        // A legacy repo.toml without the retry knobs must keep parsing.
+        let legacy: RepoConfig = toml::from_str(
+            r#"
+            base_branch = "trunk"
+            "#,
+        )
+        .unwrap();
+        assert!(legacy.implementer_retry_enabled);
+        assert_eq!(legacy.implementer_retry_budget, 2);
+        let tuned: RepoConfig = toml::from_str(
+            r#"
+            implementer_retry_enabled = false
+            implementer_retry_budget = 5
+            "#,
+        )
+        .unwrap();
+        assert!(!tuned.implementer_retry_enabled);
+        assert_eq!(tuned.implementer_retry_budget, 5);
+        let defaults = RepoConfig::default();
+        assert!(defaults.implementer_retry_enabled);
+        assert_eq!(defaults.implementer_retry_budget, 2);
     }
 
     #[test]

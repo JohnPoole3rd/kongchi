@@ -7373,6 +7373,18 @@ function repoSettingsPanel(repoSettings) {
         current.agent_timeout_minutes ?? 30,
         "number",
       ),
+      fieldText(
+        "repo-implementer-retries",
+        "Automatically retry implementer work failures (off = every failed task waits for you)",
+        current.implementer_retry_enabled !== false,
+        "checkbox",
+      ),
+      fieldText(
+        "repo-implementer-retry-budget",
+        "Automatic retries per submission cycle (0 = off)",
+        current.implementer_retry_budget ?? 2,
+        "number",
+      ),
     ),
     checks.length === 0
       ? h("div", { class: "task-status warn" },
@@ -7662,6 +7674,8 @@ async function saveRepoSettings() {
     deny_paths: lines("repo-deny"),
     agent_timeout_enabled: checked("repo-agent-timeout"),
     agent_timeout_minutes: Number(val("repo-agent-timeout-minutes")) || 30,
+    implementer_retry_enabled: checked("repo-implementer-retries"),
+    implementer_retry_budget: Math.max(0, Number(val("repo-implementer-retry-budget")) || 0),
   };
   try {
     await api("/api/v1/ui/repos/settings", { method: "PUT", body: JSON.stringify(payload) });
