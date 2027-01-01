@@ -976,6 +976,11 @@ pub struct TaskUpdateArgs {
     pub task_id: String,
     /// draft, ready, blocked, or cancelled.
     pub state: String,
+    /// Verification checks to attach (replaces the task's current set).
+    /// Applied alongside the state change; the store normalizes them.
+    /// Omit to leave the task's checks untouched.
+    #[serde(default)]
+    pub checks: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2799,7 +2804,7 @@ impl KongchiMcp {
     }
 
     #[tool(
-        description = "Set a task to draft, ready, blocked, or cancelled. Use ready to retry. Operator bridge only."
+        description = "Set a task to draft, ready, blocked, or cancelled. Optionally attach verification checks (replaces the current set). Use ready to retry. Operator bridge only."
     )]
     async fn task_update_state(
         &self,
@@ -2879,6 +2884,14 @@ impl KongchiMcp {
             // Restore dispatchability: the HTTP PATCH path clears the
             // dispatch row so the scheduler can pick the task up again.
             let _ = store.clear_task_dispatch_state(&args.task_id);
+            // Checks ride along with the state change when provided; the
+            // store normalizes them (trim, dedupe) and replaces the set.
+            // Mirrors the HTTP PATCH path's `checks` handling.
+            if let Some(checks) = args.checks {
+                store
+                    .set_task_checks(&args.task_id, &checks)
+                    .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+            }
             task
         };
         ok_json(&task)
@@ -3480,6 +3493,30 @@ mod tests {
             "name": "plain-task"
         }))
         .expect("task_create args");
+        assert_eq!(args.checks, None);
+    }
+
+    #[test]
+    fn task_update_args_accept_per_task_checks() {
+        let args: TaskUpdateArgs = serde_json::from_value(serde_json::json!({
+            "task_id": "tsk_1",
+            "state": "ready",
+            "checks": ["cargo test --workspace", "sh scripts/check-lint.sh"]
+        }))
+        .expect("task_update args");
+        assert_eq!(
+            args.checks,
+            Some(vec![
+                "cargo test --workspace".to_owned(),
+                "sh scripts/check-lint.sh".to_owned()
+            ])
+        );
+        // Checks are optional: omitting the key keeps the state-only plan.
+        let args: TaskUpdateArgs = serde_json::from_value(serde_json::json!({
+            "task_id": "tsk_1",
+            "state": "blocked"
+        }))
+        .expect("task_update args");
         assert_eq!(args.checks, None);
     }
 
