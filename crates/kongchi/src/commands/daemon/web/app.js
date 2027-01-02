@@ -1089,19 +1089,31 @@ async function pushRun(run) {
     toast("Another action is still running");
     return;
   }
+  // Pushing a run can take a while (many branches over SSH), so show a
+  // loading modal instead of leaving the button looking inert — otherwise
+  // operators assume the click did nothing and click it repeatedly.
+  const generation = openLoadingModal(
+    `Pushing ${run.name || short(run.id, 18)} to origin…`,
+  );
   state.actionBusy = true;
   try {
     const data = await api(`/api/v1/runs/${encodeURIComponent(run.id)}/push${repoQuery()}`, {
       method: "POST",
     });
-    const count = (data.pushed || []).length;
-    if (data.synced) {
-      toast(data.message || "Already in sync with origin");
-    } else {
-      toast(`Pushed ${count} branch${count === 1 ? "" : "es"} to origin`);
+    if (generation === modalGeneration && $("modal").open) {
+      $("modal").close();
+      const count = (data.pushed || []).length;
+      toast(
+        data.synced
+          ? data.message || "Already in sync with origin"
+          : `Pushed ${count} branch${count === 1 ? "" : "es"} to origin`,
+      );
     }
   } catch (error) {
-    toast(error.message, true);
+    if (generation === modalGeneration && $("modal").open) {
+      $("modal").close();
+      toast(error.message, true);
+    }
   } finally {
     state.actionBusy = false;
   }

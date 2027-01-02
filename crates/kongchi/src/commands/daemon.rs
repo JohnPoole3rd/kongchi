@@ -2194,11 +2194,15 @@ fn run_push_state(repo: &Repo, run: &Run, landing_mode: &str) -> Value {
             "stale": branches.len(),
         });
     }
+    // Compare every branch against origin in two batched `for-each-ref`
+    // calls instead of one `rev-parse` per branch per side: a run carries
+    // dozens of task branches, and the old per-branch loop spawned a git
+    // process for each — the run list polls this on every refresh.
+    let local_heads = repo.local_branch_heads().unwrap_or_default();
+    let remote_heads = repo.remote_tracking_heads("origin").unwrap_or_default();
     let mut stale = 0;
     for branch in &branches {
-        let local = repo.branch_head(branch).ok();
-        let remote = repo.remote_ref_head("origin", branch).ok().flatten();
-        let synced = match (local, remote) {
+        let synced = match (local_heads.get(branch), remote_heads.get(branch)) {
             (Some(local), Some(remote)) => local == remote,
             _ => false,
         };

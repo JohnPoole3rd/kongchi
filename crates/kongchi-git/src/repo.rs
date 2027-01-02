@@ -660,6 +660,46 @@ impl Repo {
             .collect())
     }
 
+    /// Every local branch head in one `git for-each-ref` call, mapped from
+    /// branch name to tip sha. Cheaper than one `rev-parse --verify` per
+    /// branch when a caller needs many tips at once — the run-list
+    /// push-sync check, for example, compares every run branch against its
+    /// remote-tracking ref, and a per-branch loop would spawn a git process
+    /// for each one.
+    pub fn local_branch_heads(&self) -> Result<std::collections::HashMap<String, String>> {
+        let output = self.run(&[
+            "for-each-ref",
+            "--format=%(refname:short)%09%(objectname)",
+            "refs/heads",
+        ])?;
+        Ok(parse_ref_head_lines(&output))
+    }
+
+    /// Every remote-tracking head for `remote` in one call, mapped from
+    /// branch name (the `<remote>/` prefix stripped) to tip sha. Branches
+    /// not yet fetched or pushed to are simply absent from the map.
+    pub fn remote_tracking_heads(
+        &self,
+        remote: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let remote = require_simple_token("remote", remote)?;
+        let output = self.run(&[
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)",
+            &format!("refs/remotes/{remote}"),
+        ])?;
+        let prefix = format!("refs/remotes/{remote}/");
+        let mut heads = std::collections::HashMap::new();
+        for (reference, sha) in parse_ref_head_lines(&output) {
+            if let Some(branch) = reference.strip_prefix(&prefix) {
+                if !branch.is_empty() {
+                    heads.insert(branch.to_owned(), sha);
+                }
+            }
+        }
+        Ok(heads)
+    }
+
     pub fn worktree_paths_for_branch(&self, branch: &str) -> Result<Vec<std::path::PathBuf>> {
         validate_branch_name(branch)?;
         let output = self.run(&["worktree", "list", "--porcelain"])?;
@@ -1046,6 +1086,22 @@ fn require_simple_token<'a>(field: &str, value: &'a str) -> Result<&'a str> {
     Ok(value)
 }
 
+/// Parse `git for-each-ref --format=<name>%09%(objectname)` output into a
+/// map from ref name to sha, skipping blank or malformed lines.
+fn parse_ref_head_lines(output: &str) -> std::collections::HashMap<String, String> {
+    let mut heads = std::collections::HashMap::new();
+    for line in output.lines() {
+        if let Some((name, sha)) = line.split_once('\t') {
+            let name = name.trim();
+            let sha = sha.trim();
+            if !name.is_empty() && !sha.is_empty() {
+                heads.insert(name.to_owned(), sha.to_owned());
+            }
+        }
+    }
+    heads
+}
+
 fn git_command(directory: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
@@ -1186,6 +1242,27 @@ mod tests {
         assert!(tree.contains("real.txt"));
         assert!(!tree.contains(".tmp-cargo-home"));
         repo.remove_worktree(&worktree, true).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batched_branch_heads_match_per_branch_lookups() {
+        let (repo, dir) = test_repo();
+        // Add a task-style branch so there is more than one local head.
+        repo.create_worktree("kongchi/run/alpha", &dir.join("wt-alpha"), "main")
+            .unwrap();
+        let local = repo.local_branch_heads().unwrap();
+        assert!(local.contains_key("main"));
+        assert!(local.contains_key("kongchi/run/alpha"));
+        // The batched map agrees with the per-branch lookup.
+        assert_eq!(
+            local.get("main").map(String::as_str),
+            repo.branch_head("main").ok().as_deref(),
+        );
+        // No remote is configured in the test repo, so there are no
+        // remote-tracking heads.
+        assert!(repo.remote_tracking_heads("origin").unwrap().is_empty());
+        repo.remove_worktree(&dir.join("wt-alpha"), true).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
