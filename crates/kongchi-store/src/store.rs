@@ -2713,9 +2713,11 @@ impl Store {
             .collect())
     }
 
-    /// True only when every dependency (transitively) is `merged`. No
-    /// dependencies means true. Cancelled, blocked, failed, and in-flight
-    /// dependencies do not satisfy an edge: only a landed change does.
+    /// True only when every dependency (transitively) is `merged` or
+    /// `cancelled`. No dependencies means true. A cancelled prerequisite is a
+    /// deliberate outcome (the work was dropped or superseded), so it satisfies
+    /// its edge rather than deadlocking downstream tasks forever; blocked,
+    /// failed, and in-flight dependencies still do not satisfy an edge.
     pub fn dependencies_met(&self, task_id: &str) -> Result<bool> {
         if self.get_task(task_id)?.is_none() {
             return Err(StoreError::NotFound(format!("task {task_id}")));
@@ -2731,7 +2733,7 @@ impl Store {
              SELECT COUNT(*)
              FROM prerequisites p
              JOIN tasks t ON t.id = p.id
-             WHERE t.state != 'merged'",
+             WHERE t.state NOT IN ('merged', 'cancelled')",
             params![task_id],
             |row| row.get(0),
         )?;
@@ -12809,8 +12811,9 @@ mod tests {
             Err(StoreError::NotFound(_))
         ));
 
-        // Only a merged dependency satisfies an edge; terminal failures do not.
-        for state in ["ready", "running", "reviewing", "cancelled", "blocked"] {
+        // Only a merged or cancelled dependency satisfies an edge; the
+        // in-flight states do not.
+        for state in ["ready", "running", "reviewing", "blocked"] {
             store.update_task_state(&b.id, state).unwrap();
             store.update_task_state(&c.id, state).unwrap();
             assert!(
@@ -12818,7 +12821,16 @@ mod tests {
                 "{state} must not satisfy a dependency"
             );
         }
+        // A cancelled prerequisite is a deliberate outcome (dropped or
+        // superseded): it satisfies its edge so a dropped dependency does not
+        // deadlock the tasks downstream of it.
+        store.update_task_state(&b.id, "cancelled").unwrap();
+        store.update_task_state(&c.id, "cancelled").unwrap();
+        assert!(store.dependencies_met(&a.id).unwrap());
+        // A partially landed chain still blocks until every edge is merged or
+        // cancelled: b merged but c in-flight is not enough.
         store.update_task_state(&b.id, "merged").unwrap();
+        store.update_task_state(&c.id, "running").unwrap();
         assert!(!store.dependencies_met(&a.id).unwrap());
         store.update_task_state(&c.id, "merged").unwrap();
         assert!(store.dependencies_met(&a.id).unwrap());
