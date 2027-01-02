@@ -5834,6 +5834,41 @@ async fn run_integration_checks(
     }
 }
 
+/// Reclaim a merged task's scratch worktree + branch. The task's work is
+/// already committed into the run integration branch, so the per-task
+/// worktree and branch are no longer needed; dropping them here keeps the
+/// repo's branch/worktree count flat during a long run instead of holding
+/// every task's scratch until the run lands. The integration branch and
+/// worktree are deliberately kept.
+fn reclaim_merged_task_worktree(
+    state: &AppState,
+    repo: &Repo,
+    task_id: &str,
+    path: &str,
+    branch: &str,
+    run_branch: &str,
+) {
+    // Never reclaim the integration worktree/branch itself.
+    if branch == run_branch {
+        return;
+    }
+    if let Err(error) = repo.remove_worktree(std::path::Path::new(path), true) {
+        tracing::warn!(
+            task = %task_id,
+            error = %error,
+            "merge cleanup: worktree removal failed"
+        );
+    }
+    if let Err(error) = repo.delete_branch(branch) {
+        tracing::warn!(
+            task = %task_id,
+            error = %error,
+            "merge cleanup: branch deletion failed"
+        );
+    }
+    let _ = state.store.remove_worktree_record(task_id);
+}
+
 async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, ApiError> {
     let operation = task_operation_lock(&task.id);
     let _guard = operation.lock().await;
@@ -5904,6 +5939,14 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
             )));
         };
         let _ = state.store.clear_task_dispatch_state(&task.id);
+        reclaim_merged_task_worktree(
+            state,
+            &repo,
+            &task.id,
+            &worktree.path,
+            &worktree.branch,
+            &run_branch,
+        );
         return Ok(MergeResult {
             task,
             run_branch,
@@ -6012,6 +6055,14 @@ async fn merge_task_inner(state: &AppState, task: &Task) -> Result<MergeResult, 
         )));
     };
     let _ = state.store.clear_task_dispatch_state(&task.id);
+    reclaim_merged_task_worktree(
+        state,
+        &repo,
+        &task.id,
+        &worktree.path,
+        &worktree.branch,
+        &run_branch,
+    );
     restore_stash();
     Ok(MergeResult {
         task,
@@ -6059,22 +6110,36 @@ fn prepare_conflict_resolver(
         .join(format!("resolve_{token}"));
     repo.ensure_worktree(&branch, &path, run_head)
         .map_err(|error| ApiError::internal(format!("creating conflict worktree: {error}")))?;
+    // Trial-merge the task branch into the scratch worktree. A conflicted
+    // merge surfaces as a non-zero exit from `merge_no_ff` with the conflict
+    // markers staged in the worktree, so the merge result is inspected only
+    // to tell a clean merge from a catastrophic failure; the conflict set is
+    // what actually decides whether a resolver is needed. Any failure tears
+    // the scratch worktree *and* branch back down, so a failed preparation
+    // never leaks git refs the reconcile pass would re-mint.
     let merge_result = repo.merge_no_ff(
         &path,
         task_branch,
         &format!("Merge task {} for conflict resolution", task.id),
     );
-    let conflicted = repo
-        .conflicted_files(&path)
-        .map_err(|error| ApiError::internal(format!("reading conflict files: {error}")))?;
+    let conflicted = match repo.conflicted_files(&path) {
+        Ok(conflicted) => conflicted,
+        Err(error) => {
+            let _ = repo.merge_abort(&path);
+            let _ = repo.remove_worktree(&path, true);
+            let _ = repo.delete_branch(&branch);
+            return Err(ApiError::internal(format!(
+                "reading conflict files: {error}"
+            )));
+        }
+    };
     if conflicted.is_empty() {
-        // A clean trial merge (zero conflicted files) means the conflict is
-        // moot: no resolver is needed. Clean up the trial worktree and report
-        // "no resolver" so the caller can let the lane task proceed with the
-        // merge instead of parking a manual decision. A genuine (non-conflict)
-        // merge failure still propagates.
+        // No conflicted files: either a clean trial merge (no resolver
+        // needed) or a catastrophic merge failure. Reclaim the trial
+        // worktree *and* branch, then surface a real merge failure.
         let _ = repo.merge_abort(&path);
         let _ = repo.remove_worktree(&path, true);
+        let _ = repo.delete_branch(&branch);
         merge_result
             .map_err(|error| ApiError::internal(format!("preparing conflict worktree: {error}")))?;
         return Ok(None);
@@ -8062,18 +8127,33 @@ fn reconcile_merge_conflicts(state: &AppState) -> Result<(), ApiError> {
             .as_deref()
             .and_then(|id| state.store.get_task(id).ok().flatten());
         match resolution.as_ref().map(|task| task.state.as_str()) {
-            // A blocked resolver is retryable; park the conflict as a manual
-            // decision so the operator can retry the resolver itself.
-            Some("blocked") => park_conflict_as_manual(state, &conflict),
-            // A cancelled or vanished resolver strands the lane task in a
-            // manual loop unless a fresh one is respawned.
-            Some("cancelled") | None => respawn_conflict_resolver(state, &conflict),
+            // A merged resolver closes the conflict and the lane task
+            // together. This also applies to parked ('manual') conflicts:
+            // once the resolver the operator is waiting on merges, the
+            // conflict resolves instead of sitting parked forever.
             Some("merged") => {
                 let _ = state.store.update_task_state(&conflict.task_id, "merged");
                 let _ = state
                     .store
                     .set_merge_conflict_status(&conflict.id, "resolved");
             }
+            // A blocked resolver is retryable; park the conflict as a manual
+            // decision so the operator can retry the resolver itself. A
+            // conflict already parked ('manual') is left alone — re-parking
+            // it every tick is a no-op spin.
+            Some("blocked") if conflict.status != "manual" => {
+                park_conflict_as_manual(state, &conflict);
+            }
+            // A cancelled or vanished resolver strands the lane task in a
+            // manual loop unless a fresh one is respawned. A conflict already
+            // parked ('manual') is left alone — re-minting a resolver every
+            // tick leaks a branch each time.
+            Some("cancelled") | None if conflict.status != "manual" => {
+                respawn_conflict_resolver(state, &conflict);
+            }
+            // Parked ('manual') conflicts whose resolver is blocked,
+            // cancelled, or gone wait on the operator; resolver tasks in
+            // flight (ready/assigned/in-progress) need no reconcile action.
             _ => {}
         }
     }
@@ -11961,6 +12041,29 @@ mod tests {
         let repo = Repo::discover(&dir).unwrap();
         repo.commit_all(&dir, "base", "").unwrap();
         dir
+    }
+
+    /// Build an `AppState` around a specific store + paths, for tests that
+    /// drive the daemon internals against a scratch repo.
+    fn state_of(store: &Arc<Store>, paths: &Paths) -> AppState {
+        AppState {
+            config: Arc::new(ArcSwap::from_pointee(KongchiConfig::default())),
+            paths: paths.clone(),
+            store: store.clone(),
+            bind: "127.0.0.1:0".into(),
+            mcp_workspaces: None,
+            mcp_token: None,
+            auth: Arc::new(auth::AuthState::disabled()),
+            verifying: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            injected_notes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            nudged_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            build_queue: Arc::new(ArcSwap::from_pointee(BuildQueue::new(1))),
+            chat_locks: Arc::new(transport_hardening::RepoChatLocks::new()),
+            broker: None,
+            managed_host: Arc::new(std::sync::RwLock::new(None)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            scheduler_paused: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     #[test]
@@ -16830,6 +16933,246 @@ path = "crates/quasi-mir"
     }
 
     #[test]
+    fn conflict_resolver_cleanup_reclaims_branch_and_record() {
+        // The conflict-prep path must tear the scratch worktree AND its
+        // branch back down on success or failure, so a run does not
+        // accumulate orphaned resolver branches every time a resolver is
+        // prepared or a task's merge finishes.
+        let dir = std::env::temp_dir().join(format!("kongchi-conflict-cleanup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+        let base = repo.head_sha().unwrap();
+
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            runtime_dir: dir.join("run"),
+        };
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let run = store
+            .create_run(NewRun::new("conflict cleanup run", dir.to_string_lossy()))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "task needing cleanup".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree("task-branch", &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("feature.txt"), "task work\n").unwrap();
+        repo.commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .expect("commit task work");
+        store
+            .create_worktree_record(
+                &task.id,
+                &task_wt.to_string_lossy(),
+                "task-branch",
+                Some(&base),
+            )
+            .expect("worktree record");
+
+        let run_branch = "kongchi/conflict-cleanup-run/integration".to_string();
+        // Reclamation drops the task's scratch worktree, deletes its branch,
+        // and removes the task's worktree record — the integration branch is
+        // kept for the run to land on.
+        reclaim_merged_task_worktree(
+            &state_of(&store, &paths),
+            &repo,
+            &task.id,
+            &task_wt.to_string_lossy(),
+            "task-branch",
+            &run_branch,
+        );
+        assert!(
+            !task_wt.exists(),
+            "merged task worktree should be removed"
+        );
+        assert!(
+            !repo.branch_exists("task-branch").unwrap(),
+            "merged task branch should be deleted"
+        );
+        assert!(
+            store.get_worktree(&task.id).unwrap().is_none(),
+            "merged task worktree record should be removed"
+        );
+
+        // Reclaiming the integration worktree itself must keep it: a run
+        // that lands every task still needs its integration branch.
+        let integration_path = dir.join("integration-wt");
+        repo.ensure_worktree(&run_branch, &integration_path, &base)
+            .unwrap();
+        reclaim_merged_task_worktree(
+            &state_of(&store, &paths),
+            &repo,
+            &task.id,
+            &integration_path.to_string_lossy(),
+            &run_branch,
+            &run_branch,
+        );
+        assert!(
+            integration_path.exists(),
+            "integration worktree must survive task reclamation"
+        );
+        assert!(
+            repo.branch_exists(&run_branch).unwrap(),
+            "integration branch must survive task reclamation"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parked_manual_conflict_is_not_reprocessed() {
+        // A conflict parked as 'manual' waits on an operator decision, so
+        // the reconcile pass must leave it alone instead of re-minting a
+        // resolver (and leaking a branch) on every tick.
+        let dir = std::env::temp_dir().join(format!("kongchi-manual-conflict-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        repo.commit_all(&dir, "base", "").unwrap();
+        let base = repo.head_sha().unwrap();
+
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            runtime_dir: dir.join("run"),
+        };
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let run = store
+            .create_run(NewRun::new("manual conflict run", dir.to_string_lossy()))
+            .unwrap();
+        let task = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "task with parked conflict".into(),
+                name: None,
+                role: "implementer".into(),
+                priority: 50,
+                budget_usd: 1.0,
+            })
+            .unwrap();
+        let task_wt = dir.join("task-wt");
+        repo.create_worktree("task-branch", &task_wt, &base).unwrap();
+        std::fs::write(task_wt.join("feature.txt"), "task work\n").unwrap();
+        let task_head = repo
+            .commit_all(&task_wt, "task change", "Kongchi-Task: test")
+            .unwrap();
+
+        let resolution = store
+            .create_task(NewTask {
+                run_id: run.id.clone(),
+                title: "resolve the conflict".into(),
+                name: None,
+                role: "conflict".into(),
+                priority: 90,
+                budget_usd: 1.0,
+            })
+            .expect("resolution task");
+        let conflict = store
+            .create_merge_conflict(
+                &run.id,
+                &task.id,
+                &base,
+                &task_head,
+                &["feature.txt".to_string()],
+            )
+            .expect("conflict row");
+        assert_eq!(conflict.status, "resolving");
+        store
+            .set_merge_conflict_resolution(&conflict.id, &resolution.id)
+            .expect("link resolver");
+
+        // A resolver in flight needs no reconcile action: repeated ticks
+        // must not re-park or re-mint (which would leak a branch each time).
+        let branches_before = repo.branches_with_prefix("kongchi/").expect("branches");
+        reconcile_merge_conflicts(&state_of(&store, &paths)).expect("reconcile in-flight");
+        reconcile_merge_conflicts(&state_of(&store, &paths)).expect("reconcile again");
+        let branches_after = repo.branches_with_prefix("kongchi/").expect("branches");
+        assert_eq!(
+            branches_before, branches_after,
+            "reconciling an in-flight resolver must not mint branches"
+        );
+        assert_eq!(
+            store
+                .get_merge_conflict(&conflict.id)
+                .expect("get conflict")
+                .expect("conflict exists")
+                .status,
+            "resolving",
+            "an in-flight resolver leaves the conflict resolving"
+        );
+
+        // Park the conflict (resolver blocked): status flips to 'manual'.
+        store
+            .update_task_state(&resolution.id, "blocked")
+            .expect("block resolver");
+        reconcile_merge_conflicts(&state_of(&store, &paths)).expect("park conflict");
+        assert_eq!(
+            store
+                .get_merge_conflict(&conflict.id)
+                .expect("get conflict")
+                .expect("conflict exists")
+                .status,
+            "manual"
+        );
+        // A parked conflict is left alone on later ticks — no re-park, no
+        // re-mint — so the branch inventory stays flat.
+        let parked_branches = repo.branches_with_prefix("kongchi/").expect("branches");
+        reconcile_merge_conflicts(&state_of(&store, &paths)).expect("reconcile parked");
+        assert_eq!(
+            parked_branches,
+            repo.branches_with_prefix("kongchi/").expect("branches"),
+            "reconciling parked conflicts must not mint resolver branches"
+        );
+
+        // When the resolver the operator was waiting on finally merges, the
+        // parked conflict resolves (and the lane task merges with it) instead
+        // of sitting parked forever.
+        store
+            .update_task_state(&resolution.id, "merged")
+            .expect("merge resolver");
+        reconcile_merge_conflicts(&state_of(&store, &paths)).expect("resolve parked conflict");
+        assert_eq!(
+            store
+                .get_merge_conflict(&conflict.id)
+                .expect("get conflict")
+                .expect("conflict exists")
+                .status,
+            "resolved",
+            "a parked conflict resolves once its resolver merges"
+        );
+        assert_eq!(
+            store.get_task(&task.id).expect("get task").expect("task").state,
+            "merged",
+            "the lane task merges with its resolved conflict"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn review_feedback_is_bounded_and_reports_truncation() {
         let notes = "n".repeat(9000);
         let findings = vec![Finding {
@@ -20818,7 +21161,21 @@ path = "crates/quasi-mir"
         assert_eq!(result.task.state, "merged");
         // The merge commit landed on the run branch.
         assert_ne!(result.run_head, base);
-        assert!(repo.is_ancestor(&task_branch, &run_branch).unwrap());
+        // The merged task's scratch branch and worktree record are reclaimed
+        // (the merge commit lives on the run integration branch, so the task
+        // branch is no longer needed); the integration worktree is kept.
+        assert!(
+            !repo.branch_exists(&task_branch).unwrap(),
+            "the merged task's branch is reclaimed"
+        );
+        assert!(
+            store.get_worktree(&task.id).unwrap().is_none(),
+            "the merged task's worktree record is reclaimed"
+        );
+        assert!(
+            integration.exists(),
+            "the integration worktree is kept for the run"
+        );
         // The local edit survived: popped back on top of the merged result.
         let merged_app = std::fs::read_to_string(integration.join("app.txt")).unwrap();
         assert!(merged_app.contains("line one (WIP)"), "{merged_app}");
