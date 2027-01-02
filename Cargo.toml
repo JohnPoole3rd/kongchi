@@ -18,7 +18,6 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
-authors = ["Kongchi contributors"]
 # SP-09 / V2-62: placeholder repository URL removed. Set the real repository
 # URL here before publishing the crates (provenance metadata should not point
 # at example.invalid).
@@ -49,7 +48,6 @@ schemars = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "time", "net", "io-util", "signal", "sync"] }
 toml = "0.8"
-tower-http = { version = "0.6", features = ["validate-request"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
