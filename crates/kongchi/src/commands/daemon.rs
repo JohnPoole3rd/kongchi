@@ -6785,12 +6785,13 @@ async fn dispatch_inner(
     let mut sections = Vec::new();
     push_context_section(&mut sections, "Role instruction", "role", base_prompt);
     push_context_section(&mut sections, "Worktree snapshot", "workspace", snapshot);
-    // A retried task sees exactly why the previous attempt failed, so the
-    // agent fixes the recorded cause instead of re-guessing it.
+    // A retried task sees exactly why the previous attempt failed or was
+    // blocked, so the agent fixes the recorded cause instead of re-guessing
+    // it.
     if let Some(context) = verification_failure_context(state, &task) {
         push_context_section(
             &mut sections,
-            "Prior verification failures",
+            "Prior verification issues",
             "verification",
             context,
         );
@@ -9407,26 +9408,28 @@ fn verification_failure_context(state: &AppState, task: &Task) -> Option<String>
         .filter(|item| {
             item.kind == "verify"
                 && item.changeset_id.as_deref() == Some(changeset.id.as_str())
-                && item.exit_code.is_some_and(|code| code != 0)
+                // Include blocking outcomes with no exit code (e.g. "no
+                // checks declared"), not just commands that ran and exited
+                // non-zero, so a retried agent sees why it was blocked.
+                && item.exit_code.is_none_or(|code| code != 0)
         })
         .collect();
     if failed.is_empty() {
         return None;
     }
     let mut text = format!(
-        "Verification of the current change set ({} -> {}) failed these checks:",
+        "Verification of the current change set ({} -> {}) needs attention before auto-merge:",
         changeset.base_sha, changeset.head_sha
     );
     for item in failed {
         let command = item.command.as_deref().unwrap_or("(no command recorded)");
-        let exit = item.exit_code.unwrap_or_default();
         // V2-43: wrap each failed-check record in a trust-framed envelope;
         // the builder caps and indents the log tail.
         text.push_str(&format!(
             "\n{}",
             prompt_hardening::verification_failure_envelope(
                 command,
-                exit,
+                item.exit_code,
                 item.output_tail.as_deref(),
             )
         ));
@@ -22486,8 +22489,12 @@ path = "crates/quasi-mir"
             .create_changeset(&task.id, "base123", "head456", "summary", "sha256", &[])
             .unwrap();
         for (name, command, exit) in [
-            ("nix build", "nix build --no-link .#checks", Some(1)),
-            ("cargo test", "cargo test --workspace", Some(0)),
+            ("nix build", Some("nix build --no-link .#checks"), Some(1)),
+            ("cargo test", Some("cargo test --workspace"), Some(0)),
+            // A blocking outcome with no exit code (e.g. "no checks
+            // declared") must be surfaced too, so a retried agent sees why
+            // it was blocked instead of resubmitting the same changeset.
+            ("unverified: no checks declared", None, None),
         ] {
             state
                 .store
@@ -22496,7 +22503,7 @@ path = "crates/quasi-mir"
                     changeset_id: Some(changeset.id.clone()),
                     kind: "verify".into(),
                     name: name.into(),
-                    command: Some(command.into()),
+                    command: command.map(str::to_owned),
                     cwd: None,
                     exit_code: exit,
                     duration_ms: None,
@@ -22513,6 +22520,11 @@ path = "crates/quasi-mir"
         assert!(context.contains("nix build detail"));
         // A passing check is not part of the failure context.
         assert!(!context.contains("cargo test --workspace"));
+        // The blocking no-checks outcome is reported with its guidance and
+        // an "unverified" exit rather than a numeric one.
+        assert!(context.contains("unverified: no checks declared detail"));
+        assert!(context.contains("exit=\"unverified\""));
+        assert!(context.contains("(no command recorded)"));
     }
 
     #[tokio::test]

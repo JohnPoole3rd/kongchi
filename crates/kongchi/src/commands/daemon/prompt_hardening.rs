@@ -355,12 +355,12 @@ pub fn evidence_envelope(
     )
 }
 
-/// Wrap one failed-check record in an `<evidence>` envelope for the retry
-/// dispatch context (V2-43 / PA-08). `output_tail` is capped and indented
-/// like the existing `verification_failure_context` output.
+/// Wrap one failed or blocking check record in an `<evidence>` envelope for
+/// the retry dispatch context (V2-43 / PA-08). `output_tail` is capped and
+/// indented like the existing `verification_failure_context` output.
 pub fn verification_failure_envelope(
     command: &str,
-    exit_code: i64,
+    exit_code: Option<i64>,
     output_tail: Option<&str>,
 ) -> String {
     let tail = match output_tail.map(str::trim).filter(|tail| !tail.is_empty()) {
@@ -370,8 +370,15 @@ pub fn verification_failure_envelope(
         }
         None => String::new(),
     };
+    // A `None` exit code means the record is a blocking outcome (e.g. "no
+    // checks declared") rather than a command that ran and exited non-zero;
+    // rendering it as a numeric exit would misreport it as a pass.
+    let exit = match exit_code {
+        Some(code) => code.to_string(),
+        None => "unverified".to_owned(),
+    };
     format!(
-        "<evidence command=\"{command}\" exit=\"{exit_code}\">{tail}\n</evidence>",
+        "<evidence command=\"{command}\" exit=\"{exit}\">{tail}\n</evidence>",
         command = escape_attr(command),
     )
 }
@@ -729,16 +736,21 @@ mod tests {
     #[test]
     fn verification_failure_envelope_indents_and_caps_the_tail() {
         let tail = "line one\nline two <x>".repeat(200);
-        let out = verification_failure_envelope("cargo check", 101, Some(&tail));
+        let out = verification_failure_envelope("cargo check", Some(101), Some(&tail));
         assert!(out.contains("command=\"cargo check\""));
         assert!(out.contains("exit=\"101\""));
         assert!(out.contains("\n  line one"));
         assert!(out.contains("line two &lt;x&gt;"));
         assert!(out.contains("[truncated at"));
         // No tail is valid.
-        let bare = verification_failure_envelope("make", 1, None);
+        let bare = verification_failure_envelope("make", Some(1), None);
         assert!(bare.contains("exit=\"1\""));
         assert!(!bare.contains("<log_tail>"));
+        // A blocking outcome with no exit code reads as "unverified" rather
+        // than a misleading numeric exit.
+        let blocked = verification_failure_envelope("(no command recorded)", None, None);
+        assert!(blocked.contains("exit=\"unverified\""));
+        assert!(!blocked.contains("exit=\"0\""));
     }
 
     #[test]
